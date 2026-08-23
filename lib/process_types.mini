@@ -1,0 +1,15 @@
+import exception;
+
+no_export exception;
+
+class ProcessError extends Exception {}
+
+class ExitStatus {
+    @code : i32
+
+    getter @code
+
+    def init(@code : i32) {}
+
+    def success() -> Bool { return @code == 0; }
+}

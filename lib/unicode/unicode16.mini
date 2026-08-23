@@ -113,7 +113,7 @@ class Unicode16Decoder extends Iterator[i32] {
     @pending_unit : u16?
     @truncated : Bool
 
-    regions { $elems == @iterator$elems }
+    regions { self == @iterator }
 
     def Self.lossy_replacer() -> (u16) -> i32 {
         replacer = (unit : u16) => { Unicode.replacement_codepoint(); };
@@ -167,7 +167,7 @@ class Unicode16Decoder extends Iterator[i32] {
         unit = @pending_unit;
         @pending_unit = nil;
         return unit;
-    }
+    } ~> no_alias
 
     def read_unit() -> u16? {
         @truncated = false;
@@ -185,11 +185,11 @@ class Unicode16Decoder extends Iterator[i32] {
         second = (b2 as i32) bit_and 0xFF;
         
         return self.make_unit(first, second);
-    }
+    } ~> no_alias
 
     def truncated_result(unit : u16) -> i32? {
         return @replacer.call(unit);
-    }
+    } ~> no_alias
 }
 
 class Unicode16DecoderLE extends Unicode16Decoder {

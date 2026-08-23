@@ -6,6 +6,8 @@ from parser import parse, source_directories
 from AST import silent, AST
 from program_repository import ProgramRepository
 from qualified_names import main_symbol_name, qualified_file_stem
+from compilation_target import CompilationTarget
+from variants import ModuleSources
 from xdsl.dialects.builtin import ModuleOp, StringAttr
 from xdsl.context import MLContext
 from xdsl.printer import Printer
@@ -21,13 +23,13 @@ import os
 import tempfile
 from pathlib import Path
 import re
-import platform
 import graph_utils as nx
 import hashlib
 import shlex
 
 # When compiled with Nuitka, DIST_FOLDER will point to the ptalk.dist folder
 DIST_FOLDER = Path(__file__).parent.resolve()
+DATA_FILES_PATH = DIST_FOLDER / "data_files"
 
 DEBUGIR_PATH = DIST_FOLDER / "executables/debugir.exe"
 STANDALONE_OPT_PATH = DIST_FOLDER / "executables/standalone-opt.exe"
@@ -39,26 +41,22 @@ LLVM_LINK_PATH = DIST_FOLDER / "executables/llvm-link.exe"
 OPT_PATH = DIST_FOLDER / "executables/opt.exe"
 LLC_PATH = DIST_FOLDER / "executables/llc.exe"
 LLD_PATH = DIST_FOLDER / "executables/lld.exe"
+CLANG_PATH = DIST_FOLDER / "executables/clang.exe"
 
 STDLIB_PATH = DIST_FOLDER / "lib"
 
-PDL_PATTERNS_PATH = DIST_FOLDER / "data_files/patterns.mlir"
-LAYOUT_PATH = DIST_FOLDER / "data_files/datalayout.ll"
-UTILS_PATH = DIST_FOLDER / "data_files/utils.ll"
-WRAPPERS_PATH = DIST_FOLDER / "data_files/wrappers.ll"
-CORO_RUNTIME_PATH = DIST_FOLDER / "data_files/coro_runtime.ll"
-BUMP_ALLOCATOR_PATH = DIST_FOLDER / "data_files/bump_allocator.ll"
-GC_ALLOCATOR_PATH = DIST_FOLDER / "data_files/gc_allocator.ll"
-NO_REGION_RUNTIME_PATH = DIST_FOLDER / "data_files/no_region_runtime.ll"
-REGION_RUNTIME_PATH = DIST_FOLDER / "data_files/region_runtime.ll"
-WIN_UTILS_PATH = DIST_FOLDER / "data_files/win_utils.ll"
-POSIX_UTILS_PATH = DIST_FOLDER / "data_files/posix_utils.ll"
+PDL_PATTERNS_PATH = DATA_FILES_PATH / "patterns.mlir"
+LAYOUT_PATH = DATA_FILES_PATH / "datalayout.ll"
+UTILS_PATH = DATA_FILES_PATH / "utils.ll"
+WRAPPERS_PATH = DATA_FILES_PATH / "wrappers.ll"
+CORO_RUNTIME_PATH = DATA_FILES_PATH / "coro_runtime.ll"
+BUMP_ALLOCATOR_PATH = DATA_FILES_PATH / "bump_allocator.ll"
+GC_ALLOCATOR_PATH = DATA_FILES_PATH / "gc_allocator.ll"
+NO_REGION_RUNTIME_PATH = DATA_FILES_PATH / "no_region_runtime.ll"
+REGION_RUNTIME_PATH = DATA_FILES_PATH / "region_runtime.ll"
 
-OS_UTILS_PATH = WIN_UTILS_PATH if platform.system() == "Windows" else POSIX_UTILS_PATH
-
-
-def compiler_driver_main(path, output=None, build_dir=Path("."), debug=False, no_timings=False, show_dependencies=False, backend="region"):
-    CompilationJob(path, output, build_dir, debug, no_timings, show_dependencies, backend).run()
+def compiler_driver_main(path, output=None, build_dir=Path(), debug=False, timings=True, show_deps=False, backend="region", target=None):
+    CompilationJob(path, output, build_dir, debug, timings, show_deps, backend, target).run()
 
 class CompilationJob:
     input: "SourceFile"
@@ -73,10 +71,11 @@ class CompilationJob:
 
     @property
     def obj_path(self):
-        if ".exe" in self.output_path.name: return self.build.dir / f"{self.output_path.stem}.obj"
-        return self.output_path.parent / f"{self.output_path.stem}.obj"
+        if self.target.is_object_output(self.output_path): return self.output_path
+        if ".exe" in self.output_path.name: return self.build.dir / f"{self.output_path.stem}{self.target.object_suffix}"
+        return self.output_path.parent / f"{self.output_path.stem}{self.target.object_suffix}"
     
-    def __init__(self, path, output=None, build_dir=Path("."), debug=False, no_timings=False, show_dependencies=False, backend="region"):
+    def __init__(self, path, output=None, build_dir=Path(), debug=False, timings=True, show_deps=False, backend="region", target=None):
         self.metrics = Metrics()
         self.record_time("after_imports")
     
@@ -86,13 +85,14 @@ class CompilationJob:
         if input_path.suffix != ".mini": raise Exception(f"Input path {input_path} should point to a .mini file.")
 
         self.build = BuildDirectory(build_dir, debug)
-        self.dependencies = Dependencies(self.build, show_dependencies)
+        self.dependencies = Dependencies(self.build, show_deps)
         self.input = SourceFile(input_path.resolve(), self.build)
-        self.time_printer = OptionalPrinter(not no_timings)
+        self.time_printer = OptionalPrinter(timings)
         self.status_printer = OptionalPrinter(not silent[0])
         self.settings = OptimizationSettings(debug)
         if backend not in ("region", "bump", "gc"): raise ValueError(f"Unknown allocation backend: {backend}")
         self.backend = backend
+        self.target = CompilationTarget.from_triple(target) if target else CompilationTarget.host()
         self.repository = ProgramRepository(parse)
 
         self.output_path = None
@@ -115,11 +115,12 @@ class CompilationJob:
 
         #optimized_dbg_ir = self.run_opt(linked_dbg_ir)
         optimized_dbg_ir = self.run_lto()
+        self.write_side_ir(self.build.out_optimized, optimized_dbg_ir)
         #self.record_all_passes()
         self.run_llc(optimized_dbg_ir)
 
         # Only creating an object file
-        if self.output_path.suffix != ".obj":
+        if not self.target.is_object_output(self.output_path):
             self.run_lld()
         self.finish()
 
@@ -184,7 +185,7 @@ class CompilationJob:
             dependencies_string = ", ".join(labels)
             self.status_printer.print(f"Recompiling dependencies: {dependencies_string}")
 
-        jobs = [CompilationJob(dependency, build_dir=self.build.dir, no_timings=True) for dependency in sorted_dependencies]
+        jobs = [CompilationJob(dependency, build_dir=self.build.dir, timings=False) for dependency in sorted_dependencies]
         asts = self.parse_dependencies(jobs)
         
         needs_lowering = any(path.samefile(self.input.path) for path in self.dependencies.recompile_list)
@@ -356,7 +357,7 @@ class CompilationJob:
             CORO_RUNTIME_PATH,
             allocator_path,
             region_runtime_path,
-            OS_UTILS_PATH,
+            *self.target.utility_paths(DATA_FILES_PATH),
             self.input.bc_file,
             LAYOUT_PATH,
             "-S",
@@ -383,6 +384,29 @@ class CompilationJob:
         self.record_time("after_llvm_link")
         self.time_printer.print(f'Time to llvm-link: {self.time_between("before_llvm_link", "after_llvm_link")} seconds')
         return linked_dbg_ir
+
+    @functools.cached_property
+    def target_module_header(self):
+        clang = (CLANG_PATH, f"--target={self.target.triple}", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-")
+        clang_ir = run_checked(clang, input_text="")
+        match = re.search(r'^target datalayout = "([^"]+)"$', clang_ir, re.MULTILINE)
+        if not match: raise ValueError(f"Clang did not report a data layout for target {self.target.triple}.")
+        layout_parts = match.group(1).split("-")
+        default_pointer = next((part for part in layout_parts if part.startswith(("p:", "p0:"))), None)
+        if default_pointer and default_pointer.split(":")[1] != "64":
+            raise ValueError(f"32-bit target {self.target.triple} is not supported.")
+        custom = ("p270:32:32", "p271:32:32", "p272:64:64", "p273:32:32", "i160:64", "i192:64")
+        prefixes = tuple(f"{entry.split(':')[0]}:" for entry in custom)
+        parts = [part for part in layout_parts if not part.startswith(prefixes)]
+        layout = "-".join((*parts, *custom))
+        return f'target datalayout = "{layout}"\ntarget triple = "{self.target.triple}"\n'
+
+    def target_bitcode(self, source: Path, destination: Path):
+        os.makedirs(destination.parent, exist_ok=True)
+        linked = run_checked((LLVM_LINK_PATH, "-S", "-", source), input_text=self.target_module_header)
+        linked = clean_lto_metadata(linked)
+        run_checked((OPT_PATH, "-", "--thinlto-bc", "--unified-lto", "-o", destination), input_text=linked)
+        return destination
 
     def run_opt(self, linked_dbg_ir: str) -> str:
 
@@ -412,18 +436,20 @@ class CompilationJob:
 
     def run_lto(self):
 
-        thin_paths = [str(SourceFile(path, self.build).bc_file) for path in self.dependencies.list]
         out_thin_path = self.build.dir / "out_thin.bc"
+        target_dir = self.build.dir / "target_bitcodes"
+        target_main = self.target_bitcode(out_thin_path, target_dir / "main.bc")
+        source_bitcodes = [SourceFile(path, self.build).bc_file for path in self.dependencies.selected_list(self.target)]
+        thin_paths = [self.target_bitcode(path, target_dir / "dependencies" / path.name) for path in source_bitcodes]
 
         out2_path = self.build.dir / "out2.lib"
         if out2_path.exists(): os.remove(out2_path)
         make_archive = (LLVM_AR_PATH, "cr", out2_path, *thin_paths)
         run_checked(make_archive)
 
-        if self.settings.debug_mode:            
-            with open(self.build.out_linked, "r") as f: linked_ir = f.read()
+        if self.settings.debug_mode:
+            linked_ir = run_checked((LLVM_LINK_PATH, target_main, out2_path, "--only-needed", "-S"))
             linked_ir = remove_invariant_on_globals(linked_ir)
-            linked_ir = run_checked((LLVM_LINK_PATH, "-S", "-", out2_path, "--only-needed"), input_text=linked_ir)
             self.write_side_ir(self.build.dir / "after_lto.ll", linked_ir)
             if self.output_path and self.output_path.suffix == ".exe":
                 linked_ir = remove_fluff(linked_ir, [self.build.dir / "after_lto.ll"])
@@ -436,7 +462,7 @@ class CompilationJob:
         passes = f"--lto-newpm-passes=lto-pre-link<O3>,default<O3>"
         lto_file = self.build.dir / "out_lto.bc"
         full_lto = (
-            LLD_PATH, "-flavor", "gnu", out_thin_path,
+            LLD_PATH, "-flavor", "gnu", target_main,
             out2_path,
             "--lto=full", passes, "--lto-emit-llvm",
             "-o", lto_file, *self.settings.lto_options
@@ -477,36 +503,31 @@ class CompilationJob:
     def run_llc(self, optimized_ir: str):
 
         # overrides the target triple specified in the IR
-        target_triple = "-mtriple=x86_64-pc-windows-msvc"
+        target_triple = f"-mtriple={self.target.triple}"
 
         # the machine outliner is not compatible with 'exception-model=wineh'
         # however, obtaining stack traces currently requires 'exception-model=wineh'
-        exception_model = "-exception-model=wineh"
         outliner_settings = "-enable-machine-outliner -machine-outliner-reruns=2"
 
         os.makedirs(self.obj_path.parent, exist_ok=True)
 
         self.record_time("before_llc")
-        llc = (LLC_PATH, "-filetype=obj", "-", *self.settings.llc_options, target_triple, exception_model, "-o", self.obj_path)
+        llc_options = self.settings.llc_options
+        cross_architecture = self.target.architecture != CompilationTarget.host().architecture
+        if cross_architecture: llc_options = tuple(option for option in llc_options if option != "-mcpu=native")
+        llc = (LLC_PATH, "-filetype=obj", "-", *llc_options, target_triple, *self.target.llc_options, "-o", self.obj_path)
         run_checked(llc, input_text=optimized_ir)
 
         self.record_time("after_llc")
         self.time_printer.print(f'Time to llc: {self.time_between("before_llc", "after_llc")} seconds')
 
     def run_lld(self):
-        
-        dynamic_libc = ("msvcrt.lib", "legacy_stdio_definitions.lib")
-        static_libc = "libcmt.lib"
-        includes = (*dynamic_libc, "Dbghelp.lib", "gc.lib")
         os.makedirs(self.output_path.parent, exist_ok=True)
-        exe_path = self.output_path.parent / f"{self.output_path.stem}.exe"
-        
-        # lld with -flavor link is equivalent to lld-link
-        lld_link = (LLD_PATH, "-flavor", "link", self.obj_path, f"/out:{exe_path}", "/ignore:longsections", "/debug", *includes)
-        run_checked(lld_link)
+        linker = self.target.linker_command(CLANG_PATH, LLD_PATH, self.obj_path, self.output_path, self.backend)
+        run_checked(linker)
 
         self.record_time("after_lld")
-        self.time_printer.print(f'Time to lld link: {self.time_between("after_llc", "after_lld")} seconds')
+        self.time_printer.print(f'Time to native link: {self.time_between("after_llc", "after_lld")} seconds')
 
 @dataclass
 class OptimizationSettings:
@@ -667,7 +688,8 @@ class BuildDirectory:
     def utils_bc(self):
         bc_path = self.dir / "utils.bc"
         if bc_path.exists(): return bc_path
-        link = f"{LLVM_LINK_PATH} {UTILS_PATH} {CORO_RUNTIME_PATH} {OS_UTILS_PATH} {LAYOUT_PATH} -o -"
+        os_utils_paths = " ".join(str(path) for path in CompilationTarget.host().utility_paths(DATA_FILES_PATH))
+        link = f"{LLVM_LINK_PATH} {UTILS_PATH} {CORO_RUNTIME_PATH} {os_utils_paths} {LAYOUT_PATH} -o -"
         opt = f"{OPT_PATH} - --thinlto-bc --unified-lto -o {bc_path}"
         subprocess.run(f"{link} | {opt}", shell=True)
         return bc_path
@@ -726,6 +748,20 @@ class Dependencies:
     def recompiled_dependencies(self, input_path):
         input_path = input_path.resolve()
         return [path for path in self.recompile_list if path != input_path]
+
+    def selected_list(self, target):
+        selected = set()
+        pending = [self.input_path]
+        while pending:
+            importer = pending.pop()
+            successors = self.selected_successors(importer, target) - selected
+            selected.update(successors)
+            pending.extend(successors)
+        return [path for path in self.list if path in selected]
+
+    def selected_successors(self, importer, target):
+        sources = ModuleSources.group(self.graph.successors(importer))
+        return {group.select(target) for group in sources}
 
     def shortest_unique_labels(self, paths):
         path_parts = {path: path.with_suffix("").parts for path in paths}
@@ -1033,6 +1069,7 @@ def add_compiler_args(parser):
     parser.add_argument('--no-timings', dest='no_timings', action='store_true', help='Do not print timings for the compilation stages')
     parser.add_argument('--dependencies', dest='show_dependencies', action='store_true', help='Print the dependency graph of imported files')
     parser.add_argument('--backend', choices=("region", "bump", "gc"), default="region", help='Select the allocation backend')
+    parser.add_argument('--target', help='Select the LLVM target triple')
 
 if __name__ == "__main__":
     compiler_parser = argparse.ArgumentParser(description='The PaulTalk compiler')
@@ -1043,8 +1080,9 @@ if __name__ == "__main__":
         args.output_path,
         args.build_dir,
         args.debug_mode,
-        args.no_timings,
+        not args.no_timings,
         args.show_dependencies,
         args.backend,
+        args.target,
     )
     compiler_driver_main(*compiler_args)

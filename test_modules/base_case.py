@@ -82,7 +82,7 @@ class CompilerTestCase(unittest.TestCase):
         silent[0] = True
         build_dir = self.build_dir()
         backend = self.backend()
-        compiler_driver_main(input_path, output_path, debug=debug_mode, build_dir=build_dir, no_timings=True, backend=backend)
+        compiler_driver_main(input_path, output_path, debug=debug_mode, build_dir=build_dir, timings=False, backend=backend)
 
     def compile_to_executable(self, mini_code, output_file_name_base, debug_mode=True):
         self._ensure_test_dirs()

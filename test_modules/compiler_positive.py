@@ -727,6 +727,62 @@ class CompilerPositiveTestsMixin:
         ]
         self.assert_project_run_cases(cases)
 
+    def test_os_variant(self):
+        files = {
+            "util.mini": (
+                "def answer() -> i32 { return 1; }\n"
+                "alias Num = i32;\n"
+                "class Box { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }\n"
+            ),
+            "util.windows.mini": (
+                "def answer() -> i32 { return 2; }\n"
+                "alias Num = i32;\n"
+                "class Box { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value + 1; } }\n"
+            ),
+            "util.posix.mini": (
+                "def answer() -> i32 { return 3; }\n"
+                "alias Num = i32;\n"
+                "class Box { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value + 2; } }\n"
+            ),
+            "portable.mini": "def value() -> i32 { return 4; }\n",
+            "portable.posix.mini": "def value() -> i32 { return 5; }\n",
+            "native.windows.mini": (
+                "def value() -> i32 { return 6; }\n"
+                "class NativeBox { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }\n"
+                "alias NativeAlias = NativeBox;\n"
+            ),
+            "native.posix.mini": (
+                "def value() -> i32 { return 7; }\n"
+                "class NativeBox { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value + 1; } }\n"
+                "alias NativeAlias = NativeBox;\n"
+            ),
+            "direct.windows.mini": "def direct_value() -> i32 { return 15; }\n",
+            "direct.posix.mini": "def direct_value() -> i32 { return 16; }\n",
+            "common.mini": (
+                "def reexported() -> i32 { return 8; }\n"
+                "alias ReexportedNum = i32;\n"
+                "class Shared { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }\n"
+            ),
+            "facade.windows.mini": "import common;\n",
+            "facade.posix.mini": "import common;\n",
+            "bundle/tool.windows.mini": "def folder_value() -> i32 { return 10; }\n",
+            "bundle/tool.posix.mini": "def folder_value() -> i32 { return 11; }\n",
+            "indexed/index.mini": "def index_value() -> i32 { return 12; }\n",
+            "indexed/index.windows.mini": "def index_value() -> i32 { return 13; }\n",
+            "indexed/index.posix.mini": "def index_value() -> i32 { return 14; }\n",
+            "main.mini": (
+                "import util;\nimport portable;\nimport native;\nimport direct.direct_value;\n"
+                "import facade;\nimport bundle;\nimport indexed;\n"
+                "print(answer());\nprint(Box{40}.get());\nprint(portable.value());\nprint(native.value());\n"
+                "print(native.NativeAlias{17}.get());\n"
+                "print(util.Num.max());\nprint(facade.reexported());\nprint(facade.Shared{9}.get());\nprint(facade.ReexportedNum.max());\n"
+                "print(bundle.folder_value());\nprint(indexed.index_value());\n"
+                "print(direct_value());\n"
+            ),
+        }
+        expected = "2\n41\n4\n6\n17\n2147483647\n8\n9\n2147483647\n10\n13\n15"
+        self.compile_project_and_run(files, expected, "os_variant")
+
     def test_paultalk_parser_resilient_recovery(self):
         mini_code = """
             import std;

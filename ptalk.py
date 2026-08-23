@@ -16,9 +16,10 @@ def ptalk_main(args):
 			args.output_path,
 			args.build_dir,
 			args.debug_mode,
-			args.no_timings,
+			not args.no_timings,
 			args.show_dependencies,
 			args.backend,
+			args.target,
 		)
 		return compiler_driver_main(*compiler_args)
 	if args.command == "version":

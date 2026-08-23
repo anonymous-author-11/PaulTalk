@@ -32,8 +32,10 @@ from functools import cmp_to_key
 from pathlib import Path
 import sys
 from qualified_names import (
-    class_member_symbol_name, main_symbol_name, path_hash, qualified_file_stem, safe_name_part, type_symbol_name
+    class_member_symbol_name, logical_module_path, main_symbol_name, module_hash,
+    path_hash, qualified_file_stem, safe_name_part, type_symbol_name
 )
+from variants import ModuleSources, Variants
 
 silent = [False]
 INTEGER_RECEIVERS = {"i8":Integer(8), "i16":Integer(16), "i32":Integer(32), "i64":Integer(64), "i128":Integer(128), "u16":Integer.unsigned(16)}
@@ -164,7 +166,6 @@ class QualifiedName:
     def text(self) -> str:
         return ".".join(self.parts)
 
-@dataclass(frozen=True)
 class ImportTarget:
     path: Path
 
@@ -179,15 +180,21 @@ class ImportTarget:
 
 @dataclass(frozen=True)
 class FileImportTarget(ImportTarget):
+    sources: ModuleSources
+
+    @property
+    def path(self):
+        return self.sources.logical_path
 
     def compute_surface(self, import_stmt: "Import", scope, export_dependency=True):
-        return scope.comp_unit.repository.file_export_surface(scope.comp_unit, self.path, import_stmt.info, export_dependency)
+        return scope.comp_unit.repository.module_export_surface(scope.comp_unit, self, import_stmt.info, export_dependency)
 
     def resolve_namespace(self, comp_unit, node_info, parts):
-        return comp_unit.repository.resolve_in_file_namespace(comp_unit, node_info, self.path, parts)
+        return comp_unit.repository.resolve_in_module_namespace(comp_unit, node_info, self, parts)
 
 @dataclass(frozen=True)
 class FolderImportTarget(ImportTarget):
+    path: Path
 
     def compute_surface(self, import_stmt: "Import", scope, export_dependency=True):
         return scope.comp_unit.repository.folder_export_surface(scope.comp_unit, self.path, import_stmt.info, export_dependency)
@@ -197,13 +204,18 @@ class FolderImportTarget(ImportTarget):
 
 @dataclass(frozen=True)
 class EntityImportTarget(ImportTarget):
+    sources: ModuleSources
     entity_name: str
+
+    @property
+    def path(self):
+        return self.sources.logical_path
 
     def opens_namespace(self):
         return False
 
     def compute_surface(self, import_stmt: "Import", scope, export_dependency=True):
-        file_surface = scope.comp_unit.repository.file_export_surface(scope.comp_unit, self.path, import_stmt.info, export_dependency)
+        file_surface = scope.comp_unit.repository.module_export_surface(scope.comp_unit, self, import_stmt.info, export_dependency)
         return file_surface.select(import_stmt.info, self.entity_name)
 
     def resolve_namespace(self, comp_unit, node_info, parts):
@@ -333,11 +345,11 @@ class ProgramNamespace:
         for name in self.local_names():
             surface.remove_name(name)
         for cls in self.statements_of(ClassDef):
-            surface.add_class(cls)
+            surface.add_class(cls.cls)
         for fn in self.statements_of(FunctionDef, ExternDef):
             surface.add_function(fn)
         for alias in self.statements_of(Alias):
-            meaning = scope.type_env.declared_aliases[alias.name][alias.info.filepath]
+            meaning = scope.type_env.declared_aliases[alias.name][logical_module_path(alias.info.filepath)]
             surface.add_alias(alias.name, alias.info.filepath, meaning)
         return surface
 
@@ -416,7 +428,7 @@ class Program(BlockNode):
         imports = (stmt for stmt in self.statements if isinstance(stmt, Import))
 
         scope.comp_unit.repository.add_core_prelude(scope, self)
-        for cls in classes: scope.add_class(cls)
+        for cls in classes: scope.add_class(cls.cls)
         for fn in functions: scope.add_function(fn)
         for imp in imports:
             imp.name_resolution(scope)
@@ -2337,8 +2349,8 @@ class FunctionCall(Expression):
         type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
         ret_type = type_env.simplify(func.return_type()) if func.return_type() else None
         layout = type_region_layout(scope, self.info.id, ret_type)
-        self.output_region_names = () if isinstance(func, ExternDef) else layout.names
-        self.output_region_ids = () if isinstance(func, ExternDef) else layout.slots
+        self.output_region_names = layout.names if func.provides_output_regions else ()
+        self.output_region_ids = layout.slots if func.provides_output_regions else ()
         self.apply_constraints(scope, ret_type)
         return ret_type
 
@@ -2438,7 +2450,7 @@ class DeferredNameAccessCall(Expression):
         if prefix_len == 0 or prefix_len == len(parts): return None
         resolved = scope.comp_unit.repository.resolve_qualified_exportable_symbol(scope.comp_unit, scope, self.info, parts)
         if isinstance(resolved, ResolvedAliasExport):
-            return scope.simplify(resolved.meaning)
+            return scope.simplify(resolved.resolved_meaning(self.info))
         if isinstance(resolved, ResolvedClassExport):
             return FatPtr.with_path(FatPtr.basic(resolved.definition.name), resolved.path)
         return None
@@ -3563,6 +3575,7 @@ class ObjectCreation(Expression):
         if isinstance(simplified_type, FatPtr) and simplified_type.cls.data == "Buffer":
             raise Exception(f"{self.info}: Buffer type must be parameterized, like Buffer[i8] or Buffer[f64]")
         cls = scope.get_class(self.info, simplified_type)
+        cls.ensure_layout_conformant(self.info)
         input_types = [arg.exprtype(scope) for arg in self.arguments]
         if simplified_type.type_params == NoneAttr() and len(cls.type_parameters) > 0:
             simplified_type = self.deduce_type_parameters(simplified_type, input_types, scope)
@@ -3614,6 +3627,13 @@ class ExternDef(Statement):
     def symbol_name(self):
         return self.name
 
+    @property
+    def provides_output_regions(self):
+        return False
+
+    def ensure_conformant(self, comp_unit, node_info):
+        return
+
     def codegen(self, scope):
         symbol_name = self.symbol_name()
         if symbol_name in scope.comp_unit.codegenned: return
@@ -3655,10 +3675,17 @@ class FunctionDef(Statement):
     def definition(self):
         return self
 
+    @property
+    def provides_output_regions(self):
+        return True
+
+    def ensure_conformant(self, comp_unit, node_info):
+        return
+
     def symbol_name(self):
         if self.name == "report_exception":
             return self.name
-        return f"_fn_{path_hash(self.info.filepath)}_{safe_name_part(self.name)}"
+        return f"_fn_{module_hash(self.info.filepath)}_{safe_name_part(self.name)}"
 
     def codegen(self, scope):
         symbol_name = self.symbol_name()
@@ -3825,7 +3852,7 @@ class MethodDef(Statement):
 
     def wrap_self(self, body_scope):
         body_block = body_scope.region.block
-        self_typ = body_scope.simplify(self.defining_class.type())
+        self_typ = body_scope.simplify(self.defining_class.cls.type())
         self_arg = body_block.insert_arg(self_typ.base_typ(), 0)
         unused = body_block.insert_arg(self_typ.base_typ(), 1)
         refer = WrapOp.make(self_arg, self_typ)
@@ -3848,11 +3875,11 @@ class MethodDef(Statement):
             body_scope.symbol_table[param.name] = cast.results[0]
             body_scope.type_table[param.name] = param_type
             if "@" not in param.name: continue
-            field = next(field for field in self.defining_class.fields() if field.declaration.name == param.name)
+            field = next(field for field in self.defining_class.cls.fields() if field.declaration.name == param.name)
             field_type = field.type()
             offset = IntegerAttr.from_int_and_width(field.offset, IntegerType(64))
             operands = [body_scope.symbol_table["self"]]
-            vtable_bytes = IntegerAttr.from_int_and_width(self.defining_class.vtable_size() * 8, 32)
+            vtable_bytes = IntegerAttr.from_int_and_width(self.defining_class.cls.vtable_size() * 8, 32)
             original_type = field.declaration.type(body_scope.type_env)
             attr_dict = {"offset":offset, "vtable_bytes":vtable_bytes, "original_type":original_type.base_typ()}
             cast = body_scope.cast(body_scope.symbol_table[param.name], param_type, original_type)
@@ -3861,13 +3888,13 @@ class MethodDef(Statement):
             body_block.add_ops([cast, set_field])
 
     def overridden_methods(self):
-        parents_methods = (meth for meth in self.defining_class.parents_methods() if meth.name == self.name)
+        parents_methods = (meth for meth in self.defining_class.cls.parents_methods() if meth.name == self.name)
         overridden_methods = [meth for meth in parents_methods if meth.arity == self.arity]
         if isinstance(self, AbstractMethodDef): overridden_methods = [x for x in overridden_methods if isinstance(x, AbstractMethodDef)]
         return overridden_methods
 
     def widely_overridden_methods(self):
-        behavior = next(b for b in self.defining_class.behaviors if b.name == self.name and b.arity == self.arity)
+        behavior = next(b for b in self.defining_class.cls.behaviors if b.name == self.name and b.arity == self.arity)
         return [*chain.from_iterable(m.definition.overridden_methods() for m in behavior.methods)]
 
     def ensure_return_type(self, scope):
@@ -3875,7 +3902,7 @@ class MethodDef(Statement):
             raise Exception(f"{self.info}: Method declares return type {self.return_type()} yet has no return statement.")
 
     def self_type_constraints(self):
-        return self.defining_class.all_constraints()
+        return self.defining_class.cls.all_constraints()
 
     @property
     def constraints(self):
@@ -3931,7 +3958,7 @@ class MethodDef(Statement):
         return self.constraints
 
     def root_types(self, body_scope):
-        root_types = {"self":self.defining_class.type()}
+        root_types = {"self":self.defining_class.cls.type()}
         for param in self.params:
             root_types[param.name] = param.type(body_scope.type_env)
         if self.return_type(): root_types["ret"] = self.return_type()
@@ -3982,14 +4009,14 @@ class MethodDef(Statement):
         raise Exception(f"{self.info}: Override check-- {comment}")
 
     def entry_region_names(self, body_scope):
-        fields = [field for field in self.defining_class.fields() if not isinstance(field.declaration, TypeFieldDecl)]
+        fields = [field for field in self.defining_class.cls.fields() if not isinstance(field.declaration, TypeFieldDecl)]
         fields = [field for field in fields if not is_value_type(field.type())]
         if self.name == "init":
             init_fields = {normalize_constraint_name(param.name) for param in self.params if param.name.startswith("@")}
             fields = [field for field in fields if normalize_constraint_name(field.declaration.name) in init_fields]
         field_names = [name for field in fields for name in type_region_param_names(body_scope, field.declaration.name, field.type())]
 
-        virtual_regions = [normalize_constraint_name(reg) for reg in self.defining_class.all_regions()]
+        virtual_regions = [normalize_constraint_name(reg) for reg in self.defining_class.cls.all_regions()]
         if self.name == "init":
             initialized_roots = {normalize_constraint_name(field.declaration.name) for field in fields}
             virtual_regions = [region for region in virtual_regions if self.init_region_visible(region, initialized_roots)]
@@ -4004,7 +4031,7 @@ class MethodDef(Statement):
         broad_return = body_scope.behavior.broad_return_type() if body_scope.behavior else self.return_type()
         layouts = [type_region_layout(body_scope, "ret", broad_return)]
         if self.name == "init":
-            self_type = body_scope.simplify(self.defining_class.type())
+            self_type = body_scope.simplify(self.defining_class.cls.type())
             layouts.append(init_output_region_layout(body_scope, "self", self_type, self.params))
         names = tuple(name for layout in layouts for name in layout.names)
         slots = tuple(name for layout in layouts for name in layout.slots)
@@ -4017,7 +4044,7 @@ class MethodDef(Statement):
         return list(dict.fromkeys(names))
 
     def init_region_visible(self, region, initialized_roots):
-        binding = self.defining_class.virtual_region_binding(region)
+        binding = self.defining_class.cls.virtual_region_binding(region)
         if not binding: return True
         return any(binding == root or binding.startswith(f"{root}.") for root in initialized_roots)
 
@@ -4068,7 +4095,7 @@ class MethodDef(Statement):
             if "@" not in param.name:
                 param.typeflow(body_scope)
                 continue
-            field = next((field.declaration for field in self.defining_class.fields() if field.declaration.name == param.name), None)
+            field = next((field.declaration for field in self.defining_class.cls.fields() if field.declaration.name == param.name), None)
             if not field:
                 raise Exception(f"{self.info}: field {param.name} does not exist in class {self.defining_class.name}")
             if not scope.subtype(param.type(self.defining_class.type_env), field.type(body_scope.type_env)):
@@ -4222,10 +4249,41 @@ class AbstractClassMethodDef(AbstractMethodDef, ClassMethodDef):
 @dataclass
 class Method:
     definition: MethodDef
-    cls: "ClassDef"
+    cls: "Class"
     offset: int
     _overridden_methods: List[MethodDef]
     _type_env: TypeEnvironment
+    method_variants: Variants | None = field(default=None, init=False, repr=False, compare=False)
+    _conformant: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def set_variants(self, variants):
+        self.method_variants = variants
+        self._conformant = False
+
+    def ensure_conformant(self):
+        if self._conformant or not self.method_variants: return
+        for method in self.method_variants.present():
+            if method is not self: method.ensure_conformant()
+        expected = self.conformance_contract()
+        mismatch = self.method_variants.first_path(lambda method: method is None or method.conformance_contract() != expected)
+        name = f"{self.cls.name}.{self.definition.name}"
+        if mismatch: raise Exception(f"{self.definition.info}: Method {name} has an incompatible contract in variant {mismatch.name}.")
+        self._conformant = True
+
+    def conformance_contract(self):
+        type_params = tuple((param.label.data, self.type_env.simplify(param.bound)) for param in self.type_params)
+        yield_type = self.type_env.simplify(self.definition.yield_type)
+        definitions = (self.definition, *self.constraint_parents())
+        mapping = {param.name:str(i) for method in definitions for i, param in enumerate(method.params)}
+        mapping.update({"ret":"ret", "self":"self"})
+        constraints = self.constraints().map(mapping)
+        return (
+            type(self.definition), type_params, tuple(self.param_types()), self.return_type(), yield_type,
+            constraints_contract(constraints)
+        )
+
+    def match_key(self):
+        return type(self.definition), tuple(self.param_types())
 
     @property
     def type_env(self):
@@ -4515,8 +4573,51 @@ class Behavior(Statement):
     methods: List[Method]
     arity: int
     automaton: Automaton
-    cls: 'ClassDef'
+    cls: 'Class'
     superfluous_methods: List[Method]
+    behavior_variants: Variants | None = field(default=None, init=False, repr=False, compare=False)
+    _conformant: bool = field(default=False, init=False, repr=False, compare=False)
+    _checking_conformance: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def set_variants(self, variants):
+        self.behavior_variants = variants
+        self._conformant = False
+
+    def ensure_conformant(self):
+        if self._conformant or not self.behavior_variants or self._checking_conformance: return
+        self._checking_conformance = True
+        try:
+            self.check_conformance()
+        finally:
+            self._checking_conformance = False
+
+    def check_conformance(self):
+        missing = self.behavior_variants.first_missing()
+        name = f"{self.cls.name}.{self.name}/{self.arity}"
+        if missing: raise Exception(f"{self.info}: Behavior {name} is missing from variant {missing.name}.")
+        for behavior in self.behavior_variants.present():
+            if behavior is not self: behavior.ensure_conformant()
+        self.align_variant_methods()
+        expected = self.interface_contract()
+        mismatch = self.behavior_variants.first_path(lambda behavior: behavior is None or behavior.interface_contract() != expected)
+        if mismatch: raise Exception(f"{self.info}: Behavior {name} has an incompatible contract in variant {mismatch.name}.")
+        self._conformant = True
+
+    def align_variant_methods(self):
+        variant_maps = self.behavior_variants.map(lambda behavior: {method.match_key():method for method in behavior.methods})
+        expected_keys = set(variant_maps.canonical)
+        mismatch = variant_maps.mismatch(lambda methods: frozenset(methods))
+        name = f"{self.cls.name}.{self.name}/{self.arity}"
+        if mismatch: raise Exception(f"{self.info}: Behavior {name} has different overloads in variant {mismatch.name}.")
+        method_variants = variant_maps.align(lambda methods: methods)
+        own_methods = {method.match_key():method for method in self.methods}
+        for key, method in own_methods.items():
+            method.set_variants(method_variants[key])
+            method.ensure_conformant()
+
+    def interface_contract(self):
+        self.cls.vtable()
+        return self.offset, tuple(self.broad_param_types()), self.broad_return_type(), constraints_contract(self.constraints())
 
     def abstract_temp_env(self):
         temp_env = TypeEnvironment(self.cls.type_env)
@@ -4531,18 +4632,21 @@ class Behavior(Statement):
         return temp_env
 
     def broad_param_types(self):
+        self.ensure_conformant()
         param_type_sets = [method.broad_param_types() for method in self.methods]
         temp_env = self.abstract_temp_env()
         result = [temp_env.simplify(Union.from_list([params[k] for params in param_type_sets])) for k in range(self.arity)]
         return result
 
     def broad_return_type(self):
+        self.ensure_conformant()
         if not self.methods[0].definition.return_type(): return None
         temp_env = self.abstract_temp_env()
         result = temp_env.simplify(Union.from_list([method.broad_return_type() for method in self.methods]))
         return result
 
     def specialized_return_type(self, rec_typ, arg_types, scope):
+        self.ensure_conformant()
         temp_env = self.abstract_temp_env()
         arg_type_sets = [arg_t.types.data if isinstance(arg_t, Union) else [arg_t] for arg_t in arg_types]
         all_arg_combinations = product(*arg_type_sets) if len(arg_type_sets) > 0 else [()]
@@ -4560,6 +4664,7 @@ class Behavior(Statement):
         return result
 
     def constraints(self):
+        self.ensure_conformant()
         constraints = Constraints()
         for method in self.methods: self.add_method_constraints(constraints, method)
         return constraints
@@ -4602,9 +4707,10 @@ class Behavior(Statement):
 
         behavior_scope = Scope(scope, behavior=self)
         for method in self.methods:
-            if method.definition.defining_class == self.cls: method.codegen(behavior_scope)
-            if method.definition.defining_class != self.cls and method.definition.defining_class.info.filepath != self.cls.info.filepath:
-                method.definition.interface_codegen(behavior_scope)
+            if method.definition.defining_class.cls == self.cls: method.codegen(behavior_scope)
+            if method.definition.defining_class.cls == self.cls: continue
+            owner_path = logical_module_path(method.definition.defining_class.info.filepath)
+            if owner_path != logical_module_path(self.cls.info.filepath): method.definition.interface_codegen(behavior_scope)
 
         scope.merge_ops(behavior_scope)
 
@@ -4690,7 +4796,7 @@ class Behavior(Statement):
 
         behavior_scope = Scope(scope, behavior=self)
         for method in self.methods:
-            if method.definition.defining_class != self.cls: continue
+            if method.definition.defining_class.cls != self.cls: continue
             method.typeflow(behavior_scope)
 
         #debug_print(f"Constructing Automaton for behavior {self.name}")
@@ -4703,6 +4809,7 @@ class Behavior(Statement):
 
     def applicable(self, rec_typ, scope, name, arg_types):
         if name != self.name or len(arg_types) != self.arity: return False
+        self.ensure_conformant()
 
         arg_sets = [arg_type.types.data if isinstance(arg_type, Union) else [arg_type] for arg_type in arg_types]
         combos = product(*arg_sets) if arg_sets else [()]
@@ -4769,7 +4876,7 @@ class ClassBehavior(Behavior):
 @dataclass
 class VirtualRegion:
     name: str
-    cls: "ClassDef"
+    cls: "Class"
     offset: int = 0
 
     def symbol(self):
@@ -4977,16 +5084,12 @@ class ClassDef(Statement):
     name: str
     type_parameters: List[TypeAttribute]
     _direct_supertypes: List[TypeAttribute]
-    _ancestors: List[TypeAttribute]
     field_declarations: List["FieldDecl"]
     virtual_regions: List[str]
     region_constraints: Constraints
     method_definitions: List[MethodDef]
-    _behaviors: List[Behavior]
     _type_env: TypeEnvironment
-    _vtable: Optional[Vtable]
-    _my_ordering: List["ClassDef"]
-    _virtual_region_bindings: dict[str, Optional[str]]
+    _class: Optional["Class"]
 
     def __init__(self, info, name, type_params, supertypes, fields, regions, constraints, methods):
         self.info = info
@@ -4997,48 +5100,48 @@ class ClassDef(Statement):
         self.virtual_regions = regions
         self.region_constraints = constraints
         self.method_definitions = methods
-        self._ancestors = None
-        self._behaviors = None
         self._type_env = None
-        self._vtable = None
-        self._my_ordering = None
-        self._virtual_region_bindings = {}
+        self._class = None
+
+    @property
+    def cls(self):
+        if not self._class: self._class = Class(self)
+        return self._class
 
     @property
     def type_env(self):
-        if self._type_env and FatPtr.basic("Self") in self._type_env.aliases: return self._type_env
-        self.compute_aliases()
-        return self._type_env
+        return self.cls.type_env
 
     def codegen(self, scope):
-        class_name = self.symbol_name()
+        cls = self.cls
+        class_name = cls.symbol_name()
         if class_name in scope.comp_unit.codegenned: return
 
-        fields_types = ArrayAttr(self.layout_type_attrs())
-        data_size_fn_name = StringAttr(self.data_size_symbol_name())
+        fields_types = ArrayAttr(cls.layout_type_attrs())
+        data_size_fn_name = StringAttr(cls.data_size_symbol_name())
         data_size_fn = DataSizeDefOp.create(attributes={"meth_name":data_size_fn_name,"types":fields_types})
         scope.region.last_block.add_op(data_size_fn)
         scope.comp_unit.toplevel_ops.append(data_size_fn)
 
-        combined = ArrayAttr([self.vtable_entry_symbol(thing) for thing in self.vtable()])
-        hash_tbl, prime = build_hashtable(scope, self.type())
-        offset_tbl = build_offset_table(scope, self.type())
-        hashid = IntegerAttr.from_int_and_width(hash_id(self.type().symbol().data), 64)
+        combined = ArrayAttr([self.vtable_entry_symbol(thing) for thing in cls.vtable()])
+        hash_tbl, prime = build_hashtable(scope, cls.type())
+        offset_tbl = build_offset_table(scope, cls.type())
+        hashid = IntegerAttr.from_int_and_width(hash_id(cls.type().symbol().data), 64)
         class_name_attr = StringAttr(class_name)
         attr_dict = {
             "class_name":class_name_attr, "methods":combined, "hash_tbl":hash_tbl,"offset_tbl":offset_tbl,
-            "prime":prime, "hash_id":hashid, "base_typ":self.base_typ(),
+            "prime":prime, "hash_id":hashid, "base_typ":cls.base_typ(),
             "data_size_fn":data_size_fn_name, "box_fn":StringAttr("_box_Default"),
             "unbox_fn":StringAttr("_unbox_Default"), "size_fn":StringAttr("_size_Default")
         }
         class_def = TypeDefOp.create(attributes=attr_dict)
         scope.region.last_block.add_op(class_def)
 
-        self_scope = self.self_scope(scope)
+        self_scope = cls.self_scope(scope)
 
-        for field in self.fields(): field.codegen(self_scope)
+        for field in cls.fields(): field.codegen(self_scope)
         #debug_print(f"{self.name} fields are {[field.declaration.scoped_name(self.type_env) for field in self.fields()]}")
-        for elem in self.vtable():
+        for elem in cls.vtable():
             if isinstance(elem, VirtualRegion): elem.codegen(self_scope)
             if isinstance(elem, Behavior): elem.codegen(self_scope)
         scope.merge_ops(self_scope)
@@ -5049,15 +5152,8 @@ class ClassDef(Statement):
             return IntegerAttr.from_int_and_width(0, 64)
         return thing.symbol()
 
-    def self_scope(self, scope):
-        self_scope = Scope(scope, cls=self)
-        self_scope.type_env = self.type_env
-        self_scope.symbol_table = {}
-        self_scope.type_table = {}
-        return self_scope
-
     def interface_codegen(self, scope):
-        class_name = self.symbol_name()
+        class_name = self.cls.symbol_name()
         if class_name in scope.comp_unit.codegenned: return
         #not_instantiable = any(isinstance(elem.definition, AbstractMethodDef) for elem in self.vtable() if isinstance(elem, Method))
         #vtable_size = 0 if not_instantiable else self.vtable_size()
@@ -5069,17 +5165,30 @@ class ClassDef(Statement):
     def typeflow(self, scope):
         if not self.name[0].isupper():
             raise Exception(f"{self.info}: Class names should be capitalized.")
-        self_scope = self.self_scope(scope)
-        for field in self.fields():
+        cls = self.cls
+        self.validate_region_constraints(cls)
+        self_scope = cls.self_scope(scope)
+        for field in cls.fields():
             field.declaration.typeflow(self_scope)
-        unpruned = [*self.field_declarations, *chain.from_iterable(cls.field_declarations for cls in self.my_ordering())]
+        unpruned = [*self.field_declarations, *chain.from_iterable(parent.field_declarations for parent in cls.my_ordering())]
         field_names = {declaration.name for declaration in unpruned}
         field_type_sets = [set([f.type(scope.type_env) for f in unpruned if f.name == name]) for name in field_names]
         if any(len(type_set) > 1 for type_set in field_type_sets):
             type_set, name = next((field_type_sets[k], name) for (k, name) in enumerate(field_names) if len(field_type_sets[k]) > 1)
             raise Exception(f"{self.info}: Field {name} in class {self.name} has more than one declared type: ({type_set}).")
-        for behavior in self.behaviors:
+        for behavior in cls.behaviors:
             behavior.typeflow(self_scope)
+
+    def validate_region_constraints(self, cls):
+        fields = {normalize_constraint_name(field.name).removeprefix("self.") for field in cls.all_field_declarations()}
+        regions = {normalize_constraint_name(region).removeprefix("self.") for region in cls.all_regions()}
+        names = {name for lhs, _op, rhs in self.region_constraints._set for name in (lhs, rhs)}
+        for name in sorted(names):
+            parts = normalize_constraint_name(name).split(".")
+            if parts[0] == "self" and (len(parts) == 1 or parts[1] in fields or parts[1] in regions): continue
+            reference = parts[0] if parts[0] != "self" else ".".join(parts[:2])
+            suggestion = f" Did you mean @{reference}?" if reference in fields else ""
+            raise Exception(f"{self.info}: Referenced region {reference} does not exist in class {self.name}.{suggestion}")
 
     def register_type_env(self, type_env):
         self._type_env = TypeEnvironment(type_env)
@@ -5089,12 +5198,99 @@ class ClassDef(Statement):
         ]
         for t in self.type_parameters:
             self._type_env.add_alias(FatPtr.basic(t.label.data), t)
+        if self._class: self._class._type_env = None
 
     def validated_type_parameter(self, type_param):
         if not isinstance(type_param.bound, (FatPtr, QualifiedType)): return type_param
         bound = self._type_env.validated_type(self.info, type_param.bound)
-        return TypeParameter.make(type_param.label.data, self.name, bound, self.info.filepath)
-    
+        return TypeParameter.make(type_param.label.data, self.name, bound, logical_module_path(self.info.filepath))
+
+
+def c3_merge(sequences):
+    result = []
+    while True:
+        sequences = [sequence for sequence in sequences if sequence]
+        if not sequences: return result
+        candidate = next((sequence[0] for sequence in sequences if all(sequence[0] not in other[1:] for other in sequences)), None)
+        if candidate is None: return None
+        result.append(candidate)
+        for sequence in sequences:
+            if sequence[0] == candidate: del sequence[0]
+
+
+class Class:
+
+    def __init__(self, definition, variants=None):
+        self._definition = definition
+        self.variants = variants if variants is not None else Variants()
+        self._type_env = None
+        self._ancestors = None
+        self._behaviors = None
+        self._vtable = None
+        self._my_ordering = None
+        self._virtual_region_bindings = {}
+        self._type_conformant = False
+        self._ancestry_conformant = False
+        self._regions_conformant = False
+        self._layout_conformant = False
+        self._checking_conformance = set()
+
+    @classmethod
+    def from_variants(cls, variants):
+        classes = variants.map(lambda export: export.definition if isinstance(export, ResolvedClassExport) else None)
+        return cls(classes.canonical.definition, classes)
+
+    @property
+    def definition(self):
+        return self._definition
+
+    @property
+    def info(self):
+        return self.definition.info
+
+    @property
+    def name(self):
+        return self.definition.name
+
+    @property
+    def type_parameters(self):
+        return self.definition.type_parameters
+
+    @property
+    def field_declarations(self):
+        return self.definition.field_declarations
+
+    @property
+    def virtual_regions(self):
+        return self.definition.virtual_regions
+
+    @property
+    def region_constraints(self):
+        return self.definition.region_constraints
+
+    @property
+    def method_definitions(self):
+        return self.definition.method_definitions
+
+    @property
+    def type_env(self):
+        if not self._type_env: self.initialize_type_env()
+        return self._type_env
+
+    def initialize_type_env(self):
+        self._type_env = TypeEnvironment(self.definition._type_env)
+        self._type_env.classes = {name: classes.copy() for name, classes in self._type_env.classes.items()}
+        self._type_env.classes[self.name][logical_module_path(self.info.filepath)] = self
+        self._type_env.add_alias(FatPtr.basic("Self"), self.type())
+        self.compute_aliases()
+
+    def self_scope(self, scope):
+        self_scope = Scope(scope, cls=self)
+        self_scope.type_env = self.type_env
+        self_scope.symbol_table = {}
+        self_scope.type_table = {}
+        return self_scope
+
     def compute_aliases(self):
         if len(self.ancestors()) < 2: return
         ancestors = [anc for anc in self.ancestors()[1:] if anc != Any()]
@@ -5103,15 +5299,14 @@ class ClassDef(Statement):
             matches = [other.type_params.data for other in generic_ancestors if other.cls == anc.cls and other.path == anc.path]
             anc_class = self._type_env.get_class(self.info, anc)
             merged = [self._type_env.simplify(Union.from_list([params[i] for params in matches])) for i in range(len(anc.type_params.data))]
-            for old_tp, t in zip(anc_class.type_parameters, merged): self._type_env.add_alias(old_tp, t)
-        for t in self.type_parameters: self._type_env.add_alias(FatPtr.basic(t.label.data), t)
+            for old_tp, typ in zip(anc_class.type_parameters, merged): self._type_env.add_alias(old_tp, typ)
+        for typ in self.type_parameters: self._type_env.add_alias(FatPtr.basic(typ.label.data), typ)
         self._type_env.add_alias(FatPtr.basic("Self"), self.type())
 
     def all_regions(self):
         full_ordering = [self, *self.my_ordering()]
         unpruned = [*chain.from_iterable(cls.virtual_regions for cls in full_ordering)]
-        pruned = list(reversed({reg_name:reg_name for reg_name in reversed(unpruned)}.values()))
-        return pruned
+        return list(reversed({name:name for name in reversed(unpruned)}.values()))
 
     def virtual_region_entries(self):
         return [VirtualRegion(name, self) for name in self.all_regions()]
@@ -5155,8 +5350,7 @@ class ClassDef(Statement):
 
     def virtual_region_binding(self, name, resolving=frozenset()):
         name = normalize_constraint_name(name)
-        if not resolving and name in self._virtual_region_bindings:
-            return self._virtual_region_bindings[name]
+        if not resolving and name in self._virtual_region_bindings: return self._virtual_region_bindings[name]
         if name in resolving: return None
         resolving = resolving | {name}
         candidates = []
@@ -5198,10 +5392,8 @@ class ClassDef(Statement):
             if typ: field_type = self._type_env.specialize([self.type()], [typ], field_type)
             if is_value_type(field_type): continue
             constraints.add(("self", "<", field.declaration.name))
-
-            field_type_constraints = self._type_env.constraints_of(field_type, resolving).map({"self":field.declaration.name})
-            constraints = constraints.union(field_type_constraints)
-        
+            field_constraints = self._type_env.constraints_of(field_type, resolving).map({"self":field.declaration.name})
+            constraints = constraints.union(field_constraints)
         return constraints
 
     def all_type_parameters(self):
@@ -5210,25 +5402,24 @@ class ClassDef(Statement):
         generic_ancestors = [anc for anc in ancestors if anc.type_params != NoneAttr()]
         for anc in generic_ancestors:
             matches = [other.type_params.data for other in generic_ancestors if other.cls == anc.cls and other.path == anc.path]
-            merged = [
-                self._type_env.simplify(Union.from_list([params[i] for params in matches]))
-                for i in range(len(anc.type_params.data))
-            ]
+            merged = [self._type_env.simplify(Union.from_list([params[i] for params in matches])) for i in range(len(anc.type_params.data))]
             flat_list.extend(merged)
         return flat_list
 
     def type_fields(self):
-        return [TypeFieldDecl(NodeInfo.from_info(self.info, f"type_param_{i}"), f"{self.name}_{i}", ReifiedType(), self, t) for i, t in enumerate(self.all_type_parameters())]
+        make = TypeFieldDecl
+        info = NodeInfo.from_info
+        types = enumerate(self.all_type_parameters())
+        return [make(info(self.info, f"type_param_{i}"), f"{self.name}_{i}", ReifiedType(), self, typ) for i, typ in types]
 
     def base_typ(self):
-        return llvm.LLVMStructType.from_type_list([t.base_typ() for t in self.fields_types()])
+        return llvm.LLVMStructType.from_type_list([typ.base_typ() for typ in self.fields_types()])
 
     def stored_data_fields(self):
         return [field for field in self.fields() if field.needs_storage() and not isinstance(field.declaration, TypeFieldDecl)]
 
     def field_storage_offset(self, field):
-        if isinstance(field.declaration, TypeFieldDecl):
-            return self.stored_type_fields().index(field)
+        if isinstance(field.declaration, TypeFieldDecl): return self.stored_type_fields().index(field)
         return len(self.stored_type_fields()) + len(self.hidden_virtual_regions()) + self.stored_data_fields().index(field)
 
     def fields_types(self):
@@ -5239,13 +5430,14 @@ class ClassDef(Statement):
         ]
 
     def layout_type_attrs(self):
-        type_fields = [f.declaration.type_param for f in self.fields() if isinstance(f.declaration, TypeFieldDecl)]
+        type_fields = [field.declaration.type_param for field in self.fields() if isinstance(field.declaration, TypeFieldDecl)]
         field_index = type_fields.index
         integer_attr = IntegerAttr.from_int_and_width
-        return [t.base_typ() if not isinstance(t, TypeParameter) else integer_attr(field_index(t), 64) for t in self.fields_types()]
+        return [typ.base_typ() if not isinstance(typ, TypeParameter) else integer_attr(field_index(typ), 64) for typ in self.fields_types()]
 
     def direct_supertypes(self):
-        supertypes = [self._type_env.validated_type(self.info, t) for t in self._direct_supertypes]
+        type_env = self.type_env
+        supertypes = [type_env.validated_type(self.info, typ) for typ in self.definition._direct_supertypes]
         offender = next((sup for sup in supertypes if sup != Any() and not isinstance(sup, FatPtr)), None)
         if offender: raise Exception(f"{self.info}: Cannot extend non-class type {offender}.")
         return supertypes
@@ -5260,7 +5452,7 @@ class ClassDef(Statement):
 
     def type(self) -> TypeAttribute:
         typ = FatPtr.generic(self.name, self.type_parameters)
-        return FatPtr.with_path(typ, self.info.filepath)
+        return FatPtr.with_path(typ, logical_module_path(self.info.filepath))
 
     def symbol_name(self):
         return type_symbol_name(self.info.filepath, self.name)
@@ -5269,49 +5461,32 @@ class ClassDef(Statement):
         return f"_data_size_{self.symbol_name()}"
 
     def c3_linearization(self, type_params) -> List[TypeAttribute]:
-
-        def merge(seqs):
-            result = []
-            while True:
-                nonempty = [seq for seq in seqs if seq]
-                if not nonempty:
-                    return result
-                for seq in nonempty:
-                    candidate = seq[0]
-                    if not any(candidate in s[1:] for s in nonempty):
-                        result.append(candidate)
-                        for s in nonempty:
-                            if s[0] == candidate:
-                                del s[0]
-                        break
-                else:
-                    raise Exception(f"Inconsistent hierarchy for class {self.name}.")
-        
         undeclared = next((sup for sup in self.direct_supertypes() if isinstance(sup, FatPtr) and sup.cls.data not in self._type_env.classes), None)
         if undeclared:
             print(self._type_env.classes)
             raise Exception(f"{self.info}: Supertype {undeclared.cls.data} has not been declared.")
         linearizations = [self._type_env.get_class(self.info, sup).c3_linearization(sup.type_params.data if sup.type_params != NoneAttr() else []) for sup in self.direct_supertypes() if isinstance(sup, FatPtr)]
         linearizations.append(self.direct_supertypes())
-        
-        order = merge(linearizations)
-        specialized_self = FatPtr.with_path(FatPtr.generic(self.name, type_params), self.info.filepath)
-        specialized_list = [self._type_env.specialize([self.type()], [specialized_self], t) for t in (specialized_self, *order)]
-        return specialized_list
+        order = c3_merge(linearizations)
+        if order is None: raise Exception(f"Inconsistent hierarchy for class {self.name}.")
+        specialized_self = FatPtr.with_path(FatPtr.generic(self.name, type_params), logical_module_path(self.info.filepath))
+        return [self._type_env.specialize([self.type()], [specialized_self], typ) for typ in (specialized_self, *order)]
 
     def my_ordering(self):
         if self._my_ordering: return self._my_ordering
-        def cmp_key(a, b): return 0 if self._type_env.subtype(a, b) else 1
+
+        def cmp_key(left, right):
+            return 0 if self._type_env.subtype(left, right) else 1
+
         direct_supertypes = [self._type_env.get_class(self.info, sup) for sup in self.direct_supertypes() if isinstance(sup, FatPtr)]
-        sorted_direct_supertypes = sorted(direct_supertypes, key=cmp_to_key(cmp_key))
-        self._my_ordering = [*chain.from_iterable([sup, *sup.my_ordering()] for sup in sorted_direct_supertypes)]
+        sorted_supertypes = sorted(direct_supertypes, key=cmp_to_key(cmp_key))
+        self._my_ordering = [*chain.from_iterable([sup, *sup.my_ordering()] for sup in sorted_supertypes)]
         return self._my_ordering
 
     def all_field_declarations(self):
         full_ordering = [self, *self.my_ordering()]
         unpruned = [*chain.from_iterable(cls.field_declarations for cls in full_ordering), *self.type_fields()]
-        pruned = list(reversed({declaration.scoped_name(self._type_env):declaration for declaration in reversed(unpruned)}.values()))
-        return pruned
+        return list(reversed({declaration.scoped_name(self._type_env):declaration for declaration in reversed(unpruned)}.values()))
 
     def all_method_definitions(self):
         ancestors = [self._type_env.get_class(self.info, anc) for anc in self.ancestors()[1:] if isinstance(anc, FatPtr)]
@@ -5322,33 +5497,33 @@ class ClassDef(Statement):
         return [*chain.from_iterable(cls.method_definitions for cls in self.my_ordering())]
 
     def fields(self):
-        return [v for k,v in sorted({elem.offset:elem for elem in self.vtable() if isinstance(elem, Field)}.items())]
+        return [field for _, field in sorted({elem.offset:elem for elem in self.vtable() if isinstance(elem, Field)}.items())]
 
     def stored_type_fields(self):
-        return [f for f in self.fields() if isinstance(f.declaration, TypeFieldDecl) and f.needs_storage()]
+        return [field for field in self.fields() if isinstance(field.declaration, TypeFieldDecl) and field.needs_storage()]
 
-    def type_field_of(self, t):
-        return next(f for f in self.fields() if isinstance(f.declaration, TypeFieldDecl) and f.declaration.type_param == t)
+    def type_field_of(self, typ):
+        type_fields = (field for field in self.fields() if isinstance(field.declaration, TypeFieldDecl))
+        return next(field for field in type_fields if field.declaration.type_param == typ)
 
     @property
     def behaviors(self):
-        if not isinstance(self._behaviors, list):
-            self.initialize_behaviors()
+        if not isinstance(self._behaviors, list): self.initialize_behaviors()
         return self._behaviors
 
-    def initialize_behaviors(self):
+    def initialize_own_behaviors(self):
         all_method_definitions = self.all_method_definitions()
         as_methods = [Method(definition, self, 0, None, None) for definition in all_method_definitions]
         method_order = {method.definition:i for i, method in enumerate(as_methods)}
-        confusable_sets = list(reversed(dict.fromkeys(frozenset(m.confusable_set(as_methods)) for m in reversed(as_methods))))
+        confusable_sets = list(reversed(dict.fromkeys(frozenset(method.confusable_set(as_methods)) for method in reversed(as_methods))))
         self._behaviors = []
         for confusable_set in confusable_sets:
             belonging_methods = sorted(confusable_set, key=lambda method: method_order[method.definition])
-            meth_name = belonging_methods[0].definition.name
-            meth_arity = belonging_methods[0].definition.arity
-            ty = ClassBehavior if len(meth_name) > 6 and meth_name.startswith("_Self_") else Behavior
-            node_info = NodeInfo.from_info(self.info, meth_name)
-            behavior = ty(node_info, meth_name, 0, belonging_methods, meth_arity, None, self, [])
+            method_name = belonging_methods[0].definition.name
+            method_arity = belonging_methods[0].definition.arity
+            behavior_type = ClassBehavior if len(method_name) > 6 and method_name.startswith("_Self_") else Behavior
+            node_info = NodeInfo.from_info(self.info, method_name)
+            behavior = behavior_type(node_info, method_name, 0, belonging_methods, method_arity, None, self, [])
             behavior.remove_superfluous_methods()
             self._behaviors.append(behavior)
 
@@ -5361,28 +5536,194 @@ class ClassDef(Statement):
         return member_count + method_count
 
     def offset_to(self, target_type):
-        if not self._vtable:
-            self.compute_vtable()
+        if not self._vtable: self.compute_vtable()
         target_type = self.type_env.simplify(target_type)
         return self._vtable.start_of(target_type)
 
     def vtable(self):
-        if self._vtable:
-            return self._vtable.entries
-        self.compute_vtable()
+        if not self._vtable: self.compute_vtable()
         return self._vtable.entries
 
     def __repr__(self):
         return self.name
 
-    def __eq__(self, other: "ClassDef"):
+    def __eq__(self, other):
         return self is other
 
-    def __lt__(self, other: "ClassDef"):
-        return self == other or other.exprtype() in self.ancestors()
+    def __lt__(self, other):
+        return self == other or other.type() in self.ancestors()
 
     def __hash__(self):
         return hash(self.symbol_name())
+
+    def ensure_kind_conformant(self, node_info):
+        missing = self.variants.first_missing()
+        if missing: raise Exception(f"{node_info}: Class {self.name} is not defined as a class in variant {missing.name}.")
+
+    def ensure_type_conformant(self, node_info=None):
+        if self._type_conformant: return
+        self.check_conformance("type", node_info, "type declarations", self.type_contract)
+        self._type_conformant = True
+
+    def ensure_ancestry_conformant(self, node_info=None):
+        if self._ancestry_conformant: return
+        self.ensure_type_conformant(node_info)
+        self.check_conformance("ancestry", node_info, "ancestry", self.ancestry_contract)
+        self._ancestry_conformant = True
+
+    def ensure_regions_conformant(self, node_info=None):
+        if self._regions_conformant: return
+        self.ensure_ancestry_conformant(node_info)
+        self.check_conformance("regions", node_info, "region declarations", self.region_contract)
+        self._regions_conformant = True
+
+    def ensure_layout_conformant(self, node_info=None):
+        if self._layout_conformant: return
+        self.ensure_regions_conformant(node_info)
+        self.check_conformance("layout", node_info, "layouts", self.layout_contract)
+        self._layout_conformant = True
+
+    def check_conformance(self, key, node_info, aspect, contract):
+        if len(self.variants) <= 1 or key in self._checking_conformance: return
+        self._checking_conformance.add(key)
+        try:
+            self.ensure_kind_conformant(node_info or self.info)
+            self.check_contract(node_info, aspect, contract)
+        finally:
+            self._checking_conformance.remove(key)
+
+    def check_contract(self, node_info, aspect, contract):
+        mismatch = self.variants.mismatch(contract)
+        if not mismatch: return
+        first = self.info.filepath.name
+        second = mismatch.name
+        raise Exception(f"{node_info or self.info}: Class {self.name} has incompatible {aspect} in {first} and {second}.")
+
+    @staticmethod
+    def type_contract(owner):
+        return tuple((param.label.data, owner.type_env.simplify(param.bound)) for param in owner.type_parameters)
+
+    @staticmethod
+    def ancestry_contract(owner):
+        return tuple(owner.ancestors())
+
+    @staticmethod
+    def region_contract(owner):
+        regions = tuple((entry.name, entry.offset) for entry in owner.vtable() if isinstance(entry, VirtualRegion))
+        return regions, constraints_contract(owner.all_constraints())
+
+    @staticmethod
+    def layout_contract(owner):
+        fields = tuple(Class.field_contract(field) for field in owner.fields())
+        entries = tuple(Class.vtable_entry_contract(entry) for entry in owner.vtable())
+        return fields, entries
+
+    @staticmethod
+    def field_contract(field):
+        return type(field.declaration), field.declaration.name, field.type(), field.needs_storage()
+
+    @staticmethod
+    def vtable_entry_contract(entry):
+        if isinstance(entry, Field): return "field", entry.declaration.name, entry.offset
+        if isinstance(entry, VirtualRegion): return "region", entry.name, entry.binding_path(), entry.offset
+        if isinstance(entry, Behavior): return "behavior", entry.name, entry.arity, entry.offset
+        if isinstance(entry, Method): return "method", entry.match_key(), entry.offset
+        raise TypeError(f"Unknown vtable entry {entry}")
+
+    def initialize_behaviors(self):
+        self.initialize_own_behaviors()
+        if not self.variants: return
+        behavior_variants = self.variants.align(self.behavior_map)
+        for key, behavior in self.behavior_map(self).items():
+            behavior.set_variants(behavior_variants[key])
+
+    @staticmethod
+    def behavior_map(owner):
+        counts = {}
+        result = {}
+        for behavior in owner.behaviors:
+            base = behavior.name, behavior.arity
+            key = (*base, counts.get(base, 0))
+            counts[base] = counts.get(base, 0) + 1
+            result[key] = behavior
+        return result
+
+
+def constraints_contract(constraints):
+    return (
+        frozenset(constraints._set), constraints.all_alias, constraints.no_alias,
+        tuple(sorted(constraints.alias_roots)), tuple(constraints.region_merges)
+    )
+
+
+class FunctionDecl:
+
+    def __init__(self, variants):
+        self.variants = variants.map(lambda export: export.definition if isinstance(export, ResolvedFunctionExport) else None)
+        self._definition = self.variants.canonical
+        self._conformant = False
+
+    @property
+    def definition(self):
+        return self._definition
+
+    @property
+    def name(self):
+        return self.definition.name
+
+    @property
+    def info(self):
+        return self.definition.info
+
+    @property
+    def params(self):
+        return self.definition.params
+
+    @property
+    def arity(self):
+        return self.definition.arity
+
+    @property
+    def yield_type(self):
+        return self.definition.yield_type
+
+    @property
+    def constraints(self):
+        return self.definition.constraints
+
+    @property
+    def provides_output_regions(self):
+        return self.definition.provides_output_regions
+
+    def symbol_name(self):
+        return self.definition.symbol_name()
+
+    def return_type(self):
+        return self.definition.return_type()
+
+    def ensure_conformant(self, comp_unit, node_info):
+        if self._conformant: return
+        missing = self.variants.first_missing()
+        if missing: raise Exception(f"{node_info}: Function {self.name} is not defined as a function in variant {missing.name}.")
+        for definition in self.variants.present(): definition.ensure_conformant(comp_unit, node_info)
+        expected = self.contract(comp_unit, self.definition)
+        mismatch = self.variants.first_path(lambda definition: definition is None or self.contract(comp_unit, definition) != expected)
+        if mismatch:
+            first = self.info.filepath.name
+            raise Exception(f"{node_info}: Function {self.name} has incompatible declarations in {first} and {mismatch.name}.")
+        self._conformant = True
+
+    @staticmethod
+    def contract(comp_unit, definition):
+        _, scope = comp_unit.repository.load_program_context(comp_unit, definition.info.filepath)
+        type_env = scope.type_env
+        param_types = tuple(type_env.simplify(param.type(type_env)) for param in definition.params)
+        return_type = type_env.simplify(definition.return_type()) if definition.return_type() else None
+        yield_type = type_env.simplify(definition.yield_type)
+        mapping = {param.name:str(i) for i, param in enumerate(definition.params)} | {"ret":"ret"}
+        constraints = definition.constraints.map(mapping)
+        region_contract = constraints_contract(constraints)
+        return param_types, return_type, yield_type, region_contract, definition.provides_output_regions
 
 @dataclass
 class ClassMock:
@@ -5390,28 +5731,9 @@ class ClassMock:
     direct_supertypes: List[TypeAttribute]
 
     def c3_linearization_possible(self, type_env) -> bool:
-
-        def merge(seqs):
-            result = []
-            while True:
-                nonempty = [seq for seq in seqs if seq]
-                if not nonempty:
-                    return result
-                for seq in nonempty:
-                    candidate = seq[0]
-                    if not any(candidate in s[1:] for s in nonempty):
-                        result.append(candidate)
-                        for s in nonempty:
-                            if s[0] == candidate:
-                                del s[0]
-                        break
-                else:
-                    return False
-        
         linearizations = [type_env.get_class(None, sup).c3_linearization(sup.type_params.data if sup.type_params != NoneAttr() else []) for sup in self.direct_supertypes]
         linearizations.append(self.direct_supertypes)
-        
-        order = merge(linearizations)
+        c3_merge(linearizations)
         return True
 
 @dataclass
@@ -5444,7 +5766,7 @@ class VarDecl(Statement):
 
 @dataclass
 class FieldDecl(VarDecl):
-    defining_class: ClassDef
+    defining_class: "ClassDef | Class"
 
     def type(self, type_env):
         return type_env.simplify(self.defining_class.type_env.simplify(self._type))
@@ -5469,7 +5791,7 @@ class TypeFieldDecl(FieldDecl):
 @dataclass
 class Field:
     offset: int
-    cls: ClassDef
+    cls: Class
     declaration: FieldDecl
 
     def codegen(self, scope):

@@ -13,12 +13,15 @@ declare i32 @munmap(ptr allocptr nocapture noundef, i64) mustprogress nounwind w
 declare i32 @mprotect(ptr, i64, i32) mustprogress nocallback nofree nosync nounwind willreturn memory(argmem: readwrite)
 
 declare i32 @madvise(ptr, i64, i32)
+declare i32 @getpagesize() mustprogress nofree nounwind willreturn memory(none)
 
 declare void @free(ptr)
+@anonymous_mmap_flags = external constant i32
 
 ; Define an OS-agnostic wrapper around mmap to reserve memory
 define noalias ptr @virtual_reserve(i64 %size) mustprogress nofree nounwind willreturn allockind("alloc,zeroed") allocsize(0) "alloc-family"="malloc" {
-	%result = call noalias ptr @mmap(ptr null, i64 %size, i32 3, i32 4098, i32 -1, i64 0) mustprogress nofree nounwind willreturn allockind("alloc,zeroed") allocsize(1) "alloc-family"="malloc"
+	%flags = load i32, ptr @anonymous_mmap_flags
+	%result = call noalias ptr @mmap(ptr null, i64 %size, i32 3, i32 %flags, i32 -1, i64 0) mustprogress nofree nounwind willreturn allockind("alloc,zeroed") allocsize(1) "alloc-family"="malloc"
 	ret ptr %result
 }
 
@@ -39,8 +42,11 @@ define i1 @virtual_reset(ptr %addr, i64 %size) {
 define void @anoint_trampoline(ptr %tramp) mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite) {
 
   ; Calculate page start and adjusted length
+  %page_size_32 = call i32 @getpagesize()
+  %page_size = zext i32 %page_size_32 to i64
+  %page_mask = sub i64 0, %page_size
   %tramp_int = ptrtoint ptr %tramp to i64
-  %page_start_int = and i64 %tramp_int, 0xFFFFFFFFFFFFF000 ; Mask to align down
+  %page_start_int = and i64 %tramp_int, %page_mask
   %offset_in_page = sub i64 %tramp_int, %page_start_int
   %mprotect_len = add i64 %offset_in_page, 24
   %page_start_ptr = inttoptr i64 %page_start_int to ptr
@@ -58,13 +64,14 @@ define void @os_specific_setup() {
 
 declare i32 @backtrace(ptr, i32)
 declare ptr @backtrace_symbols(ptr, i32)
-@backtrace_string = constant [7 x i8] c"%d: %s\0A\00"
+declare i32 @printf(ptr, ...)
+@backtrace_string = constant [10 x i8] c"%lld: %s\0A\00"
 
 define i64 @capture_backtrace(i64 %max_frames, ptr %backtrace) {
   %max_frames_32 = trunc i64 %max_frames to i32
   %n_frames_32 = call i32 @backtrace(ptr %backtrace, i32 %max_frames_32)
   %n_frames = zext i32 %n_frames_32 to i64
-  ret %n_frames
+  ret i64 %n_frames
 }
 
 define void @print_backtrace(ptr %backtrace, i64 %n_frames) {
@@ -72,14 +79,14 @@ entry:
   %start_indvar = sub i64 %n_frames, 1
   %n_frames_32 = trunc i64 %n_frames to i32
   %symbols = call ptr @backtrace_symbols(ptr %backtrace, i32 %n_frames_32)
-  %zero_frames = icmp eq i64, %n_frames, 0
+  %zero_frames = icmp eq i64 %n_frames, 0
   br i1 %zero_frames, label %exit, label %loop
 loop:
   %indvars.iv = phi i64 [ %start_indvar, %entry ], [ %indvars.iv.next, %loop ]
-  %gep = getelementptr inbounds [100 x ptr], ptr %symbols, i64 0, i64 %indvars.iv
+  %gep = getelementptr inbounds ptr, ptr %symbols, i64 %indvars.iv
   %str = load ptr, ptr %gep
   %print = call i32 (ptr, ...) @printf(ptr @backtrace_string, i64 %indvars.iv, ptr %str)
-  %indvars.iv.next = sub nuw nsw i64 %indvars.iv, 1
+  %indvars.iv.next = sub nsw i64 %indvars.iv, 1
   %exitcond.not = icmp slt i64 %indvars.iv.next, 0
   br i1 %exitcond.not, label %exit, label %loop
 exit:

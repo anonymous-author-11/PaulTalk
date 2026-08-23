@@ -1,7 +1,7 @@
 from hi import *
 from mid import *
 from utils import *
-from export_surface import ResolvedAliasExport
+from export_surface import AliasDecl, ResolvedAliasExport
 from itertools import product, chain, combinations
 from xdsl.ir import Block, Region, Operation
 from xdsl.dialects import cf
@@ -9,6 +9,7 @@ import random
 import graph_utils as nx
 from dataclasses import dataclass
 from pathlib import Path
+from qualified_names import logical_module_path
 from constraint_graph_rx import *
 
 @dataclass
@@ -50,6 +51,7 @@ class TypeEnvironment:
         self.frozen_aliases = frozenset(self.aliases.items())
 
     def add_declared_alias(self, name, path, meaning):
+        path = logical_module_path(path)
         if name not in self.declared_aliases:
             self.declared_aliases[name] = {}
         if path in self.declared_aliases[name]:
@@ -57,28 +59,33 @@ class TypeEnvironment:
         self.declared_aliases[name][path] = meaning
 
     def add_class(self, cls):
-        if cls.name in self.classes and cls.info.filepath in self.classes[cls.name]:
+        path = logical_module_path(cls.info.filepath)
+        if cls.name in self.classes and path in self.classes[cls.name]:
             raise Exception(f"{cls.info}: Class {cls.name} already declared in this scope")
         if cls.name not in self.classes: self.classes[cls.name] = {}
-        self.classes[cls.name][cls.info.filepath] = cls
+        self.classes[cls.name][path] = cls
 
     def add_function(self, fn):
-        if fn.name in self.functions and fn.info.filepath in self.functions[fn.name]:
+        path = logical_module_path(fn.info.filepath)
+        if fn.name in self.functions and path in self.functions[fn.name]:
             raise Exception(f"{fn.info}: Function {fn.name} already declared in this scope")
         if fn.name not in self.functions: self.functions[fn.name] = {}
-        self.functions[fn.name][fn.info.filepath] = fn
+        self.functions[fn.name][path] = fn
 
     def get_declared_alias_definition(self, node_info, alias_name):
         if alias_name not in self.declared_aliases:
             raise Exception(f"{node_info}: Alias {alias_name} has not been declared.")
         aliases = self.declared_aliases[alias_name]
-        if node_info and node_info.filepath in aliases:
-            return node_info.filepath, aliases[node_info.filepath]
+        path = logical_module_path(node_info.filepath) if node_info else None
+        if path and path in aliases:
+            meaning = aliases[path]
+            return path, meaning.resolve(node_info) if isinstance(meaning, AliasDecl) else meaning
         files = [*aliases.keys()]
         if len(files) != 1:
             raise Exception(f"{node_info}: Alias {alias_name} has multiple declarations, in {[file.name for file in files]}.")
-        path = next(iter(aliases.keys()))
-        return path, aliases[path]
+        path = files[0]
+        meaning = aliases[path]
+        return path, meaning.resolve(node_info) if isinstance(meaning, AliasDecl) else meaning
 
     # This is very ugly hacky code
     def qualify(self, typ, node_info):
@@ -90,9 +97,10 @@ class TypeEnvironment:
         if typ.cls.data not in self.classes:
             raise Exception(f"{node_info}: Class {typ.cls.data} has not been declared.")
         classes = self.classes[typ.cls.data]
-        if (not node_info) or (node_info.filepath not in classes):
+        path = logical_module_path(node_info.filepath) if node_info else None
+        if (not path) or (path not in classes):
             return typ
-        return FatPtr.with_path(typ, node_info.filepath)
+        return FatPtr.with_path(typ, path)
 
     def get_class(self, node_info, typ):
         if not isinstance(typ, FatPtr):
@@ -104,22 +112,31 @@ class TypeEnvironment:
         if typ.cls.data not in self.classes:
             raise Exception(f"{node_info}: Class {typ.cls.data} has not been declared.")
         classes = self.classes[typ.cls.data]
-        if node_info and node_info.filepath in classes:
-            return classes[node_info.filepath]
+        path = logical_module_path(node_info.filepath) if node_info else None
+        if path and path in classes:
+            cls = classes[path]
+            cls.ensure_type_conformant(node_info)
+            return cls
         files = [*classes.keys()]
         if len(files) != 1:
             raise Exception(f"{node_info}: Class {typ.cls.data} has multiple declarations, in {[file.name for file in files]}.")
-        return next(iter(classes.values()))
+        cls = next(iter(classes.values()))
+        cls.ensure_type_conformant(node_info)
+        return cls
 
     def get_class_at_path(self, node_info, class_name, path):
-        path = path.resolve()
+        path = logical_module_path(path)
         if class_name in self.classes and path in self.classes[class_name]:
-            return self.classes[class_name][path]
+            cls = self.classes[class_name][path]
+            cls.ensure_type_conformant(node_info)
+            return cls
         _, scope = self.comp_unit.repository.load_program_context(self.comp_unit, path)
         type_env = scope.type_env
         if class_name not in type_env.classes or path not in type_env.classes[class_name]:
             raise Exception(f"{node_info}: There is no class {class_name} declared in file {path}.")
-        return type_env.classes[class_name][path]
+        cls = type_env.classes[class_name][path]
+        cls.ensure_type_conformant(node_info)
+        return cls
 
     def get_function(self, node_info, fn_name, path=None):
         if path:
@@ -127,27 +144,36 @@ class TypeEnvironment:
         if fn_name not in self.functions:
             raise Exception(f"{node_info}: Function {fn_name} has not been declared.")
         functions = self.functions[fn_name]
-        if node_info and node_info.filepath in functions:
-            return functions[node_info.filepath]
+        path = logical_module_path(node_info.filepath) if node_info else None
+        if path and path in functions:
+            function = functions[path]
+            function.ensure_conformant(self.comp_unit, node_info)
+            return function
         files = [*functions.keys()]
         if len(files) != 1:
             raise Exception(f"{node_info}: Function {fn_name} has multiple declarations, in {[file.name for file in files]}.")
-        return next(iter(functions.values()))
+        function = next(iter(functions.values()))
+        function.ensure_conformant(self.comp_unit, node_info)
+        return function
 
     def get_function_at_path(self, node_info, fn_name, path):
-        path = path.resolve()
+        path = logical_module_path(path)
         if fn_name in self.functions and path in self.functions[fn_name]:
-            return self.functions[fn_name][path]
+            function = self.functions[fn_name][path]
+            function.ensure_conformant(self.comp_unit, node_info)
+            return function
         _, scope = self.comp_unit.repository.load_program_context(self.comp_unit, path)
         type_env = scope.type_env
         if fn_name not in type_env.functions or path not in type_env.functions[fn_name]:
             raise Exception(f"{node_info}: Function {fn_name} is not declared in file {path}.")
-        return type_env.functions[fn_name][path]
+        function = type_env.functions[fn_name][path]
+        function.ensure_conformant(self.comp_unit, node_info)
+        return function
 
     def visible_fatptr(self, node_info, name, type_params=None):
         cls = self.get_class(node_info, FatPtr.basic(name))
         typ = FatPtr.basic(name) if not type_params else FatPtr.generic(name, type_params)
-        return FatPtr.with_path(typ, cls.info.filepath)
+        return FatPtr.with_path(typ, logical_module_path(cls.info.filepath))
 
     def alias_meaning(self, node_info, meaning):
         if isinstance(meaning, QualifiedType):
@@ -187,12 +213,12 @@ class TypeEnvironment:
             zipped = zip(typ.type_params.data, cls.type_parameters)
             if not all(self.matches(a, b) for a, b in zipped):
                 raise Exception(f"{node_info}: Class {cls.name} cannot be instantiated with types {[*typ.type_params.data]}")
-        return FatPtr.with_path(typ, cls.info.filepath)
+        return FatPtr.with_path(typ, logical_module_path(cls.info.filepath))
 
     def simplify_qualified_type(self, node_info, typ):
         resolved = self.comp_unit.repository.qualified_type_export(self.comp_unit, node_info, typ)
         if isinstance(resolved, ResolvedAliasExport):
-            return self.instantiate_alias(node_info, typ.text(), resolved.meaning, typ.type_params)
+            return self.instantiate_alias(node_info, typ.text(), resolved.resolved_meaning(node_info), typ.type_params)
         return FatPtr([resolved.definition.type().cls, typ.type_params, StringAttr(str(resolved.path))])
 
     def subtype_inner(self, left, right):
@@ -274,8 +300,8 @@ class TypeEnvironment:
     # is lhs a valid instantiation of rhs?
     def matches_inner(self, left, right):
         if isinstance(left, FatPtr) and isinstance(right, FatPtr):
-            left_path = self.get_class(None, left).info.filepath if left.cls.data in self.classes else left.path
-            right_path = self.get_class(None, right).info.filepath if right.cls.data in self.classes else right.path
+            left_path = logical_module_path(self.get_class(None, left).info.filepath) if left.cls.data in self.classes else left.path
+            right_path = logical_module_path(self.get_class(None, right).info.filepath) if right.cls.data in self.classes else right.path
             if left.cls != right.cls or left_path != right_path: return False
             if left.type_params == NoneAttr() and right.type_params == NoneAttr(): return True
             if left.type_params == NoneAttr() or right.type_params == NoneAttr(): return False
@@ -419,6 +445,7 @@ class TypeEnvironment:
                 raise Exception(self.classes)
 
             cls = self.get_class(None, typ)
+            cls.ensure_ancestry_conformant(None)
             temp_env = TypeEnvironment(self)
             temp_env.aliases = {}
             typ = temp_env.simplify(typ)
@@ -471,16 +498,17 @@ class TypeEnvironment:
 
         if isinstance(typ, FatPtr) and FatPtr.basic(typ.cls.data) in self.aliases:
             meaning = self.aliases[FatPtr.basic(typ.cls.data)]
-            path = self.get_class(None, meaning).info.filepath if meaning.cls.data in self.classes else typ.path
+            path = logical_module_path(self.get_class(None, meaning).info.filepath) if meaning.cls.data in self.classes else typ.path
             fatptr = FatPtr.generic(meaning.cls.data, [] if typ.type_params == NoneAttr() else typ.type_params.data)
             return FatPtr.with_path(fatptr, path)
 
         if isinstance(typ, FatPtr) and typ.type_params != NoneAttr():
-            path = StringAttr(str(self.get_class(None, typ).info.filepath)) if typ.cls.data in self.classes else typ.path
+            cls = self.get_class(None, typ) if typ.cls.data in self.classes else None
+            path = StringAttr(str(logical_module_path(cls.info.filepath))) if cls else typ.path
             return FatPtr([typ.cls, ArrayAttr([self.simplify(t) for t in typ.type_params.data]), path])
 
         if isinstance(typ, FatPtr) and typ.cls.data in self.classes:
-            path = self.get_class(None, typ).info.filepath
+            path = logical_module_path(self.get_class(None, typ).info.filepath)
             return FatPtr.with_path(typ, path)
 
         if isinstance(typ, Buffer): return Buffer([self.simplify(typ.elem_type)])
@@ -531,6 +559,7 @@ class TypeEnvironment:
         constraints = Constraints()
         if isinstance(typ, FatPtr):
             cls = self.get_class(None, typ)
+            cls.ensure_regions_conformant(None)
             if cls.symbol_name() in resolving: return constraints
             return cls.all_constraints(resolving, typ)
         if isinstance(typ, TypeParameter) and isinstance(typ.bound, FatPtr) and typ.bound.cls.data in self.classes:
@@ -704,21 +733,20 @@ def init_output_region_layout(scope, root, typ, params):
     cls = scope.get_class(None, scope.simplify(typ))
     initialized = (normalize_constraint_name(param.name).removeprefix("self.") for param in params if param.name.startswith("@"))
     initialized_roots = {f"{root}.{name}" for name in initialized}
-    entry_names = {root, *initialized_roots}
+    facts = scope.type_env.constraints_of(typ).map({"self":root})
+    fact_names = {name for lhs, _op, rhs in facts._set for name in (lhs, rhs)}
+    initialized_names = {name for field in initialized_roots for name in fact_names if name == field or name.startswith(f"{field}.")}
+    entry_names = {root, *initialized_roots, *initialized_names}
     for region in cls.all_regions():
         binding = cls.virtual_region_binding(region)
         bindings = (name.replace(root, "self", 1) for name in initialized_roots)
         visible = not binding or any(binding == name or binding.startswith(f"{name}.") for name in bindings)
         if visible: entry_names.add(f"{root}.{cls.region_suffix(region)}")
 
-    facts = scope.type_env.constraints_of(typ).map({"self":root})
     for name in (*layout.names, *entry_names): facts.add((name, "==", name))
     graph = PointsToGraph(facts, set((*layout.names, *entry_names)))
     graph.transform_until_stable()
     entry_regions = {graph.var_mapping[name] for name in entry_names if name in graph.var_mapping}
-    for name in initialized_roots:
-        if name not in graph.var_mapping: continue
-        entry_regions.update(graph.graph.descendants(graph.var_mapping[name]))
     names = tuple(name for name in layout.names if graph.var_mapping[name] not in entry_regions)
     return RegionLayout.from_graph(names, graph)
 
@@ -1144,7 +1172,7 @@ class ScopeExit:
 
 class Scope:
     parent: "Scope"
-    cls: "ClassDef"
+    cls: "Class"
     method: "Method"
     behavior: "Behavior"
     wile: "WhileStatement"
@@ -1520,10 +1548,10 @@ class Scope:
     def add_surface(self, surface, hidden=()):
         hidden = set(hidden)
         for cls in surface.class_values():
-            if cls.name in hidden or cls.info.filepath in self.classes.get(cls.name, ()): continue
+            if cls.name in hidden or logical_module_path(cls.info.filepath) in self.classes.get(cls.name, ()): continue
             self.add_class(cls)
         for fn in surface.function_values():
-            if fn.name in hidden or fn.info.filepath in self.functions.get(fn.name, ()): continue
+            if fn.name in hidden or logical_module_path(fn.info.filepath) in self.functions.get(fn.name, ()): continue
             self.add_function(fn)
         for name, path, meaning in surface.alias_entries():
             if name in hidden or path in self.type_env.declared_aliases.get(name, ()): continue

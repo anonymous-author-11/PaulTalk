@@ -1,10 +1,13 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from export_surface import ExportSurface, ResolvedAliasExport, ResolvedClassExport, ResolvedFunctionExport
+from AST import Class, FileImportTarget, FunctionDecl
+from export_surface import AliasDecl, ExportSurface, ResolvedAliasExport, ResolvedClassExport, ResolvedFunctionExport
 from hi import Buffer, Coroutine, FatPtr, Function, Intersection, NoneAttr, Tuple, TypeParameter, Union
 from import_resolution import resolve_import_target
+from qualified_names import logical_module_path
 from scope import Scope
+from variants import ModuleSources, Variants
 
 CORE_PRELUDE = ("core",)
 
@@ -24,22 +27,19 @@ class ProgramRepository:
     def core_prelude_target(self, node_info):
         return resolve_import_target(CORE_PRELUDE, node_info.filepath, node_info)
 
-    def folder_child_paths(self, folder_path: Path):
-        return [path.resolve() for path in sorted(folder_path.glob("*.mini")) if path.name != "index.mini"]
-
-    def folder_index_path(self, folder_path: Path):
-        index_path = folder_path / "index.mini"
-        if index_path.exists(): return index_path.resolve()
-        return None
+    def folder_targets(self, folder_path: Path):
+        index_sources = ModuleSources.discover(folder_path, "index")
+        if index_sources: return (FileImportTarget(index_sources),)
+        paths = (logical_module_path(path) for path in folder_path.glob("*.mini"))
+        logical_paths = sorted(set(paths), key=str)
+        return tuple(FileImportTarget(ModuleSources.discover(path.parent, path.stem)) for path in logical_paths)
 
     def folder_source_paths(self, folder_path: Path):
-        index_path = self.folder_index_path(folder_path)
-        if index_path: return [index_path]
-        return self.folder_child_paths(folder_path)
+        return [path for target in self.folder_targets(folder_path) for path in target.sources.paths]
 
     def target_source_paths(self, target):
         path = target.path.resolve()
-        if not path.is_dir(): return [path]
+        if not path.is_dir(): return list(target.sources.paths)
         return self.folder_source_paths(path)
 
     def import_closure(self, target):
@@ -95,7 +95,7 @@ class ProgramRepository:
         self.import_programs[program.info.filepath.resolve()] = (program, scope)
 
     def load_program_context(self, comp_unit, filepath: Path):
-        resolved_path = filepath.resolve()
+        resolved_path = self.source_path(filepath)
         if resolved_path in self.import_programs:
             return self.import_programs[resolved_path]
         sandbox = Scope()
@@ -104,6 +104,13 @@ class ProgramRepository:
         self.remember_program(program, sandbox)
         program.name_resolution(sandbox)
         return program, sandbox
+
+    @staticmethod
+    def source_path(filepath):
+        resolved_path = filepath.resolve()
+        if resolved_path.is_file(): return resolved_path
+        sources = ModuleSources.discover(resolved_path.parent, resolved_path.stem)
+        return sources.paths[0] if sources else resolved_path
 
     def current_program_context(self, comp_unit, node_info=None, current_path=None):
         path = current_path or (node_info.filepath if node_info else None)
@@ -121,13 +128,13 @@ class ProgramRepository:
         matches = []
         if name in scope.classes:
             cls = scope.get_class(node_info, FatPtr.basic(name))
-            matches.append(ResolvedClassExport(cls.info.filepath, cls))
+            matches.append(ResolvedClassExport(logical_module_path(cls.info.filepath), cls))
         if name in scope.functions:
             fn = scope.get_function(node_info, name)
-            matches.append(ResolvedFunctionExport(fn.info.filepath, fn))
+            matches.append(ResolvedFunctionExport(logical_module_path(fn.info.filepath), fn))
         if name in scope.type_env.declared_aliases:
             path, meaning = scope.type_env.get_declared_alias_definition(node_info, name)
-            matches.append(ResolvedAliasExport(path, name, meaning))
+            matches.append(ResolvedAliasExport(logical_module_path(path), name, meaning))
         if len(matches) == 0:
             raise Exception(f"{node_info}: {name} is not visible here and cannot be exported.")
         if len(matches) > 1:
@@ -163,11 +170,11 @@ class ProgramRepository:
         import_stmt, remainder = self.resolve_qualified_import(comp_unit, node_info, parts, current_path)
         return import_stmt.target.resolve_namespace(comp_unit, node_info, remainder)
 
-    def resolve_in_file_namespace(self, comp_unit, node_info, path, parts):
-        path = path.resolve()
+    def resolve_in_module_namespace(self, comp_unit, node_info, target, parts):
+        path = target.path.resolve()
         if len(parts) != 1:
             raise Exception(f"{node_info}: File namespace {path.stem} has no exported entity named {parts[0]}.")
-        surface = self.file_export_surface(comp_unit, path)
+        surface = self.module_export_surface(comp_unit, target)
         return self.resolve_surface_name(node_info, surface, f"File namespace {path.stem}", parts[0])
 
     def resolve_in_folder_namespace(self, comp_unit, node_info, folder_path, parts):
@@ -191,6 +198,7 @@ class ProgramRepository:
         return sorted(paths, key=str)
 
     def type_paths(self, typ):
+        if isinstance(typ, AliasDecl): return self.type_paths(typ.definition)
         if isinstance(typ, FatPtr):
             path = {Path(typ.path.data).resolve()} if typ.path != NoneAttr() else set()
             items = typ.type_params.data if typ.type_params != NoneAttr() else ()
@@ -218,24 +226,55 @@ class ProgramRepository:
         self.import_surfaces[cache_key] = surface
         return surface
 
+    def module_export_surface(self, comp_unit, target, import_info=None, export_dependency=True):
+        paths = target.sources.paths
+        for path in paths: comp_unit.ensure_not_self_import(import_info, path)
+        comp_unit.record_import_dependencies(import_info, paths, target.path.resolve(), export_dependency)
+        cache_key = ("module", target.path.resolve())
+        if cache_key in self.import_surfaces: return self.import_surfaces[cache_key]
+        surfaces = Variants((path, self.file_export_surface(comp_unit, path, export_dependency=False)) for path in paths)
+        surface = surfaces.canonical if len(surfaces) == 1 else self.merge_module_surfaces(surfaces)
+        self.import_surfaces[cache_key] = surface
+        return surface
+
+    def merge_module_surfaces(self, surfaces):
+        merged = ExportSurface()
+        exports = surfaces.align(self.exports_by_entity)
+        for entity in sorted(exports, key=lambda item: (str(item[0]), item[1])):
+            origin, name = entity
+            merged.add(self.variant_export(origin, name, exports[entity]))
+        return merged
+
+    @staticmethod
+    def variant_export(origin, name, variants):
+        canonical = variants.canonical
+        if variants.all_same(): return canonical
+        if isinstance(canonical, ResolvedClassExport): return ResolvedClassExport(origin, Class.from_variants(variants))
+        if isinstance(canonical, ResolvedFunctionExport): return ResolvedFunctionExport(origin, FunctionDecl(variants))
+        return ResolvedAliasExport(origin, name, AliasDecl(name, variants))
+
+    @staticmethod
+    def exports_by_entity(surface):
+        result = {}
+        for export in surface.values():
+            key = logical_module_path(export.path), export.name()
+            if key in result: raise Exception(f"Module exports {export.name()} more than once from {export.path.name}.")
+            result[key] = export
+        return result
+
     def folder_export_surface(self, comp_unit, folder_path: Path, import_info=None, export_dependency=True):
         resolved_folder = folder_path.resolve()
-        index_path = self.folder_index_path(resolved_folder)
-        source_paths = self.folder_source_paths(resolved_folder)
+        targets = self.folder_targets(resolved_folder)
+        source_paths = [path for target in targets for path in target.sources.paths]
         comp_unit.record_import_dependencies(import_info, source_paths, resolved_folder, export_dependency)
         cache_key = ("folder", resolved_folder)
         if cache_key in self.import_surfaces:
             return self.import_surfaces[cache_key]
 
-        if index_path:
-            index_program, index_scope = self.load_program_context(comp_unit, index_path)
-            surface = self.program_surface(comp_unit, index_program, index_scope.type_env)
-            self.import_surfaces[cache_key] = surface
-            return surface
-
         surface = ExportSurface()
-        for filepath in source_paths:
-            surface.merge(self.file_export_surface(comp_unit, filepath))
+        for target in targets:
+            module = self.module_export_surface(comp_unit, target, export_dependency=False)
+            surface.merge(module)
         surface.validate_kinds(import_info or resolved_folder.name, f"Folder namespace {resolved_folder.name}")
         self.import_surfaces[cache_key] = surface
         return surface

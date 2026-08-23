@@ -87,6 +87,11 @@ class DiGraph:
         descendant_indices = rx.descendants(self._graph, idx)
         return {self._graph[i] for i in descendant_indices}
 
+    def successors(self, node):
+        idx = self._node_to_idx.get(node)
+        if idx is None: return ()
+        return (self._graph[i] for i in self._graph.successor_indices(idx))
+
     def simple_cycles(self):
         """
         Replaces nx.simple_cycles(g).

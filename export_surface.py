@@ -2,6 +2,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
+from qualified_names import logical_module_path
+from variants import Variants
 
 @dataclass(frozen=True)
 class ResolvedExport:
@@ -35,6 +37,29 @@ class ResolvedAliasExport(ResolvedExport):
     def name(self) -> str:
         return self.alias_name
 
+    def resolved_meaning(self, node_info):
+        if isinstance(self.meaning, AliasDecl): return self.meaning.resolve(node_info)
+        return self.meaning
+
+class AliasDecl:
+
+    def __init__(self, name, variants: Variants[ResolvedExport]):
+        self.name = name
+        self.variants = variants.map(lambda export: export.meaning if isinstance(export, ResolvedAliasExport) else None)
+        canonical = self.variants.canonical
+        self.definition = canonical.definition if isinstance(canonical, AliasDecl) else canonical
+        self._conformant = False
+
+    def resolve(self, node_info):
+        if self._conformant: return self.definition
+        missing = self.variants.first_missing()
+        if missing: raise Exception(f"{node_info}: Alias {self.name} is missing or has a different kind in variant {missing.name}.")
+        meanings = self.variants.map(lambda meaning: meaning.resolve(node_info) if isinstance(meaning, AliasDecl) else meaning)
+        mismatch = meanings.mismatch(lambda meaning: meaning)
+        if mismatch: raise Exception(f"{node_info}: Alias {self.name} has a different meaning in variant {mismatch.name}.")
+        self._conformant = True
+        return self.definition
+
 class ExportSurface:
     items: dict[str, set[ResolvedExport]]
 
@@ -45,13 +70,13 @@ class ExportSurface:
         self.items.setdefault(item.name(), set()).add(item)
 
     def add_class(self, cls):
-        self.add(ResolvedClassExport(cls.info.filepath, cls))
+        self.add(ResolvedClassExport(logical_module_path(cls.info.filepath), cls))
 
     def add_function(self, fn):
-        self.add(ResolvedFunctionExport(fn.info.filepath, fn))
+        self.add(ResolvedFunctionExport(logical_module_path(fn.info.filepath), fn))
 
     def add_alias(self, name: str, path: Path, meaning):
-        self.add(ResolvedAliasExport(path, name, meaning))
+        self.add(ResolvedAliasExport(logical_module_path(path), name, meaning))
 
     def merge(self, other: "ExportSurface"):
         for item in other.values():

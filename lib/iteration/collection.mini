@@ -10,7 +10,7 @@ class Collection[T] extends Iterable[T] {
 
     def is_empty() -> Bool {
         return self.size() == 0;
-    }
+    } ~> no_alias
 
     def contains(target : T, eq : (T, T) -> Bool) -> Bool {
         if self.is_empty() { return false; }

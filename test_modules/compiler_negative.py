@@ -89,6 +89,17 @@ class CompilerNegativeTestsMixin:
             """
             self.compile_fails(mini_code, "Region variable $x must have type Region", "region_decl_type")
 
+    def test_missing_class_region(self):
+            mini_code = """
+            class Bad {
+                @value : Object
+
+                regions { self == value }
+            }
+            """
+            expected = "Referenced region value does not exist in class Bad. Did you mean @value?"
+            self.compile_fails(mini_code, expected, "missing_class_region")
+
     def test_function_no_alias(self):
             mini_code = """
             class Box {
@@ -433,6 +444,50 @@ class CompilerNegativeTestsMixin:
             ),
         ]
         self.assert_project_fail_cases(cases)
+
+    def test_os_variant_contracts(self):
+        files = {
+            "util.windows.mini": "def used(x : i32) -> i32 { return x; }\ndef unused() -> i32 { return 1; }\n",
+            "util.posix.mini": "def used(x : String) -> i32 { return 2; }\ndef unused(x : i32) -> i32 { return x; }\n",
+            "main.mini": "import util;\nunused = 0;\n",
+        }
+        self.typecheck_project(files)
+        files["main.mini"] = "import util;\nused(1);\n"
+        self.compile_project_fails(files, "Function used has incompatible declarations", "os_variant_contract")
+
+        files = {
+            "types.windows.mini": "class Box { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }\n",
+            "types.posix.mini": "class Box { @value : i32 def init(@value : i32) {} def get() -> String { return \"value\"; } }\n",
+            "main.mini": "import types;\nvalue = 0;\n",
+        }
+        self.typecheck_project(files)
+        files["main.mini"] = "import types;\nbox = Box{1};\n"
+        self.typecheck_project(files)
+        files["main.mini"] = "import types;\ndef read(box : Box) -> i32 { return box.get(); }\n"
+        self.compile_project_fails(files, "Method Box.get has an incompatible contract", "os_variant_method")
+
+        files["types.posix.mini"] = "class Box { @value : i64 def init(@value : i64) {} def get() -> i32 { return 1; } }\n"
+        files["main.mini"] = "import types;\nbox = Box{1};\n"
+        self.compile_project_fails(files, "Class Box has incompatible layouts", "os_variant_layout")
+
+        files = {
+            "types.windows.mini": "alias Number = i32;\n",
+            "types.posix.mini": "alias Number = i64;\n",
+            "main.mini": "import types;\nvalue = 0;\n",
+        }
+        self.typecheck_project(files)
+        files["main.mini"] = "import types;\nvalue : Number = 1;\n"
+        self.compile_project_fails(files, "Alias Number has a different meaning", "os_variant_alias")
+
+        files = {
+            "common.mini": "def value() -> i32 { return 1; }\n",
+            "facade.windows.mini": "import common;\n",
+            "facade.posix.mini": "value = 0;\n",
+            "main.mini": "import facade;\nvalue = 0;\n",
+        }
+        self.typecheck_project(files)
+        files["main.mini"] = "import facade;\nfacade.value();\n"
+        self.compile_project_fails(files, "Function value is not defined as a function", "os_variant_reexport")
 
     def test_namespace_folders(self):
         cases = [

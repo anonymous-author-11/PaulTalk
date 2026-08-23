@@ -5,10 +5,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from compilation_target import CompilationTarget
 from AST import AST, Assignment, FileImportTarget, IntegerLiteral, silent
 from parser import parse, resolve_import_target, source_directories
 from ptalk_compile import add_compiler_args, add_source_directories, compiler_driver_main
 from program_repository import ProgramRepository
+from variants import ModuleSources
 from .base_case import CompilerTestCase
 
 class ParserContractTests(unittest.TestCase):
@@ -122,6 +125,27 @@ class CompilerCliContractTests(CompilerTestCase):
         self.assertEqual(parser.parse_args(["input.mini"]).backend, "region")
         self.assertEqual(parser.parse_args(["input.mini", "--backend", "gc"]).backend, "gc")
 
+    def test_target_arg(self):
+        parser = argparse.ArgumentParser()
+        add_compiler_args(parser)
+        args = parser.parse_args(["input.mini", "--target", "aarch64-pc-windows-msvc"])
+        self.assertEqual(args.target, "aarch64-pc-windows-msvc")
+        target = CompilationTarget.from_triple("x86_64-pc-windows-msvc")
+        paths = [Path("foo.windows.mini"), Path("foo.mini")]
+        self.assertEqual(ModuleSources.from_paths(paths).select(target), Path("foo.windows.mini"))
+        paths = [Path("foo.posix.mini"), Path("foo.mini")]
+        self.assertEqual(ModuleSources.from_paths(paths).select(target), Path("foo.mini"))
+        target = CompilationTarget.from_triple("aarch64-unknown-linux-gnu")
+        paths = [Path("foo.windows.mini"), Path("foo.posix.mini")]
+        self.assertEqual(ModuleSources.from_paths(paths).select(target), Path("foo.posix.mini"))
+        with self.assertRaisesRegex(ValueError, "32-bit target"):
+            CompilationTarget.from_triple("i686-pc-windows-msvc")
+        with self.assertRaisesRegex(ValueError, "operating system"):
+            CompilationTarget.from_triple("x86_64-unknown-wasi")
+        with self.assertRaisesRegex(ValueError, "no matching source variant"):
+            sources = ModuleSources.from_paths([Path("foo.posix.mini")])
+            sources.select(CompilationTarget.from_triple("x86_64-pc-windows-msvc"))
+
     def test_cli_rejects_non_mini_input(self):
         self._ensure_test_dirs()
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
@@ -131,7 +155,7 @@ class CompilerCliContractTests(CompilerTestCase):
         output = self.bin_dir() / "non_mini.exe"
         build_dir = self.build_dir()
         with self.assertRaisesRegex(Exception, "should point to a \\.mini file"):
-            compiler_driver_main(temp_txt, output, debug=True, build_dir=build_dir, no_timings=True)
+            compiler_driver_main(temp_txt, output, debug=True, build_dir=build_dir, timings=False)
 
     def test_cli_requires_output_extension(self):
         self._ensure_test_dirs()
@@ -140,7 +164,7 @@ class CompilerCliContractTests(CompilerTestCase):
         output = self.bin_dir() / "no_extension"
         build_dir = self.build_dir()
         with self.assertRaisesRegex(Exception, "Please provide an file extension in the output name."):
-            compiler_driver_main(self.temp_input_file_name, output, debug=True, build_dir=build_dir, no_timings=True)
+            compiler_driver_main(self.temp_input_file_name, output, debug=True, build_dir=build_dir, timings=False)
 
     def test_cli_can_emit_object_file(self):
         self._ensure_test_dirs()

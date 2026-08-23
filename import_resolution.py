@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from AST import EntityImportTarget, FileImportTarget, FolderImportTarget, ImportTarget
+from variants import ModuleSources
 
 source_directories = {}
 
@@ -15,12 +16,12 @@ def import_roots(from_path: Path) -> list[Path]:
     local_root = local_import_root(from_path)
     return [local_root] + source_import_roots(local_root)
 
-def resolve_file_import(file_path: Path, parts: tuple[str, ...], index: int, node_info) -> ImportTarget:
+def resolve_file_import(sources: ModuleSources, parts: tuple[str, ...], index: int, node_info) -> ImportTarget:
     if index == len(parts) - 1:
-        return FileImportTarget(file_path.resolve())
+        return FileImportTarget(sources)
     remaining = parts[index + 1:]
     if len(remaining) == 1:
-        return EntityImportTarget(file_path.resolve(), remaining[0])
+        return EntityImportTarget(sources, remaining[0])
     raise Exception(f"{node_info}: Imports through file namespaces support only one trailing entity segment for now.")
 
 def resolve_import_in_root(root: Path, parts: tuple[str, ...], node_info) -> ImportTarget | None:
@@ -28,9 +29,9 @@ def resolve_import_in_root(root: Path, parts: tuple[str, ...], node_info) -> Imp
     index = 0
     while index < len(parts):
         name = parts[index]
-        file_path = current / f"{name}.mini"
+        sources = ModuleSources.discover(current, name)
         folder_path = current / name
-        has_file = file_path.is_file()
+        has_file = bool(sources)
         has_folder = folder_path.is_dir()
 
         if has_file and has_folder:
@@ -42,7 +43,7 @@ def resolve_import_in_root(root: Path, parts: tuple[str, ...], node_info) -> Imp
             continue
 
         if has_file:
-            return resolve_file_import(file_path, parts, index, node_info)
+            return resolve_file_import(sources, parts, index, node_info)
 
         return None
 
