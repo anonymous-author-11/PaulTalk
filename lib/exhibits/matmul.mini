@@ -165,7 +165,7 @@ class MatBlock {
         if rs == 8  and cs == 4 { return Tile8x4{self, i, j}; }
         if rs == 8  and cs == 1 { return Tile8x1{self, i, j}; }
         return Tile1x1{self, i, j};
-    }
+    } ~> { ret.block == self }
 }
 
 class Tile {
