@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 NON_NAME_CHARS = re.compile(r"[^0-9A-Za-z_]+")
-OS_VARIANTS = ("windows", "posix")
+OS_VARIANTS = ("windows", "posix", "linux", "darwin")
 
 
 def safe_name_part(text: str) -> str:

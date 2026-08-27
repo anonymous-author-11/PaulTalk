@@ -3,7 +3,7 @@
 Rules:
 1. At most 3 indentation levels (<= 12 leading spaces).
 2. No more than one statement per line (<= 1 semicolon outside strings/comments/fn literals).
-3. Max 100 characters per line.
+3. Max 100 non-comment characters per line.
 4. Method signatures must be on one line.
 5. Conditional headers must be on one line (for `if`, `while`, must contain `{`).
 """
@@ -205,15 +205,11 @@ def check_file(path: Path) -> list[Violation]:
     pending_abstract: tuple[int, str] | None = None
 
     for line_number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if len(raw) > MAX_LINE_WIDTH:
-            violations.append(
-                Violation(
-                    RULE_MAX_WIDTH,
-                    line_number,
-                    f"Line has {len(raw)} chars (max {MAX_LINE_WIDTH}).",
-                    raw,
-                )
-            )
+        code, in_block_comment = strip_comments(raw, in_block_comment)
+        code_width = len(code.rstrip())
+        if code_width > MAX_LINE_WIDTH:
+            message = f"Line has {code_width} non-comment chars (max {MAX_LINE_WIDTH})."
+            violations.append(Violation(RULE_MAX_WIDTH, line_number, message, raw))
 
         leading_spaces = len(raw) - len(raw.lstrip(" "))
         if raw.strip() and leading_spaces > MAX_INDENT_SPACES:
@@ -226,7 +222,6 @@ def check_file(path: Path) -> list[Violation]:
                 )
             )
 
-        code, in_block_comment = strip_comments(raw, in_block_comment)
         stripped = code.strip()
         if not stripped:
             continue

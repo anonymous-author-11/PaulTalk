@@ -268,11 +268,13 @@ class CSTTransformer(Transformer):
         return Constraints(all_alias=True)
 
     def all_alias_constraint(self, token, roots):
-        return Constraints(alias_roots=roots)
+        return Constraints(alias_groups=(roots,))
 
     def constraint(self, constraints):
         if isinstance(constraints, Constraints): return constraints
-        return Constraints(constraints)
+        result = Constraints()
+        for fact in constraints: result.add(fact)
+        return result
 
     def holds_one(self, lhs, op, rhs):
         return {(lhs, "<", rhs)}

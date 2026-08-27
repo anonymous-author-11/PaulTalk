@@ -11,6 +11,10 @@ class Iterator[T] {
 
 }
 
+class ClosableIterator[T] extends Iterator[T] {
+    abstract def close()
+}
+
 class Iterable[T] {
     $elems : Region
 

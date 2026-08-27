@@ -1,0 +1,9 @@
+import exception;
+
+no_export exception;
+
+class TimeError extends Exception {
+    def Self.native(operation : String, code : i32) -> Self {
+        return Self{"Could not ${operation} (native error ${code})."};
+    } ~> no_alias
+}

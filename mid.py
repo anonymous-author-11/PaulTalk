@@ -1233,20 +1233,20 @@ class ToFatPtrOp(IRDLOperation):
 class UnionizeOp(IRDLOperation):
     name = "mid.unionize"
     operand: Operand = operand_def()
+    region: OptOperandDef = opt_operand_def()
     result: OpResult = result_def()
     from_typ: TypeAttribute = attr_def(TypeAttribute)
     to_typ: TypeAttribute = attr_def(TypeAttribute)
     from_typ_name: StringAttr = attr_def(StringAttr)
     to_typ_name: StringAttr = attr_def(StringAttr)
-    region: OptRegionDef = opt_region_def()
     traits = frozenset()
 
     @classmethod
-    def make(cls, operand, from_typ, to_typ):
+    def make(cls, operand, from_typ, to_typ, region=None):
         attr_dict = {
             "from_typ":from_typ.base_typ(),"to_typ":to_typ.base_typ(),"from_typ_name":from_typ.symbol(), "to_typ_name":to_typ.symbol()
         }
-        return UnionizeOp.create(operands=[operand], attributes=attr_dict, result_types=[to_typ]) 
+        return UnionizeOp.build(operands=[operand, region], attributes=attr_dict, result_types=[to_typ])
 
 @irdl_op_definition
 class ReUnionizeOp(IRDLOperation):

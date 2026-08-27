@@ -20,7 +20,7 @@ THIRTY_TWO_BIT_ARCHITECTURES = (
 @dataclass(frozen=True)
 class CompilationTarget:
     triple: str
-    source_variant: ClassVar[str | None] = None
+    source_variants: ClassVar[tuple[str, ...]] = ()
     utility_files: ClassVar[tuple[str, ...]] = ()
     llc_options: ClassVar[tuple[str, ...]] = ()
     object_suffix: ClassVar[str] = ".o"
@@ -65,7 +65,7 @@ class CompilationTarget:
 
 
 class WindowsTarget(CompilationTarget):
-    source_variant = "windows"
+    source_variants = ("windows",)
     utility_files = ("win_utils.ll",)
     llc_options = ("-exception-model=wineh",)
     object_suffix = ".obj"
@@ -77,7 +77,7 @@ class WindowsTarget(CompilationTarget):
 
 
 class PosixTarget(CompilationTarget):
-    source_variant = "posix"
+    source_variants = ("posix",)
 
     def linker_command(self, clang_path: Path, lld_path: Path, obj_path: Path, output_path: Path, backend: str):
         libraries = ("-lm", "-lgc") if backend == "gc" else ("-lm",)
@@ -85,8 +85,10 @@ class PosixTarget(CompilationTarget):
 
 
 class LinuxTarget(PosixTarget):
+    source_variants = ("linux", "posix")
     utility_files = ("posix_utils.ll", "linux_utils.ll")
 
 
 class DarwinTarget(PosixTarget):
+    source_variants = ("darwin", "posix")
     utility_files = ("posix_utils.ll", "darwin_utils.ll")

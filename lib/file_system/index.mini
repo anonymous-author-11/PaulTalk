@@ -1,0 +1,103 @@
+import buffered;
+import directory;
+import file;
+import native;
+import entry;
+import path;
+import info;
+
+no_export path_remove, path_error_code, dir_create, dir_remove, path_rename;
+no_export current_dir_text, dir_change;
+no_export query_path, directory_entries, entry_name, entry_info;
+
+class FileSystem {
+
+	def Self.info(path : Path) -> PathInfo? {
+		return query_path(path);
+	} ~> { ret.path == path }
+	def Self.info(path : String) -> PathInfo? {
+		return Self.info(Path{path});
+	}
+
+	def Self.entries(path : Path) -> DirEntries {
+		return directory_entries(path);
+	} ~> { ret.path == path }
+	def Self.entries(path : String) -> DirEntries {
+		return Self.entries(Path{path});
+	}
+
+	def Self.current_dir() -> Path {
+		return Path{current_dir_text()};
+	}
+
+	def Self.create_dir(path : Path) {
+		Self.create_dir(path.to_string());
+	} ~> no_alias
+	def Self.create_dir(path : String) {
+		code = dir_create(path);
+		if code != 0 { yield(FileSystemError.native("create directory", path, code)); }
+	} ~> no_alias
+	
+	def Self.remove_dir(path : Path) {
+		Self.remove_dir(path.to_string());
+	} ~> no_alias
+	def Self.remove_dir(path : String) {
+		code = dir_remove(path);
+		if code != 0 { yield(FileSystemError.native("remove directory", path, code)); }
+	} ~> no_alias
+
+	def Self.rename(source : Path, destination : Path) {
+		Self.rename(source.to_string(), destination.to_string());
+	} ~> no_alias
+	def Self.rename(source : String, destination : String) {
+		code = path_rename(source, destination);
+		if code != 0 { yield(FileSystemError.native("rename", source, destination, code)); }
+	} ~> no_alias
+
+	def Self.change_dir(path : Path) { Self.change_dir(path.to_string()); } ~> no_alias
+	def Self.change_dir(path : String) {
+		code = dir_change(path);
+		if code != 0 { yield(FileSystemError.native("change directory to", path, code)); }
+	} ~> no_alias
+
+	def Self.exists(name : Path) -> Bool {
+		return Self.info(name) is PathInfo;
+	}
+	def Self.read(name : Path) -> String {
+		return Self.read(name into String);
+	}
+	def Self.write(name : Path, text : String) {
+		Self.write(name into String, text);
+	}
+	def Self.append(name : Path, text : String) {
+		Self.append(name into String, text);
+	}
+	def Self.remove(name : Path) {
+		Self.remove(name into String);
+	}
+
+	def Self.exists(name : String) -> Bool {
+		return Self.exists(Path{name});
+	}
+	def Self.read(name : String) -> String {
+		file = BufferedFile{name, "rb"};
+		str = file.read();
+		file.close();
+		return str;
+	}
+	def Self.write(name : String, text : String) {
+		file = BufferedFile{name, "wb"};
+		file.write(text);
+		file.close();
+	}
+	def Self.append(name : String, text : String) {
+		file = BufferedFile{name, "ab"};
+		file.write(text);
+		file.close();
+	}
+	def Self.remove(name : String) {
+		status = path_remove(name);
+		if status != 0 { yield(FileSystemError.native("remove", name, path_error_code())); }
+	}
+
+}

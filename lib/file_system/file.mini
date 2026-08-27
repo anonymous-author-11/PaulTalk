@@ -1,7 +1,6 @@
 import array;
+import error;
 import writer;
-
-class FileSystemError extends Exception {}
 
 class File extends IndexedStore[i8] {
 

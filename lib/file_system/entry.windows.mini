@@ -1,0 +1,35 @@
+import error;
+import path;
+import info;
+import unicode.wide;
+
+no_export error, path, info, unicode.wide;
+no_export GetFileAttributesW, GetLastError, info_from_attributes;
+
+extern def GetFileAttributesW(path : Buffer[i8]) -> u32 ~> no_alias
+extern def GetLastError() -> i32 ~> no_alias
+
+def info_from_attributes(path : Path, attributes : u32) -> PathInfo {
+    if (attributes bit_and (0x400 as u32)) != (0 as u32) { return LinkInfo{path}; }
+    if (attributes bit_and (0x10 as u32)) != (0 as u32) { return DirectoryInfo{path}; }
+    return FileInfo{path};
+} ~> { ret.path == path }
+
+def query_path(path : Path) -> PathInfo? {
+    text = path.to_string();
+    attributes = GetFileAttributesW(wide_c_string(text));
+    if attributes == u32.max() {
+        code = GetLastError();
+        if code == 2 or code == 3 { return nil; }
+        yield(FileSystemError.native("inspect", text, code));
+    }
+    return info_from_attributes(path, attributes);
+} ~> { ret.path == path }
+
+def entry_name(data : Buffer[i8]) -> String { return from_wide(data, 44, 520); } ~> no_alias
+
+def entry_info(path : Path, data : Buffer[i8]) -> PathInfo? {
+    low = (data.[0] as i32) bit_and 0xFF;
+    high = ((data.[1] as i32) bit_and 0xFF) << 8;
+    return info_from_attributes(path, (low bit_or high) as u32);
+} ~> { ret.path == path }

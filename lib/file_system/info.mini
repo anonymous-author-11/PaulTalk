@@ -1,0 +1,19 @@
+import path;
+
+no_export path;
+
+class PathInfo {
+    @path : Path
+
+    getter @path
+
+    def init(@path : Path) {}
+}
+
+class FileInfo extends PathInfo {}
+
+class DirectoryInfo extends PathInfo {}
+
+class LinkInfo extends PathInfo {}
+
+class OtherInfo extends PathInfo {}

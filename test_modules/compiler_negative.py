@@ -110,7 +110,26 @@ class CompilerNegativeTestsMixin:
                 right = left;
             } ~> no_alias
             """
-            self.compile_fails(mini_code, "in the same node in discovered points-to graph of function body", "function_no_alias")
+            self.compile_fails(mini_code, "makes regions left and right identical", "function_no_alias")
+
+    def test_method_all_alias(self):
+            mini_code = """
+            class Item {
+                def init() {}
+            }
+
+            class Box {
+                @item : Item
+
+                def init(@item : Item) {}
+                def inspect() -> i32 { return 1; } ~> all_alias
+            }
+
+            def inspect(box : Box) -> i32 {
+                return box.inspect();
+            } ~> no_alias
+            """
+            self.compile_fails(mini_code, "makes regions box and box.item identical", "method_all_alias")
 
     def test_scoped_alias_required(self):
             mini_code = """
@@ -137,7 +156,7 @@ class CompilerNegativeTestsMixin:
                 return keep.get();
             } ~> { ret == keep$value }
             """
-            self.compile_fails(mini_code, "in the same node in discovered points-to graph of function body", "scoped_alias_required")
+            self.compile_fails(mini_code, "makes regions touched and touched.value identical", "scoped_alias_required")
 
     def test_downcast_regions(self):
             mini_code = """
@@ -158,7 +177,7 @@ class CompilerNegativeTestsMixin:
                 if obj is Pair { obj.right() = right; }
             } ~> no_alias
             """
-            self.compile_fails(mini_code, "same node in discovered points-to graph", "downcast_regions")
+            self.compile_fails(mini_code, "makes regions obj and right identical", "downcast_regions")
 
     def test_class_def_inconsistent_hierarchy(self):
             mini_code = """
@@ -454,6 +473,13 @@ class CompilerNegativeTestsMixin:
         self.typecheck_project(files)
         files["main.mini"] = "import util;\nused(1);\n"
         self.compile_project_fails(files, "Function used has incompatible declarations", "os_variant_contract")
+
+        files = {
+            "touch.windows.mini": "extern def touch(left : String, right : String) ~> { all_alias(left, right) }\n",
+            "touch.posix.mini": "extern def touch(left : String, right : String) ~> { all_alias(right, left) }\n",
+            "main.mini": "import touch;\ntouch(\"left\", \"right\");\n",
+        }
+        self.typecheck_project(files)
 
         files = {
             "types.windows.mini": "class Box { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }\n",

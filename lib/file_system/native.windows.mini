@@ -1,0 +1,125 @@
+import directory;
+import error;
+import entry;
+import path;
+import info;
+import unicode.wide;
+
+no_export directory, error, entry, path, info, unicode.wide;
+no_export WinDirEntries, WinDirIterator;
+no_export _wremove, _errno, CreateDirectoryW, RemoveDirectoryW, MoveFileExW;
+no_export GetCurrentDirectoryW, SetCurrentDirectoryW, FindClose, GetLastError;
+no_export FindFirstFileW, FindNextFileW;
+
+extern def _wremove(name : Buffer[i8]) -> i32 ~> no_alias
+extern def _errno() -> Buffer[i32] ~> no_alias
+extern def CreateDirectoryW(name : Buffer[i8], security : i64) -> i32 ~> no_alias
+extern def RemoveDirectoryW(name : Buffer[i8]) -> i32 ~> no_alias
+extern def MoveFileExW(src : Buffer[i8], dest : Buffer[i8], flags : i32) -> i32 ~> no_alias
+extern def GetCurrentDirectoryW(capacity : i32, buffer : Buffer[i8]) -> i32 ~> no_alias
+extern def SetCurrentDirectoryW(name : Buffer[i8]) -> i32 ~> no_alias
+extern def FindClose(handle : i64) -> i32 ~> no_alias
+extern def FindFirstFileW(pattern : Buffer[i8], data : Buffer[i8]) -> i64 ~> no_alias
+extern def FindNextFileW(handle : i64, data : Buffer[i8]) -> i32 ~> no_alias
+extern def GetLastError() -> i32 ~> no_alias
+
+def path_remove(name : String) -> i32 { return _wremove(wide_c_string(name)); } ~> no_alias
+def path_error_code() -> i32 { return _errno().[0]; } ~> no_alias
+
+def dir_create(name : String) -> i32 {
+    if CreateDirectoryW(wide_c_string(name), 0 as i64) != 0 { return 0; }
+    return GetLastError();
+} ~> no_alias
+
+def dir_remove(name : String) -> i32 {
+    if RemoveDirectoryW(wide_c_string(name)) != 0 { return 0; }
+    return GetLastError();
+} ~> no_alias
+
+def path_rename(source : String, destination : String) -> i32 {
+    if MoveFileExW(wide_c_string(source), wide_c_string(destination), 1) != 0 { return 0; }
+    return GetLastError();
+} ~> no_alias
+
+def current_dir_text() -> String {
+    capacity = 256;
+    while true {
+        buffer = Buffer[i8].new(capacity * 2);
+        length = GetCurrentDirectoryW(capacity, buffer);
+        if length == 0 { yield(FileSystemError.native("get current directory", GetLastError())); }
+        if length < capacity { return from_wide(buffer, 0, capacity * 2); }
+        capacity = length;
+    }
+} ~> no_alias
+
+def dir_change(name : String) -> i32 {
+    if SetCurrentDirectoryW(wide_c_string(name)) != 0 { return 0; }
+    return GetLastError();
+} ~> no_alias
+
+class WinDirEntries extends DirEntries {
+    def iterator() -> ClosableIterator[PathInfo] {
+        path = self.path();
+        data = Buffer[i8].new(592);
+        handle = FindFirstFileW(wide_c_string(path.join("*").to_string()), data);
+        if handle == (-1 as i64) {
+            yield(FileSystemError.native("open directory", path.to_string(), GetLastError()));
+        }
+        return WinDirIterator{self, handle, data};
+    } ~> { all_alias(ret$nxt.path, @path) }
+}
+
+class WinDirIterator extends ClosableIterator[PathInfo] {
+    @entries : DirEntries
+    @handle : i64
+    @data : Buffer[i8]
+    @ready : Bool
+    @closed : Bool
+
+    regions { $elems == @entries$elems, $nxt.path == @entries.path, all_alias(@entries.path) }
+
+    def init(@entries : DirEntries, @handle : i64, @data : Buffer[i8]) {
+        @ready = true;
+        @closed = false;
+    }
+
+    def close() {
+        if @closed { return; }
+        @closed = true;
+        if FindClose(@handle) == 0 {
+            path = @entries.path().to_string();
+            yield(FileSystemError.native("close directory", path, GetLastError()));
+        }
+    }
+
+    def advance() -> Bool {
+        if @ready {
+            @ready = false;
+            return true;
+        }
+        if FindNextFileW(@handle, @data) != 0 { return true; }
+        code = GetLastError();
+        if code == 18 {
+            self.close();
+            return false;
+        }
+        @closed = true;
+        FindClose(@handle);
+        yield(FileSystemError.native("read directory", @entries.path().to_string(), code));
+        return false;
+    }
+
+    def next() -> PathInfo? {
+        if @closed { return nil; }
+        while self.advance() {
+            name = entry_name(@data);
+            if name == "." or name == ".." { continue; }
+            return entry_info(@entries.path().join(name), @data);
+        }
+        return nil;
+    }
+}
+
+def directory_entries(path : Path) -> DirEntries {
+    return WinDirEntries{path};
+} ~> { ret.path == path }

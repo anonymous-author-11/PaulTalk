@@ -1,0 +1,41 @@
+import error;
+import path;
+import info;
+import span;
+
+no_export error, path, info, span;
+no_export lstat, ptalk_errno;
+
+extern def lstat(path : Buffer[i8], status : Buffer[u16]) -> i32 ~> no_alias
+extern def ptalk_errno() -> i32 ~> no_alias
+
+def query_path(path : Path) -> PathInfo? {
+    text = path.to_string();
+    status = Buffer[u16].new(72);
+    result = lstat(text.c_string(), status);
+    if result != 0 {
+        code = ptalk_errno();
+        if code == 2 or code == 20 { return nil; }
+        yield(FileSystemError.native("inspect", text, code));
+    }
+    mode = status.[2] bit_and (0xF000 as u16);
+    if mode == (0x8000 as u16) { return FileInfo{path}; }
+    if mode == (0x4000 as u16) { return DirectoryInfo{path}; }
+    if mode == (0xA000 as u16) { return LinkInfo{path}; }
+    return OtherInfo{path};
+} ~> { ret.path == path }
+
+def entry_name(data : Buffer[i8]) -> String {
+    low = (data.[18] as i32) bit_and 0xFF;
+    high = ((data.[19] as i32) bit_and 0xFF) << 8;
+    return String.from_bytes(Span{data, low bit_or high, 21});
+} ~> no_alias
+
+def entry_info(path : Path, data : Buffer[i8]) -> PathInfo? {
+    typ = data.[20];
+    if typ == (8 as i8) { return FileInfo{path}; }
+    if typ == (4 as i8) { return DirectoryInfo{path}; }
+    if typ == (10 as i8) { return LinkInfo{path}; }
+    if typ == (0 as i8) { return query_path(path); }
+    return OtherInfo{path};
+} ~> { ret.path == path }

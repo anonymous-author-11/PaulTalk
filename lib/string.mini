@@ -155,7 +155,7 @@ class String extends List[Character], Representable {
     } ~> { ret.str == self }
     def starts_with(prefix : String) -> Bool {
         return self.bytes().starts_with(prefix);
-    }
+    } ~> no_alias
     def ends_with(suffix : String) -> Bool {
         return self.bytes().ends_with(suffix);
     }
@@ -265,7 +265,7 @@ class String extends List[Character], Representable {
         new_buf = Buffer[i8].new(@byte_length);
         for i in 0..@byte_length { new_buf.[i] = @bytes.[i]; }
         return String{new_buf, @byte_length, @char_length, @byte_length};
-    }
+    } ~> no_alias
     def reserve_extra(n : i32) {
         self.reserve(n + @byte_length);
     } ~> no_alias
@@ -434,7 +434,7 @@ class StringBytes extends Collection[i8] {
     def [](indices : i32) -> i8 yields OutOfBounds {
         self.bounds_check(indices);
         return self.get_unchecked(indices);
-    }
+    } ~> no_alias
 
     def [](indices : Range) -> StringBytes {
         iterator = indices.iterator();
@@ -449,7 +449,7 @@ class StringBytes extends Collection[i8] {
             next = iterator.next();
         }
         return self.slice(first, last + 1);
-    }
+    } ~> { ret$source == $source }
 
     def split_once(sep : String) -> Pair[StringBytes, StringBytes]? {
         return self.split_once(sep, true);
@@ -491,13 +491,13 @@ class StringBytes extends Collection[i8] {
         base = self.start();
         source = self.source();
         return StringBytesView{source, base + start, base + end_exclusive};
-    }
+    } ~> { ret$source == $source }
 
     def starts_with(prefix : String) -> Bool {
         prefix_len = prefix.byte_length();
         if prefix_len > self.size() { return false; }
         return self.match_at(prefix, 0);
-    }
+    } ~> no_alias
 
     def ends_with(suffix : String) -> Bool {
         suffix_len = suffix.byte_length();

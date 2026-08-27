@@ -156,6 +156,12 @@ define void @os_specific_setup() {
   ret void
 }
 
+define void @ptalk_set_startup_attributes(ptr %startup, ptr %attributes) alwaysinline mustprogress nofree nosync nounwind willreturn memory(argmem: write) {
+  %slot = getelementptr i8, ptr %startup, i64 104
+  store ptr %attributes, ptr %slot, align 8
+  ret void
+}
+
 @last_fault_addr = internal global ptr null
 
 define i32 @PageFaultHandler(ptr %0) mustprogress optnone noinline uwtable {

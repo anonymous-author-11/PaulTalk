@@ -1,0 +1,64 @@
+import array;
+import io.pipe;
+import native;
+import types;
+
+no_export array, io.pipe, native, types;
+
+class Process {
+    @native : NativeProcess
+    @done : Bool
+    @exit_code : i32
+    @in : Pipe?
+    @out : Pipe?
+    @err : Pipe?
+
+    def init(program : String, args : Array[String], stdin : Bool, stdout : Bool, stderr : Bool) {
+        @done = false;
+        @exit_code = 0;
+        @in = nil;
+        @out = nil;
+        @err = nil;
+        if stdin { @in = Pipe{}; }
+        if stdout { @out = Pipe{}; }
+        if stderr { @err = Pipe{}; }
+        @native = NativeProcess{program, args, @in, @out, @err};
+        input = @in;
+        output = @out;
+        errors = @err;
+        if input is Pipe {
+            input.input().close();
+        }
+        if output is Pipe {
+            output.output().close();
+        }
+        if errors is Pipe {
+            errors.output().close();
+        }
+    }
+
+    def stdin() -> PipeOutput? {
+        input = @in;
+        if input is Pipe { return input.output(); }
+        return nil;
+    } ~> { ret == @in.output }
+
+    def stdout() -> ClosableIterator[i8]? {
+        output = @out;
+        if output is Pipe { return output.input(); }
+        return nil;
+    } ~> { ret == @out.input }
+
+    def stderr() -> ClosableIterator[i8]? {
+        errors = @err;
+        if errors is Pipe { return errors.input(); }
+        return nil;
+    } ~> { ret == @err.input }
+
+    def wait() -> ExitStatus {
+        if @done { return ExitStatus{@exit_code}; }
+        @exit_code = @native.wait();
+        @done = true;
+        return ExitStatus{@exit_code};
+    } ~> no_alias
+}

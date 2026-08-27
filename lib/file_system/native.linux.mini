@@ -1,0 +1,55 @@
+import directory;
+import error;
+import entry;
+import path;
+import info;
+import posix_directory;
+
+no_export directory, error, entry, path, info, posix_directory;
+no_export remove, mkdir, rmdir, rename, getcwd, chdir, ptalk_errno;
+
+extern def remove(name : Buffer[i8]) -> i32 ~> no_alias
+extern def mkdir(name : Buffer[i8], mode : u32) -> i32 ~> no_alias
+extern def rmdir(name : Buffer[i8]) -> i32 ~> no_alias
+extern def rename(source : Buffer[i8], destination : Buffer[i8]) -> i32 ~> no_alias
+extern def getcwd(buffer : Buffer[i8], size : i64) -> Buffer[i8] ~> { ret == buffer }
+extern def chdir(name : Buffer[i8]) -> i32 ~> no_alias
+extern def ptalk_errno() -> i32 ~> no_alias
+
+def path_remove(name : String) -> i32 { return remove(name.c_string()); } ~> no_alias
+def path_error_code() -> i32 { return ptalk_errno(); } ~> no_alias
+
+def dir_create(name : String) -> i32 {
+    if mkdir(name.c_string(), 511 as u32) == 0 { return 0; }
+    return ptalk_errno();
+} ~> no_alias
+
+def dir_remove(name : String) -> i32 {
+    if rmdir(name.c_string()) == 0 { return 0; }
+    return ptalk_errno();
+} ~> no_alias
+
+def path_rename(source : String, destination : String) -> i32 {
+    if rename(source.c_string(), destination.c_string()) == 0 { return 0; }
+    return ptalk_errno();
+} ~> no_alias
+
+def current_dir_text() -> String {
+    capacity = 256;
+    while true {
+        buffer = Buffer[i8].new(capacity);
+        if getcwd(buffer, capacity as i64) is Buffer[i8] { return String.from_c_string(buffer); }
+        code = ptalk_errno();
+        if code != 34 { yield(FileSystemError.native("get current directory", code)); }
+        capacity = capacity * 2;
+    }
+} ~> no_alias
+
+def dir_change(name : String) -> i32 {
+    if chdir(name.c_string()) == 0 { return 0; }
+    return ptalk_errno();
+} ~> no_alias
+
+def directory_entries(path : Path) -> DirEntries {
+    return posix_entries(path);
+} ~> { ret.path == path }

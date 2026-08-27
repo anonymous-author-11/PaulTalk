@@ -1,3 +1,6 @@
+import os
+
+
 class CompilerPositiveTestsMixin:
     def test_end_to_end(self):
         with open("lib/tests.mini", "r") as f: mini_code = f.read()
@@ -135,18 +138,58 @@ class CompilerPositiveTestsMixin:
                 } ~> { ret == $value }
             }
 
+            class Leaf {
+                def init() {}
+            }
+
+            class Box {
+                @value : Leaf
+
+                def init(@value : Leaf) {}
+            }
+
             def touch(value : Holder) {
             } ~> all_alias
+
+            def touch_separately(left : Box, right : Box) {
+            } ~> { all_alias(left), all_alias(right) }
+
+            def invoke_separately(left : Box, right : Box) {
+                touch_separately(left, right);
+            } ~> { left == left.value, right == right.value }
 
             def read(keep : Holder, touched : Holder) -> String {
                 touch(touched);
                 return keep.get();
             } ~> { ret == keep$value, all_alias(touched) }
 
+            invoke_separately(Box{Leaf{}}, Box{Leaf{}});
             IO.print(read(Holder{"ok"}, Holder{"ignored"}));
         """
         expected_output = "ok"
         self.compile_and_run(mini_code, expected_output, "scoped_all_alias")
+
+    def test_method_default_alias(self):
+        mini_code = """
+            class Item {
+                def init() {}
+            }
+
+            class Box {
+                @item : Item
+
+                def init(@item : Item) {}
+                def inspect() -> i32 { return 1; }
+                def get() -> Item { return @item; }
+            }
+
+            def inspect(box : Box) -> i32 { return box.inspect(); } ~> no_alias
+
+            box = Box{Item{}};
+            inspect(box);
+            box.get();
+        """
+        self.compile_and_run(mini_code, "", "method_default_alias")
 
     def test_construction_routes_to_self_new(self):
         mini_code = """
@@ -949,6 +992,151 @@ class CompilerPositiveTestsMixin:
         expected_output = "false\ntrue\nfalse"
         self.run_mini_code(mini_code, expected_output, "filesystem_exists")
 
+    def test_filesystem_unicode(self):
+        mini_code = """
+            import core;
+            import io;
+            import file_system;
+
+            file_name = "files_\u00e9_\u65e5.txt";
+            FileSystem.write(file_name, "ok");
+            IO.print(FileSystem.info(Path{file_name}) is FileInfo);
+            IO.print(FileSystem.info(Path{"."}) is DirectoryInfo);
+            IO.print(FileSystem.info(Path{"files_missing_\u65e5.txt"}) is Nil);
+            found = false;
+            for entry in FileSystem.entries(Path{"."}) {
+                if entry.path().basename() == file_name { found = entry is FileInfo; }
+            }
+            IO.print(found);
+            entries = FileSystem.entries(Path{"."}).iterator();
+            entries.close();
+            IO.print(entries.next() is Nil);
+            IO.print(FileSystem.read(file_name));
+            FileSystem.remove(file_name);
+        """
+        self.compile_and_run(mini_code, "true\ntrue\ntrue\ntrue\ntrue\nok", "filesystem_unicode")
+
+    def test_directory_ops(self):
+        mini_code = """
+            import core;
+            import io;
+            import file_system;
+
+            old_name = "files_dir_é_日";
+            new_name = "files_dir_é_日_moved";
+            if FileSystem.exists(old_name) { FileSystem.remove_dir(old_name); }
+            if FileSystem.exists(new_name) { FileSystem.remove_dir(new_name); }
+
+            original = FileSystem.current_dir();
+            FileSystem.create_dir(old_name);
+            IO.print(FileSystem.info(old_name) is DirectoryInfo);
+            FileSystem.rename(Path{old_name}, Path{new_name});
+            IO.print(FileSystem.info(old_name) is Nil);
+            IO.print(FileSystem.info(new_name) is DirectoryInfo);
+            FileSystem.change_dir(new_name);
+            IO.print(FileSystem.current_dir().basename() == new_name);
+            FileSystem.change_dir(original);
+            FileSystem.remove_dir(Path{new_name});
+            IO.print(FileSystem.info(new_name) is Nil);
+        """
+        self.compile_and_run(mini_code, "true\ntrue\ntrue\ntrue\ntrue", "directory_ops")
+
+    def test_environment(self):
+        mini_code = """
+            import core;
+            import environment;
+            import io;
+
+            name = "PTALK_TEST_ENV_7F4A19";
+            Environment.unset(name);
+            IO.print(Environment.get(name) is Nil);
+            Environment.set(name, "héllo");
+            value = Environment.get(name);
+            if value is String { IO.print(value == "héllo"); } else { IO.print(false); }
+            Environment.set(name, "");
+            value = Environment.get(name);
+            if value is String { IO.print(value == ""); } else { IO.print(false); }
+            Environment.unset(name);
+            IO.print(Environment.get(name) is Nil);
+        """
+        self.compile_and_run(mini_code, "true\ntrue\ntrue\ntrue", "environment")
+
+    def test_clock(self):
+        mini_code = """
+            import io;
+            import time;
+
+            before = Clock.nanoseconds();
+            Clock.sleep(1 as i64);
+            after = Clock.nanoseconds();
+            IO.print(after >= before);
+            IO.print(Clock.milliseconds() >= 0 as i64);
+        """
+        self.compile_and_run(mini_code, "true\ntrue", "clock")
+
+    def test_process_stdout(self):
+        mini_code = """
+            import array;
+            import core;
+            import io;
+            import io.pipe;
+            import process;
+            import program_args;
+
+            no_export getchar;
+
+            extern def getchar() -> i32 ~> no_alias
+
+            args = ProgramArgs{};
+            if args.size() > 0 {
+                if args.[0] == "stdin" { IO.print(getchar()); }
+                else { IO.print("captured"); }
+            } else {
+                pipe = Pipe{};
+                pipe.output().write_from("piped".bytes());
+                pipe.output().close();
+                bytes = Array[i8]{}.extend(pipe.input());
+                IO.print(String.from_bytes(bytes) == "piped");
+
+                child = Command{args.program_name()}.arg("child").capture_stdout().spawn();
+                output = child.stdout();
+                if output is Nil {
+                    IO.print(false);
+                } else {
+                    bytes = Array[i8]{}.extend(output);
+                    IO.print(String.from_bytes(bytes).trim() == "captured");
+                }
+                IO.print(child.wait().success());
+
+                command = Command{args.program_name()}.arg("stdin");
+                command.pipe_stdin().capture_stdout().capture_stderr();
+                child = command.spawn();
+                input = child.stdin();
+                if input is PipeOutput {
+                    input.write('A' as i8);
+                    input.close();
+                }
+                output = child.stdout();
+                if output is Nil { IO.print(false); }
+                else { IO.print(String.from_bytes(Array[i8]{}.extend(output)).trim() == "65"); }
+                errors = child.stderr();
+                if errors is Nil { IO.print(false); }
+                else { IO.print(errors.next() is Nil); }
+                IO.print(child.wait().success());
+            }
+        """
+        self.compile_and_run(mini_code, "true\ntrue\ntrue\ntrue\ntrue\ntrue", "process_stdout")
+
+    def test_self_reassignment(self):
+        mini_code = """
+            import std;
+
+            line = "first=${1}";
+            line = line.extend(" second=${2}");
+            IO.print(line);
+        """
+        self.compile_and_run(mini_code, "first=1 second=2", "self_reassignment")
+
     def test_buffered_file_index_and_append(self):
         mini_code = """
             import core;
@@ -1038,7 +1226,7 @@ class CompilerPositiveTestsMixin:
         mini_code = """
             import std;
 
-            clean = Path{"alpha\\\\beta\\\\..\\\\gamma.tar.gz"};
+            clean = Path{"alpha/beta/../gamma.tar.gz"};
             IO.print(clean.to_string());
             for part in clean.components() { IO.print(part); }
 
@@ -1079,6 +1267,24 @@ class CompilerPositiveTestsMixin:
         """
         expected_output = ".\n..\n/\n..\n.\nbase\n/\nfoo/baz\n.gitignore\nnil\nfoo.tar"
         self.run_mini_code(mini_code, expected_output, "path_special_extension")
+
+    def test_path_windows_roots(self):
+        if os.name != "nt": self.skipTest("requires Windows path semantics")
+        mini_code = """
+            import std;
+
+            drive = Path{"C:\\\\base\\\\..\\\\leaf"};
+            IO.print(drive.to_string());
+            IO.print(drive.is_absolute());
+            IO.print(drive.dirname().to_string());
+
+            share = Path{"\\\\\\\\server\\\\share\\\\folder\\\\..\\\\file"};
+            IO.print(share.to_string());
+            IO.print(share.dirname().to_string());
+            IO.print(Path{"\\\\\\\\server\\\\share"}.dirname().to_string());
+        """
+        expected_output = "C:/leaf\ntrue\nC:/\n//server/share/file\n//server/share\n//server/share"
+        self.compile_and_run(mini_code, expected_output, "path_windows_roots")
 
     def test_mutated_branch(self):
         mini_code = """
@@ -1919,11 +2125,13 @@ class CompilerPositiveTestsMixin:
         
             IO.print(i32.max());
             IO.print(i32.min());
+            IO.print(u32.max());
+            IO.print(u32.min());
             IO.print(f64.max());
             IO.print(f64.min());
         """
         float_max_str = "179769300000000004979913091153546431177385676945343486730197993498529636492108312404543796370045487218955201046137662191918513706549560771088224207924409275479864981823815660983343422176365744870072127934490865277449576937261468130920376085948653305075071243237207672347403131791038321491100101082182265602048.000000"
-        expected_output = f"2147483647\n-2147483648\n{float_max_str}\n-{float_max_str}"
+        expected_output = f"2147483647\n-2147483648\n4294967295\n0\n{float_max_str}\n-{float_max_str}"
         self.run_mini_code(mini_code, expected_output, "number_max_min")
 
     def test_i16_u16(self):

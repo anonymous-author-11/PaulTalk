@@ -1,0 +1,42 @@
+import error;
+
+no_export error;
+no_export CreatePipe, ReadFile, WriteFile, CloseHandle, GetLastError;
+
+extern def CreatePipe(r:Buffer[i64], w:Buffer[i64], a:Buffer[i64], n:u32) -> i32 ~> no_alias
+extern def ReadFile(h:i64, b:Buffer[i8], n:u32, out:Buffer[u32], overlap:i64) -> i32 ~> no_alias
+extern def WriteFile(h:i64, b:Buffer[i8], n:u32, out:Buffer[u32], overlap:i64) -> i32 ~> no_alias
+extern def CloseHandle(handle : i64) -> i32 ~> no_alias
+extern def GetLastError() -> i32 ~> no_alias
+
+def pipe_create(handles : Buffer[i64]) {
+    read_handle = Buffer[i64].new(1);
+    write_handle = Buffer[i64].new(1);
+    if CreatePipe(read_handle, write_handle, nil, 0 as u32) == 0 {
+        yield(IOError.native("create pipe", GetLastError()));
+    }
+    handles.[0] = read_handle.[0];
+    handles.[1] = write_handle.[0];
+} ~> no_alias
+
+def pipe_read(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
+    read_count = Buffer[u32].new(1);
+    status = ReadFile(handle, buffer, count as u32, read_count, 0 as i64);
+    if status != 0 { return read_count.[0] as i32; }
+    code = GetLastError();
+    if code == 109 { return 0; }
+    yield(IOError.native("read pipe", code));
+} ~> no_alias
+
+def pipe_write(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
+    write_count = Buffer[u32].new(1);
+    if WriteFile(handle, buffer, count as u32, write_count, 0 as i64) == 0 {
+        yield(IOError.native("write pipe", GetLastError()));
+    }
+    if write_count.[0] == 0 as u32 { yield(IOError{"Could not write pipe."}); }
+    return write_count.[0] as i32;
+} ~> no_alias
+
+def pipe_close(handle : i64) {
+    if CloseHandle(handle) == 0 { yield(IOError.native("close pipe", GetLastError())); }
+} ~> no_alias

@@ -297,6 +297,17 @@ class TypeEnvironment:
         #print(f"{left} does {modifier}match {right}")
         return result
 
+    def union_pairs(self, left, right):
+        remaining = [*right.types.data]
+        left_types = left.types.data if isinstance(left, Union) else (left,)
+        pairs = []
+        for left_type in left_types:
+            match = next((typ for typ in remaining if self.matches(left_type, typ) or self.subtype(left_type, typ)), None)
+            if match is None: return None
+            remaining.remove(match)
+            pairs.append((left_type, match))
+        return pairs
+
     # is lhs a valid instantiation of rhs?
     def matches_inner(self, left, right):
         if isinstance(left, FatPtr) and isinstance(right, FatPtr):
@@ -314,14 +325,7 @@ class TypeEnvironment:
         if isinstance(left, Tuple) and isinstance(right, Tuple):
             same_len = len(left.types.data) == len(right.types.data)
             return same_len and all(self.matches(l,r) for (l,r) in zip(left.types.data, right.types.data))
-        if isinstance(right, Union):
-            if not isinstance(left, Union): return False
-            # See if every type in the lhs can be greedily matched with a type in the rhs
-            for t1 in left.types.data:
-                next_match = next((t2 for t2 in right.types.data if self.matches(t1, t2) or self.subtype(t1, t2)), None)
-                if not next_match: return False
-                right = Union.from_list([t for t in right.types.data if t != next_match])
-            return True
+        if isinstance(right, Union): return self.union_pairs(left, right) is not None
         if isinstance(left, Function) and isinstance(right, Function):
             same_len = len(left.param_types.data) == len(right.param_types.data)
             matched_return = self.matches(left.return_type, right.return_type)
@@ -332,17 +336,11 @@ class TypeEnvironment:
     # Given that lhs is a valid instantiation of rhs, add the aliases needed to transform rhs into lhs
     def substitute(self, left, right):
         left = next(anc for anc in self.ancestors(left) if self.matches(anc, right))
+        if isinstance(right, Union): return [self.substitute(l,r) for (l,r) in self.union_pairs(left, right)]
         if isinstance(right, TypeParameter) and left != right: return self.add_alias(right, left)
         if isinstance(right, Buffer): return self.substitute(left.elem_type, right.elem_type)
         if isinstance(right, FatPtr) and right.type_params == NoneAttr(): return None
         if isinstance(right, FatPtr): return [self.substitute(l,r) for (l,r) in zip(left.type_params.data, right.type_params.data)]
-        # Greedily match and substitute elements of the unions
-        if isinstance(right, Union):
-            for t1 in left.types.data:
-                next_match = next((t2 for t2 in right.types.data if self.matches(t1, t2)), None)
-                if not next_match: continue
-                right = Union.from_list([t for t in right.types.data if t != next_match])
-                self.substitute(t1, next_match)
         if isinstance(right, Tuple): return [self.substitute(l,r) for (l,r) in zip(left.types.data, right.types.data)]
         if isinstance(right, Function):
             [self.substitute(l,r) for (l,r) in zip(left.param_types.data, right.param_types.data)]
@@ -353,6 +351,8 @@ class TypeEnvironment:
     def substitute_random(self, new, old) -> dict:
         if not self.matches(new, old):
             raise Exception(F'{new} does not match {old}')
+        if isinstance(old, Union):
+            return {k:v for k,v in chain.from_iterable(self.substitute_random(l,r).items() for (l,r) in self.union_pairs(new, old))}
         if isinstance(old, TypeParameter):
             rand_name = FatPtr.basic(random_letters(10))
             self.add_alias(old, rand_name)
@@ -575,15 +575,15 @@ class Constraints:
     _set: set[tuple[str, str, str]]
     all_alias: bool
     no_alias: bool
-    alias_roots: tuple[str, ...]
+    alias_groups: tuple[tuple[str, ...], ...]
     region_merges: tuple[tuple[str, str], ...]
 
-    def __init__(self, sett=None, all_alias=False, no_alias=False, alias_roots=(), region_merges=()):
+    def __init__(self, sett=None, all_alias=False, no_alias=False, alias_groups=(), region_merges=()):
         self._set = sett if sett else set()
         self.all_alias = all_alias
         self.no_alias = no_alias
-        roots = (normalize_constraint_name(root) for root in alias_roots)
-        self.alias_roots = tuple(dict.fromkeys(roots))
+        groups = ((normalize_constraint_name(root) for root in group) for group in alias_groups)
+        self.alias_groups = tuple(tuple(dict.fromkeys(group)) for group in groups)
         merges = ((normalize_constraint_name(source), normalize_constraint_name(target)) for source, target in region_merges)
         self.region_merges = tuple(dict.fromkeys(merges))
 
@@ -614,9 +614,9 @@ class Constraints:
             new_lhs = normalize_constraint_name(".".join(lhs_split))
             new_rhs = normalize_constraint_name(".".join(rhs_split))
             new_set.add((new_lhs, op, new_rhs))
-        new_roots = tuple(self.map_name(root, mapping) for root in self.alias_roots)
+        new_groups = tuple(tuple(self.map_name(root, mapping) for root in group) for group in self.alias_groups)
         new_merges = tuple((self.map_name(source, mapping), self.map_name(target, mapping)) for source, target in self.region_merges)
-        return Constraints(new_set, self.all_alias, self.no_alias, new_roots, new_merges)
+        return Constraints(new_set, self.all_alias, self.no_alias, new_groups, new_merges)
 
     def map_name(self, name, mapping):
         parts = name.split(".")
@@ -624,10 +624,12 @@ class Constraints:
         return normalize_constraint_name(".".join(parts))
 
     def prune(self, names):
-        pruned = {(a,b,c) for (a,b,c) in self._set if (a not in names) and (c not in names)}
-        roots = tuple(root for root in self.alias_roots if root not in names)
+        names = set(names)
+        pruned = {(lhs, op, rhs) for lhs, op, rhs in self._set if lhs not in names and rhs not in names}
+        groups = tuple(tuple(root for root in group if root not in names) for group in self.alias_groups)
+        groups = tuple(group for group in groups if group)
         merges = tuple((source, target) for source, target in self.region_merges if source not in names and target not in names)
-        return Constraints(pruned, self.all_alias, self.no_alias, roots, merges)
+        return Constraints(pruned, self.all_alias, self.no_alias, groups, merges)
 
     def final(self):
         return self
@@ -639,7 +641,7 @@ class Constraints:
         self._set.remove(item)
 
     def copy(self):
-        return Constraints(self._set.copy(), self.all_alias, self.no_alias, self.alias_roots, self.region_merges)
+        return Constraints(self._set.copy(), self.all_alias, self.no_alias, self.alias_groups, self.region_merges)
 
     def facts_only(self):
         return Constraints(self._set.copy(), region_merges=self.region_merges)
@@ -648,19 +650,20 @@ class Constraints:
         combined_set = set.union(self._set, *(other._set for other in others))
         all_alias = self.all_alias or any(other.all_alias for other in others)
         no_alias = (not all_alias) and self.no_alias or any(other.no_alias for other in others)
-        alias_roots = (*self.alias_roots, *chain.from_iterable(other.alias_roots for other in others))
+        alias_groups = (*self.alias_groups, *chain.from_iterable(other.alias_groups for other in others))
         region_merges = (*self.region_merges, *chain.from_iterable(other.region_merges for other in others))
-        return Constraints(combined_set, all_alias, no_alias, alias_roots, region_merges)
+        return Constraints(combined_set, all_alias, no_alias, alias_groups, region_merges)
 
-def scoped_all_alias_constraints(scope, roots):
+def scoped_all_alias_constraints(type_env, roots, known_names=()):
     facts = Constraints()
     names = set()
     for name, typ in roots:
         name = normalize_constraint_name(name)
-        if typ and is_value_type(scope.simplify(typ)): continue
+        if typ and is_value_type(type_env.simplify(typ)): continue
         names.add(name)
+        names.update(candidate for candidate in known_names if candidate.startswith(f"{name}."))
         if not typ: continue
-        type_facts = scope.type_env.constraints_of(typ).map({"self":name})
+        type_facts = type_env.constraints_of(typ).map({"self":name})
         facts = facts.union(type_facts)
         for lhs, _op, rhs in type_facts._set:
             names.add(lhs)
@@ -669,25 +672,32 @@ def scoped_all_alias_constraints(scope, roots):
     for lhs, rhs in combinations(sorted(names), 2): facts.add((lhs, "==", rhs))
     return facts
 
-def expand_alias_roots(scope, facts, root_types):
-    pairs = [(root, root_types.get(root)) for root in facts.alias_roots]
-    return facts.facts_only().union(scoped_all_alias_constraints(scope, pairs))
+def expand_alias_groups_for_types(type_env, facts, root_types):
+    region_roots = ((root, typ) for root, typ in root_types.items() if typ and not is_value_type(type_env.simplify(typ)))
+    type_facts = [type_env.constraints_of(typ).map({"self":root}) for root, typ in region_roots]
+    known_names = {name for constraints in type_facts for lhs, _op, rhs in constraints._set for name in (lhs, rhs)}
+    groups = ([(root, root_types.get(root)) for root in group] for group in facts.alias_groups)
+    return facts.facts_only().union(*(scoped_all_alias_constraints(type_env, group, known_names) for group in groups))
+
+def expand_alias_groups(scope, facts, root_types):
+    return expand_alias_groups_for_types(scope.type_env, facts, root_types)
 
 def expand_call_constraints(scope, facts, root_types, default_roots):
-    alias_roots = facts.alias_roots
-    if facts.all_alias: alias_roots = (*alias_roots, *default_roots)
+    alias_groups = facts.alias_groups
+    if facts.all_alias: alias_groups = (*alias_groups, tuple(default_roots))
     expanded = facts.facts_only()
     for root, typ in root_types.items():
         if not typ or is_value_type(scope.simplify(typ)): continue
         expanded = expanded.union(scope.type_env.constraints_of(typ).map({"self":root}))
         expanded.add((root, "==", root))
-    pairs = [(root, root_types.get(root)) for root in alias_roots]
-    return expanded.union(scoped_all_alias_constraints(scope, pairs))
+    known_names = {name for lhs, _op, rhs in expanded._set for name in (lhs, rhs)}
+    groups = ([(root, root_types.get(root)) for root in group] for group in alias_groups)
+    return expanded.union(*(scoped_all_alias_constraints(scope.type_env, group, known_names) for group in groups))
 
 def region_constraint_names(scope, typ):
     typ = scope.simplify(typ)
     if isinstance(typ, Union):
-        names = [region_constraint_names(scope, elem) for elem in typ.types.data]
+        names = [region_constraint_names(scope, elem) for elem in typ.types.data if not isinstance(elem, Nil)]
         if not names: return set()
         return set.intersection(*names)
     constraints = scope.type_env.constraints_of(typ)
@@ -717,7 +727,7 @@ def type_region_layout(scope, root, typ):
     if not typ or is_value_type(typ): return RegionLayout((), ())
     root = normalize_constraint_name(root)
     type_facts = scope.type_env.constraints_of(typ)
-    suffixes = {name for lhs, _op, rhs in type_facts._set for name in (lhs, rhs) if name.startswith("self.")}
+    suffixes = region_constraint_names(scope, typ)
     names = (root, *(root + suffix.removeprefix("self") for suffix in sorted(suffixes)))
     facts = type_facts.map({"self":root})
     for name in names: facts.add((name, "==", name))
@@ -929,6 +939,20 @@ class PointsToGraph:
         self.graph = graph
         self.var_mapping = {name:merged(region) for name, region in self.var_mapping.items()}
 
+    def as_constraints(self):
+        self.transform_until_stable()
+        names_by_region = defaultdict(list)
+        for name, region in self.var_mapping.items(): names_by_region[region].append(name)
+        representatives = {region:self.preferred_name(names) for region, names in names_by_region.items()}
+        result = Constraints()
+        aliases = ((representatives[region], name) for region, names in names_by_region.items() for name in names)
+        for representative, name in aliases: result.add((representative, "==", name))
+        for source_index, target_index in self.graph._graph.edge_list():
+            source = self.graph._graph[source_index]
+            target = self.graph._graph[target_index]
+            result.add((representatives[source], "<", representatives[target]))
+        return result
+
     def format(self):
         return pretty_print_graph(self.graph, self.var_mapping, self.param_names)
 
@@ -959,6 +983,7 @@ class CallableRegions:
     runtime_entry_names: list | None = None
     behavior_graph: PointsToGraph | None = None
     behavior_names: tuple | list = ()
+    annotated_graph_name: str = "points-to graph specified by signature and annotations"
 
 def region_contract_accepts(facts, param_names, contracts):
     if not contracts: return True
@@ -999,6 +1024,12 @@ def coalesce_output_regions(facts, boundary_names, live_roots, param_names, info
         for candidate in candidates:
             names = [name for name in boundary_names if graph.var_mapping.get(name) == candidate]
             candidate_names.extend(sorted(names, key=boundary_order.get))
+
+        hidden_names = [name for name, region in graph.var_mapping.items() if region == hidden_region]
+        candidate_order = {name:i for i, name in enumerate(candidate_names)}
+        possessors = {name for name in candidate_names if any(hidden.startswith(f"{name}.") for hidden in hidden_names)}
+        possessors = sorted(possessors, key=lambda name: (-name.count("."), candidate_order[name]))
+        candidate_names = [*possessors, *(name for name in candidate_names if name not in possessors)]
 
         accepted = None
         for candidate_name in candidate_names:
@@ -1045,7 +1076,7 @@ def check_callable_lifetime_constraints(definition, body_scope, regions):
     annotated_graph.transform_until_stable()
 
     discovered_graph_name = "discovered points-to graph of function body"
-    annotated_graph_name = "points-to graph specified by signature and annotations"
+    annotated_graph_name = regions.annotated_graph_name
     ok, comment = discovered_graph.is_approximated_by(annotated_graph, discovered_graph_name, annotated_graph_name)
     if not ok: raise Exception(f"{definition.info}: {comment}")
 
@@ -1063,8 +1094,9 @@ def check_callable_lifetime_constraints(definition, body_scope, regions):
     if behavior_graph: contracts.append(RegionContract(behavior_graph, tuple(regions.behavior_names)))
     boundary_names = (*regions.output_names, *runtime_entry_names)
     live_roots = (root for root, live in regions.live_at_return.items() if live)
-    runtime_facts = coalesce_output_regions(found_facts, boundary_names, live_roots, runtime_param_names, definition.info, contracts)
-    runtime_graph = PointsToGraph(runtime_facts.union(regions.annotated_facts), runtime_param_names)
+    runtime_facts = found_facts.union(regions.annotated_facts)
+    runtime_facts = coalesce_output_regions(runtime_facts, boundary_names, live_roots, runtime_param_names, definition.info, contracts)
+    runtime_graph = PointsToGraph(runtime_facts, runtime_param_names)
     record_lifetime_results(definition, definition.body, runtime_graph, regions.live_at_return)
 
 def function_entry_region_names(function, body_scope):
@@ -1087,7 +1119,7 @@ def function_annotated_facts(function, body_scope, param_names):
     for name in param_names: annotated_facts.add((name, "==", name))
     root_types = {param.name:param.type(body_scope.type_env) for param in function.params}
     if function.return_type(): root_types["ret"] = function.return_type()
-    return expand_alias_roots(body_scope, annotated_facts, root_types)
+    return expand_alias_groups(body_scope, annotated_facts, root_types)
 
 def check_function_lifetime_constraints(function, body_scope):
     return_type = function.return_type()
@@ -1373,6 +1405,7 @@ class Scope:
         return op.results[0]
 
     def region_operand(self, reg_name, materialize=True):
+        reg_name = self.region_mapping.get(reg_name, reg_name)
         if reg_name in self.removed_regions: return None
         if reg_name in self.created_regions:
             region = self.created_regions[reg_name]
@@ -1479,7 +1512,10 @@ class Scope:
             source_type = field_type
             if i != len(parts) - 1 and not isinstance(source_type, FatPtr): return None
 
-        if isinstance(source_type, (FatPtr, TypeParameter)):
+        union_members = source_type.types.data if isinstance(source_type, Union) else ()
+        fat_ptr_union = any(isinstance(member, (FatPtr, TypeParameter)) for member in union_members)
+        fat_ptr_union = fat_ptr_union and all(isinstance(member, (FatPtr, TypeParameter, Nil)) for member in union_members)
+        if isinstance(source_type, (FatPtr, TypeParameter)) or fat_ptr_union:
             op = RegionOfOp.make(source)
         elif isinstance(source_type, Buffer):
             op = RegionOfBufferOp.make(source)

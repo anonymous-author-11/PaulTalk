@@ -1,0 +1,250 @@
+import array;
+import io.pipe;
+import types;
+import unicode.utf16;
+
+no_export array, io.pipe, types, unicode.utf16, Quoter;
+no_export CloseHandle, CreateProcessW, DeleteProcThreadAttributeList, DuplicateHandle;
+no_export GetCurrentProcess, GetExitCodeProcess, GetLastError, GetStdHandle;
+no_export InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject;
+no_export ChildIO, close_handles, command_capacity, make_startup_info, spawn_plain;
+no_export ptalk_set_startup_attributes, write_command;
+
+extern def DeleteProcThreadAttributeList(attributes : Buffer[i8]) ~> no_alias
+extern def DuplicateHandle(
+    source_process : i64, source : i64, target_process : i64, target : Buffer[i64],
+    access : u32, inherit : i32, options : u32
+) -> i32 ~> no_alias
+extern def GetCurrentProcess() -> i64 ~> no_alias
+extern def GetStdHandle(kind : i32) -> i64 ~> no_alias
+extern def InitializeProcThreadAttributeList(
+    attributes : Buffer[i8], count : i32, flags : i32, size : Buffer[i64]
+) -> i32 ~> no_alias
+extern def UpdateProcThreadAttribute(
+    attributes : Buffer[i8], flags : i32, attribute : i64, value : Buffer[i64], size : i64,
+    previous : i64, return_size : Buffer[i64]
+) -> i32 ~> no_alias
+extern def ptalk_set_startup_attributes(startup : Buffer[i64], attributes : Buffer[i8]) ~> no_alias
+extern def CreateProcessW(
+    application : i64, command : Buffer[i8], process_attrs : i64,
+    thread_attrs : i64, inherit_handles : i32, flags : i32, environment : i64,
+    directory : i64, startup : Buffer[i64], process_info : Buffer[i64]
+) -> i32 ~> no_alias
+extern def WaitForSingleObject(handle : i64, timeout : i32) -> i32 ~> no_alias
+extern def GetExitCodeProcess(handle : i64, code : Buffer[i32]) -> i32 ~> no_alias
+extern def CloseHandle(handle : i64) -> i32 ~> no_alias
+extern def GetLastError() -> i32 ~> no_alias
+
+class NativeProcess {
+    @handle : i64
+    @pid : i32
+
+    def init(program : String, args : Array[String], input : Pipe?, output : Pipe?, err : Pipe?) {
+        capacity = command_capacity(program, args);
+        command = Buffer[i8].new(capacity);
+        bytes = Array[i8]{command, 0, capacity};
+        write_command(program, args, bytes);
+
+        null = 0 as i64;
+        if input is not Pipe and output is not Pipe and err is not Pipe {
+            info = spawn_plain(command);
+            @handle = info.[0];
+            @pid = 0;
+            return;
+        }
+
+        child_io = ChildIO{input, output, err};
+        handles = child_io.duplicate_handles();
+        attributes = child_io.make_attributes(handles);
+        startup = make_startup_info(handles, attributes);
+        info = Buffer[i64].new(3);
+        created = CreateProcessW(
+            null, command, null, null, 1, 0x80000 as i32, null, null, startup, info
+        );
+        code = 0;
+        if created == 0 { code = GetLastError(); }
+        DeleteProcThreadAttributeList(attributes);
+        close_handles(handles, 3);
+        if created == 0 {
+            child_io.close();
+            yield(ProcessError{"CreateProcessW failed with error ${code}."});
+        }
+        CloseHandle(info.[1]);
+        @handle = info.[0];
+        @pid = 0;
+    }
+
+    def wait() -> i32 {
+        if WaitForSingleObject(@handle, -1) != 0 {
+            code = GetLastError();
+            yield(ProcessError{"WaitForSingleObject failed with error ${code}."});
+        }
+        result = Buffer[i32].new(1);
+        if GetExitCodeProcess(@handle, result) == 0 {
+            code = GetLastError();
+            yield(ProcessError{"GetExitCodeProcess failed with error ${code}."});
+        }
+        CloseHandle(@handle);
+        return result.[0];
+    } ~> no_alias
+}
+
+class Quoter extends Writer[String] {
+    @cp_writer : Writer[i32]
+    @n_slashes : i32
+
+    def init(@cp_writer : Writer[i32]) { @n_slashes = 0; }
+
+    def Self.needs_quotes(codepoints : Collection[i32]) -> Bool {
+        if codepoints.is_empty() { return true; }
+        for cp in codepoints {
+            if cp == (' ' as i32) or cp == ('"' as i32) or cp == ('\t' as i32) { return true; }
+        }
+        return false;
+    } ~> no_alias
+
+    def handle_codepoint(cp : i32) {
+        if cp == ('\\' as i32) {
+            @n_slashes = @n_slashes + 1;
+            return;
+        }
+        if cp == ('"' as i32) {
+            for i in 0..(@n_slashes * 2 + 1) { @cp_writer.write('\\' as i32); }
+            @cp_writer.write(cp);
+            @n_slashes = 0;
+            return;
+        }
+        for i in 0..@n_slashes { @cp_writer.write('\\' as i32); }
+        @n_slashes = 0;
+        @cp_writer.write(cp);
+    } ~> no_alias
+
+    def write(value : String) {
+        codepoints = value.codepoints();
+        needs_quotes = Self.needs_quotes(codepoints);
+        if needs_quotes { @cp_writer.write('"' as i32); }
+        @n_slashes = 0;
+        for cp in codepoints { self.handle_codepoint(cp); }
+        if needs_quotes { @n_slashes = @n_slashes * 2; }
+        for i in 0..@n_slashes { @cp_writer.write('\\' as i32); }
+        if needs_quotes { @cp_writer.write('"' as i32); }
+    } ~> no_alias
+}
+
+class ChildIO {
+    @in : Pipe?
+    @out : Pipe?
+    @err : Pipe?
+
+    def init(@in : Pipe?, @out : Pipe?, @err : Pipe?) {}
+
+    def close() {
+        (input, output, err) = (@in, @out, @err);
+        if input is Pipe { input.close(); }
+        if output is Pipe { output.close(); }
+        if err is Pipe { err.close(); }
+    } ~> no_alias
+
+    def source_handles() -> Buffer[i64] {
+        (input, output, err) = (@in, @out, @err);
+        sources = Buffer[i64].new(3);
+        sources.[0] = GetStdHandle(-10);
+        sources.[1] = GetStdHandle(-11);
+        sources.[2] = GetStdHandle(-12);
+        if input is Pipe { sources.[0] = input.input().native_handle(); }
+        if output is Pipe { sources.[1] = output.output().native_handle(); }
+        if err is Pipe { sources.[2] = err.output().native_handle(); }
+        return sources;
+    } ~> no_alias
+
+    def duplicate_handles() -> Buffer[i64] {
+        sources = self.source_handles();
+        handles = Buffer[i64].new(3);
+        process = GetCurrentProcess();
+        for i in 0..3 {
+            target = Buffer[i64].new(1);
+            copied = DuplicateHandle(process, sources.[i], process, target, 0 as u32, 1, 2 as u32);
+            code = GetLastError();
+            if copied != 0 { handles.[i] = target.[0]; }
+            if copied != 0 { continue; }
+            close_handles(handles, i);
+            self.close();
+            yield(ProcessError{"DuplicateHandle failed with error ${code}."});
+        }
+        return handles;
+    } ~> no_alias
+
+    def make_attributes(handles : Buffer[i64]) -> Buffer[i8] {
+        null = 0 as i64;
+        size = Buffer[i64].new(1);
+        InitializeProcThreadAttributeList(nil, 1, 0, size);
+        attributes = Buffer[i8].new(size.[0] as i32);
+
+        if InitializeProcThreadAttributeList(attributes, 1, 0, size) == 0 {
+            code = GetLastError();
+            close_handles(handles, 3);
+            self.close();
+            yield(ProcessError{"InitializeProcThreadAttributeList failed with error ${code}."});
+        }
+
+        key = 0x20002 as i64;
+        updated = UpdateProcThreadAttribute(attributes, 0, key, handles, 24 as i64, null, nil);
+        if updated == 0 {
+            code = GetLastError();
+            DeleteProcThreadAttributeList(attributes);
+            close_handles(handles, 3);
+            self.close();
+            yield(ProcessError{"UpdateProcThreadAttribute failed with error ${code}."});
+        }
+
+        return attributes;
+    } ~> no_alias
+}
+
+def close_handles(handles : Buffer[i64], count : i32) {
+    for i in 0..count { CloseHandle(handles.[i]); }
+} ~> no_alias
+
+def make_startup_info(handles : Buffer[i64], attributes : Buffer[i8]) -> Buffer[i64] {
+    startup = Buffer[i64].new(14);
+    for i in 0..14 { startup.[i] = 0 as i64; }
+    startup.[0] = 112 as i64;
+    startup.[7] = (256 as i64) << 32;
+    startup.[10] = handles.[0];
+    startup.[11] = handles.[1];
+    startup.[12] = handles.[2];
+    ptalk_set_startup_attributes(startup, attributes);
+    return startup;
+} ~> no_alias
+
+def spawn_plain(command : Buffer[i8]) -> Buffer[i64] {
+    null = 0 as i64;
+    info = Buffer[i64].new(3);
+    startup = Buffer[i64].new(13);
+    for i in 0..13 { startup.[i] = 0 as i64; }
+    startup.[0] = 104 as i64;
+    created = CreateProcessW(null, command, null, null, 0, 0, null, null, startup, info);
+    error = GetLastError();
+    if created == 0 { yield(ProcessError{"CreateProcessW failed with error ${error}."}); }
+    CloseHandle(info.[1]);
+    return info;
+} ~> no_alias
+
+def command_capacity(program : String, args : Array[String]) -> i32 {
+    n_args = args.size();
+    n_chars = program.char_length();
+    for arg in args { n_chars = n_chars + arg.char_length(); }
+    return 4 * n_chars + 4 * (n_args + 1) + 2 * n_args + 2;
+} ~> no_alias
+
+def write_command(program : String, args : Array[String], output : Array[i8]) {
+    encoder = output.writer() into UTF16EncoderLE;
+    quoter = encoder into Quoter;
+    quoter.write(program);
+    for arg in args {
+        encoder.write(' ' as i32);
+        quoter.write(arg);
+    }
+    output.append(0 as i8);
+    output.append(0 as i8);
+} ~> no_alias

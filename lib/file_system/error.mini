@@ -1,0 +1,14 @@
+class FileSystemError extends Exception {
+    def Self.native(operation : String, code : i32) -> Self {
+        return Self{"Could not ${operation} (native error ${code})."};
+    } ~> no_alias
+
+    def Self.native(operation : String, path : String, code : i32) -> Self {
+        return Self{"Could not ${operation} '${path}' (native error ${code})."};
+    } ~> no_alias
+
+    def Self.native(operation : String, source : String, destination : String, code : i32) -> Self {
+        message = "Could not ${operation} '${source}' to '${destination}' (native error ${code}).";
+        return Self{message};
+    } ~> no_alias
+}

@@ -14,6 +14,7 @@ declare i32 @mprotect(ptr, i64, i32) mustprogress nocallback nofree nosync nounw
 
 declare i32 @madvise(ptr, i64, i32)
 declare i32 @getpagesize() mustprogress nofree nounwind willreturn memory(none)
+declare ptr @signal(i32, ptr)
 
 declare void @free(ptr)
 @anonymous_mmap_flags = external constant i32
@@ -57,6 +58,12 @@ define void @anoint_trampoline(ptr %tramp) mustprogress nofree nosync nounwind w
 }
 
 define void @os_specific_setup() {
+  %ignored = call ptr @signal(i32 13, ptr inttoptr (i64 1 to ptr))
+  ret void
+}
+
+define void @restore_sigpipe() {
+  %default = call ptr @signal(i32 13, ptr null)
   ret void
 }
 

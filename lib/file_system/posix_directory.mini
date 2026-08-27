@@ -1,0 +1,81 @@
+import directory;
+import error;
+import entry;
+import path;
+import info;
+
+no_export directory, error, entry, path, info;
+no_export PosixDirEntries, PosixDirIterator;
+no_export closedir, opendir, ptalk_clear_errno, ptalk_errno, readdir;
+
+extern def closedir(directory : Buffer[i8]) -> i32 ~> no_alias
+extern def opendir(path : Buffer[i8]) -> Buffer[i8] ~> no_alias
+extern def ptalk_clear_errno() ~> no_alias
+extern def ptalk_errno() -> i32 ~> no_alias
+extern def readdir(directory : Buffer[i8]) -> Buffer[i8] ~> no_alias
+
+class PosixDirEntries extends DirEntries {
+
+    def iterator() -> ClosableIterator[PathInfo] {
+        path = self.path();
+        handle = opendir(path.to_string().c_string());
+        if handle is Nil {
+            yield(FileSystemError.native("open directory", path.to_string(), ptalk_errno()));
+        }
+        return PosixDirIterator{self, handle};
+    } ~> { all_alias(ret$nxt.path, @path) }
+
+}
+
+class PosixDirIterator extends ClosableIterator[PathInfo] {
+    @entries : DirEntries
+    @handle : Buffer[i8]
+    @closed : Bool
+
+    regions {
+        $elems == @entries$elems,
+        all_alias($nxt.path, @entries.path)
+    }
+
+    def init(@entries : DirEntries, @handle : Buffer[i8]) { @closed = false; }
+
+    def close() {
+        if @closed { return; }
+        @closed = true;
+        if closedir(@handle) != 0 {
+            path = @entries.path().to_string();
+            yield(FileSystemError.native("close directory", path, ptalk_errno()));
+        }
+    }
+
+    def read_entry() -> Buffer[i8]? {
+        ptalk_clear_errno();
+        data = readdir(@handle);
+        if data is Buffer[i8] { return data; }
+        code = ptalk_errno();
+        if code == 0 {
+            self.close();
+            return nil;
+        }
+        @closed = true;
+        closedir(@handle);
+        yield(FileSystemError.native("read directory", @entries.path().to_string(), code));
+        return nil;
+    } ~> no_alias
+
+    def next() -> PathInfo? {
+        if @closed { return nil; }
+        while true {
+            data = self.read_entry();
+            if data is Nil { return nil; }
+            name = entry_name(data);
+            if name == "." or name == ".." { continue; }
+            info = entry_info(@entries.path().join(name), data);
+            if info is PathInfo { return info; }
+        }
+    }
+}
+
+def posix_entries(path : Path) -> DirEntries {
+    return PosixDirEntries{path};
+} ~> { ret.path == path }

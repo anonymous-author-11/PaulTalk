@@ -1,0 +1,18 @@
+import error;
+import native;
+
+no_export env_get, env_set, env_unset;
+
+class Environment {
+    def Self.get(name : String) -> String? { return env_get(name); } ~> no_alias
+
+    def Self.set(name : String, value : String) {
+        code = env_set(name, value);
+        if code != 0 { yield(EnvironmentError.native("set", name, code)); }
+    } ~> no_alias
+
+    def Self.unset(name : String) {
+        code = env_unset(name);
+        if code != 0 { yield(EnvironmentError.native("unset", name, code)); }
+    } ~> no_alias
+}

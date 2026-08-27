@@ -414,7 +414,8 @@ class LowerCast(RewritePattern):
             return 
 
         if to_union:
-            unionize_op = UnionizeOp.make(operand, from_typ, to_typ)
+            region = op.region if from_typ == Nil() else None
+            unionize_op = UnionizeOp.make(operand, from_typ, to_typ, region)
             rewriter.replace_matched_op(unionize_op)
             return 
 
@@ -1536,10 +1537,6 @@ class LowerUnionize(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: UnionizeOp, rewriter: PatternRewriter):
         operand = op.operand
-        if op.region:
-            block = op.region.detach_block(op.region.block)
-            operand = block.first_op.results[0]
-            rewriter.inline_block_before_matched_op(block)
         alloca = AllocateOp.make(op.to_typ)
         gep = llvm.GEPOp(alloca.results[0], [0, 1], pointee_type=op.to_typ)
         ops = [gep]
@@ -1550,7 +1547,14 @@ class LowerUnionize(RewritePattern):
         else:
             memcpy = MemCpyOp.make(operand, gep.results[0], op.from_typ)
         set_flag = SetFlagOp.create(operands=[alloca.results[0]], attributes={"struct_typ":op.to_typ, "typ_name":op.from_typ_name})
-        rewriter.inline_block_after_matched_op(Block([*ops, memcpy, set_flag]))
+        result_ops = [*ops, memcpy, set_flag]
+        if op.region:
+            region_id = llvm.CallOp("RegionId", op.region, return_type=IntegerType(32))
+            region_id.properties["operandSegmentSizes"] = DenseArrayBase.from_list(IntegerType(32), [1, 0])
+            region_id.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
+            region_ptr = llvm.GEPOp(alloca.results[0], [0, 4], pointee_type=FatPtr.basic("").base_typ())
+            result_ops.extend([region_id, region_ptr, llvm.StoreOp(region_id.results[0], region_ptr.results[0])])
+        rewriter.inline_block_after_matched_op(Block(result_ops))
         rewriter.replace_matched_op(alloca)
 
 class LowerReUnionize(RewritePattern):

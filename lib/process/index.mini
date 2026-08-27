@@ -1,0 +1,52 @@
+import array;
+import child;
+import types;
+
+no_export array;
+
+class Command {
+    @program : String
+    @arguments : Array[String]
+    @pipe_stdin : Bool
+    @capture_stdout : Bool
+    @capture_stderr : Bool
+
+    def init(@program : String) {
+        @arguments = Array[String]{};
+        @pipe_stdin = false;
+        @capture_stdout = false;
+        @capture_stderr = false;
+    }
+
+    def init(@program : String, @arguments : Array[String]) {
+        @pipe_stdin = false;
+        @capture_stdout = false;
+        @capture_stderr = false;
+    }
+
+    def arg(value : String) -> Self {
+        @arguments.append(value);
+        return self;
+    } ~> { @arguments$elems holds value, ret == self }
+
+    def pipe_stdin() -> Self {
+        @pipe_stdin = true;
+        return self;
+    } ~> { ret == self }
+
+    def capture_stdout() -> Self {
+        @capture_stdout = true;
+        return self;
+    } ~> { ret == self }
+
+    def capture_stderr() -> Self {
+        @capture_stderr = true;
+        return self;
+    } ~> { ret == self }
+
+    def spawn() -> Process {
+        return Process{@program, @arguments, @pipe_stdin, @capture_stdout, @capture_stderr};
+    } ~> no_alias
+
+    def status() -> ExitStatus { return self.spawn().wait(); } ~> no_alias
+}

@@ -1,0 +1,15 @@
+import iteration;
+import path;
+import info;
+
+no_export iteration, path, info;
+
+class DirEntries extends Iterable[PathInfo] {
+    @path : Path
+
+    getter @path
+
+    def init(@path : Path) {}
+
+    abstract def iterator() -> ClosableIterator[PathInfo]
+}

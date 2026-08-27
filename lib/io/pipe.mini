@@ -1,0 +1,135 @@
+import error;
+import iteration;
+import native;
+import writer;
+
+no_export error, iteration, writer;
+no_export pipe_create, pipe_read, pipe_write, pipe_close;
+
+class PipeInput extends ClosableIterator[i8] {
+    @handle : i64
+    @buffer : Buffer[i8]
+    @cursor : i32
+    @filled : i32
+    @open : Bool
+
+    def init(@handle : i64) {
+        @buffer = Buffer[i8].new(8192);
+        @cursor = 0;
+        @filled = 0;
+        @open = true;
+    }
+
+    def next() -> i8? {
+        if not @open { return nil; }
+        if @cursor < @filled { return self.take(); }
+        @filled = pipe_read(@handle, @buffer, 8192);
+        @cursor = 0;
+        if @filled == 0 {
+            self.close();
+            return nil;
+        }
+        return self.take();
+    }
+
+    def take() -> i8 {
+        result = @buffer.[@cursor];
+        @cursor = @cursor + 1;
+        return result;
+    }
+
+    def close() {
+        if not @open { return; }
+        @open = false;
+        pipe_close(@handle);
+    }
+
+    def native_handle() -> i64 { return @handle; }
+}
+
+class PipeOutput extends Writer[i8] {
+    @handle : i64
+    @scratch : Buffer[i8]
+    @open : Bool
+
+    def init(@handle : i64) {
+        @scratch = Buffer[i8].new(4096);
+        @open = true;
+    }
+
+    def ensure_open() {
+        if not @open { yield(IOError{"Pipe is closed."}); }
+    }
+
+    def write(value : i8) {
+        self.ensure_open();
+        @scratch.[0] = value;
+        self.flush(1);
+    }
+
+    def fill(source : Iterator[i8], count : i32) -> i32 {
+        filled = 0;
+        while filled < count {
+            next = source.next();
+            if next is not i8 { return filled; }
+            @scratch.[filled] = next;
+            filled = filled + 1;
+        }
+        return filled;
+    } ~> no_alias
+
+    def flush(count : i32) {
+        offset = 0;
+        while offset < count {
+            written = pipe_write(@handle, @scratch, count - offset);
+            offset = offset + written;
+            if offset >= count { return; }
+            remaining = count - offset;
+            for i in 0..remaining { @scratch.[i] = @scratch.[i + written]; }
+            offset = 0;
+            count = remaining;
+        }
+    } ~> no_alias
+
+    def write_from(source : Iterator[i8], max_elems : i32) -> i32 {
+        self.ensure_open();
+        total = 0;
+        while total < max_elems {
+            count = max_elems - total;
+            if count > 4096 { count = 4096; }
+            filled = self.fill(source, count);
+            if filled == 0 { return total; }
+            self.flush(filled);
+            total = total + filled;
+            if filled < count { return total; }
+        }
+        return total;
+    }
+
+    def close() {
+        if not @open { return; }
+        @open = false;
+        pipe_close(@handle);
+    }
+
+    def native_handle() -> i64 { return @handle; }
+}
+
+class Pipe {
+    @input : PipeInput
+    @output : PipeOutput
+
+    getters @input, @output
+
+    def init() {
+        handles = Buffer[i64].new(2);
+        pipe_create(handles);
+        @input = PipeInput{handles.[0]};
+        @output = PipeOutput{handles.[1]};
+    }
+
+    def close() {
+        @input.close();
+        @output.close();
+    }
+}

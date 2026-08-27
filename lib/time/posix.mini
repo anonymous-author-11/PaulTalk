@@ -1,0 +1,29 @@
+import error;
+
+no_export error;
+no_export clock_gettime, nanosleep, ptalk_errno;
+
+extern def clock_gettime(clock : i32, time : Buffer[i64]) -> i32 ~> no_alias
+extern def nanosleep(request : Buffer[i64], remainder : Buffer[i64]) -> i32 ~> no_alias
+extern def ptalk_errno() -> i32 ~> no_alias
+
+def posix_monotonic_nanos(clock : i32) -> i64 {
+    time = Buffer[i64].new(2);
+    if clock_gettime(clock, time) != 0 {
+        yield(TimeError.native("read the monotonic clock", ptalk_errno()));
+    }
+    return time.[0] * 1_000_000_000 + time.[1];
+} ~> no_alias
+
+def posix_sleep_millis(milliseconds : i64) {
+    request = Buffer[i64].new(2);
+    remainder = Buffer[i64].new(2);
+    request.[0] = milliseconds / 1_000;
+    request.[1] = (milliseconds % 1_000) * 1_000_000;
+    while nanosleep(request, remainder) != 0 {
+        code = ptalk_errno();
+        if code != 4 { yield(TimeError.native("sleep", code)); }
+        request.[0] = remainder.[0];
+        request.[1] = remainder.[1];
+    }
+} ~> no_alias

@@ -15,7 +15,8 @@ from utils import *
 from scope import (
     Scope, Constraints, TypeEnvironment, ScopeExit, PointsToGraph, InsertionPoint, insertion_key,
     add_expression_region_points, add_downcast_region_facts, add_insertion_points,
-    CallableRegions, check_callable_lifetime_constraints, coalesce_output_regions, expand_alias_roots, expand_call_constraints,
+    CallableRegions, check_callable_lifetime_constraints, coalesce_output_regions, expand_alias_groups, expand_alias_groups_for_types,
+    expand_call_constraints,
     check_function_lifetime_constraints, function_entry_region_names, type_region_param_names,
     init_output_region_layout, record_lifetime_results, type_region_layout,
     build_hashtable, build_offset_table
@@ -38,7 +39,7 @@ from qualified_names import (
 from variants import ModuleSources, Variants
 
 silent = [False]
-INTEGER_RECEIVERS = {"i8":Integer(8), "i16":Integer(16), "i32":Integer(32), "i64":Integer(64), "i128":Integer(128), "u16":Integer.unsigned(16)}
+INTEGER_RECEIVERS = {name.removesuffix("_typ"): typ for name, typ in builtin_types.items() if isinstance(typ, Integer)}
 
 def debug_print(message):
     if silent[0]: return
@@ -521,6 +522,7 @@ class ExpressionStatement(Statement):
     def codegen(self, scope):
         scope.insert_region_creations(self)
         self.expr.codegen(scope)
+        if isinstance(self.expr, CoYield): self.expr.untype_variables(scope)
         scope.insert_region_removals(self)
 
     def typeflow(self, scope):
@@ -2299,14 +2301,13 @@ class FunctionCall(Expression):
 
     def codegen(self, scope):
         arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        args = [arg.codegen(scope) for arg in self.arguments]
-        for (i, arg) in enumerate(args):
-            unwrap = UnwrapOp(operands=[arg], result_types=[arg_types[i].base_typ()])
-            scope.region.last_block.add_op(unwrap)
-            args[i] = unwrap.results[0]
+        func = self.resolved_function(scope)
+        type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
+        param_types = [param.type(type_env) for param in func.params]
+        arguments = zip(self.arguments, arg_types, param_types)
+        args = [self.codegen_arg(scope, func, *argument) for argument in arguments]
         ret_typ = self.exprtype(scope)
         ret_schema = ret_typ.base_typ() if ret_typ else llvm.LLVMVoidType()
-        func = self.resolved_function(scope)
         attr_dict = {"func_name":StringAttr(func.symbol_name()), "ret_type":ret_schema}
         result_types = [ret_typ] if ret_typ else []
         previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids)
@@ -2323,7 +2324,22 @@ class FunctionCall(Expression):
             arg_type = arg.exprtype(scope)
             param_type = param.type(type_env)
             if scope.subtype(arg_type, param_type): continue
+            if self.extern_buffer_null(func, arg_type, param_type): continue
             raise Exception(f"{self.info}: argument type {arg_type} not subtype of declared parameter type {param_type} for parameter {param.name}")
+
+    @staticmethod
+    def extern_buffer_null(func, arg_type, param_type):
+        return isinstance(func.definition, ExternDef) and arg_type == Nil() and isinstance(param_type, Buffer)
+
+    def codegen_arg(self, scope, func, expression, arg_type, param_type):
+        arg = expression.codegen(scope)
+        if self.extern_buffer_null(func, arg_type, param_type):
+            null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
+            scope.region.last_block.add_op(null)
+            return null.results[0]
+        unwrap = UnwrapOp(operands=[arg], result_types=[arg_type.base_typ()])
+        scope.region.last_block.add_op(unwrap)
+        return unwrap.results[0]
 
     def apply_constraints(self, scope, ret_type):
         func = self.resolved_function(scope)
@@ -2419,8 +2435,7 @@ class DeferredNameAccessCall(Expression):
         if method != "new":
             return ClassMethodCall(self.info, receiver, method, self.arguments)
         if isinstance(receiver, Buffer):
-            info = NodeInfo(None, self.info.filepath, self.arguments[0].info.line_number)
-            return CreateBuffer(info, receiver, self.arguments[0])
+            return CreateBuffer(self.info, receiver, self.arguments[0])
         if isinstance(receiver, FatPtr) and receiver.cls.data == "Coroutine":
             return CoCreate(self.info, "coroutine_" + random_letters(10), self.arguments)
         return ObjectCreation(self.info, random_letters(10), receiver, self.arguments)
@@ -3035,7 +3050,8 @@ class BufferIndexation(Indexation):
         scope.region.last_block.add_ops([cast, buf_get])
         return buf_get.results[0]
 
-    def apply_constraints(self, scope):
+    def apply_constraints(self, scope, elem_type):
+        if is_value_type(elem_type): return
         scope.points_to_facts.add((self.info.id, "<", self.receiver.info.id))
 
     def exprtype(self, scope):
@@ -3046,8 +3062,9 @@ class BufferIndexation(Indexation):
             raise Exception(f"{self.info}: Indexation currently only supported with integers.")
         if idx_typ.bitwidth > 64:
             raise Exception(f"{self.info}: Indexation only supported with integers up to 64 bits in width.")
-        self.apply_constraints(scope)
-        return scope.simplify(rec_typ.elem_type)
+        elem_type = scope.simplify(rec_typ.elem_type)
+        self.apply_constraints(scope, elem_type)
+        return elem_type
 
 @dataclass
 class BufferSetIndex(MethodCall):
@@ -3624,6 +3641,10 @@ class ExternDef(Statement):
     _return_type: TypeAttribute
     yield_type: TypeAttribute
 
+    @property
+    def definition(self):
+        return self
+
     def symbol_name(self):
         return self.name
 
@@ -3731,12 +3752,12 @@ class FunctionDef(Statement):
         if not constraints.all_alias: return constraints
         roots = [param.name for param in self.params]
         if self.return_type(): roots.append("ret")
-        constraints = constraints.union(Constraints(alias_roots=roots))
+        constraints = constraints.union(Constraints(alias_groups=(roots,)))
         constraints.all_alias = False
         return constraints
 
     def should_infer_all_alias(self, constraints):
-        return (not constraints.no_alias) and len(constraints._set) == 0 and len(constraints.alias_roots) == 0
+        return (not constraints.no_alias) and len(constraints._set) == 0 and len(constraints.alias_groups) == 0
 
     def check_lifetime_constraints(self, body_scope):
         check_function_lifetime_constraints(self, body_scope)
@@ -3915,18 +3936,23 @@ class MethodDef(Statement):
                 raise Exception(f"{self.info}: Constraint {lhs} {op} {rhs} is less precise than constraints from overridden methods.")
 
         if annotated_facts.all_alias:
-            annotated_facts = annotated_facts.union(Constraints(alias_roots=self.default_alias_roots()))
+            annotated_facts = annotated_facts.union(Constraints(alias_groups=(self.default_alias_roots(),)))
             annotated_facts.all_alias = False
 
         return annotated_facts
 
     def with_default_alias(self, annotated_facts):
         if not self.should_infer_all_alias(annotated_facts): return annotated_facts
-        return annotated_facts.union(Constraints(alias_roots=self.default_alias_roots()))
+        return annotated_facts.union(Constraints(alias_groups=(self.default_alias_roots(),)))
 
     def should_infer_all_alias(self, annotated_facts) -> bool:
-        has_no_constraints = not annotated_facts._set and not annotated_facts.alias_roots
-        return self.name != "init" and not annotated_facts.no_alias and has_no_constraints
+        has_no_constraints = not annotated_facts._set and not annotated_facts.alias_groups
+        normal_conditions = self.name != "init" and not annotated_facts.no_alias and has_no_constraints
+        type_env = self.defining_class.type_env
+        types = [param.type(type_env) for param in self.params]
+        if self.return_type(): types.append(self.return_type())
+        has_region_root = any(not is_value_type(type_env.simplify(typ)) for typ in types)
+        return normal_conditions and has_region_root
 
     def default_alias_roots(self):
         roots = ("self", *(param.name for param in self.params))
@@ -3951,7 +3977,7 @@ class MethodDef(Statement):
         annotated_facts = annotated_facts.union(return_constraints)
 
         for name in param_names: annotated_facts.add((name, "==", name))
-        return expand_alias_roots(body_scope, annotated_facts, self.root_types(body_scope))
+        return expand_alias_groups(body_scope, annotated_facts, self.root_types(body_scope))
 
     def constraints_for(self, body_scope):
         if isinstance(body_scope.method, Method): return body_scope.method.constraints()
@@ -3984,7 +4010,7 @@ class MethodDef(Statement):
             if return_cls:
                 overridden_facts = overridden_facts.union(return_cls.all_constraints().map({"self": "ret"}))
 
-        return expand_alias_roots(body_scope, overridden_facts, self.root_types(body_scope))
+        return expand_alias_groups(body_scope, overridden_facts, self.root_types(body_scope))
 
     def overridden_methods_for(self, body_scope):
         if isinstance(body_scope.method, Method): return body_scope.method.constraint_parents()
@@ -4062,7 +4088,7 @@ class MethodDef(Statement):
         behavior = body_scope.behavior
         mapping = {str(i):param.name for i, param in enumerate(self.params)} | {"ret":"ret", "self":"self"}
         behavior_constraints = behavior.constraints().map(mapping)
-        behavior_facts = expand_alias_roots(body_scope, annotated_facts.union(behavior_constraints), self.root_types(body_scope))
+        behavior_facts = expand_alias_groups(body_scope, annotated_facts.union(behavior_constraints), self.root_types(body_scope))
         runtime_entry_names = [*entry_names]
         behavior_params = [pair for method in behavior.methods for pair in zip(self.params, method.param_types())]
         region_params = [(param, typ) for param, typ in behavior_params if not is_value_type(typ)]
@@ -4080,6 +4106,9 @@ class MethodDef(Statement):
         regions.runtime_entry_names = runtime_entry_names
         regions.behavior_graph = behavior_graph
         regions.behavior_names = behavior_names
+        parents = body_scope.method.constraint_parents()
+        parent_names = [f"{parent.defining_class.name}.{parent.name}" for parent in parents]
+        if parent_names: regions.annotated_graph_name += f" (including inherited contracts from {', '.join(parent_names)})"
         check_callable_lifetime_constraints(self, body_scope, regions)
 
     def check_setter_num_params(self):
@@ -4190,7 +4219,7 @@ class ClassMethodDef(MethodDef):
 
     # Class methods with all value-typed parameters should not be inferred all_alias
     def should_infer_all_alias(self, annotated_facts) -> bool:
-        has_no_constraints = not annotated_facts._set and not annotated_facts.alias_roots
+        has_no_constraints = not annotated_facts._set and not annotated_facts.alias_groups
         normal_conditions = self.name != "init" and not annotated_facts.no_alias and has_no_constraints
         class_env = self.defining_class.type_env
         not_all_primitive_params = not all(is_value_type(class_env.simplify(param.type(class_env))) for param in self.params)
@@ -4674,8 +4703,20 @@ class Behavior(Statement):
         method_constraints = method.constraints()
         if self.name == "init": method_constraints = method_constraints.union(self.cls.all_constraints())
         constraints.all_alias = constraints.all_alias or method_constraints.all_alias
-        mapped_roots = tuple(self.map_constraint_name(root, mapping)[0] for root in method_constraints.alias_roots)
-        constraints.alias_roots = tuple(dict.fromkeys((*constraints.alias_roots, *mapped_roots)))
+        for group in method_constraints.alias_groups:
+            mapped_group = tuple(self.map_constraint_name(root, mapping)[0] for root in group)
+            if mapped_group not in constraints.alias_groups: constraints.alias_groups = (*constraints.alias_groups, mapped_group)
+        root_types = {param.name:typ for param, typ in zip(method.definition.params, method.param_types())}
+        return_type = method.return_type() if method.definition.return_type() else None
+        root_types["ret"] = return_type
+        if not isinstance(method.definition, ClassMethodDef): root_types["self"] = method.cls.type()
+        method_constraints = expand_alias_groups_for_types(method.type_env, method_constraints, root_types)
+        for root, typ in root_types.items():
+            if not typ or is_value_type(method.type_env.simplify(typ)): continue
+            method_constraints = method_constraints.union(method.type_env.constraints_of(typ).map({"self":root}))
+            method_constraints.add((root, "==", root))
+        constraint_names = {name for lhs, _op, rhs in method_constraints._set for name in (lhs, rhs)}
+        method_constraints = PointsToGraph(method_constraints, constraint_names).as_constraints()
         for lhs, op, rhs in method_constraints._set:
             self.add_behavior_constraint(constraints, mapping, lhs, op, rhs)
 
@@ -5183,6 +5224,7 @@ class ClassDef(Statement):
         fields = {normalize_constraint_name(field.name).removeprefix("self.") for field in cls.all_field_declarations()}
         regions = {normalize_constraint_name(region).removeprefix("self.") for region in cls.all_regions()}
         names = {name for lhs, _op, rhs in self.region_constraints._set for name in (lhs, rhs)}
+        names.update(chain.from_iterable(self.region_constraints.alias_groups))
         for name in sorted(names):
             parts = normalize_constraint_name(name).split(".")
             if parts[0] == "self" and (len(parts) == 1 or parts[1] in fields or parts[1] in regions): continue
@@ -5382,9 +5424,8 @@ class Class:
         resolving = resolving | {self.symbol_name()}
         constraints = Constraints()
         full_ordering = [self, *self.my_ordering()]
-        region_constraints = [*chain.from_iterable(cls.region_constraints._set for cls in full_ordering)]
         virtual_regions = self.all_regions()
-        for triple in region_constraints: constraints.add(triple)
+        constraints = constraints.union(*(cls.region_constraints for cls in full_ordering))
         for region in virtual_regions: constraints.add(("self", "<", region))
         fields = [field for field in self.fields() if not isinstance(field.declaration, TypeFieldDecl)]
         for field in fields:
@@ -5652,7 +5693,7 @@ class Class:
 def constraints_contract(constraints):
     return (
         frozenset(constraints._set), constraints.all_alias, constraints.no_alias,
-        tuple(sorted(constraints.alias_roots)), tuple(constraints.region_merges)
+        frozenset(frozenset(group) for group in constraints.alias_groups), tuple(constraints.region_merges)
     )
 
 
@@ -5860,7 +5901,7 @@ class Assignment(Statement):
         if self.desugared: return self.desugared.liveness(live_tbl, points_to_graph, insertion_points)
         target_ids = {self.target.info.id}
         if isinstance(self.target, TupleLiteral): target_ids.update(self.target.used_ids)
-        before_tbl = live_tbl | {id:True for id in self.value.used_ids} | {id:False for id in target_ids}
+        before_tbl = live_tbl | {id:False for id in target_ids} | {id:True for id in self.value.used_ids}
         stmt_insertion_points = points_to_graph.region_insertion_points(self, before_tbl, live_tbl)
         add_insertion_points(insertion_points, self, stmt_insertion_points)
         add_expression_region_points(points_to_graph, insertion_points, self, self.value, before_tbl, live_tbl)
@@ -6023,7 +6064,13 @@ class FieldAssignment(Assignment):
         offset = IntegerAttr.from_int_and_width(field.offset, IntegerType(64))
         vtable_bytes = IntegerAttr.from_int_and_width(scope.cls.vtable_size() * 8, 32)
         attr_dict = {"offset":offset, "vtable_bytes":vtable_bytes, "original_type":original_type.base_typ()}
-        cast = scope.cast(new_val, typ, original_type)
+        members = field_type.types.data if isinstance(field_type, Union) else ()
+        fat_ptr_union = any(isinstance(member, (FatPtr, TypeParameter)) for member in members)
+        fat_ptr_union = fat_ptr_union and all(isinstance(member, (FatPtr, TypeParameter, Nil)) for member in members)
+        needs_nil_region = typ == Nil() and fat_ptr_union
+        region = scope.region_operand(normalize_constraint_name(self.target.name)) if needs_nil_region else None
+        if needs_nil_region and not region: raise Exception(f"{self.info}: Could not find region handle for {self.target.name}.")
+        cast = scope.cast(new_val, typ, original_type, region)
         operands = [scope.symbol_table["self"], cast.results[0]]
         set_field = SetFieldOp.create(operands=operands, attributes=attr_dict)
         scope.region.last_block.add_ops([cast, set_field])
@@ -6086,7 +6133,6 @@ class Branch(Statement):
 
     def merge_scope_types(self, main_scope, branch_scopes):
         for key, value in main_scope.type_table.items():
-            if "@" in key: continue
             all_types = [scope.type_table[key] for scope in branch_scopes]
             new_typ = main_scope.simplify(Union.from_list(all_types))
             #print(f"{self.info}: merged {key} from {all_types} to {new_typ}")
@@ -6209,7 +6255,8 @@ class IfStatement(Branch):
             offender = next((k,v) for k,v in branch_scopes[0].type_table.items() if v == Nothing())
             debug_print(offender[0])
             debug_print(offender[1])
-            raise Exception(f"{self.info}: would be impossible to enter 'then' branch of if-statement")
+            reason = f"would be impossible to enter 'then' branch of if-statement because {offender[0]} has type Nothing"
+            raise Exception(f"{self.info}: {reason}")
             return
 
         for (b_block, b_scope) in zip(branch_blocks, branch_scopes): b_block.typeflow(b_scope)

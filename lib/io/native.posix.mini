@@ -1,0 +1,39 @@
+import error;
+
+no_export error;
+no_export pipe, read, write, close, ptalk_errno;
+
+extern def pipe(handles : Buffer[i32]) -> i32 ~> no_alias
+extern def read(handle : i32, buffer : Buffer[i8], count : i64) -> i64 ~> no_alias
+extern def write(handle : i32, buffer : Buffer[i8], count : i64) -> i64 ~> no_alias
+extern def close(handle : i32) -> i32 ~> no_alias
+extern def ptalk_errno() -> i32 ~> no_alias
+
+def pipe_create(handles : Buffer[i64]) {
+    native = Buffer[i32].new(2);
+    if pipe(native) != 0 { yield(IOError.native("create pipe", ptalk_errno())); }
+    handles.[0] = native.[0] as i64;
+    handles.[1] = native.[1] as i64;
+} ~> no_alias
+
+def pipe_read(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
+    result = read(handle as i32, buffer, count as i64);
+    while result < 0 as i64 and ptalk_errno() == 4 {
+        result = read(handle as i32, buffer, count as i64);
+    }
+    if result < 0 as i64 { yield(IOError.native("read pipe", ptalk_errno())); }
+    return result as i32;
+} ~> no_alias
+
+def pipe_write(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
+    result = write(handle as i32, buffer, count as i64);
+    while result < 0 as i64 and ptalk_errno() == 4 {
+        result = write(handle as i32, buffer, count as i64);
+    }
+    if result <= 0 as i64 { yield(IOError.native("write pipe", ptalk_errno())); }
+    return result as i32;
+} ~> no_alias
+
+def pipe_close(handle : i64) {
+    if close(handle as i32) != 0 { yield(IOError.native("close pipe", ptalk_errno())); }
+} ~> no_alias

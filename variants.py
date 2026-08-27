@@ -87,7 +87,7 @@ class ModuleSources:
         return bool(self.paths)
 
     def select(self, target) -> Path:
-        matching = next((path for path in self.paths if module_variant(path) == target.source_variant), None)
+        matching = next((path for variant in target.source_variants for path in self.paths if module_variant(path) == variant), None)
         if matching: return matching
         fallback = next((path for path in self.paths if module_variant(path) is None), None)
         if fallback: return fallback

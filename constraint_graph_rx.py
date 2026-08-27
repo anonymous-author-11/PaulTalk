@@ -178,6 +178,40 @@ def transform_parameter_graph(G: DiGraph, var_mapping, parameter_names):
 
     return new_G, new_var_mapping
 
+def ordered_region_pair(pair):
+    return tuple(sorted(pair, key=region_name_key))
+
+def region_name_key(name):
+    return name.count("."), len(name), name
+
+def region_pair_key(pair):
+    ordered = ordered_region_pair(pair)
+    depths = [name.count(".") for name in ordered]
+    return max(depths), sum(depths), sum(len(name) for name in ordered), ordered
+
+def is_generated_region_name(name):
+    parts = name.replace("_", ".").split(".")
+    return any(len(part) == 10 and part.isalpha() and part.islower() for part in parts)
+
+def graph_has_path(graph, var_mapping, source, target):
+    source_rep = var_mapping[source]
+    target_rep = var_mapping[target]
+    if source_rep == target_rep: return True
+    source_index = graph._node_to_idx.get(source_rep)
+    target_index = graph._node_to_idx.get(target_rep)
+    return source_index is not None and target_index is not None and rx.has_path(graph._graph, source_index, target_index)
+
+def nested_region_alias(var_mapping, source, target):
+    source_rep = var_mapping[source]
+    target_rep = var_mapping[target]
+    source_aliases = [name for name, rep in var_mapping.items() if rep == source_rep]
+    target_aliases = [name for name, rep in var_mapping.items() if rep == target_rep]
+    candidates = set()
+    for source_alias, target_alias in product(source_aliases, target_aliases):
+        if target_alias.startswith(f"{source_alias}."): candidates.add(source + target_alias[len(source_alias):])
+    if not candidates: return None
+    return min(candidates, key=lambda name: (name.count("."), len(name), name))
+
 def check_graph_compatibility(G1: DiGraph, var_mapping1, G2: DiGraph, var_mapping2, parameter_names, g1_name, g2_name):
     """
     Check if two constraint graphs satisfy specific compatibility conditions:
@@ -202,36 +236,32 @@ def check_graph_compatibility(G1: DiGraph, var_mapping1, G2: DiGraph, var_mappin
     if not valid_params:
         return True, "No valid parameters to check"
     
-    # Condition 1: Check parameters in the same node in G1 are in the same node in G2
-    param_pairs = [(p1, p2) for i, p1 in enumerate(valid_params) for p2 in valid_params[i+1:]]
-    for p1, p2 in param_pairs:
-        same_node_G1 = var_mapping1[p1] == var_mapping1[p2]
-        same_node_G2 = var_mapping2[p1] == var_mapping2[p2]
-        if same_node_G1 and not same_node_G2:
-            return False, f"Parameters {p1} and {p2} are in the same node in {g1_name}, but different nodes in {g2_name}. You must modify the region annotations to resolve this incompatibility."
-    
-    # Condition 2: Check paths from G1 exist in G2
-    for p1 in valid_params:
-        for p2 in valid_params:
-            if p1 == p2: continue
-            
-            p1_rep_G1, p2_rep_G1 = var_mapping1[p1], var_mapping1[p2]
-            p1_rep_G2, p2_rep_G2 = var_mapping2[p1], var_mapping2[p2]
+    alias_mismatches = []
+    for p1, p2 in combinations(valid_params, 2):
+        if var_mapping1[p1] == var_mapping1[p2] and var_mapping2[p1] != var_mapping2[p2]: alias_mismatches.append((p1, p2))
+    if alias_mismatches:
+        p1, p2 = ordered_region_pair(min(alias_mismatches, key=region_pair_key))
+        message = f"{g1_name} makes regions {p1} and {p2} identical, while {g2_name} keeps them distinct."
+        aliases = [name for name in valid_params if var_mapping1[name] == var_mapping1[p1] and name not in (p1, p2)]
+        aliases = sorted(aliases, key=region_name_key)
+        detail = ""
+        if aliases:
+            displayed = ", ".join(aliases[:8])
+            if len(aliases) > 8: displayed += f", and {len(aliases) - 8} more"
+            detail = f"\nOther caller-visible names in that discovered region: {displayed}."
+        return False, f"{message}\nMissing relationship in {g2_name}: {p1} == {p2}.{detail}"
 
-            # --- MODIFIED LOGIC ---
-            # A path exists if the representatives are the same node, OR if rustworkx finds a path.
-            
-            g1_idx1, g1_idx2 = G1._node_to_idx.get(p1_rep_G1), G1._node_to_idx.get(p2_rep_G1)
-            same_node_g1 = (p1_rep_G1 == p2_rep_G1)
-            path_in_G1 = same_node_g1 or (g1_idx1 is not None and g1_idx2 is not None and rx.has_path(G1._graph, g1_idx1, g1_idx2))
-
-            g2_idx1, g2_idx2 = G2._node_to_idx.get(p1_rep_G2), G2._node_to_idx.get(p2_rep_G2)
-            same_node_g2 = (p1_rep_G2 == p2_rep_G2)
-            path_in_G2 = same_node_g2 or (g2_idx1 is not None and g2_idx2 is not None and rx.has_path(G2._graph, g2_idx1, g2_idx2))
-            # --- END MODIFIED LOGIC ---
-
-            if path_in_G1 and not path_in_G2:
-                return False, f"{p1} holds {p2} in {g1_name}, but not in {g2_name}. You must modify the region annotations to resolve this incompatibility."
+    hold_mismatches = []
+    for p1, p2 in product(valid_params, repeat=2):
+        if p1 == p2: continue
+        if graph_has_path(G1, var_mapping1, p1, p2) and not graph_has_path(G2, var_mapping2, p1, p2): hold_mismatches.append((p1, p2))
+    if hold_mismatches:
+        p1, p2 = min(hold_mismatches, key=region_pair_key)
+        message = f"{g1_name} says region {p1} holds {p2}, while {g2_name} does not."
+        nested_alias = nested_region_alias(var_mapping1, p1, p2)
+        detail = ""
+        if nested_alias: detail = f"\nMore precise relationship in {g1_name}: {nested_alias} == {p2}."
+        return False, f"{message}\nMissing relationship in {g2_name}: {p1} holds {p2}.{detail}"
     
     return True, "Both conditions are satisfied"
 
@@ -253,9 +283,7 @@ def rename_nodes_with_parameters(G: DiGraph, var_mapping, parameter_names):
         rep_to_vars[rep].append(var)
 
     def display_key(name):
-        parts = name.replace("_", ".").split(".")
-        generated = any(len(part) == 10 and part.isalpha() and part.islower() for part in parts)
-        return generated, name.startswith("_"), name.count("."), len(name), name
+        return is_generated_region_name(name), name.startswith("_"), name.count("."), len(name), name
     
     node_mapping = {}
     for node in G._graph.nodes():
@@ -298,6 +326,8 @@ def pretty_print_graph(G: DiGraph, var_mapping, parameter_names):
     for node in G._graph.nodes():
         new_name = node_mapping[node]
         all_vars = sorted(rep_to_vars.get(node, []))
+        source_vars = [name for name in all_vars if not is_generated_region_name(name)]
+        if source_vars: all_vars = source_vars
         # Create a label only if the node represents more than one var, or its name is not the var itself.
         if len(all_vars) > 1 or (all_vars and all_vars[0] != new_name):
             label = f"{new_name} [{', '.join(all_vars)}]"

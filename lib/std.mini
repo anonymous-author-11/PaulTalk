@@ -10,6 +10,8 @@ import keyed;
 import swiss;
 import circle_queue;
 import program_args;
+import environment;
+import time;
 
 // Map and Set literals desugar to these aliases
 alias DefaultMap = swiss.SwissMap;

@@ -1,10 +1,13 @@
 import core;
 import array;
+import syntax;
 
 no_export AbsolutePath, RelativePath, PathBuilder, AbsolutePathBuilder, RelativePathBuilder;
+no_export path_text, path_root_length;
 
 class Path extends Representable {
     @source : String
+    @root : String
     @segments : Array[StringView]
 
     abstract def dirname() -> Path
@@ -12,8 +15,8 @@ class Path extends Representable {
     abstract def fast_join(all_parts : Array[StringView]) -> Path
 
     def Self.new(text : String) -> Path {
-        string = text.replace("\\", "/");
-        if string.starts_with("/") { return AbsolutePath{string}; }
+        string = path_text(text);
+        if path_root_length(string) > 0 { return AbsolutePath{string}; }
         return RelativePath{string};
     }
 
@@ -70,6 +73,10 @@ class Path extends Representable {
         return self.join(Path{child});
     }
 
+    def join(child : AbsolutePath) -> AbsolutePath {
+        return child;
+    }
+
     def with_extension(ext : String) -> Path {
         if @segments.is_empty() { return self; }
         base = self.basename();
@@ -80,13 +87,9 @@ class Path extends Representable {
         return self.dirname().join(new_base);
     }
 
-    def join(child : AbsolutePath) -> AbsolutePath {
-        return child;
-    }
-
     def to_string() -> String {
         return @source.copy();
-    }
+    } ~> no_alias
 
     def repr() -> String {
         return self.to_string();
@@ -102,32 +105,37 @@ class AbsolutePath extends Path {
 
     // input array is now "owned" by the returned instance
     // we assume none of the input views are empty
-    def Self.from_views(views : Array[StringView]) -> AbsolutePath {
-        if views.is_empty() { return AbsolutePath{"/", [] of StringView}; }
+    def Self.from_views(root : String, views : Array[StringView]) -> AbsolutePath {
+        if views.is_empty() { return AbsolutePath{root, root, [] of StringView}; }
         str_parts = views.map((v : StringView) => { v.to_string(); });
         joined = "/".join(str_parts);
-        return AbsolutePath{"/${joined}", views};
+        separator = "/";
+        if root.ends_with("/") { separator = ""; }
+        return AbsolutePath{"${root}${separator}${joined}", root, views};
     }
 
-    def init(@source : String, @segments : Array[StringView]) {}
+    def init(@source : String, @root : String, @segments : Array[StringView]) {}
 
     // we store views into the raw input string and this is totally fine
     def init(raw : String) {
-        built = AbsolutePathBuilder{raw}.build();
+        @source = path_text(raw);
+        root_length = path_root_length(@source);
+        @root = @source.bytes().slice(0, root_length).to_string();
+        built = AbsolutePathBuilder{@source, @root}.build();
         @source = built.str();
         @segments = built.parts();
     } ~> all_alias
 
     def dirname() -> Path {
         if @segments.is_empty() { return self; }
-        if @segments.size() == 1 { return AbsolutePath{"/", [] of StringView}; }
+        if @segments.size() == 1 { return AbsolutePath{@root, @root, [] of StringView}; }
         parent_views = @segments.copy();
         parent_views.pop();
-        return AbsolutePath.from_views(parent_views);
+        return AbsolutePath.from_views(@root, parent_views);
     }
 
     def fast_join(all_parts : Array[StringView]) -> Path {
-        return AbsolutePath.from_views(all_parts);
+        return AbsolutePath.from_views(@root, all_parts);
     }
 
     def slow_join(child : Path) -> Path {
@@ -146,23 +154,24 @@ class RelativePath extends Path {
     // input array is now "owned" by the returned instance
     // we assume none of the input views are empty
     def Self.from_views(views : Array[StringView]) -> RelativePath {
-        if views.is_empty() { return RelativePath{".", [] of StringView}; }
+        if views.is_empty() { return RelativePath{".", "", [] of StringView}; }
         parts = views.map((v : StringView) => { v.to_string(); });
-        return RelativePath{"/".join(parts), views};
+        return RelativePath{"/".join(parts), "", views};
     }
 
-    def init(@source : String, @segments : Array[StringView]) {}
+    def init(@source : String, @root : String, @segments : Array[StringView]) {}
 
     // we store views into the raw input string and this is totally fine
     def init(raw : String) {
-        built = RelativePathBuilder{raw}.build();
+        @root = "";
+        built = RelativePathBuilder{raw, @root}.build();
         @source = built.str();
         @segments = built.parts();
     } ~> all_alias
 
     def dirname() -> Path {
         if @segments.is_empty() { return self; }
-        if @segments.size() == 1 { return RelativePath{".", [] of StringView}; }
+        if @segments.size() == 1 { return RelativePath{".", "", [] of StringView}; }
         parent_views = @segments.copy();
         parent_views.pop();
         return RelativePath.from_views(parent_views);
@@ -180,6 +189,7 @@ class RelativePath extends Path {
 
 class PathBuilder {
     @str : String
+    @root : String
     @parts : Array[StringView]
 
     getters @str, @parts
@@ -188,12 +198,13 @@ class PathBuilder {
     abstract def empty_str() -> String
     abstract def joined_str(joined : String) -> String
 
-    def init(@str : String) {
+    def init(@str : String, @root : String) {
         @parts = [] of StringView;
     }
 
     def build() -> Self {
-        for part in @str.split("/") { self.add_part(part); }
+        rest = @str.bytes().slice(@root.byte_length(), @str.byte_length()).to_string();
+        for part in rest.split("/") { self.add_part(part); }
 
         if @parts.is_empty() {
             @str = self.empty_str();
@@ -218,11 +229,12 @@ class PathBuilder {
 class AbsolutePathBuilder extends PathBuilder {
 
     def empty_str() -> String {
-        return "/";
+        return @root.copy();
     }
 
     def joined_str(joined : String) -> String {
-        return "/${joined}";
+        if @root.ends_with("/") { return "${@root}${joined}"; }
+        return "${@root}/${joined}";
     }
 
     def add_double_dot(part : StringView) {

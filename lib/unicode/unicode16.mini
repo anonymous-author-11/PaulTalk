@@ -113,8 +113,6 @@ class Unicode16Decoder extends Iterator[i32] {
     @pending_unit : u16?
     @truncated : Bool
 
-    regions { self == @iterator }
-
     def Self.lossy_replacer() -> (u16) -> i32 {
         replacer = (unit : u16) => { Unicode.replacement_codepoint(); };
         return replacer;

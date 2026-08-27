@@ -92,7 +92,7 @@ class Array[T] extends
 
     def copy() -> Array[T] {
         return Array[T]{@capacity}.extend(self);
-    }
+    } ~> { ret$elems holds self }
 
     def reserve(new_capacity : i32) {
         if new_capacity <= @capacity { return; }

@@ -138,6 +138,10 @@ class CompilerCliContractTests(CompilerTestCase):
         target = CompilationTarget.from_triple("aarch64-unknown-linux-gnu")
         paths = [Path("foo.windows.mini"), Path("foo.posix.mini")]
         self.assertEqual(ModuleSources.from_paths(paths).select(target), Path("foo.posix.mini"))
+        paths = [Path("foo.mini"), Path("foo.posix.mini"), Path("foo.linux.mini"), Path("foo.darwin.mini")]
+        self.assertEqual(ModuleSources.from_paths(paths).select(target), Path("foo.linux.mini"))
+        target = CompilationTarget.from_triple("aarch64-apple-darwin")
+        self.assertEqual(ModuleSources.from_paths(paths).select(target), Path("foo.darwin.mini"))
         with self.assertRaisesRegex(ValueError, "32-bit target"):
             CompilationTarget.from_triple("i686-pc-windows-msvc")
         with self.assertRaisesRegex(ValueError, "operating system"):

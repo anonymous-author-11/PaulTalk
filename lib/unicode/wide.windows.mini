@@ -1,0 +1,29 @@
+import array;
+import span;
+import utf16;
+
+no_export array, span, utf16;
+
+def wide_c_string(text : String) -> Buffer[i8] {
+    capacity = text.byte_length() * 2 + 2;
+    buffer = Buffer[i8].new(capacity);
+    bytes = Array[i8]{buffer, 0, capacity};
+    encoder = bytes.writer() into UTF16EncoderLE;
+    for codepoint in text.codepoints() { encoder.write(codepoint); }
+    bytes.append(0 as i8);
+    bytes.append(0 as i8);
+    return buffer;
+} ~> no_alias
+
+def from_wide(bytes : Buffer[i8], start : i32, capacity : i32) -> String {
+    length = 0;
+    while length + 1 < capacity {
+        first = bytes.[start + length];
+        second = bytes.[start + length + 1];
+        if first == (0 as i8) and second == (0 as i8) { break; }
+        length = length + 2;
+    }
+    result = "";
+    result.codepoints().writer().write_from(UTF16DecoderLE{Span{bytes, length, start}.iterator()});
+    return result;
+} ~> no_alias

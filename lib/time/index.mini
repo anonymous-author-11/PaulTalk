@@ -1,0 +1,15 @@
+import error;
+import native;
+
+no_export monotonic_nanos, sleep_millis;
+
+class Clock {
+    def Self.nanoseconds() -> i64 { return monotonic_nanos(); }
+
+    def Self.milliseconds() -> i64 { return monotonic_nanos() / 1_000_000; }
+
+    def Self.sleep(milliseconds : i64) {
+        if milliseconds <= 0 as i64 { return; }
+        sleep_millis(milliseconds);
+    }
+}

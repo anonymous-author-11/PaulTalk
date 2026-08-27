@@ -18,9 +18,10 @@ define available_externally i32 @argc() alwaysinline {
   ret i32 %argc
 }
 
-define available_externally ptr @argv() alwaysinline {
+define available_externally { ptr } @argv() alwaysinline {
   %argv = load ptr, ptr @__global_argv
-  ret ptr %argv
+  %result = insertvalue { ptr } poison, ptr %argv, 0
+  ret { ptr } %result
 }
 
 define available_externally ptr @adjust_trampoline(ptr %tramp) alwaysinline {

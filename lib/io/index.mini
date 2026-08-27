@@ -22,7 +22,8 @@ class IO {
         print(x);
     }
     def Self.print(x : Bool) {
-        if x { print("true"); } else { print("false"); }
+        if x { print("true"); }
+        else { print("false"); }
     }
     def Self.print(x : Nil) {
         print("nil");

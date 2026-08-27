@@ -1,0 +1,29 @@
+import core;
+
+no_export fopen, fclose, ferror, fseeko, ftello, fread, fwrite, ptalk_errno;
+
+extern def fopen(name : Buffer[i8], mode : Buffer[i8]) -> Buffer[i32] ~> no_alias
+extern def fclose(file : Buffer[i32]) -> i32 ~> no_alias
+extern def ferror(file : Buffer[i32]) -> i32 ~> no_alias
+extern def fseeko(file : Buffer[i32], offset : i64, whence : i32) -> i32 ~> no_alias
+extern def ftello(file : Buffer[i32]) -> i64 ~> no_alias
+extern def fread(out : Buffer[i8], size : i64, n : i64, file : Buffer[i32]) -> i64 ~> no_alias
+extern def fwrite(src : Buffer[i8], size : i64, n : i64, file : Buffer[i32]) -> i64 ~> no_alias
+extern def ptalk_errno() -> i32 ~> no_alias
+
+def file_open(name : String, mode : String) -> Buffer[i32] {
+    return fopen(name.c_string(), mode.c_string());
+} ~> no_alias
+def file_close(file : Buffer[i32]) -> i32 { return fclose(file); } ~> no_alias
+def file_error(file : Buffer[i32]) -> i32 { return ferror(file); } ~> no_alias
+def file_seek(file : Buffer[i32], offset : i64, whence : i32) -> i32 {
+    return fseeko(file, offset, whence);
+} ~> no_alias
+def file_tell(file : Buffer[i32]) -> i64 { return ftello(file); } ~> no_alias
+def file_read(out : Buffer[i8], size : i64, n : i64, file : Buffer[i32]) -> i64 {
+    return fread(out, size, n, file);
+} ~> no_alias
+def file_write(src : Buffer[i8], size : i64, n : i64, file : Buffer[i32]) -> i64 {
+    return fwrite(src, size, n, file);
+} ~> no_alias
+def file_error_code() -> i32 { return ptalk_errno(); } ~> no_alias

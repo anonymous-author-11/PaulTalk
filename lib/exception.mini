@@ -10,6 +10,8 @@ class Exception {
     @message : String
     @stacktrace : Stacktrace
 
+    getters @message
+
     def init(@message : String) {
         @line_number = 0;
         @file_name = "";
@@ -20,10 +22,6 @@ class Exception {
         @message = "<None>";
         @file_name = "";
         @stacktrace = Stacktrace{};
-    }
-
-    def message() -> String {
-        return @message;
     }
 
     def set_info(@line_number : i32, @file_name : String) {}
