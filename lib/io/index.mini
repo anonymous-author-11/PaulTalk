@@ -1,9 +1,19 @@
 import core;
+import input;
+import native;
+import output;
+import writer;
+
+no_export input, native, output, writer;
 
 // extern def snprintf(buf : Buffer[i8], n_bytes : i32, fmt_str : Buffer[i8], str : Buffer[i8])
 // extern def puts(str : Buffer[i8])
 
 class IO {
+    def Self.stdin() -> Iterator[i8] { return Input{stdin_handle()}; }
+    def Self.stdout() -> Writer[i8] { return Output{stdout_handle()}; }
+    def Self.stderr() -> Writer[i8] { return Output{stderr_handle()}; }
+
     def Self.print(x : i8) {
         print(x);
     }

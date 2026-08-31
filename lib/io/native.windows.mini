@@ -1,12 +1,13 @@
 import error;
 
-no_export error;
-no_export CreatePipe, ReadFile, WriteFile, CloseHandle, GetLastError;
+no_export CreatePipe, ReadFile, WriteFile, CloseHandle, GetStdHandle, GetLastError;
+no_export std_handle;
 
 extern def CreatePipe(r:Buffer[i64], w:Buffer[i64], a:Buffer[i64], n:u32) -> i32 ~> no_alias
 extern def ReadFile(h:i64, b:Buffer[i8], n:u32, out:Buffer[u32], overlap:i64) -> i32 ~> no_alias
 extern def WriteFile(h:i64, b:Buffer[i8], n:u32, out:Buffer[u32], overlap:i64) -> i32 ~> no_alias
 extern def CloseHandle(handle : i64) -> i32 ~> no_alias
+extern def GetStdHandle(kind : i32) -> i64 ~> no_alias
 extern def GetLastError() -> i32 ~> no_alias
 
 def pipe_create(handles : Buffer[i64]) {
@@ -19,7 +20,7 @@ def pipe_create(handles : Buffer[i64]) {
     handles.[1] = write_handle.[0];
 } ~> no_alias
 
-def pipe_read(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
+def handle_read(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
     read_count = Buffer[u32].new(1);
     status = ReadFile(handle, buffer, count as u32, read_count, 0 as i64);
     if status != 0 { return read_count.[0] as i32; }
@@ -28,15 +29,27 @@ def pipe_read(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
     yield(IOError.native("read pipe", code));
 } ~> no_alias
 
-def pipe_write(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
+def handle_write(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
     write_count = Buffer[u32].new(1);
     if WriteFile(handle, buffer, count as u32, write_count, 0 as i64) == 0 {
-        yield(IOError.native("write pipe", GetLastError()));
+        yield(IOError.native("write output", GetLastError()));
     }
-    if write_count.[0] == 0 as u32 { yield(IOError{"Could not write pipe."}); }
+    if write_count.[0] == 0 as u32 { yield(IOError{"Could not write output."}); }
     return write_count.[0] as i32;
 } ~> no_alias
 
-def pipe_close(handle : i64) {
-    if CloseHandle(handle) == 0 { yield(IOError.native("close pipe", GetLastError())); }
+def std_handle(kind : i32) -> i64 {
+    handle = GetStdHandle(kind);
+    if handle == 0 as i64 or handle == (-1) as i64 {
+        yield(IOError.native("get standard handle", GetLastError()));
+    }
+    return handle;
+} ~> no_alias
+
+def stdin_handle() -> i64 { return std_handle(-10); }
+def stdout_handle() -> i64 { return std_handle(-11); }
+def stderr_handle() -> i64 { return std_handle(-12); }
+
+def handle_close(handle : i64) {
+    if CloseHandle(handle) == 0 { yield(IOError.native("close handle", GetLastError())); }
 } ~> no_alias
