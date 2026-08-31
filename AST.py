@@ -33,9 +33,10 @@ from functools import cmp_to_key
 from pathlib import Path
 import sys
 from qualified_names import (
-    class_member_symbol_name, logical_module_path, main_symbol_name, module_hash,
-    path_hash, qualified_file_stem, safe_name_part, type_symbol_name
+    class_member_symbol_name, logical_module_path, main_symbol_name,
+    qualified_file_stem, safe_name_part, type_symbol_name
 )
+from module_identity import ModuleId
 from variants import ModuleSources, Variants
 
 silent = [False]
@@ -120,7 +121,7 @@ class AST:
             typ_ops.append(TypeDefOp.create(attributes=attr_dict))
         module_name = StringAttr(qualified_file_stem(self.root.info.filepath))
         if self.global_scope.comp_unit.main and self.root.info.filepath.samefile(self.global_scope.comp_unit.main):
-            main_name = StringAttr(main_symbol_name(self.root.info.filepath))
+            main_name = StringAttr(main_symbol_name(self.root.module_id))
             main = MainOp.create(regions=[self.global_scope.region], attributes={"main_name":main_name})
             module = ModuleOp([PreludeOp.create(), *typ_ops, *class_ops, *func_ops, main], {"sym_name":module_name})
         else:
@@ -240,6 +241,10 @@ class Statement(Node):
         return live_tbl
 
 @dataclass
+class ModuleDecl(Statement):
+    name: QualifiedName
+
+@dataclass
 class BlockNode(Node):
     statements: List[Statement]
 
@@ -294,6 +299,9 @@ class ProgramNamespace:
     def imports(self):
         return self.statements_of(Import)
 
+    def module_declaration(self):
+        return next(iter(self.statements_of(ModuleDecl)), None)
+
     def private_import_names(self):
         imports = {imp.qualified_name.parts for imp in self.imports() if imp.target.opens_namespace()}
         return {
@@ -305,8 +313,13 @@ class ProgramNamespace:
 
     def validate_declarations(self):
         if self.validated: return
+        declaration = self.module_declaration()
+        if declaration and logical_module_path(self.program.info.filepath).stem != "index":
+            raise Exception(f"{declaration.info}: module declarations are only allowed in index modules.")
         phase = "imports"
-        for stmt in self.program.statements: phase = self.next_declaration_phase(stmt, phase)
+        for stmt in self.program.statements:
+            if isinstance(stmt, ModuleDecl): continue
+            phase = self.next_declaration_phase(stmt, phase)
         roots = {imp.qualified_name.parts[0] for imp in self.imports() if imp.target.opens_namespace()}
         conflict = next((stmt for stmt in self.statements_of(ClassDef, FunctionDef, ExternDef, Alias) if stmt.name in roots), None)
         if conflict: raise Exception(f"{conflict.info}: Top-level declaration {conflict.name} conflicts with imported namespace {conflict.name}.")
@@ -401,12 +414,20 @@ class ProgramNamespace:
 class Program(BlockNode):
     statements: List[Statement]
     namespace: ProgramNamespace = field(init=False, repr=False, compare=False)
+    module_id: Optional[ModuleId] = field(default=None, init=False, repr=False, compare=False)
     insertion_points: dict = field(default_factory=dict)
     region_mapping: dict = field(default_factory=dict)
     liveness_at_start: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.namespace = ProgramNamespace(self)
+
+    def bind_module_id(self, module_id):
+        if self.module_id and self.module_id != module_id: raise ValueError(f"Program {self.info.filepath} has conflicting module IDs.")
+        self.module_id = module_id
+        for stmt in self.statements:
+            if isinstance(stmt, FunctionDef): stmt.module_id = module_id
+            if isinstance(stmt, ClassDef): stmt.bind_module_id(module_id)
 
     def codegen(self, scope):
         scope.comp_unit.repository.codegen_core_prelude_interfaces(scope, self)
@@ -1345,7 +1366,7 @@ class InterpolatedStringLiteral(Expression):
         return IntegerLiteral(NodeInfo.from_info(self.info, suffix), value, 32)
 
     def global_c_string(self, scope, suffix, value):
-        symbol = self.global_symbol(suffix)
+        symbol = self.global_symbol(scope, suffix)
         if symbol not in scope.comp_unit.codegenned:
             raw_value = value.encode("utf-8")
             typ = llvm.LLVMArrayType.from_size_and_type(len(raw_value), IntegerType(8))
@@ -1359,11 +1380,11 @@ class InterpolatedStringLiteral(Expression):
         scope.region.last_block.add_op(addr)
         return addr.result
 
-    def global_symbol(self, suffix):
-        file_part = path_hash(self.info.filepath)
+    def global_symbol(self, scope, suffix):
+        module_id = scope.comp_unit.repository.module_id(self.info.filepath)
         id_part = safe_name_part(self.info.id)
         suffix_part = safe_name_part(suffix)
-        return f"_interp_{file_part}_{id_part}_{suffix_part}"
+        return f"_interp_{module_id}${id_part}_{suffix_part}"
 
     def is_zero(self, expr):
         return isinstance(expr, IntegerLiteral) and expr.value == 0
@@ -2467,7 +2488,7 @@ class DeferredNameAccessCall(Expression):
         if isinstance(resolved, ResolvedAliasExport):
             return scope.simplify(resolved.resolved_meaning(self.info))
         if isinstance(resolved, ResolvedClassExport):
-            return FatPtr.with_path(FatPtr.basic(resolved.definition.name), resolved.path)
+            return FatPtr.with_path(FatPtr.basic(resolved.definition.name), resolved.path, resolved.definition.module_id)
         return None
 
     def integer_receiver(self, int_type, method):
@@ -3691,6 +3712,7 @@ class FunctionDef(Statement):
     region_mapping: dict = field(default_factory=dict)
     liveness_at_start: dict = field(default_factory=dict)
     output_region_slots: tuple[str, ...] = field(default_factory=tuple)
+    module_id: Optional[ModuleId] = field(default=None, repr=False, compare=False)
 
     @property
     def definition(self):
@@ -3706,7 +3728,7 @@ class FunctionDef(Statement):
     def symbol_name(self):
         if self.name == "report_exception":
             return self.name
-        return f"_fn_{module_hash(self.info.filepath)}_{safe_name_part(self.name)}"
+        return f"_fn_{self.module_id}${safe_name_part(self.name)}"
 
     def codegen(self, scope):
         symbol_name = self.symbol_name()
@@ -3866,7 +3888,7 @@ class MethodDef(Statement):
         scope.comp_unit.codegenned.add(self.qualified_name())
 
     def qualified_name(self):
-        return class_member_symbol_name(self.info.filepath, self.defining_class.name, self.mangled_name)
+        return class_member_symbol_name(self.defining_class.module_id, self.defining_class.name, self.mangled_name)
 
     def return_type(self):
         return self.defining_class.type_env.simplify(self._return_type)
@@ -4741,7 +4763,7 @@ class Behavior(Statement):
 
     def qualified_name(self):
         names = "__".join(meth.definition.mangled_name for meth in self.methods)
-        return class_member_symbol_name(self.cls.info.filepath, self.cls.name, "B", names)
+        return class_member_symbol_name(self.cls.module_id, self.cls.name, "B", names)
         
     def codegen(self, scope):
         if self.qualified_name() in scope.comp_unit.codegenned: return
@@ -4924,7 +4946,7 @@ class VirtualRegion:
         return SymbolRefAttr(self.getter_name())
 
     def getter_name(self):
-        return class_member_symbol_name(self.cls.info.filepath, self.cls.name, "region", self.name)
+        return class_member_symbol_name(self.cls.module_id, self.cls.name, "region", self.name)
 
     def binding_path(self):
         return self.cls.virtual_region_binding(self.name)
@@ -5143,6 +5165,13 @@ class ClassDef(Statement):
         self.method_definitions = methods
         self._type_env = None
         self._class = None
+        self.module_id = None
+
+    def bind_module_id(self, module_id):
+        self.module_id = module_id
+        self.type_parameters = [TypeParameter.make(param.label.data, self.name, param.bound, module_id) for param in self.type_parameters]
+        for method in self.method_definitions:
+            method.type_params = [TypeParameter.make(param.label.data, self.name, param.bound, module_id) for param in method.type_params]
 
     @property
     def cls(self):
@@ -5243,9 +5272,9 @@ class ClassDef(Statement):
         if self._class: self._class._type_env = None
 
     def validated_type_parameter(self, type_param):
-        if not isinstance(type_param.bound, (FatPtr, QualifiedType)): return type_param
-        bound = self._type_env.validated_type(self.info, type_param.bound)
-        return TypeParameter.make(type_param.label.data, self.name, bound, logical_module_path(self.info.filepath))
+        bound = type_param.bound
+        if isinstance(bound, (FatPtr, QualifiedType)): bound = self._type_env.validated_type(self.info, bound)
+        return TypeParameter.make(type_param.label.data, self.name, bound, self.module_id)
 
 
 def c3_merge(sequences):
@@ -5293,6 +5322,10 @@ class Class:
     @property
     def name(self):
         return self.definition.name
+
+    @property
+    def module_id(self):
+        return self.definition.module_id
 
     @property
     def type_parameters(self):
@@ -5493,10 +5526,10 @@ class Class:
 
     def type(self) -> TypeAttribute:
         typ = FatPtr.generic(self.name, self.type_parameters)
-        return FatPtr.with_path(typ, logical_module_path(self.info.filepath))
+        return FatPtr.with_path(typ, logical_module_path(self.info.filepath), self.module_id)
 
     def symbol_name(self):
-        return type_symbol_name(self.info.filepath, self.name)
+        return type_symbol_name(self.module_id, self.name)
 
     def data_size_symbol_name(self):
         return f"_data_size_{self.symbol_name()}"
@@ -5510,7 +5543,7 @@ class Class:
         linearizations.append(self.direct_supertypes())
         order = c3_merge(linearizations)
         if order is None: raise Exception(f"Inconsistent hierarchy for class {self.name}.")
-        specialized_self = FatPtr.with_path(FatPtr.generic(self.name, type_params), logical_module_path(self.info.filepath))
+        specialized_self = FatPtr.with_path(FatPtr.generic(self.name, type_params), logical_module_path(self.info.filepath), self.module_id)
         return [self._type_env.specialize([self.type()], [specialized_self], typ) for typ in (specialized_self, *order)]
 
     def my_ordering(self):
@@ -5881,15 +5914,15 @@ class Field:
 
     def accessor_name(self):
         field_name = self.declaration.name.replace("@", "")
-        return class_member_symbol_name(self.cls.info.filepath, self.cls.name, "field", field_name)
+        return class_member_symbol_name(self.cls.module_id, self.cls.name, "field", field_name)
 
     def getter_name(self):
         field_name = self.declaration.name.replace("@", "")
-        return class_member_symbol_name(self.cls.info.filepath, self.cls.name, "getter", field_name)
+        return class_member_symbol_name(self.cls.module_id, self.cls.name, "getter", field_name)
 
     def setter_name(self):
         field_name = self.declaration.name.replace("@", "")
-        return class_member_symbol_name(self.cls.info.filepath, self.cls.name, "setter", field_name)
+        return class_member_symbol_name(self.cls.module_id, self.cls.name, "setter", field_name)
 
 @dataclass
 class Assignment(Statement):

@@ -9,7 +9,7 @@ from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 from AST import AST, silent
-from parser import parse, parsed, source_directories
+from parser import module_declaration, parse, parsed, source_directories
 from ptalk_compile import add_source_directories, compiler_driver_main
 from program_repository import ProgramRepository
 from utils import random_letters
@@ -243,7 +243,7 @@ class CompilerTestCase(unittest.TestCase):
             resolved = source.resolve()
             source_directories[resolved] = resolved
         program = parse(input_path)
-        AST(program, ProgramRepository(parse)).typeflow()
+        AST(program, ProgramRepository(parse, module_declaration)).typeflow()
 
     @staticmethod
     @contextmanager

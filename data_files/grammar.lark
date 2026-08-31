@@ -1,4 +1,6 @@
-start: statement*
+start: module_statement? statement*
+
+module_statement: "module" qualified_ident ";"
 
 statement: function_def
          | extern_def

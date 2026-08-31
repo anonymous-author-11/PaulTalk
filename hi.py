@@ -15,7 +15,6 @@ from xdsl.dialects import llvm, func, builtin
 from xdsl import traits
 from xdsl.traits import SymbolOpInterface
 from xdsl.printer import Printer
-from pathlib import Path
 from qualified_names import type_symbol_name
 
 # Return type size in bits
@@ -60,9 +59,9 @@ class TypeParameter(ParametrizedAttribute, TypeAttribute):
     owner_id: ParameterDef[StringAttr]
 
     @classmethod
-    def make(cls, label, defining_class, bound=None, defining_path=None):
+    def make(cls, label, defining_class, bound=None, module_id=None):
         while isinstance(bound, TypeParameter): bound = bound.bound
-        owner_id = defining_class if not defining_path else type_symbol_name(Path(defining_path), defining_class)
+        owner_id = defining_class if not module_id else type_symbol_name(module_id, defining_class)
         return TypeParameter([StringAttr(label), bound or Any(), StringAttr(defining_class), StringAttr(owner_id)])
 
     def base_typ(self):
@@ -205,31 +204,34 @@ class FatPtr(ParametrizedAttribute, TypeAttribute):
     cls: ParameterDef[StringAttr]
     type_params: ParameterDef[ArrayAttr[TypeAttribute] | NoneAttr]
     path: ParameterDef[StringAttr | NoneAttr]
+    module: ParameterDef[StringAttr | NoneAttr]
 
     @classmethod
     def basic(cls, name):
         if name in fatptr_cache: return fatptr_cache[name]
-        result = FatPtr([StringAttr(name), NoneAttr(), NoneAttr()])
+        result = FatPtr([StringAttr(name), NoneAttr(), NoneAttr(), NoneAttr()])
         fatptr_cache[name] = result
         return result
 
     @classmethod
-    def with_path(cls, fatptr, path):
+    def with_path(cls, fatptr, path, module_id=None):
         if isinstance(path, NoneAttr): return fatptr
         if isinstance(path, StringAttr): path = path.data
         path = f"{path}"
+        module = fatptr.module if module_id is None else module_id
+        if not isinstance(module, (StringAttr, NoneAttr)): module = StringAttr(str(module))
         if fatptr.type_params != NoneAttr():
-            return FatPtr([fatptr.cls, fatptr.type_params, StringAttr(path)])
-        if (fatptr.cls.data, path) in path_indexed_cache:
-            return path_indexed_cache[(fatptr.cls.data, path)]
-        result = FatPtr([fatptr.cls, fatptr.type_params, StringAttr(path)])
-        path_indexed_cache[(fatptr.cls.data, path)] = result
+            return FatPtr([fatptr.cls, fatptr.type_params, StringAttr(path), module])
+        key = fatptr.cls.data, path, module
+        if key in path_indexed_cache: return path_indexed_cache[key]
+        result = FatPtr([fatptr.cls, fatptr.type_params, StringAttr(path), module])
+        path_indexed_cache[key] = result
         return result
 
     @classmethod
     def generic(cls, name, types):
         if len(types) == 0: return FatPtr.basic(name)
-        return FatPtr([StringAttr(name), ArrayAttr(types), NoneAttr()])
+        return FatPtr([StringAttr(name), ArrayAttr(types), NoneAttr(), NoneAttr()])
 
     def base_typ(self):
         types = [
@@ -244,8 +246,8 @@ class FatPtr(ParametrizedAttribute, TypeAttribute):
     def symbol(self):
         if self.path == NoneAttr():
             return self.cls
-        path_text = str(getattr(self.path, "data", self.path))
-        return StringAttr(type_symbol_name(Path(path_text), self.cls.data))
+        if self.module == NoneAttr(): raise ValueError(f"Resolved type {self.cls.data} has no module ID.")
+        return StringAttr(type_symbol_name(self.module.data, self.cls.data))
 
     def __repr__(self):
         type_param_string = (f"{[*self.type_params.data]}") if not isinstance(self.type_params, NoneAttr) else ""
@@ -259,6 +261,7 @@ class FatPtr(ParametrizedAttribute, TypeAttribute):
         if not isinstance(other, FatPtr): return False
         if self.cls != other.cls: return False
         if self.path != other.path: return False
+        if self.module != other.module: return False
         if self.type_params == NoneAttr() and other.type_params == NoneAttr(): return True
         if self.type_params == NoneAttr() and other.type_params != NoneAttr(): return False
         if self.type_params != NoneAttr() and other.type_params == NoneAttr(): return False
@@ -267,7 +270,7 @@ class FatPtr(ParametrizedAttribute, TypeAttribute):
 
     def __hash__(self):
         params = None if self.type_params == NoneAttr() else tuple(self.type_params.data)
-        return hash((self.cls, self.path, params))
+        return hash((self.cls, self.path, self.module, params))
 
     def print_parameters(self, printer: Printer) -> None:
         printer.print_string("<")

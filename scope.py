@@ -100,7 +100,7 @@ class TypeEnvironment:
         path = logical_module_path(node_info.filepath) if node_info else None
         if (not path) or (path not in classes):
             return typ
-        return FatPtr.with_path(typ, path)
+        return FatPtr.with_path(typ, path, classes[path].module_id)
 
     def get_class(self, node_info, typ):
         if not isinstance(typ, FatPtr):
@@ -173,7 +173,7 @@ class TypeEnvironment:
     def visible_fatptr(self, node_info, name, type_params=None):
         cls = self.get_class(node_info, FatPtr.basic(name))
         typ = FatPtr.basic(name) if not type_params else FatPtr.generic(name, type_params)
-        return FatPtr.with_path(typ, logical_module_path(cls.info.filepath))
+        return FatPtr.with_path(typ, logical_module_path(cls.info.filepath), cls.module_id)
 
     def alias_meaning(self, node_info, meaning):
         if isinstance(meaning, QualifiedType):
@@ -187,7 +187,7 @@ class TypeEnvironment:
         meaning = self.get_class(node_info, meaning).type()
         if meaning.type_params == NoneAttr():
             return meaning
-        return FatPtr([meaning.cls, NoneAttr(), meaning.path])
+        return FatPtr([meaning.cls, NoneAttr(), meaning.path, meaning.module])
 
     def instantiate_alias(self, node_info, alias_name, meaning, type_params):
         meaning = self.simplify(meaning)
@@ -195,7 +195,7 @@ class TypeEnvironment:
             return meaning
         if not isinstance(meaning, FatPtr) or meaning.type_params != NoneAttr():
             raise Exception(f"{node_info}: Alias {alias_name} does not take type parameters.")
-        return self.simplify(FatPtr([meaning.cls, type_params, meaning.path]))
+        return self.simplify(FatPtr([meaning.cls, type_params, meaning.path, meaning.module]))
 
     def validated_type(self, node_info, typ):
         if isinstance(typ, QualifiedType): typ = self.simplify_qualified_type(node_info, typ)
@@ -213,13 +213,14 @@ class TypeEnvironment:
             zipped = zip(typ.type_params.data, cls.type_parameters)
             if not all(self.matches(a, b) for a, b in zipped):
                 raise Exception(f"{node_info}: Class {cls.name} cannot be instantiated with types {[*typ.type_params.data]}")
-        return FatPtr.with_path(typ, logical_module_path(cls.info.filepath))
+        return FatPtr.with_path(typ, logical_module_path(cls.info.filepath), cls.module_id)
 
     def simplify_qualified_type(self, node_info, typ):
         resolved = self.comp_unit.repository.qualified_type_export(self.comp_unit, node_info, typ)
         if isinstance(resolved, ResolvedAliasExport):
             return self.instantiate_alias(node_info, typ.text(), resolved.resolved_meaning(node_info), typ.type_params)
-        return FatPtr([resolved.definition.type().cls, typ.type_params, StringAttr(str(resolved.path))])
+        definition = resolved.definition
+        return FatPtr([definition.type().cls, typ.type_params, StringAttr(str(resolved.path)), StringAttr(str(definition.module_id))])
 
     def subtype_inner(self, left, right):
         if self.simplify(left) != left:
@@ -498,18 +499,21 @@ class TypeEnvironment:
 
         if isinstance(typ, FatPtr) and FatPtr.basic(typ.cls.data) in self.aliases:
             meaning = self.aliases[FatPtr.basic(typ.cls.data)]
-            path = logical_module_path(self.get_class(None, meaning).info.filepath) if meaning.cls.data in self.classes else typ.path
+            cls = self.get_class(None, meaning) if meaning.cls.data in self.classes else None
+            path = logical_module_path(cls.info.filepath) if cls else typ.path
             fatptr = FatPtr.generic(meaning.cls.data, [] if typ.type_params == NoneAttr() else typ.type_params.data)
-            return FatPtr.with_path(fatptr, path)
+            return FatPtr.with_path(fatptr, path, cls.module_id if cls else typ.module)
 
         if isinstance(typ, FatPtr) and typ.type_params != NoneAttr():
             cls = self.get_class(None, typ) if typ.cls.data in self.classes else None
             path = StringAttr(str(logical_module_path(cls.info.filepath))) if cls else typ.path
-            return FatPtr([typ.cls, ArrayAttr([self.simplify(t) for t in typ.type_params.data]), path])
+            module = StringAttr(str(cls.module_id)) if cls else typ.module
+            return FatPtr([typ.cls, ArrayAttr([self.simplify(t) for t in typ.type_params.data]), path, module])
 
         if isinstance(typ, FatPtr) and typ.cls.data in self.classes:
-            path = logical_module_path(self.get_class(None, typ).info.filepath)
-            return FatPtr.with_path(typ, path)
+            cls = self.get_class(None, typ)
+            path = logical_module_path(cls.info.filepath)
+            return FatPtr.with_path(typ, path, cls.module_id)
 
         if isinstance(typ, Buffer): return Buffer([self.simplify(typ.elem_type)])
 

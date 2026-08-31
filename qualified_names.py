@@ -8,6 +8,7 @@ from pathlib import Path
 
 NON_NAME_CHARS = re.compile(r"[^0-9A-Za-z_]+")
 OS_VARIANTS = ("windows", "posix", "linux", "darwin")
+SYMBOL_NAMING_VERSION = b"module-id-text-v1"
 
 
 def safe_name_part(text: str) -> str:
@@ -43,11 +44,6 @@ def logical_module_path(path: Path) -> Path:
 
 
 @cache
-def module_hash(path: Path) -> int:
-    return path_hash(logical_module_path(path))
-
-
-@cache
 def qualified_file_stem(path: Path) -> str:
     resolved = path.resolve()
     stem = safe_name_part(resolved.stem)
@@ -55,21 +51,18 @@ def qualified_file_stem(path: Path) -> str:
 
 
 @cache
-def main_symbol_name(path: Path) -> str:
-    logical = logical_module_path(path)
-    return f"_main_{safe_name_part(logical.stem)}_{path_hash(logical)}"
+def main_symbol_name(module_id) -> str:
+    return f"_main_{module_id}"
 
 
 @cache
-def type_symbol_name(path: Path, name: str) -> str:
-    path = logical_module_path(path)
-    if path.name == "builtins.mini" and name == "Object":
-        return name
-    return f"{safe_name_part(name)}_{path_hash(path)}"
+def type_symbol_name(module_id, name: str) -> str:
+    if str(module_id).split(".")[-1] == "builtins" and name == "Object": return name
+    return f"{safe_name_part(name)}${module_id}"
 
 
 @cache
-def class_member_symbol_name(path: Path, class_name: str, *parts: str) -> str:
-    class_symbol = type_symbol_name(path, class_name)
+def class_member_symbol_name(module_id, class_name: str, *parts: str) -> str:
+    class_symbol = type_symbol_name(module_id, class_name)
     suffix = "_".join(safe_name_part(part) for part in parts)
     return f"{class_symbol}_{suffix}"

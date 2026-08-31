@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 
 from compilation_target import CompilationTarget
-from AST import AST, Assignment, FileImportTarget, IntegerLiteral, silent
-from parser import parse, resolve_import_target, source_directories
+from AST import AST, Assignment, ClassDef, FileImportTarget, IntegerLiteral, silent
+from parser import module_declaration, parse, resolve_import_target, source_directories
 from ptalk_compile import add_compiler_args, add_source_directories, compiler_driver_main
 from program_repository import ProgramRepository
 from variants import ModuleSources
@@ -117,6 +117,53 @@ class ParserContractTests(unittest.TestCase):
             source_directories.clear()
             source_directories.update(old_sources)
 
+    def test_module_ids(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        symbols = []
+        for location in (root / "first", root / "second"):
+            keyed = location / "keyed"
+            keyed.mkdir(parents=True)
+            (location / "index.mini").write_text("module std;\n", encoding="utf-8")
+            (keyed / "index.mini").write_text("", encoding="utf-8")
+            source = keyed / "map.windows.mini"
+            source.write_text("class Map {}\n", encoding="utf-8")
+            (keyed / "map.posix.mini").write_text("class Map {}\n", encoding="utf-8")
+            repository = ProgramRepository(parse, module_declaration)
+            self.assertEqual(str(repository.module_id(location / "index.mini")), "std")
+            self.assertEqual(str(repository.module_id(keyed / "index.mini")), "std.keyed")
+            self.assertEqual(repository.module_id(source), repository.module_id(keyed / "map.posix.mini"))
+            program = parse(source)
+            AST(program, repository)
+            symbols.append(next(stmt for stmt in program.statements if isinstance(stmt, ClassDef)).cls.symbol_name())
+        self.assertEqual(symbols, ["Map$std.keyed.map", "Map$std.keyed.map"])
+
+    def test_module_id_errors(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        source = root / "named.mini"
+        source.write_text("module named;\n", encoding="utf-8")
+        with self.assertRaisesRegex(Exception, "only allowed in index modules"):
+            parse(source).namespace.validate_declarations()
+
+        variants = root / "variants"
+        variants.mkdir()
+        windows = variants / "index.windows.mini"
+        windows.write_text("module first;\n", encoding="utf-8")
+        (variants / "index.posix.mini").write_text("module second;\n", encoding="utf-8")
+        repository = ProgramRepository(parse, module_declaration)
+        with self.assertRaisesRegex(Exception, "declare different module IDs"):
+            repository.module_id(windows)
+
+        left = root / "left" / "pkg" / "same.mini"
+        right = root / "right" / "pkg" / "same.mini"
+        left.parent.mkdir(parents=True)
+        right.parent.mkdir(parents=True)
+        left.write_text("", encoding="utf-8")
+        right.write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(Exception, "both resolve to module ID pkg.same"):
+            repository.validate_module_ids([left, right])
+
 class CompilerCliContractTests(CompilerTestCase):
 
     def test_backend_arg(self):
@@ -201,7 +248,7 @@ class DependencyCacheTests(CompilerTestCase):
             source_path = (root / source_name).resolve()
             add_source_directories(source_path)
             silent[0] = True
-            ast = AST(parse(source_path), ProgramRepository(parse))
+            ast = AST(parse(source_path), ProgramRepository(parse, module_declaration))
             ast.typeflow()
             graph = ast.global_scope.comp_unit.dependency_graph
             return graph.descendants(source_path), root

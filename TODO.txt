@@ -746,8 +746,8 @@ TODO:
 	- E.g. $elems : Region[T]
 	- now when instantiated with T as a value type, elems ceases to exist
 
-- Default assumption should be that methods do not create new aliasing between fields or self
-	- A method with no arguments and a value-type return value would be no_alias by default
+- Default assumption should be that methods do not create new aliasing between fields or self [check!]
+	- A method with no arguments and a value-type return value would be no_alias by default [check!]
 - Hash the signatures of the bitcode and not the implementations
 	- Extract the signatures with clever use of llvm tools
 - $reg == none for binding abstract region?

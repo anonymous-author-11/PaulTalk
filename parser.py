@@ -35,6 +35,7 @@ def get_parser():
 
 parser = get_parser()
 parsed = {}
+parsed_trees = {}
 
 def make_qualified_type(name: QualifiedName, file_path: Path, types=None):
     return QualifiedType.make(file_path, name.parts, types)
@@ -45,19 +46,30 @@ def resolve_basic_type(type_name, type_map):
 def is_token_type(value, token_type: str) -> bool:
     return isinstance(value, (Token, CythonToken)) and value.type == token_type
 
-def parse(file_path) -> AST:
+def parse_tree(file_path):
     file_path = Path(file_path).resolve()
     try:
-        if file_path in parsed: return (parsed[file_path])
+        if file_path in parsed_trees: return parsed_trees[file_path]
         with open(file_path, encoding='utf-8') as f: import_text = f.read()
-
-        program = parser.parse(import_text)
-        program = CSTTransformer(file_path).transform(program)
-        parsed[file_path] = program
-        return (program)
+        tree = parser.parse(import_text)
+        parsed_trees[file_path] = tree
+        return tree
     except UnexpectedToken as e:
         error_message = format_parser_error(e, file_path)
         raise Exception(f"Parsing Error:\n\n{error_message}") from None
+
+def module_declaration(file_path):
+    declaration = next(parse_tree(file_path).find_data("module_statement"), None)
+    if not declaration: return None
+    name = next(declaration.find_data("qualified_ident"))
+    return tuple(str(token) for token in name.scan_values(lambda value: isinstance(value, (Token, CythonToken))))
+
+def parse(file_path) -> AST:
+    file_path = Path(file_path).resolve()
+    if file_path in parsed: return parsed[file_path]
+    program = CSTTransformer(file_path).transform(parse_tree(file_path))
+    parsed[file_path] = program
+    return program
 
 def format_parser_error(exc: UnexpectedToken, file_path: Path) -> str:
     """Formats a Lark UnexpectedToken exception into a user-friendly error message."""
@@ -92,7 +104,11 @@ class CSTTransformer(Transformer):
     
     def start(self, *statements):
         node_info = NodeInfo(None, self.file_path, 0)
-        return Program(node_info, statements)
+        return Program(node_info, tuple(stmt for stmt in statements if stmt is not None))
+
+    def module_statement(self, qualified_name):
+        node_info = NodeInfo(None, self.file_path, qualified_name.line_number)
+        return ModuleDecl(node_info, qualified_name)
 
     def statement(self, stmt):
         return stmt
@@ -186,10 +202,8 @@ class CSTTransformer(Transformer):
             raise Exception(f"Line {self.line_number(cls)}: Cannot use {offender} as a type parameter")
         type_parameters = []
         if not isinstance(name.type_params, NoneAttr):
-            type_parameters = [
-                TypeParameter.make(t.cls.data, class_name, None if not bound_list or t.cls.data not in bound_list else bound_list[t.cls.data], self.file_path)
-                for t in name.type_params
-            ]
+            bounds = bound_list or {}
+            type_parameters = [TypeParameter.make(t.cls.data, class_name, bounds.get(t.cls.data)) for t in name.type_params]
         valid_supertype = lambda typ: isinstance(typ, FatPtr) or isinstance(typ, QualifiedType)
         if supertype_list and any(not valid_supertype(typ) for typ in supertype_list):
             offender = next(typ for typ in supertype_list if not valid_supertype(typ))
@@ -208,7 +222,7 @@ class CSTTransformer(Transformer):
 
         for method in methods:
             method.defining_class = class_def
-            method.type_params = [TypeParameter.make(ident.value, class_name, None, self.file_path) for ident in method.type_params]
+            method.type_params = [TypeParameter.make(ident.value, class_name) for ident in method.type_params]
             if isinstance(method, Getter):
                 field_name = "@" + method.name
                 m_fields = [field for field in fields if field.name == field_name]

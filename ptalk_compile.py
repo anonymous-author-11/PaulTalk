@@ -2,10 +2,10 @@ import time
 
 start_time = time.time()
 
-from parser import parse, source_directories
+from parser import module_declaration, parse, source_directories
 from AST import silent, AST
 from program_repository import ProgramRepository
-from qualified_names import main_symbol_name, qualified_file_stem
+from qualified_names import SYMBOL_NAMING_VERSION, main_symbol_name, qualified_file_stem
 from compilation_target import CompilationTarget
 from variants import ModuleSources
 from xdsl.dialects.builtin import ModuleOp, StringAttr
@@ -85,7 +85,8 @@ class CompilationJob:
         if input_path.suffix != ".mini": raise Exception(f"Input path {input_path} should point to a .mini file.")
 
         self.build = BuildDirectory(build_dir, debug)
-        self.dependencies = Dependencies(self.build, show_deps)
+        self.repository = ProgramRepository(parse, module_declaration)
+        self.dependencies = Dependencies(self.build, show_deps, self.repository.module_id)
         self.input = SourceFile(input_path.resolve(), self.build)
         self.time_printer = OptionalPrinter(timings)
         self.status_printer = OptionalPrinter(not silent[0])
@@ -93,8 +94,6 @@ class CompilationJob:
         if backend not in ("region", "bump", "gc"): raise ValueError(f"Unknown allocation backend: {backend}")
         self.backend = backend
         self.target = CompilationTarget.from_triple(target) if target else CompilationTarget.host()
-        self.repository = ProgramRepository(parse)
-
         self.output_path = None
         if not output: return
         self.output_path = Path(output)
@@ -165,6 +164,7 @@ class CompilationJob:
         ast.typeflow()
         self.dependencies.graph = ast.global_scope.comp_unit.dependency_graph
         self.dependencies.input_path = self.input.path
+        self.repository.validate_module_ids([self.input.path, *self.dependencies.selected_list(self.target)])
         self.dependencies.print()
         self.record_time("after_typeflow")
 
@@ -365,7 +365,7 @@ class CompilationJob:
         utils_ir = run_checked(link_utils)
 
         # use the correct main function
-        main_symbol = main_symbol_name(self.input.path)
+        main_symbol = main_symbol_name(self.repository.module_id(self.input.path))
         utils_ir = utils_ir.replace(main_symbol, "main")
         utils_ir = clean_lto_metadata(utils_ir)
         utils_ir = remove_invariant_on_globals(utils_ir)
@@ -706,9 +706,10 @@ class Dependencies:
     _recompile_list: list
     input_path: Path
 
-    def __init__(self, build, print_graph: bool):
+    def __init__(self, build, print_graph: bool, module_id):
         self.print_graph = print_graph
         self.build = build
+        self.module_id = module_id
         self._list = None
         self._recompile_list = None
         self.input_path = None
@@ -798,6 +799,7 @@ class SourceFile:
         deps = dependencies.graph.descendants(self.path)
         sorted_deps = [p for p in dependencies.list if p in deps]
         self.dependencies = sorted_deps
+        self.module_id = dependencies.module_id
 
     @property
     def bc_file(self):
@@ -808,12 +810,12 @@ class SourceFile:
         return self.build.hashes_folder / f"{qualified_file_stem(self.path)}.hash"
 
     def source_hash(self) -> bytes:
-        hashes = []
+        combined = hashlib.sha256(SYMBOL_NAMING_VERSION)
         for path in (*self.dependencies, self.path):
-            with open(path, 'rb') as f:
-                hash_object = hashlib.file_digest(f, 'sha256')
-                hashes.append(hash_object.hexdigest().encode("utf-8"))
-        return b''.join(hashes)
+            combined.update(hashlib.sha256(path.read_bytes()).digest())
+            combined.update(str(self.module_id(path)).encode("utf-8"))
+            combined.update(b"\0")
+        return combined.digest()
 
     def already_perfect(self) -> bool:
         if not (self.hash_file.exists() and self.bc_file.exists()): return False

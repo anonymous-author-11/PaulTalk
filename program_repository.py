@@ -5,6 +5,7 @@ from AST import Class, FileImportTarget, FunctionDecl
 from export_surface import AliasDecl, ExportSurface, ResolvedAliasExport, ResolvedClassExport, ResolvedFunctionExport
 from hi import Buffer, Coroutine, FatPtr, Function, Intersection, NoneAttr, Tuple, TypeParameter, Union
 from import_resolution import resolve_import_target
+from module_identity import ModuleIdentityResolver
 from qualified_names import logical_module_path
 from scope import Scope
 from variants import ModuleSources, Variants
@@ -18,11 +19,15 @@ class ImplicitImport:
 
 class ProgramRepository:
 
-    def __init__(self, parse_file):
+    def __init__(self, parse_file, module_declaration):
         self.parse_file = parse_file
         self.import_programs = {}
         self.import_surfaces = {}
         self.core_closures = {}
+        self.identities = ModuleIdentityResolver(module_declaration)
+
+    def module_id(self, path):
+        return self.identities.resolve(path)
 
     def core_prelude_target(self, node_info):
         return resolve_import_target(CORE_PRELUDE, node_info.filepath, node_info)
@@ -92,7 +97,19 @@ class ProgramRepository:
             scope.merge_ops(sandbox)
 
     def remember_program(self, program, scope):
+        program.bind_module_id(self.module_id(program.info.filepath))
         self.import_programs[program.info.filepath.resolve()] = (program, scope)
+
+    def validate_module_ids(self, paths):
+        modules = {}
+        for path in paths:
+            logical_path = logical_module_path(path)
+            module_id = self.module_id(logical_path)
+            previous = modules.setdefault(module_id, logical_path)
+            if previous == logical_path: continue
+            message = f"Modules {previous} and {logical_path} both resolve to module ID {module_id}. "
+            message += "Add or change a module declaration in an ancestor index.mini file."
+            raise Exception(message)
 
     def load_program_context(self, comp_unit, filepath: Path):
         resolved_path = self.source_path(filepath)
