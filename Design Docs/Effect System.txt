@@ -367,3 +367,54 @@ class CoroIterator[T] extends Iterator[T] {
         return nil;
     }
 }
+
+
+-----
+
+class Catcher extends ExceptionHandler {
+	@catch_work : (e : Exception)
+
+	def init(@catch_work : (e : Exception)) {}
+
+	handler raise(e : Exception) uses err  {
+		@catch_work.call(e);
+		return;
+	}
+}
+
+f = File{"foo.txt"};
+do {
+	computation(f);
+} with err (e : Exception) => {
+	f.close();
+	err.raise(e);
+} with scheduler NoOpScheduler{};
+
+def computation(f : File) uses (err : ExceptionHandler) {
+	...
+	err.raise(Exception{"division by zero!"});
+	...
+}
+
+my_coro = Coro{fn, a, b, c};
+my_coro.call();
+
+vs
+
+my_coro = do {
+	coro.yield();
+	fn(a,b,c);
+} with coro;
+
+
+my_coro = do {
+	coro.yield();
+	fn(a, b, c);
+};
+
+do {
+	fn(a,b,c);
+} with err (e : Exception) => {
+	file.close();
+	err.raise(e);
+}
