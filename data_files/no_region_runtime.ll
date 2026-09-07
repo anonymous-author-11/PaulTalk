@@ -4,31 +4,10 @@ define void @runtime_init() alwaysinline {
 
 declare ptr @llvm.threadlocal.address(ptr) speculatable memory(none) willreturn nounwind
 declare noalias ptr @bump_malloc_wrapper(i64 noundef %size, ptr %current_ptr, ptr %committed_ptr) memory(none, argmem: readwrite, inaccessiblemem: readwrite) noinline mustprogress nofree nounwind willreturn allockind("alloc,zeroed") allocsize(0) "alloc-family"="malloc"
+declare ptr @OutputRegionSlot(i32) alwaysinline mustprogress nofree nosync nounwind willreturn memory(read)
 
 @current_ptr = external dso_local thread_local(localexec) global ptr
 @committed_ptr = external dso_local thread_local(localexec) global ptr
-@output_region_frame = dso_local thread_local(localexec) global ptr null, align 8
-
-define ptr @SetOutputRegionFrame(ptr %frame) alwaysinline mustprogress nofree nosync nounwind willreturn memory(readwrite) {
-  %tls = call ptr @llvm.threadlocal.address(ptr @output_region_frame) memory(none) willreturn nounwind
-  %previous = load ptr, ptr %tls, align 8
-  store ptr %frame, ptr %tls, align 8
-  ret ptr %previous
-}
-
-define void @RestoreOutputRegionFrame(ptr %previous) alwaysinline mustprogress nofree nosync nounwind willreturn memory(write) {
-  %tls = call ptr @llvm.threadlocal.address(ptr @output_region_frame) memory(none) willreturn nounwind
-  store ptr %previous, ptr %tls, align 8
-  ret void
-}
-
-define ptr @OutputRegionSlot(i32 %index) alwaysinline mustprogress nofree nosync nounwind willreturn memory(read) {
-  %tls = call ptr @llvm.threadlocal.address(ptr @output_region_frame) memory(none) willreturn nounwind
-  %frame = load ptr, ptr %tls, align 8
-  %slot = getelementptr inbounds ptr, ptr %frame, i32 %index
-  ret ptr %slot
-}
-
 define ptr @MaterializeRegion(ptr nocapture %cell) alwaysinline mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite) {
   %handle = load ptr, ptr %cell, align 8
   %is_null = icmp eq ptr %handle, null
@@ -51,7 +30,7 @@ define void @RemoveRegionExact(ptr %region) alwaysinline willreturn mustprogress
   ret void
 }
 
-define noalias ptr @Allocate(ptr %region, i64 %size) alwaysinline {
+define noalias ptr @Allocate(ptr %region, i64 %size) alwaysinline allockind("alloc,zeroed") allocsize(1) "alloc-family"="malloc" {
   %current_ptr = call ptr @llvm.threadlocal.address(ptr @current_ptr) memory(none) willreturn nounwind
   %committed_ptr = call ptr @llvm.threadlocal.address(ptr @committed_ptr) memory(none) willreturn nounwind
   %allocation = call noalias ptr @bump_malloc_wrapper(i64 %size, ptr %current_ptr, ptr %committed_ptr) memory(none, argmem: readwrite, inaccessiblemem: readwrite) mustprogress nofree nounwind willreturn allockind("alloc,zeroed") allocsize(0) "alloc-family"="malloc"

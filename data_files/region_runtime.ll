@@ -43,9 +43,6 @@ source_filename = "region_runtime.ll"
 ; Region id 0 is the always-dead pseudo-region.
 @g_next_region_id = global i32 1, align 4
 
-@output_region_frame = dso_local thread_local(localexec) global ptr null, align 8
-
-
 ; --- External Function Declarations ---
 
 ; From utils.ll / os-specific files
@@ -56,6 +53,8 @@ declare void @virtual_commit(ptr, i64)
 declare i1 @virtual_reset(ptr, i64)
 
 declare void @commit_bump_pages(ptr, ptr)
+
+declare ptr @OutputRegionSlot(i32) alwaysinline mustprogress nofree nosync nounwind willreturn memory(read)
 
 declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nocallback nofree nounwind willreturn memory(argmem: write)
@@ -439,26 +438,6 @@ remove:
 
 exit:
   ret void
-}
-
-define ptr @SetOutputRegionFrame(ptr %frame) alwaysinline mustprogress nofree nosync nounwind willreturn memory(readwrite) {
-  %tls = call ptr @llvm.threadlocal.address(ptr @output_region_frame) memory(none) willreturn nounwind
-  %previous = load ptr, ptr %tls, align 8
-  store ptr %frame, ptr %tls, align 8
-  ret ptr %previous
-}
-
-define void @RestoreOutputRegionFrame(ptr %previous) alwaysinline mustprogress nofree nosync nounwind willreturn memory(write) {
-  %tls = call ptr @llvm.threadlocal.address(ptr @output_region_frame) memory(none) willreturn nounwind
-  store ptr %previous, ptr %tls, align 8
-  ret void
-}
-
-define ptr @OutputRegionSlot(i32 %index) alwaysinline mustprogress nofree nosync nounwind willreturn memory(read) {
-  %tls = call ptr @llvm.threadlocal.address(ptr @output_region_frame) memory(none) willreturn nounwind
-  %frame = load ptr, ptr %tls, align 8
-  %slot = getelementptr inbounds ptr, ptr %frame, i32 %index
-  ret ptr %slot
 }
 
 define ptr @MaterializeRegion(ptr nocapture %cell) alwaysinline mustprogress nofree nounwind willreturn memory(none, argmem: readwrite, inaccessiblemem: readwrite) {

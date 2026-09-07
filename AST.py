@@ -18,7 +18,7 @@ from scope import (
     CallableRegions, check_callable_lifetime_constraints, coalesce_output_regions, expand_alias_groups, expand_alias_groups_for_types,
     expand_call_constraints,
     check_function_lifetime_constraints, function_entry_region_names, type_region_param_names,
-    init_output_region_layout, record_lifetime_results, type_region_layout,
+    init_output_region_layout, record_lifetime_results,
     build_hashtable, build_offset_table
 )
 from method_dispatch import *
@@ -1664,7 +1664,7 @@ class FunctionLiteral(Expression):
 
     def check_lifetime_constraints(self, body_scope):
         if self.lifetime_checked: return
-        output_layout = type_region_layout(body_scope, "ret", self.return_type())
+        output_layout = body_scope.type_env.region_layout("ret", self.return_type())
         self.output_region_slots = output_layout.slots
         found_facts = body_scope.points_to_facts.copy()
         for required_name in body_scope.required_region_names:
@@ -2385,7 +2385,7 @@ class FunctionCall(Expression):
         self.ensure_valid_arg_types(scope, func)
         type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
         ret_type = type_env.simplify(func.return_type()) if func.return_type() else None
-        layout = type_region_layout(scope, self.info.id, ret_type)
+        layout = scope.type_env.region_layout(self.info.id, ret_type)
         self.output_region_names = layout.names if func.provides_output_regions else ()
         self.output_region_ids = layout.slots if func.provides_output_regions else ()
         self.apply_constraints(scope, ret_type)
@@ -2730,7 +2730,7 @@ class MethodCall(Expression):
         scope.points_to_facts = scope.points_to_facts.union(expanded_constraints)
 
     def configure_output_regions(self, scope, behavior, broad, specialized, rec_typ):
-        layouts = [type_region_layout(scope, self.info.id, typ) for typ in (broad, specialized)]
+        layouts = [scope.type_env.region_layout(self.info.id, typ) for typ in (broad, specialized)]
         physical_layouts = [layouts[1]]
         if behavior.name == "init":
             definition = behavior.methods[0].definition
@@ -2800,17 +2800,20 @@ class CoroutineCall(MethodCall):
         coro = self.receiver.codegen(scope)
         operands = [coro]
         self_type = self.exprtype(scope)
-        union = scope.simplify(Union.from_list([Nil(), self_type]))
+        coro_type = self.receiver.exprtype(scope)
+        exchange_type = scope.simplify(Union.from_list([Nil(), coro_type.yield_type]))
+        state_type = scope.type_env.coroutine_layout(coro_type).typ
         if len(self.arguments) > 0:
-            cast = scope.cast(self.arguments[0].codegen(scope), self.arguments[0].exprtype(scope), union)
-            unwrap = UnwrapOp.create(operands=[cast.results[0]], result_types=[union.base_typ()])
+            cast = scope.cast(self.arguments[0].codegen(scope), self.arguments[0].exprtype(scope), exchange_type)
+            unwrap = UnwrapOp.create(operands=[cast.results[0]], result_types=[exchange_type.base_typ()])
             scope.region.last_block.add_ops([cast, unwrap])
             operands = [coro, unwrap.results[0]]
+        attrs = {"state_type":state_type}
         if self_type == Nothing():
-            call_op = CoroCallOp.create(operands=operands)
+            call_op = CoroCallOp.create(operands=operands, attributes=attrs)
             scope.region.last_block.add_op(call_op)
             return
-        call_op = CoroCallOp.create(operands=operands, result_types=[self_type.base_typ()])
+        call_op = CoroCallOp.create(operands=operands, attributes=attrs, result_types=[self_type.base_typ()])
         wrap = WrapOp.make(call_op.results[0], self_type)
         scope.region.last_block.add_ops([call_op, wrap])
         return wrap.results[0]
@@ -2818,10 +2821,15 @@ class CoroutineCall(MethodCall):
     def result(self, scope):
         coro = self.receiver.codegen(scope)
         self_type = self.exprtype(scope)
-        operand = llvm.LoadOp(coro, llvm.LLVMPointerType.opaque())
-        get_result = CoroGetResultOp.create(operands=[operand.results[0]], result_types=[self_type.base_typ()])
+        coro_type = self.receiver.exprtype(scope)
+        layout = scope.type_env.coroutine_layout(coro_type)
+        state_type = layout.typ
+        get_result = CoroGetResultOp.create(operands=[coro], attributes={"state_type":state_type}, result_types=[self_type.base_typ()])
         wrap = WrapOp.make(get_result.results[0], self_type)
-        scope.region.last_block.add_ops([operand, get_result, wrap])
+        scope.region.last_block.add_ops([get_result, wrap])
+        if layout.output_count:
+            name = f"{self.receiver.info.id}.$ret0"
+            if not scope.region_operand(name): raise Exception(f"{self.info}: Could not retrieve coroutine result region {name}.")
         return wrap.results[0]
 
     def exprtype(self, scope):
@@ -2837,12 +2845,18 @@ class CoroutineCall(MethodCall):
             return union
         if self.method != "result":
             raise Exception(f"{self.info}: Method {self.method} not available for type Coroutine.")
-        self_type = self.receiver.exprtype(scope).return_type
+        coro_type = self.receiver.exprtype(scope)
+        self_type = coro_type.return_type
         if self_type == Nothing():
             raise Exception(f"{self.info}: Coroutine has no return type.")
         if len(self.arguments) > 0:
             raise Exception(f"{self.info}: Coroutine.result() takes no arguments.")
         union = scope.simplify(Union.from_list([Nil(), self_type]))
+        result_layout = scope.type_env.region_layout(self.info.id, union)
+        facts = scope.type_env.constraints_of(coro_type).map({"self":self.receiver.info.id})
+        facts = facts.union(scope.type_env.constraints_of(union).map({"self":self.info.id}))
+        for i, name in enumerate(result_layout.slots): facts.add((name, "==", f"{self.receiver.info.id}.$ret{i}"))
+        scope.points_to_facts = scope.points_to_facts.union(facts)
         return union
 
 @dataclass
@@ -2886,7 +2900,7 @@ class FunctionLiteralCall(MethodCall):
             if not scope.subtype(self.arguments[i].exprtype(scope), param):
                 raise Exception(f"{self.info}: argument type {self.arguments[i].exprtype(scope)} not subtype of declared parameter type {param} for parameter #{i + 1}")
         ret_typ = None if rec_typ.return_type == Nothing() else rec_typ.return_type
-        layout = type_region_layout(scope, self.info.id, ret_typ)
+        layout = scope.type_env.region_layout(self.info.id, ret_typ)
         self.output_region_names = layout.names
         self.output_region_ids = layout.slots
         self.apply_constraints(scope, ret_typ)
@@ -4077,7 +4091,7 @@ class MethodDef(Statement):
 
     def callable_output_layout(self, body_scope):
         broad_return = body_scope.behavior.broad_return_type() if body_scope.behavior else self.return_type()
-        layouts = [type_region_layout(body_scope, "ret", broad_return)]
+        layouts = [body_scope.type_env.region_layout("ret", broad_return)]
         if self.name == "init":
             self_type = body_scope.simplify(self.defining_class.cls.type())
             layouts.append(init_output_region_layout(body_scope, "self", self_type, self.params))
@@ -6583,41 +6597,62 @@ class ReturnValue(Return):
 class CoCreate(Expression):
     name: str
     args: List[Expression]
+    output_region_ids: tuple[str, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
 
     @property
     def subexpressions(self):
         return [*self.args]
 
+    @property
+    def created_ids(self):
+        return {self.info.id, *self.output_region_ids} | super().created_ids
+
+    @property
+    def deferred_region_ids(self):
+        return {*self.output_region_ids} | super().deferred_region_ids
+
     def codegen(self, scope):
         func_type = self.args[0].exprtype(scope)
         self_type = self.exprtype(scope)
-        self.generate_arg_passer(scope, self_type, func_type)
-        self.generate_buffer_filler(scope, self_type)
+        param_types = [*func_type.param_types.data]
+        state_type = scope.type_env.coroutine_layout(self_type, param_types).typ
+        self.generate_trampoline(scope, state_type, func_type)
         args = [arg.codegen(scope) for arg in self.args]
-        unwrapped = [UnwrapOp.create(operands=[arg], result_types=[self.args[1:][i].exprtype(scope).base_typ()]) for (i, arg) in enumerate(args[1:])]
-        attr_dict = {"arg_passer":SymbolRefAttr(self.name + "_passer"), "buffer_filler":SymbolRefAttr(self.name + "_buffer_filler")}
-        
-        create_op = CoroCreateOp.create(operands=[args[0], *[x.results[0] for x in unwrapped]], attributes=attr_dict, result_types=[self_type])
-        scope.region.last_block.add_ops([*unwrapped, create_op])
+        casts = [scope.cast(arg, self.args[i + 1].exprtype(scope), param_types[i]) for i, arg in enumerate(args[1:])]
+        unwrapped = [UnwrapOp.create(operands=[cast.results[0]], result_types=[param_types[i].base_typ()]) for i, cast in enumerate(casts)]
+        region = scope.region_for_expr(self.info.id)
+        if not region: raise Exception(f"{self.info}: Could not find coroutine region handle.")
+        output_handle = None
+        if self.output_region_ids:
+            name = scope.region_mapping.get(self.output_region_ids[0], self.output_region_ids[0])
+            if name in scope.output_region_slots: output_handle = scope.region_operand(name)
+            if not output_handle: output_handle = scope.region_from_source(name) or scope.equivalent_region_operand(name)
+        attrs = {
+            "trampoline":SymbolRefAttr(self.name + "_trampoline"),
+            "state_type":state_type,
+        }
+        operands = [args[0], region, *[op.results[0] for op in unwrapped]]
+        create_op = CoroCreateOp.create(operands=operands, attributes=attrs, result_types=[self_type])
+        output_slots = [CoroutineRegionSlotOp.make(create_op.results[0], i, state_type) for i in range(len(self.output_region_ids))]
+        scope.region.last_block.add_ops([*casts, *unwrapped, create_op, *output_slots])
+        if output_handle:
+            scope.region.last_block.add_ops([llvm.StoreOp(output_handle, slot.results[0]) for slot in output_slots])
+        if self.output_region_ids:
+            cell = output_slots[0].results[0] if not output_handle else None
+            scope.bind_region(self.output_region_ids[0], output_handle, cell, transient=True)
         return create_op.results[0]
 
-    def generate_arg_passer(self, scope, self_type, func_type):
-        arg_types = [arg.exprtype(scope) for arg in self.args]
-        attr_dict = {"func_name":StringAttr(self.name + "_passer"), "arg_types":ArrayAttr([t.base_typ() for t in arg_types[1:]])}
+    def generate_trampoline(self, scope, state_type, func_type):
+        ret_type = llvm.LLVMVoidType() if func_type.return_type == Nothing() else func_type.return_type.base_typ()
+        attrs = {
+            "func_name": StringAttr(self.name + "_trampoline"),
+            "state_type": state_type,
+            "ret_type": ret_type,
+        }
         if func_type.return_type != Nothing():
-            attr_dict["ret_type"] = func_type.return_type.base_typ()
-            union_like = isinstance(func_type.return_type, Union) or isinstance(func_type.return_type, FatPtr) or isinstance(func_type.return_type, TypeParameter)
-            if not union_like: attr_dict["ret_flag"] = func_type.return_type.symbol()
-        attr_dict["yield_type"] = scope.simplify(Union.from_list([Nil(), arg_types[0].yield_type])).base_typ()
-        op = ArgPasserOp.create(attributes=attr_dict)
-        scope.comp_unit.toplevel_ops.append(op)
-        scope.region.last_block.add_op(op)
-
-    def generate_buffer_filler(self, scope, self_type):
-        arg_types = [arg.exprtype(scope) for arg in self.args]
-        attr_dict = {"func_name":StringAttr(self.name + "_buffer_filler"), "arg_types":ArrayAttr([t.base_typ() for t in arg_types[1:]])}
-        attr_dict["yield_type"] = scope.simplify(Union.from_list([Nil(), arg_types[0].yield_type])).base_typ()
-        op = BufferFillerOp.create(attributes=attr_dict)
+            union_like = isinstance(func_type.return_type, (Union, FatPtr, TypeParameter))
+            if not union_like: attrs["ret_flag"] = func_type.return_type.symbol()
+        op = CoroTrampolineOp.create(attributes=attrs)
         scope.comp_unit.toplevel_ops.append(op)
         scope.region.last_block.add_op(op)
 
@@ -6630,6 +6665,16 @@ class CoCreate(Expression):
         if len(arg_types) > 1 and any(not scope.subtype(a, b) for (a,b) in zip(arg_types[1:], arg_types[0].param_types)):
             a,b = next(iter((a, b) for (a,b) in zip(arg_types[1:], arg_types[0].param_types) if not scope.subtype(a, b)))
             raise Exception(f"{self.info}: Coroutine argument type {a} is not a subtype of declared parameter type {b} for function {self.args[0].name}")
+        scope.points_to_facts.add((self.info.id, "==", self.info.id))
+        output_layout = scope.type_env.region_layout("ret", arg_types[0].return_type)
+        self.output_region_ids = tuple(f"{self.info.id}.$ret{i}" for i in range(len(output_layout.slots)))
+        for name in self.output_region_ids: scope.points_to_facts.add((self.info.id, "<", name))
+        for arg, arg_type in zip(self.args[1:], arg_types[1:]):
+            if not is_value_type(arg_type): scope.points_to_facts.add((self.info.id, "<", arg.info.id))
+        roots = {arg.info.id:typ for arg, typ in zip(self.args[1:], arg_types[1:])}
+        roots.update(dict.fromkeys(self.output_region_ids))
+        facts = expand_call_constraints(scope, Constraints(all_alias=True), roots, roots)
+        scope.points_to_facts = scope.points_to_facts.union(facts)
         ret_type = arg_types[0].return_type if arg_types[0].return_type == Nothing() else scope.simplify(Union.from_list([Nil(), arg_types[0].return_type]))
         param_type = scope.simplify(Union.from_list([Nil(), arg_types[0].yield_type]))
         return Coroutine([ArrayAttr([param_type]), arg_types[0].yield_type, ret_type])
@@ -6646,20 +6691,23 @@ class CoYield(Expression):
         return [self.arg] if self.arg else []
 
     def codegen(self, scope):
+        exception_type = FatPtr.basic("Exception")
+        exception_or_nil = Union.from_list([exception_type, Nil()])
+        if scope.method:
+            exchange_type = scope.simplify(Union.from_list([scope.method.definition.yield_type, Nil()]))
+        else:
+            exchange_type = exception_or_nil
         if not self.arg:
-            yield_op = CoroYieldOp.make()
+            yield_op = CoroYieldOp.make(exchange_type.base_typ())
             scope.region.last_block.add_op(yield_op)
             return
         self_type = self.exprtype(scope)
-        exception_type = FatPtr.basic("Exception")
-        exception_or_nil = Union.from_list([exception_type, Nil()])
-        to_type = exception_or_nil if not scope.method else scope.simplify(Union.from_list([scope.method.definition.yield_type, Nil()]))
         arg_type = self.arg.exprtype(scope)
         cold = scope.subtype(arg_type, exception_type)
-        cast = scope.cast(self.arg.codegen(scope), arg_type, to_type)
-        unwrap = UnwrapOp.create(operands=[cast.results[0]], result_types=[to_type.base_typ()])
-        yield_op = CoroYieldOp.make(unwrap.results[0], self_type.base_typ(), cold)
-        wrap = WrapOp.make(yield_op.results[0], self_type)
+        cast = scope.cast(self.arg.codegen(scope), arg_type, exchange_type)
+        unwrap = UnwrapOp.create(operands=[cast.results[0]], result_types=[exchange_type.base_typ()])
+        yield_op = CoroYieldOp.make(exchange_type.base_typ(), unwrap.results[0], self_type.base_typ(), cold)
+        wrap = WrapOp.make(yield_op.result, self_type)
         scope.region.last_block.add_ops([cast, unwrap, yield_op, wrap])
         return wrap.results[0]
 

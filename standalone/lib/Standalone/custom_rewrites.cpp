@@ -92,32 +92,6 @@ static LogicalResult makeStruct(PatternRewriter &rewriter, PDLResultList &result
   return success();
 }
 
-static Attribute coroFrame(PatternRewriter &rewriter, Type inputType) {
-  
-  // Get the context
-  MLIRContext *context = rewriter.getContext();
-  
-  // Create opaque pointer type and array
-  Type ptrType = LLVM::LLVMPointerType::get(context);  // Opaque pointer
-  Type arrayType = LLVM::LLVMArrayType::get(ptrType, 3);
-  Type i1Type = rewriter.getIntegerType(1);
-  
-  // Build the struct type
-  SmallVector<Type, 5> structElements{
-    ptrType,           // !llvm.ptr
-    arrayType,         // !llvm.array<3 x ptr>
-    ptrType,           // !llvm.ptr
-    i1Type,            // i1
-    inputType          // %input_type
-  };
-  
-  // Create the LLVM struct type
-  auto structType = LLVM::LLVMStructType::getLiteral(context, structElements);
-  auto structAttr = TypeAttr::get(structType);
-  
-  return mlir::cast<Attribute>(structAttr);
-}
-
 static Attribute vtableType(PatternRewriter &rewriter, Attribute attr) {
 
   // Extract size from integer attribute - need to cast to Attribute first
@@ -689,8 +663,6 @@ struct MyCustomPass : public PassWrapper<MyCustomPass, OperationPass<ModuleOp>> 
         "array_from_size_and_type", arrayFromSizeAndType);
     patternList.getPDLPatterns().registerRewriteFunction(
         "vtable_buffer_size", vtableBufferSize);
-    patternList.getPDLPatterns().registerRewriteFunction(
-        "coro_frame", coroFrame);
     patternList.getPDLPatterns().registerRewriteFunction(
         "add_region", addRegion);
     patternList.getPDLPatterns().registerRewriteFunction(

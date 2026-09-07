@@ -8,7 +8,7 @@ source_filename = "UtilsModule"
 ; External function declarations
 declare i32 @printf(ptr, ...) memory(argmem: readwrite, inaccessiblemem: readwrite)
 declare i32 @puts(ptr) memory(argmem: read, inaccessiblemem: readwrite)
-declare void @exit()
+declare void @exit(i32) noreturn
 declare noalias ptr @malloc(i64)
 declare noalias ptr @GC_malloc(i64)
 declare noalias ptr @calloc(i64, i64)
@@ -18,7 +18,7 @@ declare ptr @llvm.frameaddress(i32)
 declare i64 @llvm.umax.i64(i64, i64) speculatable memory(none) willreturn nounwind
 declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64, i1) memory(none, argmem: readwrite) willreturn nounwind
 
-declare void @report_exception( {ptr} )
+declare void @report_exception({ ptr, ptr })
 
 @i32_string = constant [4 x i8] c"%d\0A\00"
 @u32_string = constant [4 x i8] c"%u\0A\00"
@@ -28,8 +28,7 @@ declare void @report_exception( {ptr} )
 @float_string = constant [4 x i8] c"%f\0A\00"
 @exception_message = constant [45 x i8] c"Error: uncaught exception. Program aborted.\0A\00"
 @always_one = linkonce thread_local global i1 1
-@into_caller_buf = external thread_local global [3 x ptr]
-@current_coroutine = external thread_local global ptr
+@exception_handler_buf = private thread_local(localexec) global [3 x ptr] zeroinitializer
 
 @__global_argc = global i32 0
 @__global_argv = global ptr null
@@ -50,8 +49,8 @@ declare void @virtual_commit(ptr, i64)
 ; An OS-agnostic API to reset a reserved memory region
 declare i1 @virtual_reset(ptr, i64)
 
-declare ptr @coroutine_create(ptr, ptr)
-declare void @arg_passer(ptr)
+declare ptr @get_current_coroutine()
+declare void @coroutine_set_exception_handler(ptr)
 
 ; An OS-agnostic API to make trampoline code executable
 declare void @anoint_trampoline(ptr %tramp) mustprogress nofree nosync nounwind willreturn memory(none, inaccessiblemem: readwrite)
@@ -259,27 +258,35 @@ define void @setup_landing_pad(i32 %argc, ptr %argv) {
   %region = call noalias ptr @virtual_reserve(i64 5368709120) mustprogress nofree nounwind willreturn allockind("alloc,zeroed") allocsize(0) "alloc-family"="malloc"
   store ptr %region, ptr @current_ptr
   store ptr %region, ptr @committed_ptr
-  %buf_first_word = getelementptr [3 x ptr], ptr @into_caller_buf, i32 0, i32 0
-  %buf_second_word = getelementptr [3 x ptr], ptr @into_caller_buf, i32 0, i32 1
-  %buf_third_word = getelementptr [3 x ptr], ptr @into_caller_buf, i32 0, i32 2
+  %buf_first_word = getelementptr [3 x ptr], ptr @exception_handler_buf, i32 0, i32 0
+  %buf_second_word = getelementptr [3 x ptr], ptr @exception_handler_buf, i32 0, i32 1
+  %buf_third_word = getelementptr [3 x ptr], ptr @exception_handler_buf, i32 0, i32 2
   %sp = call ptr @llvm.stacksave() mustprogress nocallback nofree nosync nounwind willreturn
   store ptr %sp, ptr %buf_first_word
   store ptr blockaddress(@setup_landing_pad, %landing_pad), ptr %buf_second_word
   store ptr %sp, ptr %buf_third_word
-  %current_coroutine = call ptr @coroutine_create(ptr @setup_landing_pad, ptr @arg_passer)
-  store ptr %current_coroutine, ptr @current_coroutine
+  call void @coroutine_set_exception_handler(ptr @exception_handler_buf)
   %result = call i1 @returns_one()
   br i1 %result, label %exit, label %landing_pad
 
 landing_pad:
-  %ok = call i32 @printf(ptr @string_string, ptr @exception_message)
-  %cc = load { ptr }, ptr @current_coroutine
-  call void @report_exception({ ptr } %cc)
-  call void @exit()
+  call void @report_uncaught()
   unreachable
 
 exit:
   ret void
+}
+
+; Startup has returned before this path is entered through the saved context.
+; Recompute TLS in a fresh frame rather than reusing startup registers or spills.
+define internal void @report_uncaught() cold noinline noreturn {
+  %ok = call i32 @printf(ptr @string_string, ptr @exception_message)
+  %state = call ptr @get_current_coroutine()
+  %handle_state = insertvalue { ptr, ptr } poison, ptr %state, 0
+  %handle = insertvalue { ptr, ptr } %handle_state, ptr null, 1
+  call void @report_exception({ ptr, ptr } %handle)
+  call void @exit(i32 1)
+  unreachable
 }
 
 define i64 @hash_to_index(i64 %tbl_size, i64 %hash_coef, i64 %cand_id) alwaysinline {

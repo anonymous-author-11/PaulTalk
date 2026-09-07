@@ -204,8 +204,13 @@ class LowerMid(ModulePass):
             LowerSetField(),
             LowerGetTypeField(),
             LowerRegionOfBuffer(),
-            LowerArgPasser(),
-            LowerBufferFiller(),
+            LowerRegionOfCoroutine(),
+            LowerCoroutineRegionSlot(),
+            LowerCoroTrampoline(),
+            LowerCoroCreate(),
+            LowerCoroCall(),
+            LowerCoroYield(),
+            LowerCoroGetResult(),
             LowerCheckFlag(),
             LowerParameterization(),
             LowerPrint(),
@@ -229,7 +234,6 @@ class LowerMid(ModulePass):
             #LowerParameterizationIndexation(),
             #LowerParameterizationsArray(),
             #LowerGlobalFptr(),
-            #LowerUtilsAPI(),
             #LowerSetFlag(),
             #LowerBox(),
             #LowerFromBuffer()
@@ -238,14 +242,11 @@ class LowerMid(ModulePass):
             #LowerNarrow(),
             #LowerPlaceIntoBuffer(),
             #LowerCreateTuple(),
-            #LowerCoroYield(),
-            #LowerCoroCall(),
             #LowerPrelude(),
             #LowerPrintfDecl(),
             #LowerPrintF(),
             #LowerUnbox(),
             #LowerToFatPtr(),
-            #LowerCoroCreate(),
             #LowerReUnionize(),
             #LowerTypID(),
             #LowerRefer(),
@@ -262,8 +263,6 @@ class LowerMid(ModulePass):
             #LowerLogical(),
             #LowerGlobalStr(),
             #LowerExternalTypeDef(),
-            #LowerCoroGetResult(),
-            #LowerCoroSetResult(),
             #LowerNext(),
             #LowerTypeSize(),
             #LowerGetFlag(),
@@ -516,8 +515,11 @@ class LowerReabstract(RewritePattern):
         if frame: f_block.add_op(RestoreOutputRegionFrameOp.make(frame.results[0]))
         f_block.add_op(func.Return(unwrap.results[0]) if has_return else func.Return())
         f_body = Region([f_block])
-        dict_ary = ArrayAttr([DictionaryAttr({"llvm.nest":UnitAttr()}), *[DictionaryAttr({}) for arg in to_typ.param_types.data]])
-        func_def = func.FuncOp(wrapper_name, FunctionType.from_lists([t.base_typ() for t in to_typ.param_types.data], ret_type), f_body, arg_attrs=dict_ary)
+        value_attrs = [DictionaryAttr({}) for _ in to_typ.param_types.data]
+        arg_attrs = [DictionaryAttr({"llvm.nest":UnitAttr()}), *value_attrs]
+        dict_ary = ArrayAttr(arg_attrs)
+        inputs = [t.base_typ() for t in to_typ.param_types.data]
+        func_def = func.FuncOp(wrapper_name, FunctionType.from_lists(inputs, ret_type), f_body, arg_attrs=dict_ary)
         top_level = get_parent_module(op)
         rewriter.insert_op_before(func_def, top_level.body.block.first_op)
 
@@ -893,6 +895,26 @@ class LowerRegionOfBuffer(RewritePattern):
         rewriter.inline_block_before_matched_op(Block([payload, header]))
         rewriter.replace_matched_op(region)
 
+class LowerRegionOfCoroutine(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: RegionOfCoroutineOp, rewriter: PatternRewriter):
+        active_slot = llvm.GEPOp(op.coroutine, [0, 1], pointee_type=CoroLayout.handle)
+        active = llvm.LoadOp(active_slot.results[0], llvm.LLVMPointerType.opaque())
+        region_slot = llvm.GEPOp(active.results[0], [0, 1], pointee_type=CoroLayout.active)
+        region = llvm.LoadOp(region_slot.results[0], llvm.LLVMPointerType.opaque())
+        region.attributes["invariant"] = UnitAttr()
+        rewriter.inline_block_before_matched_op(Block([active_slot, active, region_slot]))
+        rewriter.replace_matched_op(region)
+
+class LowerCoroutineRegionSlot(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CoroutineRegionSlotOp, rewriter: PatternRewriter):
+        state_slot = llvm.GEPOp(op.coroutine, [0, 0], pointee_type=CoroLayout.handle)
+        state = llvm.LoadOp(state_slot.results[0], llvm.LLVMPointerType.opaque())
+        output_slot = llvm.GEPOp(state.results[0], [0, 3, op.index.value.data], pointee_type=op.state_type)
+        rewriter.inline_block_before_matched_op(Block([state_slot, state]))
+        rewriter.replace_matched_op(output_slot)
+
 class LowerCreateTuple(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CreateTupleOp, rewriter: PatternRewriter):
@@ -1203,123 +1225,119 @@ class LowerPrintfDecl(RewritePattern):
         rewriter.replace_matched_op(printf_decl)
         debug_code(op)
 
-class LowerUtilsAPI(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: UtilsAPIOp, rewriter: PatternRewriter):
-        func_type = llvm.LLVMFunctionType([IntegerType(64)], llvm.LLVMPointerType.opaque())
-        full_func = llvm.FuncOp("bump_malloc", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("setup_landing_pad", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque()], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("anoint_trampoline", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()], llvm.LLVMPointerType.opaque())
-        full_func = llvm.FuncOp("coroutine_create", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque()], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("arg_passer", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque()], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("arg_buffer_filler", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque()], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("coroutine_yield", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([], llvm.LLVMPointerType.opaque())
-        full_func = llvm.FuncOp("get_current_coroutine", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("set_offset", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType(
-            [
-                llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque(),
-                IntegerType(32), IntegerType(64), IntegerType(64), llvm.LLVMPointerType.opaque()
-            ],
-            IntegerType(32)
-        )
-        full_func = llvm.FuncOp("least_upper_bound", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType(
-            [IntegerType(64), IntegerType(64), IntegerType(64), IntegerType(64), llvm.LLVMPointerType.opaque()],
-            IntegerType(1)
-        )
-        full_func = llvm.FuncOp("subtype_test", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType(
-            [llvm.LLVMPointerType.opaque(), IntegerType(64), IntegerType(64), IntegerType(64), IntegerType(64), llvm.LLVMPointerType.opaque()],
-            IntegerType(1)
-        )
-        full_func = llvm.FuncOp("subtype_test_wrapper", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.insert_op_before_matched_op(full_func)
-        func_type = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque()], llvm.LLVMVoidType())
-        full_func = llvm.FuncOp("coroutine_call", func_type, linkage=llvm.LinkageAttr("external"))
-        rewriter.replace_matched_op(full_func)
 
 class LowerCoroCreate(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CoroCreateOp, rewriter: PatternRewriter):
-        alloca_size = llvm.ConstantOp(llvm.IntegerAttr.from_int_and_width(1, 32), llvm.IntegerType(32))
-        alloca = llvm.AllocaOp(alloca_size.results[0], elem_type=llvm.LLVMPointerType.opaque(), alignment=0)
+        state_size = TypeSizeOp.create(attributes={"typ":op.state_type}, result_types=[IntegerType(64)])
+        state = allocation_call(op.region, state_size.results[0])
+        active_size = TypeSizeOp.create(attributes={"typ":CoroLayout.active}, result_types=[IntegerType(64)])
+        active = allocation_call(op.region, active_size.results[0])
         func_ptr = llvm.LoadOp(op.func, llvm.LLVMPointerType.opaque())
-        arg_passer = AddrOfOp.from_symbol(op.arg_passer)
-        arg_buffer_filler = AddrOfOp.from_symbol(op.buffer_filler)
-        ftype = FunctionType.from_lists([llvm.LLVMPointerType.opaque(), *[arg.type for arg in op.args]], [])
-        laundered = builtin.UnrealizedConversionCastOp.create(operands=[arg_buffer_filler.results[0]], result_types=[ftype])
-        args = [func_ptr.results[0], arg_passer.results[0]]
-        call = llvm.CallOp("coroutine_create", *args, return_type=llvm.LLVMPointerType.opaque())
-        fill = func.CallIndirect(laundered.results[0], [call.results[0], *op.args], [])
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [2, 0])
-        call.properties["operandSegmentSizes"] = operandSegmentSizes
-        call.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        store = llvm.StoreOp(call.results[0], alloca.results[0])
-        rewriter.inline_block_after_matched_op(Block([func_ptr, arg_passer, arg_buffer_filler, laundered, call, fill, store]))
-        rewriter.insert_op_before_matched_op(alloca_size)
-        rewriter.replace_matched_op(alloca)
+        trampoline = AddrOfOp.from_symbol(op.trampoline)
+        output_count = CoroLayout(op.state_type).output_count
+        if output_count:
+            frame = llvm.GEPOp(state.results[0], [0, 3, 0], pointee_type=op.state_type)
+            null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
+            output_slots = [llvm.GEPOp(state.results[0], [0, 3, i], pointee_type=op.state_type) for i in range(output_count)]
+            output_stores = [llvm.StoreOp(null.results[0], slot.results[0]) for slot in output_slots]
+            frame_ops = [frame, null, *output_slots, *output_stores]
+        else:
+            frame = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
+            frame_ops = [frame]
+        init_args = [state.results[0], active.results[0], op.region, func_ptr.results[0], trampoline.results[0], frame.results[0]]
+        init = llvm.CallOp("coroutine_init", *init_args)
+        init.properties["operandSegmentSizes"] = DenseArrayBase.from_list(IntegerType(32), [6, 0])
+        init.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
+        size_slot = llvm.GEPOp(active.results[0], [0, 0, 7], pointee_type=CoroLayout.active)
+        store_size = llvm.StoreOp(state_size.results[0], size_slot.results[0])
+        arg_slots = [llvm.GEPOp(state.results[0], [0, i + 4], pointee_type=op.state_type) for i, _arg in enumerate(op.args)]
+        arg_stores = [llvm.StoreOp(arg, slot.results[0]) for arg, slot in zip(op.args, arg_slots)]
+        handle = AllocateOp.make(CoroLayout.handle)
+        state_slot = llvm.GEPOp(handle.results[0], [0, 0], pointee_type=CoroLayout.handle)
+        active_slot = llvm.GEPOp(handle.results[0], [0, 1], pointee_type=CoroLayout.handle)
+        stores = [llvm.StoreOp(state.results[0], state_slot.results[0]), llvm.StoreOp(active.results[0], active_slot.results[0])]
+        setup = [init, size_slot, store_size, *arg_slots, *arg_stores]
+        before = [state_size, state, active_size, active, func_ptr, trampoline, *frame_ops, *setup]
+        rewriter.inline_block_before_matched_op(Block(before))
+        rewriter.inline_block_after_matched_op(Block([state_slot, active_slot, *stores]))
+        rewriter.replace_matched_op(handle)
+
+class LowerCoroTrampoline(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CoroTrampolineOp, rewriter: PatternRewriter):
+        body = Block([])
+        state = body.insert_arg(llvm.LLVMPointerType.opaque(), 0)
+        layout = CoroLayout(op.state_type)
+        output_count = layout.output_count
+        if output_count > 1:
+            slots = [llvm.GEPOp(state, [0, 3, i], pointee_type=op.state_type) for i in range(output_count)]
+            handle = MaterializeRegionOp.make(slots[0].results[0])
+            stores = [llvm.StoreOp(handle.results[0], slot.results[0]) for slot in slots[1:]]
+            body.add_ops([*slots, handle, *stores])
+        arg_types = layout.arg_types
+        arg_slots = [llvm.GEPOp(state, [0, i + 4], pointee_type=op.state_type) for i, _typ in enumerate(arg_types)]
+        args = [llvm.LoadOp(slot.results[0], typ) for slot, typ in zip(arg_slots, arg_types)]
+        func_slot = llvm.GEPOp(state, [0, 0, 0], pointee_type=op.state_type)
+        func_ptr = llvm.LoadOp(func_slot.results[0], llvm.LLVMPointerType.opaque())
+        func_ptr.attributes["invariant"] = UnitAttr()
+        result_types = [] if op.ret_type == llvm.LLVMVoidType() else [op.ret_type]
+        func_type = FunctionType.from_lists(arg_types, result_types)
+        callee = builtin.UnrealizedConversionCastOp.create(operands=[func_ptr.results[0]], result_types=[func_type])
+        call_args = [arg.results[0] for arg in args]
+        call = func.CallIndirect(callee.results[0], call_args, result_types)
+        setup = [*arg_slots, *args, func_slot, func_ptr, callee, call]
+        body.add_ops(setup)
+        if result_types and op.ret_flag:
+            flag_slot = llvm.GEPOp(state, [0, 2, 0], pointee_type=op.state_type)
+            result_slot = llvm.GEPOp(state, [0, 2, 1], pointee_type=op.state_type)
+            flag = AddrOfOp.from_stringattr(op.ret_flag)
+            body.add_ops([flag_slot, result_slot, flag, llvm.StoreOp(flag.results[0], flag_slot.results[0])])
+            body.add_op(llvm.StoreOp(call.results[0], result_slot.results[0]))
+        elif result_types:
+            result_slot = llvm.GEPOp(state, [0, 2], pointee_type=op.state_type)
+            body.add_ops([result_slot, llvm.StoreOp(call.results[0], result_slot.results[0])])
+        body.add_op(func.Return())
+        trampoline = func.FuncOp(op.func_name.data, ([llvm.LLVMPointerType.opaque()], []), region=Region([body]))
+        rewriter.replace_matched_op(trampoline)
 
 class LowerCoroGetResult(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CoroGetResultOp, rewriter: PatternRewriter):
-        buf_type = llvm.LLVMArrayType.from_size_and_type(3, llvm.LLVMPointerType.opaque())
-        type_list = [llvm.LLVMPointerType.opaque(), buf_type, llvm.LLVMPointerType.opaque(), IntegerType(1), op.result.type]
-        coro_struct = llvm.LLVMStructType.from_type_list(type_list)
-        gep = llvm.GEPOp(op.coro, [0, 4], pointee_type=coro_struct)
-        unwrap = UnwrapOp.create(operands=[gep.results[0]], result_types=[op.result.type])
-        rewriter.insert_op_before_matched_op(gep)
-        rewriter.replace_matched_op(unwrap)
-
-class LowerCoroSetResult(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: CoroSetResultOp, rewriter: PatternRewriter):
-        buf_type = llvm.LLVMArrayType.from_size_and_type(3, llvm.LLVMPointerType.opaque())
-        type_list = [llvm.LLVMPointerType.opaque(), buf_type, llvm.LLVMPointerType.opaque(), IntegerType(1), op.value.type]
-        coro_struct = llvm.LLVMStructType.from_type_list(type_list)
-        gep = llvm.GEPOp(op.coro, [0, 4], pointee_type=coro_struct)
-        wrap = WrapOp.make(op.value)
-        memcpy = MemCpyOp.make(wrap.results[0], gep.results[0])
-        rewriter.inline_block_before_matched_op(Block([gep, wrap]))
-        rewriter.replace_matched_op(memcpy)
+        state_slot = llvm.GEPOp(op.coro, [0, 0], pointee_type=CoroLayout.handle)
+        state = llvm.LoadOp(state_slot.results[0], llvm.LLVMPointerType.opaque())
+        result_slot = llvm.GEPOp(state.results[0], [0, 2], pointee_type=op.state_type)
+        result = llvm.LoadOp(result_slot.results[0], op.result.type)
+        rewriter.inline_block_before_matched_op(Block([state_slot, state, result_slot]))
+        rewriter.replace_matched_op(result)
 
 class LowerCoroCall(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CoroCallOp, rewriter: PatternRewriter):
-        load = llvm.LoadOp(op.coro, llvm.LLVMPointerType.opaque())
-        rewriter.insert_op_before_matched_op(load)
+        state_slot = llvm.GEPOp(op.coro, [0, 0], pointee_type=CoroLayout.handle)
+        active_slot = llvm.GEPOp(op.coro, [0, 1], pointee_type=CoroLayout.handle)
+        state = llvm.LoadOp(state_slot.results[0], llvm.LLVMPointerType.opaque())
+        active = llvm.LoadOp(active_slot.results[0], llvm.LLVMPointerType.opaque())
+        before = [state_slot, active_slot, state, active]
         if op.value:
-            set_result = CoroSetResultOp.create(operands=[load.results[0], op.value])
-            rewriter.insert_op_before_matched_op(set_result)
-        call = llvm.CallOp("coroutine_call", load.results[0])
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [1, 0])
-        call.properties["operandSegmentSizes"] = operandSegmentSizes
+            exchange = llvm.GEPOp(state.results[0], [0, 1], pointee_type=op.state_type)
+            before.extend([exchange, llvm.StoreOp(op.value, exchange.results[0])])
+        started_slot = llvm.GEPOp(state.results[0], [0, 0, 2], pointee_type=op.state_type)
+        started_byte = llvm.LoadOp(started_slot.results[0], IntegerType(8))
+        started = arith.TruncIOp(started_byte.results[0], IntegerType(1))
+        before.extend([started_slot, started_byte, started])
+        rewriter.inline_block_before_matched_op(Block(before))
+        call_args = [state.results[0], active.results[0], started.results[0]]
+        call = llvm.CallOp("coroutine_call", *call_args, return_type=IntegerType(1))
+        call.properties["operandSegmentSizes"] = DenseArrayBase.from_list(IntegerType(32), [3, 0])
         call.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
         if not op.result:
             rewriter.replace_matched_op(call)
             return
-        get_result = CoroGetResultOp.create(operands=[load.results[0]], result_types=[op.result.type])
         rewriter.insert_op_before_matched_op(call)
-        rewriter.replace_matched_op(get_result)
+        exchange = llvm.GEPOp(state.results[0], [0, 1], pointee_type=op.state_type)
+        rewriter.insert_op_before_matched_op(exchange)
+        rewriter.replace_matched_op(llvm.LoadOp(exchange.results[0], op.result.type))
 
 class LowerSetupException(RewritePattern):
     @op_type_rewrite_pattern
@@ -1365,24 +1383,22 @@ class LowerAnointTrampoline(RewritePattern):
 class LowerCoroYield(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CoroYieldOp, rewriter: PatternRewriter):
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [0, 0])
-        current_coro = llvm.CallOp("get_current_coroutine", return_type=llvm.LLVMPointerType.opaque())
-        current_coro.properties["operandSegmentSizes"] = operandSegmentSizes
-        current_coro.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        rewriter.insert_op_before_matched_op(current_coro)
-        if op.value:
-            set_result = CoroSetResultOp.create(operands=[current_coro.results[0], op.value])
-            rewriter.insert_op_before_matched_op(set_result)
-        call = llvm.CallOp("coroutine_yield", current_coro.results[0])
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [1, 0])
-        call.properties["operandSegmentSizes"] = operandSegmentSizes
-        call.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
+        before = []
+        if op.value or op.result:
+            state = llvm.CallOp("get_current_coroutine", return_type=llvm.LLVMPointerType.opaque())
+            storage = llvm.LLVMStructType.from_type_list([CoroLayout.core, op.exchange_type])
+            exchange = llvm.GEPOp(state.results[0], [0, 1], pointee_type=storage)
+            before.extend([state, exchange])
+        if op.value: before.append(llvm.StoreOp(op.value, exchange.results[0]))
+        rewriter.inline_block_before_matched_op(Block(before))
+        callee = "coroutine_yield_cold" if op.cold.value.data else "coroutine_yield"
+        call = llvm.CallOp(callee)
         if not op.result:
             rewriter.replace_matched_op(call)
             return
-        get_result = CoroGetResultOp.create(operands=[current_coro.results[0]], result_types=[op.result.type])
         rewriter.insert_op_before_matched_op(call)
-        rewriter.replace_matched_op(get_result)
+        result = llvm.LoadOp(exchange.results[0], op.result.type)
+        rewriter.replace_matched_op(result)
 
 class LowerUnwrap(RewritePattern):
     @op_type_rewrite_pattern
@@ -2612,70 +2628,6 @@ class LowerTypeAccessorDef(RewritePattern):
         body.block.add_ops([gep, load, ret])
         func_op = func.FuncOp(name=op.meth_name.data, function_type=ftype, region=body)
         rewriter.replace_matched_op(func_op)
-
-class LowerArgPasser(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: ArgPasserOp, rewriter: PatternRewriter):
-        body = Block([])
-        current_coroutine = body.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-
-        buf_type = llvm.LLVMArrayType.from_size_and_type(3, llvm.LLVMPointerType.opaque())
-        base_param_types = [*op.arg_types]
-        args_types = llvm.LLVMStructType.from_type_list([op.yield_type, *base_param_types])
-        base_ret_types = [op.ret_type] if op.ret_type else []
-        ret_flags = [llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque(), op.ret_type])] if op.ret_flag else base_ret_types
-        args_struct = llvm.LLVMStructType.from_type_list([
-            llvm.LLVMPointerType.opaque(), buf_type, llvm.LLVMPointerType.opaque(), IntegerType(1), args_types
-        ])
-        ret_struct = llvm.LLVMStructType.from_type_list([
-            llvm.LLVMPointerType.opaque(), buf_type, llvm.LLVMPointerType.opaque(), IntegerType(1), *ret_flags
-        ])
-        geps = [llvm.GEPOp(current_coroutine, [0, 4, i + 1], pointee_type=args_struct) for (i, param_type) in enumerate(base_param_types)]
-        loads = [llvm.LoadOp(geps[i].results[0], param_type) for (i, param_type) in enumerate(base_param_types)]
-        ftype = FunctionType.from_lists(base_param_types, base_ret_types)
-        func_ptr = llvm.LoadOp(current_coroutine, llvm.LLVMPointerType.opaque())
-        laundered = builtin.UnrealizedConversionCastOp.create(operands=[func_ptr.results[0]], result_types=[ftype])
-        call_indirect = func.CallIndirect(laundered.results[0], [load.results[0] for load in loads], base_ret_types)
-        body.add_ops([*geps, *loads, func_ptr, laundered, call_indirect])
-        if op.ret_type:
-            if op.ret_flag:
-                result_gep = llvm.GEPOp(current_coroutine, [0, 4, 1], pointee_type=ret_struct)
-                store = llvm.StoreOp(call_indirect.results[0], result_gep.results[0])
-                body.add_ops([result_gep, store])
-                flag_gep = llvm.GEPOp(current_coroutine, [0, 4, 0], pointee_type=ret_struct)
-                flag = AddrOfOp.from_stringattr(op.ret_flag)
-                store = llvm.StoreOp(flag.results[0], flag_gep.results[0])
-                body.add_ops([flag_gep, flag, store])
-            else:
-                result_gep = llvm.GEPOp(current_coroutine, [0, 4, 0], pointee_type=ret_struct)
-                store = llvm.StoreOp(call_indirect.results[0], result_gep.results[0])
-                body.add_ops([result_gep, store])
-        ret = func.Return()
-        body.add_op(ret)
-        
-        op = func.FuncOp(op.func_name.data, ([llvm.LLVMPointerType.opaque()],[]), region=Region([body]))
-        rewriter.replace_matched_op(op)
-
-class LowerBufferFiller(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: BufferFillerOp, rewriter: PatternRewriter):
-        body = Block([])
-        args = [body.insert_arg(t, i) for i, t in enumerate(op.arg_types)]
-        current_coroutine = body.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-
-        buf_type = llvm.LLVMArrayType.from_size_and_type(3, llvm.LLVMPointerType.opaque())
-        base_param_types = [*op.arg_types]
-        args_types = llvm.LLVMStructType.from_type_list([op.yield_type, *base_param_types])
-        args_struct = llvm.LLVMStructType.from_type_list([
-            llvm.LLVMPointerType.opaque(), buf_type, llvm.LLVMPointerType.opaque(), IntegerType(1), args_types
-        ])
-        geps = [llvm.GEPOp(current_coroutine, [0, 4, i + 1], pointee_type=args_struct) for (i, param_type) in enumerate(base_param_types)]
-        stores = [llvm.StoreOp(arg, geps[i].results[0]) for (i, arg) in enumerate(args)]
-        ret = func.Return()
-        body.add_ops([*geps, *stores, ret])
-        
-        op = func.FuncOp(op.func_name.data, ([llvm.LLVMPointerType.opaque(), *op.arg_types],[]), region=Region([body]))
-        rewriter.replace_matched_op(op)
 
 class LowerFieldAccess(RewritePattern):
     @op_type_rewrite_pattern

@@ -19,6 +19,33 @@ from xdsl.printer import Printer
 import hi
 import math
 
+class CoroLayout:
+    pointer = llvm.LLVMPointerType.opaque()
+    core = llvm.LLVMStructType.from_type_list([pointer, pointer, IntegerType(8), IntegerType(8), pointer])
+    copy = llvm.LLVMStructType.from_type_list([pointer, IntegerType(64), IntegerType(64)])
+    handle = llvm.LLVMStructType.from_type_list([pointer, pointer])
+    context = llvm.LLVMArrayType.from_size_and_type(3, pointer)
+    # Contexts, snapshot/displacement, original caller SP, state size, and same-SP retention token.
+    fields = [context, context, copy, pointer, copy, pointer, pointer, IntegerType(64), IntegerType(64)]
+    saved = llvm.LLVMStructType.from_type_list(fields)
+    active = llvm.LLVMStructType.from_type_list([saved, pointer])
+
+    def __init__(self, typ):
+        self.typ = typ
+
+    @classmethod
+    def make(cls, exchange_type, result_type, arg_types=(), output_count=0):
+        outputs = llvm.LLVMArrayType.from_size_and_type(output_count, cls.pointer)
+        return cls(llvm.LLVMStructType.from_type_list([cls.core, exchange_type, result_type, outputs, *arg_types]))
+
+    @property
+    def output_count(self):
+        return self.typ.types.data[3].size.data
+
+    @property
+    def arg_types(self):
+        return self.typ.types.data[4:]
+
 @irdl_op_definition
 class PreludeOp(IRDLOperation):
     name = "mid.prelude"
@@ -464,6 +491,31 @@ class RegionOfBufferOp(IRDLOperation):
         return RegionOfBufferOp.create(operands=[buffer], result_types=[llvm.LLVMPointerType.opaque()])
 
 @irdl_op_definition
+class RegionOfCoroutineOp(IRDLOperation):
+    name = "mid.region_of_coroutine"
+    coroutine: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+    @classmethod
+    def make(cls, coroutine):
+        return RegionOfCoroutineOp.create(operands=[coroutine], result_types=[llvm.LLVMPointerType.opaque()])
+
+@irdl_op_definition
+class CoroutineRegionSlotOp(IRDLOperation):
+    name = "mid.coroutine_region_slot"
+    coroutine: Operand = operand_def()
+    index: IntegerAttr = attr_def(IntegerAttr)
+    state_type: TypeAttribute = attr_def(TypeAttribute)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+    @classmethod
+    def make(cls, coroutine, index, state_type):
+        index_attr = IntegerAttr.from_int_and_width(index, 32)
+        result_type = llvm.LLVMPointerType.opaque()
+        attrs = {"index":index_attr, "state_type":state_type}
+        return CoroutineRegionSlotOp.create(operands=[coroutine], attributes=attrs, result_types=[result_type])
+
+@irdl_op_definition
 class SetOutputRegionFrameOp(IRDLOperation):
     name = "mid.set_output_region_frame"
     handles: VarOperand = var_operand_def()
@@ -535,10 +587,11 @@ class UtilsAPIOp(IRDLOperation):
 class CoroCreateOp(IRDLOperation):
     name = "mid.coro_create"
     func: Operand = operand_def()
+    region: Operand = operand_def()
     args: VarOperand = var_operand_def()
     result: OpResult = result_def()
-    arg_passer: SymbolRefAttr = attr_def(SymbolRefAttr)
-    buffer_filler: SymbolRefAttr = attr_def(SymbolRefAttr)
+    trampoline: SymbolRefAttr = attr_def(SymbolRefAttr)
+    state_type: TypeAttribute = attr_def(TypeAttribute)
 
 @irdl_op_definition
 class CoroCallOp(IRDLOperation):
@@ -546,6 +599,7 @@ class CoroCallOp(IRDLOperation):
     coro: Operand = operand_def()
     value: OptOperandDef = opt_operand_def()
     result: OptResultDef = opt_result_def()
+    state_type: TypeAttribute = attr_def(TypeAttribute)
 
 @irdl_op_definition
 class CoroYieldOp(IRDLOperation):
@@ -553,25 +607,30 @@ class CoroYieldOp(IRDLOperation):
     value: OptOperandDef = opt_operand_def()
     cold: Attribute = attr_def(IntegerAttr)
     result: OptResultDef = opt_result_def()
+    exchange_type: TypeAttribute = attr_def(TypeAttribute)
 
     @classmethod
-    def make(cls, value=None, result_type=None, cold=False):
+    def make(cls, exchange_type, value=None, result_type=None, cold=False):
         operands = [value] if value else []
         result_types = [result_type] if result_type else []
         cold = IntegerAttr.from_int_and_width(int(cold), 1)
-        return CoroYieldOp.create(operands=operands, result_types=result_types, attributes={"cold":cold})
+        attrs = {"cold":cold, "exchange_type":exchange_type}
+        return CoroYieldOp.create(operands=operands, result_types=result_types, attributes=attrs)
 
 @irdl_op_definition
 class CoroGetResultOp(IRDLOperation):
     name = "mid.coro_get_result"
     coro: Operand = operand_def()
     result: OpResult = result_def()
+    state_type: TypeAttribute = attr_def(TypeAttribute)
 
 @irdl_op_definition
-class CoroSetResultOp(IRDLOperation):
-    name = "mid.coro_set_result"
-    coro: Operand = operand_def()
-    value: Operand = operand_def()
+class CoroTrampolineOp(IRDLOperation):
+    name = "mid.coro_trampoline"
+    func_name: StringAttr = attr_def(StringAttr)
+    state_type: TypeAttribute = attr_def(TypeAttribute)
+    ret_type: TypeAttribute = attr_def(TypeAttribute)
+    ret_flag: OptAttributeDef = opt_attr_def(StringAttr)
 
 @irdl_op_definition
 class SubtypeOp(IRDLOperation):
@@ -887,22 +946,6 @@ class StoreBoolBufferOp(IRDLOperation):
             "byte_tupl_type":byte_tupl_type.base_typ()
         }
         return StoreBoolBufferOp.create(operands=[tupl, dest], attributes=attr_dict)
-
-@irdl_op_definition
-class ArgPasserOp(IRDLOperation):
-    name = "mid.arg_passer"
-    func_name: StringAttr = attr_def(StringAttr)
-    arg_types: ArrayAttr = attr_def(ArrayAttr)
-    yield_type: TypeAttribute = attr_def(TypeAttribute)
-    ret_type: OptAttributeDef = opt_attr_def(TypeAttribute)
-    ret_flag: OptAttributeDef = opt_attr_def(StringAttr)
-
-@irdl_op_definition
-class BufferFillerOp(IRDLOperation):
-    name = "mid.buffer_filler"
-    func_name: StringAttr = attr_def(StringAttr)
-    arg_types: ArrayAttr = attr_def(ArrayAttr)
-    yield_type: TypeAttribute = attr_def(TypeAttribute)
 
 @irdl_op_definition
 class DataSizeOp(IRDLOperation):
@@ -1373,6 +1416,8 @@ MID_OPERATIONS = [
     UtilsAPIOp,
     RegionOfOp,
     RegionOfBufferOp,
+    RegionOfCoroutineOp,
+    CoroutineRegionSlotOp,
     SetOutputRegionFrameOp,
     RestoreOutputRegionFrameOp,
     OutputRegionOp,
@@ -1382,7 +1427,7 @@ MID_OPERATIONS = [
     CoroYieldOp,
     CoroCallOp,
     CoroGetResultOp,
-    CoroSetResultOp,
+    CoroTrampolineOp,
     AddrOfOp,
     NextOp,
     IntrinsicOp,
@@ -1405,8 +1450,6 @@ MID_OPERATIONS = [
     OffsetTableOp,
     SetOffsetOp,
     FPtrCallOp,
-    ArgPasserOp,
-    BufferFillerOp,
     ExternalTypeDefOp,
     PlaceIntoBufferOp,
     FromBufferOp,

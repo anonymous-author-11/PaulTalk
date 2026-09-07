@@ -43,6 +43,52 @@ class CompilerCodegenQualityTests(CompilerTestCase):
             expected_output="23",
         )
 
+    def test_coro(self):
+        mini_code = (
+            "import io;\n"
+            "\n"
+            "def count(n : i32) -> i32 {\n"
+            "    IO.print(n);\n"
+            "    yield();\n"
+            "    n = n + 1;\n"
+            "    IO.print(n);\n"
+            "    yield();\n"
+            "    IO.print(12345);\n"
+            "    return n;\n"
+            "}\n"
+            "\n"
+            "def pass(n : i32) -> i32 { return count(n); }\n"
+            "\n"
+            "n = 5;\n"
+            "co = Coroutine.new(pass, n);\n"
+            "co.call();\n"
+            "n = n + 10;\n"
+            "IO.print(n);\n"
+            "co.call();\n"
+            "n = n + 20;\n"
+            "IO.print(n);\n"
+        )
+        forbidden = (
+            r"^(?:Allocate|AllocateFromRegion|calloc|free|malloc)$",
+            r"^bump_malloc(?:_inner|_wrapper)?$",
+            r"^llvm\.memcpy(?:\..*)?$",
+            r"^coroutine_(?:call|init|yield)$",
+            r"^(?:save_same_sp_frame|require_buf|commit_stack)$",
+            r"^(?:recover_caller|restore_coroutine|jump_after_copy|complete_coroutine)$",
+            r"^copy_record$",
+            r"^(?:CreateRegion(?:Internal)?|RemoveRegion(?:Exact)?|RemoveInternal)$",
+        )
+        options = {
+            "name":"coro",
+            "mini_code":mini_code,
+            "max_binary_bytes":42 * 1024,
+            "max_main_non_terminator_lines":280,
+            "required_main_patterns":(r"\bi32 noundef 15\b", r"\bi32 noundef 35\b"),
+            "forbidden_main_call_patterns":forbidden,
+            "expected_output":"5\n15\n6\n35",
+        }
+        self.assert_codegen_quality(**options)
+
     def assert_codegen_quality(
         self,
         name: str,

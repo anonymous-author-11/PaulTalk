@@ -453,6 +453,8 @@ class CompilationJob:
             self.write_side_ir(self.build.dir / "after_lto.ll", linked_ir)
             if self.output_path and self.output_path.suffix == ".exe":
                 linked_ir = remove_fluff(linked_ir, [self.build.dir / "after_lto.ll"])
+            linked_ir = run_checked((OPT_PATH, "-S", "-", "--passes=always-inline"), input_text=linked_ir)
+            linked_ir = run_checked((OPT_PATH, "-S", "-", "--bugpoint-enable-legacy-pm", "--alloca-hoisting"), input_text=linked_ir)
             self.write_side_ir(self.build.out_optimized, linked_ir)
             self.record_time("after_lto")
             self.time_printer.print(f'Time to lto: {self.time_between("after_llvm_link", "after_lto")} seconds')
@@ -605,8 +607,11 @@ class OptimizationSettings:
 
     @property
     def llc_options(self):
-        if self.debug_mode: return ("-O=0",)
-        return ("-O=3", "-fp-contract=fast", "-mcpu=native")
+        # Inlined coroutine continuations retain their spills while the caller runs.
+        # Coalescing can overwrite a saved base pointer with a derived pointer before resumption.
+        options = ("--no-stack-slot-sharing", "--join-liveintervals=false")
+        if self.debug_mode: return (*options, "-O=0")
+        return (*options, "-O=3", "-fp-contract=fast", "-mcpu=native")
 
     def attributor(self, mode="module"):
         # We --disable-tail-calls for the following reason:

@@ -3,7 +3,7 @@ from mid import *
 from utils import *
 from export_surface import AliasDecl, ResolvedAliasExport
 from itertools import product, chain, combinations
-from xdsl.ir import Block, Region, Operation
+from xdsl.ir import Block, Region, Operation, SSAValue
 from xdsl.dialects import cf
 import random
 import graph_utils as nx
@@ -572,7 +572,40 @@ class TypeEnvironment:
             return cls.all_constraints(resolving, typ.bound)
         if isinstance(typ, Union):
             return constraints.union(*(self.constraints_of(t, resolving) for t in typ.types.data))
+        if isinstance(typ, Coroutine):
+            output_count = len(self.region_layout("ret", typ.return_type).slots)
+            for i in range(output_count): constraints.add(("self", "<", f"self.$ret{i}"))
+            for i in range(1, output_count): constraints.add(("self.$ret0", "==", f"self.$ret{i}"))
         return constraints
+
+    def region_constraint_names(self, typ):
+        typ = self.simplify(typ)
+        if isinstance(typ, Union):
+            names = [self.region_constraint_names(elem) for elem in typ.types.data if not isinstance(elem, Nil)]
+            if not names: return set()
+            return set.intersection(*names)
+        constraints = self.constraints_of(typ)
+        names = {name for lhs, _op, rhs in constraints._set for name in (lhs, rhs)}
+        return {name for name in names if name.startswith("self.")}
+
+    def region_layout(self, root, typ):
+        typ = self.simplify(typ)
+        if not typ or typ == Nothing() or is_value_type(typ): return RegionLayout((), ())
+        root = normalize_constraint_name(root)
+        type_facts = self.constraints_of(typ)
+        suffixes = self.region_constraint_names(typ)
+        names = (root, *(root + suffix.removeprefix("self") for suffix in sorted(suffixes)))
+        facts = type_facts.map({"self":root})
+        for name in names: facts.add((name, "==", name))
+        graph = PointsToGraph(facts, set(names))
+        graph.transform_until_stable()
+        return RegionLayout.from_graph(names, graph)
+
+    def coroutine_layout(self, typ, arg_types=()):
+        exchange = self.simplify(Union.from_list([Nil(), typ.yield_type])).base_typ()
+        outputs = self.region_layout("ret", typ.return_type)
+        args = [arg.base_typ() for arg in arg_types]
+        return CoroLayout.make(exchange, typ.return_type.base_typ(), args, len(outputs.slots))
 
 @dataclass
 class Constraints:
@@ -698,20 +731,10 @@ def expand_call_constraints(scope, facts, root_types, default_roots):
     groups = ([(root, root_types.get(root)) for root in group] for group in alias_groups)
     return expanded.union(*(scoped_all_alias_constraints(scope.type_env, group, known_names) for group in groups))
 
-def region_constraint_names(scope, typ):
-    typ = scope.simplify(typ)
-    if isinstance(typ, Union):
-        names = [region_constraint_names(scope, elem) for elem in typ.types.data if not isinstance(elem, Nil)]
-        if not names: return set()
-        return set.intersection(*names)
-    constraints = scope.type_env.constraints_of(typ)
-    names = {name for lhs, _op, rhs in constraints._set for name in (lhs, rhs)}
-    return {name for name in names if name.startswith("self.")}
-
 def type_region_param_names(scope, root, typ):
     root = normalize_constraint_name(root)
     names = [root]
-    for name in sorted(region_constraint_names(scope, typ)):
+    for name in sorted(scope.type_env.region_constraint_names(typ)):
         names.append(root + name.removeprefix("self"))
     return names
 
@@ -726,21 +749,8 @@ class RegionLayout:
         for name in names: slots.setdefault(graph.var_mapping[name], name)
         return cls(tuple(names), tuple(slots.values()))
 
-def type_region_layout(scope, root, typ):
-    typ = scope.simplify(typ)
-    if not typ or is_value_type(typ): return RegionLayout((), ())
-    root = normalize_constraint_name(root)
-    type_facts = scope.type_env.constraints_of(typ)
-    suffixes = region_constraint_names(scope, typ)
-    names = (root, *(root + suffix.removeprefix("self") for suffix in sorted(suffixes)))
-    facts = type_facts.map({"self":root})
-    for name in names: facts.add((name, "==", name))
-    graph = PointsToGraph(facts, set(names))
-    graph.transform_until_stable()
-    return RegionLayout.from_graph(names, graph)
-
 def init_output_region_layout(scope, root, typ, params):
-    layout = type_region_layout(scope, root, typ)
+    layout = scope.type_env.region_layout(root, typ)
     if not layout.names: return layout
 
     root = normalize_constraint_name(root)
@@ -766,8 +776,8 @@ def init_output_region_layout(scope, root, typ, params):
 
 def add_downcast_region_facts(scope, name, old_typ, new_typ):
     if old_typ == new_typ: return
-    old_names = region_constraint_names(scope, old_typ)
-    new_names = region_constraint_names(scope, new_typ)
+    old_names = scope.type_env.region_constraint_names(old_typ)
+    new_names = scope.type_env.region_constraint_names(new_typ)
     for path in sorted(new_names - old_names):
         region_name = f"{name}.{path.removeprefix('self.')}"
         scope.points_to_facts.add((name, "==", region_name))
@@ -1129,7 +1139,7 @@ def check_function_lifetime_constraints(function, body_scope):
     return_type = function.return_type()
     if return_type: return_type = body_scope.simplify(return_type)
     entry_names = function_entry_region_names(function, body_scope)
-    output_layout = type_region_layout(body_scope, "ret", return_type)
+    output_layout = body_scope.type_env.region_layout("ret", return_type)
     function.output_region_slots = output_layout.slots
     param_names = [*entry_names, *output_layout.names]
     annotated_facts = function_annotated_facts(function, body_scope, param_names)
@@ -1206,6 +1216,21 @@ class ScopeExit:
             return
         self.block.insert_ops_after(ops, self.last_op)
 
+@dataclass(frozen=True)
+class RegionCell:
+    pointer: SSAValue
+    # Transient storage can die before its region: discard its address after reading, and never clear it.
+    transient: bool = False
+
+    def read(self, materialize=True):
+        if materialize: return MaterializeRegionOp.make(self.pointer)
+        return llvm.LoadOp(self.pointer, llvm.LLVMPointerType.opaque())
+
+    def clear(self):
+        if self.transient: return []
+        null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
+        return [null, llvm.StoreOp(null.results[0], self.pointer)]
+
 class Scope:
     parent: "Scope"
     cls: "Class"
@@ -1269,12 +1294,17 @@ class Scope:
         canonical = self.region_mapping.get(reg_name, reg_name)
         return {reg_name, canonical, *(name for name, mapped in self.region_mapping.items() if mapped == canonical)}
 
+    def bind_region(self, name, handle=None, cell=None, transient=False):
+        names = self.region_aliases(name)
+        self.created_regions.update(dict.fromkeys(names, handle))
+        if cell is not None: self.region_cells.update(dict.fromkeys(names, RegionCell(cell, transient)))
+
     def cast(self, operand, from_typ, to_typ, region=None):
         if not function_needs_reabstraction(from_typ, to_typ):
             return CastOp.make(operand, from_typ, to_typ, region)
 
-        source = type_region_layout(self, "ret", from_typ.return_type)
-        target = type_region_layout(self, "ret", to_typ.return_type)
+        source = self.type_env.region_layout("ret", from_typ.return_type)
+        target = self.type_env.region_layout("ret", to_typ.return_type)
         source_facts = self.type_env.constraints_of(from_typ.return_type)
         target_facts = self.type_env.constraints_of(to_typ.return_type)
         facts = source_facts.union(target_facts)
@@ -1300,15 +1330,16 @@ class Scope:
             create(point.reg_name)
 
     def insert_region_removals(self, stmt):
+        # A region handle can be stored in another region removed at this point.
+        removals = []
         for point in self.region_points(stmt, RemoveRegionOp):
+            operand = self.region_operand(point.reg_name, False)
+            if operand: removals.append((point, operand))
+        for point, operand in removals:
             canonical = self.region_mapping.get(point.reg_name, point.reg_name)
-            operand = self.region_operand(canonical, False) or self.region_operand(point.reg_name, False)
-            if not operand: continue
             self.region.last_block.add_op(point.op.make(point.reg_name, operand))
-            cell = self.region_cell_operand(canonical) or self.region_cell_operand(point.reg_name)
-            null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()]) if cell else None
-            clear_ops = [null, llvm.StoreOp(null.results[0], cell)] if cell else []
-            self.region.last_block.add_ops(clear_ops)
+            cell = self.region_cell(canonical) or self.region_cell(point.reg_name)
+            if cell: self.region.last_block.add_ops(cell.clear())
             names = self.region_aliases(point.reg_name)
             aliases = dict.fromkeys(names)
             self.created_regions.update(aliases)
@@ -1342,16 +1373,15 @@ class Scope:
         null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
         self.region.last_block.add_ops([cell, null, llvm.StoreOp(null.results[0], cell.results[0])])
         names = self.region_aliases(reg_name)
-        self.region_cells.update({name:cell.results[0] for name in names})
-        self.created_regions.update({name:None for name in names})
+        self.bind_region(reg_name, cell=cell.results[0])
         self.removed_regions.difference_update(names)
         return cell.results[0]
 
     def output_region_frame_operand(self, info, name):
         canonical = self.region_mapping.get(name, name)
-        cell = self.region_cell_operand(canonical) or self.region_cell_operand(name)
+        cell = self.region_cell(canonical) or self.region_cell(name)
         if cell:
-            load = llvm.LoadOp(cell, llvm.LLVMPointerType.opaque())
+            load = cell.read(False)
             self.region.last_block.add_op(load)
             return load.results[0], cell
         handle = self.region_operand(canonical) or self.region_operand(name)
@@ -1385,7 +1415,7 @@ class Scope:
         for index, cell in cells:
             slot = llvm.GEPOp.from_mixed_indices(op.results[1], [index], pointee_type=pointer)
             handle = llvm.LoadOp(slot.results[0], llvm.LLVMPointerType.opaque())
-            self.region.last_block.add_ops([slot, handle, llvm.StoreOp(handle.results[0], cell)])
+            self.region.last_block.add_ops([slot, handle, llvm.StoreOp(handle.results[0], cell.pointer)])
 
     def receive_output_regions(self, region_names):
         self.region_cells = {}
@@ -1395,7 +1425,7 @@ class Scope:
             slots.update(dict.fromkeys(self.region_aliases(name), index))
         self.output_region_slots = slots
 
-    def region_cell_operand(self, reg_name):
+    def region_cell(self, reg_name):
         canonical = self.region_mapping.get(reg_name, reg_name)
         cell = self.region_cells.get(canonical) or self.region_cells.get(reg_name)
         if cell: return cell
@@ -1405,8 +1435,9 @@ class Scope:
         op = OutputRegionSlotOp.make(slot)
         self.region.last_block.add_op(op)
         names = {name for name, index in self.output_region_slots.items() if index == slot}
-        self.region_cells.update({name:op.results[0] for name in names})
-        return op.results[0]
+        cell = RegionCell(op.results[0])
+        self.region_cells.update(dict.fromkeys(names, cell))
+        return cell
 
     def region_operand(self, reg_name, materialize=True):
         reg_name = self.region_mapping.get(reg_name, reg_name)
@@ -1414,13 +1445,13 @@ class Scope:
         if reg_name in self.created_regions:
             region = self.created_regions[reg_name]
             if region: return region
-        cell = self.region_cell_operand(reg_name)
+        cell = self.region_cell(reg_name)
         if cell:
-            if materialize: op = MaterializeRegionOp.make(cell)
-            else: op = llvm.LoadOp(cell, llvm.LLVMPointerType.opaque())
+            op = cell.read(materialize)
             self.region.last_block.add_op(op)
-            names = {reg_name, *(name for name, region_cell in self.region_cells.items() if region_cell == cell)} if materialize else ()
-            self.created_regions.update(dict.fromkeys(names, op.results[0]))
+            names = {reg_name, *(name for name, region_cell in self.region_cells.items() if region_cell == cell)}
+            if materialize: self.created_regions.update(dict.fromkeys(names, op.results[0]))
+            if cell.transient: self.region_cells.update(dict.fromkeys(names))
             return op.results[0]
         region = self.equivalent_region_operand(reg_name)
         if region:
@@ -1481,14 +1512,30 @@ class Scope:
 
         source = self.symbol_table[parts[0]]
         source_type = self.simplify(self.type_table[parts[0]])
-        if not isinstance(source_type, FatPtr): return None
 
         return self.region_from_value(reg_name, source, source_type, parts)
+
+    def coroutine_region_from_value(self, reg_name, source, source_type, part, is_final):
+        if not is_final: return None
+        index_text = part.removeprefix("$ret")
+        if not index_text.isdigit(): return None
+        index = int(index_text)
+        layout = self.type_env.coroutine_layout(source_type)
+        if index >= layout.output_count: return None
+        # Coroutine output slots share a handle, even before the first resume.
+        slot = CoroutineRegionSlotOp.make(source, 0, layout.typ)
+        materialize = MaterializeRegionOp.make(slot.results[0])
+        self.region.last_block.add_ops([slot, materialize])
+        self.bind_region(reg_name, materialize.results[0])
+        return materialize.results[0]
 
     def region_from_value(self, reg_name, source, source_type, parts):
         root = parts[0]
 
         for i, part in enumerate(parts[1:], start=1):
+            is_coroutine_region = isinstance(source_type, Coroutine) and part.startswith("$ret")
+            if is_coroutine_region: return self.coroutine_region_from_value(reg_name, source, source_type, part, i == len(parts) - 1)
+            if not isinstance(source_type, FatPtr): return None
             if part.startswith("$") and i != len(parts) - 1: return None
             if part.startswith("$") and root == "self" and not self.direct_self_region_ready(i, source_type, part): return None
             if part.startswith("$"): return self.virtual_region_source(reg_name, source, source_type, part)
@@ -1514,7 +1561,6 @@ class Scope:
             source = cast.results[0] if cast else get.results[0]
 
             source_type = field_type
-            if i != len(parts) - 1 and not isinstance(source_type, FatPtr): return None
 
         union_members = source_type.types.data if isinstance(source_type, Union) else ()
         fat_ptr_union = any(isinstance(member, (FatPtr, TypeParameter)) for member in union_members)
@@ -1523,6 +1569,8 @@ class Scope:
             op = RegionOfOp.make(source)
         elif isinstance(source_type, Buffer):
             op = RegionOfBufferOp.make(source)
+        elif isinstance(source_type, Coroutine):
+            op = RegionOfCoroutineOp.make(source)
         else:
             return None
         self.region.last_block.add_op(op)

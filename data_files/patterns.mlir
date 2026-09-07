@@ -320,39 +320,6 @@ module @patterns {
       pdl.replace %root with (%load_result : !pdl.value)
     }
   }
-  pdl.pattern @LowerCoroGetResult : benefit(1) {
-    %coro_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand : %coro_type
-    %result_type = pdl.type
-    %root = pdl.operation "mid.coro_get_result"(%coro : !pdl.value) -> (%result_type : !pdl.type)
-    pdl.rewrite %root {
-      %coro_struct_type = pdl.apply_native_rewrite "coro_frame"(%result_type : !pdl.type) : !pdl.attribute
-      %result_type_attr = pdl.apply_native_rewrite "type_to_type_attr"(%result_type : !pdl.type) : !pdl.attribute
-      %indices = pdl.attribute = array<i32: 0, 4>
-      %gep = pdl.operation "llvm.getelementptr"(%coro : !pdl.value) {"elem_type" = %coro_struct_type, "rawConstantIndices" = %indices} -> (%coro_type : !pdl.type)
-      %gep_result = pdl.result 0 of %gep
-      %unwrap = pdl.operation "mid.unwrap"(%gep_result : !pdl.value) -> (%result_type : !pdl.type)
-      pdl.replace %root with %unwrap
-    }
-  }
-  pdl.pattern @LowerCoroSetResult : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand : %ptr_type
-    %value_type = pdl.type
-    %value = pdl.operand : %value_type
-    %root = pdl.operation "mid.coro_set_result"(%coro, %value : !pdl.value, !pdl.value)
-    pdl.rewrite %root {
-      %coro_struct_type = pdl.apply_native_rewrite "coro_frame"(%value_type : !pdl.type) : !pdl.attribute
-      %indices = pdl.attribute = array<i32: 0, 4>
-      %gep = pdl.operation "llvm.getelementptr"(%coro : !pdl.value) {"elem_type" = %coro_struct_type, "rawConstantIndices" = %indices} -> (%ptr_type : !pdl.type)
-      %gep_result = pdl.result 0 of %gep
-      %wrap = pdl.operation "mid.wrap"(%value: !pdl.value) -> (%ptr_type : !pdl.type)
-      %wrap_result = pdl.result 0 of %wrap
-      %value_type_attr = pdl.apply_native_rewrite "type_to_type_attr"(%value_type : !pdl.type) : !pdl.attribute
-      %memcpy = pdl.operation "mid.memcpy"(%wrap_result, %gep_result : !pdl.value, !pdl.value) {"type" = %value_type_attr}
-      pdl.replace %root with %memcpy
-    }
-  }
   pdl.pattern @LowerGlobalStr : benefit(1) {
     %sym_name_attr = pdl.attribute
     %str_type = pdl.attribute
@@ -552,26 +519,14 @@ module @patterns {
       %adjust_tramp_with_region = pdl.apply_native_rewrite "add_region"(%adjust_tramp_decl : !pdl.operation) : !pdl.operation
       pdl.erase %adjust_tramp_decl
       
-      %coro_create = pdl.attribute = "coroutine_create"
-      %func_type_attr3 = pdl.attribute = !llvm.func<ptr  (ptr, ptr)>
-      %coroutine_create_decl = pdl.operation "llvm.func" {"sym_name" = %coro_create, "function_type" = %func_type_attr3, "linkage" = %linkage}
-      %coroutine_create_with_region = pdl.apply_native_rewrite "add_region"(%coroutine_create_decl : !pdl.operation) : !pdl.operation
-      pdl.erase %coroutine_create_decl
-      
-      %passer = pdl.attribute = "arg_passer"
-      %func_type_attr4 = pdl.attribute = !llvm.func<void (ptr)>
-      %arg_passer_decl = pdl.operation "llvm.func" {"sym_name" = %passer, "function_type" = %func_type_attr4, "linkage" = %linkage}
-      %arg_passer_with_region = pdl.apply_native_rewrite "add_region"(%arg_passer_decl : !pdl.operation) : !pdl.operation
-      pdl.erase %arg_passer_decl
-      
-      %buff_fill = pdl.attribute = "arg_buffer_filler"
-      %func_type_attr5 = pdl.attribute = !llvm.func<void (ptr)>
-      %arg_buffer_filler_decl = pdl.operation "llvm.func" {"sym_name" = %buff_fill, "function_type" = %func_type_attr5, "linkage" = %linkage}
-      %arg_buffer_filler_with_region = pdl.apply_native_rewrite "add_region"(%arg_buffer_filler_decl : !pdl.operation) : !pdl.operation
-      pdl.erase %arg_buffer_filler_decl
+      %coro_init = pdl.attribute = "coroutine_init"
+      %func_type_attr3 = pdl.attribute = !llvm.func<void (ptr, ptr, ptr, ptr, ptr, ptr)>
+      %coroutine_init_decl = pdl.operation "llvm.func" {"sym_name" = %coro_init, "function_type" = %func_type_attr3, "linkage" = %linkage}
+      %coroutine_init_with_region = pdl.apply_native_rewrite "add_region"(%coroutine_init_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %coroutine_init_decl
       
       %yield = pdl.attribute = "coroutine_yield"
-      %func_type_attr6 = pdl.attribute = !llvm.func<void (ptr)>
+      %func_type_attr6 = pdl.attribute = !llvm.func<void ()>
       %coroutine_yield_decl = pdl.operation "llvm.func" {"sym_name" = %yield, "function_type" = %func_type_attr6, "linkage" = %linkage}
       %coroutine_yield_with_region = pdl.apply_native_rewrite "add_region"(%coroutine_yield_decl : !pdl.operation) : !pdl.operation
       pdl.erase %coroutine_yield_decl
@@ -580,7 +535,7 @@ module @patterns {
       %yield_cold_decl = pdl.operation "llvm.func" {"sym_name" = %yield_cold, "function_type" = %func_type_attr6, "linkage" = %linkage}
       %yield_cold_with_region = pdl.apply_native_rewrite "add_region"(%yield_cold_decl : !pdl.operation) : !pdl.operation
       pdl.erase %yield_cold_decl
-      
+
       %gcc = pdl.attribute = "get_current_coroutine"
       %func_type_attr7 = pdl.attribute = !llvm.func<ptr  ()>
       %get_current_coroutine_decl = pdl.operation "llvm.func" {"sym_name" = %gcc, "function_type" = %func_type_attr7, "linkage" = %linkage}
@@ -683,7 +638,7 @@ module @patterns {
       pdl.erase %class_behavior_wrapper_decl
 
       %coro_call = pdl.attribute = "coroutine_call"
-      %func_type_attr12 = pdl.attribute = !llvm.func<void (ptr)>
+      %func_type_attr12 = pdl.attribute = !llvm.func<i1 (ptr, ptr, i1)>
       %coroutine_call_decl = pdl.operation "llvm.func" {"sym_name" = %coro_call, "function_type" = %func_type_attr12, "linkage" = %linkage}
       %coroutine_call_with_region = pdl.apply_native_rewrite "add_region"(%coroutine_call_decl : !pdl.operation) : !pdl.operation
       pdl.erase %coroutine_call_decl
@@ -1883,39 +1838,6 @@ module @patterns {
       pdl.replace %root with (%alloca_result : !pdl.value)
     }
   }
-  pdl.pattern @LowerCoroCreate : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %ptr_type_attr = pdl.attribute = !llvm.ptr
-    %args_types = pdl.types
-    %func = pdl.operand
-    %args = pdl.operands : %args_types
-    %arg_passer_symbol = pdl.attribute
-    %buffer_filler_symbol = pdl.attribute
-    %root = pdl.operation "mid.coro_create"(%func, %args : !pdl.value, !pdl.range<value>) {"arg_passer" = %arg_passer_symbol, "buffer_filler" = %buffer_filler_symbol} -> (%ptr_type : !pdl.type)
-    pdl.rewrite %root {
-      %alloca = pdl.operation "mid.alloc" {"typ" = %ptr_type_attr} -> (%ptr_type : !pdl.type)
-      %alloca_result = pdl.result 0 of %alloca
-      %func_ptr = pdl.operation "llvm.load"(%func : !pdl.value) -> (%ptr_type : !pdl.type)
-      %func_ptr_result = pdl.result 0 of %func_ptr
-      %arg_passer = pdl.operation "mid.addr_of" {"global_name" = %arg_passer_symbol} -> (%ptr_type : !pdl.type)
-      %arg_passer_result = pdl.result 0 of %arg_passer
-      %buffer_filler = pdl.operation "mid.addr_of" {"global_name" = %buffer_filler_symbol} -> (%ptr_type : !pdl.type)
-      %buffer_filler_result = pdl.result 0 of %buffer_filler
-      %new_range = pdl.range %ptr_type, %args_types : !pdl.type, !pdl.range<type>
-      %empty_range = pdl.range : !pdl.range<type>
-      %ftype = pdl.apply_native_rewrite "function_type"(%new_range, %empty_range : !pdl.range<type>, !pdl.range<type>) : !pdl.type
-      %laundered = pdl.operation "builtin.unrealized_conversion_cast"(%buffer_filler_result : !pdl.value) -> (%ftype : !pdl.type)
-      %laundered_result = pdl.result 0 of %laundered
-      %callee = pdl.attribute = @coroutine_create
-      %opbundlesize = pdl.attribute = array<i32>
-      %opsegsize = pdl.attribute = array<i32: 2, 0>
-      %call = pdl.operation "placeholder.call"(%func_ptr_result, %arg_passer_result : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
-      %call_result = pdl.result 0 of %call
-      %fill = pdl.operation "func.call_indirect"(%laundered_result, %call_result, %args : !pdl.value, !pdl.value, !pdl.range<value>)
-      %store = pdl.operation "llvm.store"(%call_result, %alloca_result : !pdl.value, !pdl.value)
-      pdl.replace %root with (%alloca_result : !pdl.value)
-    }
-  }
   pdl.pattern @LowerCreateBufferDynamicRegion : benefit(2) {
     %ptr_type = pdl.type : !llvm.ptr
     %i64_type = pdl.type : i64
@@ -2021,115 +1943,6 @@ module @patterns {
       %string_string_glob = pdl.operation "mid.globalstr" {"value" = %string_string, "sym_name" = %string_string_name, "str_type" = %i32_string_type}
       %utils_api = pdl.operation "mid.utils_api"
       pdl.replace %root with %printf_decl
-    }
-  }
-  pdl.pattern @LowerCoroCallWithOperand : benefit(3) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %value = pdl.operand
-    %coro = pdl.operand
-    %results_types = pdl.types
-    %root = pdl.operation "mid.coro_call"(%coro, %value : !pdl.value, !pdl.value) -> (%results_types : !pdl.range<type>)
-    pdl.rewrite %root {
-      %load = pdl.operation "llvm.load"(%coro : !pdl.value) -> (%ptr_type : !pdl.type)
-      %load_result = pdl.result 0 of %load
-      %set_result = pdl.operation "mid.coro_set_result"(%load_result, %value : !pdl.value, !pdl.value)
-      %replacement = pdl.operation "mid.coro_call"(%coro : !pdl.value) -> (%results_types : !pdl.range<type>)
-      pdl.replace %root with %replacement
-    }
-  }
-  pdl.pattern @LowerCoroCallWithResult : benefit(2) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand
-    %result_type = pdl.type
-    %root = pdl.operation "mid.coro_call"(%coro : !pdl.value) -> (%result_type : !pdl.type)
-    pdl.rewrite %root {
-      %load = pdl.operation "llvm.load"(%coro : !pdl.value) -> (%ptr_type : !pdl.type)
-      %load_result = pdl.result 0 of %load
-      %replacement = pdl.operation "mid.coro_call"(%coro : !pdl.value)
-      %get_result = pdl.operation "mid.coro_get_result"(%load_result : !pdl.value) -> (%result_type : !pdl.type)
-      %get_result_result = pdl.result 0 of %get_result
-      pdl.replace %root with (%get_result_result : !pdl.value)
-    }
-  }
-  pdl.pattern @LowerCoroCall : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand
-    %root = pdl.operation "mid.coro_call"(%coro : !pdl.value)
-    pdl.rewrite %root {
-      %load = pdl.operation "llvm.load"(%coro : !pdl.value) -> (%ptr_type : !pdl.type)
-      %load_result = pdl.result 0 of %load
-      %callee = pdl.attribute = @coroutine_call
-      %opbundlesize = pdl.attribute = array<i32>
-      %opsegsize = pdl.attribute = array<i32: 1, 0>
-      %call = pdl.operation "placeholder.call"(%load_result : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize}
-      pdl.replace %root with %call
-    }
-  }
-  pdl.pattern @LowerCoroYield : benefit(4) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %values = pdl.operands
-    %results_types = pdl.types
-    %cold = pdl.attribute
-    %root = pdl.operation "mid.coro_yield"(%values : !pdl.range<value>) {"cold" = %cold} -> (%results_types : !pdl.range<type>)
-    pdl.rewrite %root {
-      %callee = pdl.attribute = @get_current_coroutine
-      %opbundlesize = pdl.attribute = array<i32>
-      %opsegsize = pdl.attribute = array<i32: 0, 0>
-      %current_coro = pdl.operation "placeholder.call" {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
-      %current_coro_result = pdl.result 0 of %current_coro
-      %replacement = pdl.operation "mid.coro_yield_modified"(%current_coro_result, %values : !pdl.value, !pdl.range<value>) {"cold" = %cold} -> (%results_types : !pdl.range<type>)
-      pdl.replace %root with %replacement
-    }
-  }
-  pdl.pattern @LowerCoroYieldWithOperand : benefit(3) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %value = pdl.operand
-    %coro = pdl.operand
-    %results_types = pdl.types
-    %cold = pdl.attribute
-    %root = pdl.operation "mid.coro_yield_modified"(%coro, %value : !pdl.value, !pdl.value) {"cold" = %cold} -> (%results_types : !pdl.range<type>)
-    pdl.rewrite %root {
-      %set_result = pdl.operation "mid.coro_set_result"(%coro, %value : !pdl.value, !pdl.value)
-      %replacement = pdl.operation "mid.coro_yield_modified"(%coro : !pdl.value) {"cold" = %cold} -> (%results_types : !pdl.range<type>)
-      pdl.replace %root with %replacement
-    }
-  }
-  pdl.pattern @LowerCoroYieldWithResult : benefit(2) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand
-    %result_type = pdl.type
-    %cold = pdl.attribute
-    %root = pdl.operation "mid.coro_yield_modified"(%coro : !pdl.value) {"cold" = %cold} -> (%result_type : !pdl.type)
-    pdl.rewrite %root {
-      %replacement = pdl.operation "mid.coro_yield_modified"(%coro : !pdl.value) {"cold" = %cold}
-      %get_result = pdl.operation "mid.coro_get_result"(%coro : !pdl.value) -> (%result_type : !pdl.type)
-      pdl.replace %root with %get_result
-    }
-  }
-  pdl.pattern @LowerCoroYieldSimple : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand : %ptr_type
-    %false = pdl.attribute = false
-    %root = pdl.operation "mid.coro_yield_modified"(%coro : !pdl.value) {"cold" = %false}
-    pdl.rewrite %root {
-      %callee = pdl.attribute = @coroutine_yield
-      %opbundlesize = pdl.attribute = array<i32>
-      %opsegsize = pdl.attribute = array<i32: 1, 0>
-      %call = pdl.operation "placeholder.call"(%coro : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize}
-      pdl.replace %root with %call
-    }
-  }
-  pdl.pattern @LowerCoroYieldCold : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %coro = pdl.operand : %ptr_type
-    %true = pdl.attribute = true
-    %root = pdl.operation "mid.coro_yield_modified"(%coro : !pdl.value) {"cold" = %true}
-    pdl.rewrite %root {
-      %callee = pdl.attribute = @coroutine_yield_cold
-      %opbundlesize = pdl.attribute = array<i32>
-      %opsegsize = pdl.attribute = array<i32: 1, 0>
-      %call = pdl.operation "placeholder.call"(%coro : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize}
-      pdl.replace %root with %call
     }
   }
   pdl.pattern @LowerParameterizationsArray : benefit(1) {

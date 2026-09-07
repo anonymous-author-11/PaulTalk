@@ -91,14 +91,10 @@ class CompilerTestCase(unittest.TestCase):
         self.compile_path(self.temp_input_file_name, self.output_path, debug_mode)
         return self.output_path
 
-    def run_executable(self, exe_path: Path) -> str:
-        completed_process = subprocess.run(
-            [str(exe_path)],
-            capture_output=True,
-            text=True,
-            check=True,
-            encoding='utf-8'
-        )
+    def run_executable(self, exe_path: Path, expected_code=0, args=()) -> str:
+        completed_process = subprocess.run([str(exe_path), *args], capture_output=True, text=True, encoding='utf-8')
+        message = f"{exe_path} exited with {completed_process.returncode}.\n{completed_process.stdout}\n{completed_process.stderr}"
+        self.assertEqual(completed_process.returncode, expected_code, message)
         return completed_process.stdout.strip()
 
     def _split_output_lines(self, output: str) -> list[str]:

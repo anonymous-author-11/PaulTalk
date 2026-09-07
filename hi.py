@@ -25,8 +25,10 @@ def type_size(typ: TypeAttribute) -> int:
     if isinstance(typ, Union):
         result = typ.max_size() + 64
         return result
-    if isinstance(typ, Buffer) or isinstance(typ, Coroutine) or isinstance(typ, Function):
+    if isinstance(typ, Buffer) or isinstance(typ, Function):
         return 64
+    if isinstance(typ, Coroutine):
+        return 128
     if isinstance(typ, Tuple):
         result = sum(type_size(member) for member in typ.types)
         return result
@@ -362,7 +364,7 @@ class Coroutine(ParametrizedAttribute, TypeAttribute):
     return_type: ParameterDef[TypeAttribute]
 
     def base_typ(self):
-        return llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque()])
+        return llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()])
 
     def fname(self):
         return "Coroutine"

@@ -1,4 +1,5 @@
 import os
+from itertools import product
 
 
 class CompilerPositiveTestsMixin:
@@ -284,6 +285,33 @@ class CompilerPositiveTestsMixin:
         expected_output = "31"
         self.compile_and_run(mini_code, expected_output, "inherited_self_new")
 
+    def test_coro_loop(self):
+        mini_code = """
+            import io;
+
+            def pause() { yield(); }
+
+            def count(n : i32) -> i32 {
+                pause();
+                while n < 3 {
+                    pause();
+                    n = n + 1;
+                }
+                pause();
+                return n;
+            }
+
+            co = Coroutine.new(count, 0);
+            co.call();
+            co.call();
+            co.call();
+            co.call();
+            co.call();
+            co.call();
+            IO.print(co.result());
+        """
+        self.compile_and_run(mini_code, "3", "coro_loop", debug_mode=False)
+
     def test_coro_steps(self):
         mini_code = """
             import std;
@@ -301,6 +329,78 @@ class CompilerPositiveTestsMixin:
         """
         expected_output = "4\n5\n6"
         self.compile_and_run(mini_code, expected_output, "coro_steps")
+
+    def test_coro_stack(self):
+        mini_code = """
+            import io;
+
+            extern def argc() -> i32
+
+            def walk(n : i32, a : i32, b : i32, c : i32, d : i32, e : i32, f : i32) -> i32 yields i32 {
+                if n > 0 {
+                    result = walk(n - 1, a, b, c, d, e, f);
+                    IO.print(n);
+                    return result + n;
+                }
+                sum = a + b + c + d + e + f;
+                reply = yield(sum);
+                if reply is i32 { return sum + reply; }
+                return sum;
+            }
+
+            co = Coroutine.new(walk, argc() + 63, argc(), 2, 3, 4, 5, 6);
+            IO.print(co.call());
+            IO.print(999);
+            co.call(10);
+            IO.print(co.result());
+        """
+        expected = "\n".join(str(n) for n in (21, 999, *range(1, 65), 2111))
+        for debug in (True, False):
+            with self.subTest(debug=debug): self.compile_and_run(mini_code, expected, "coro_stack", debug_mode=debug)
+
+    def test_coro_escape(self):
+        mini_code = """
+            import io;
+
+            extern def argc() -> i32
+
+            def count() -> i32 yields i32 {
+                yield(7);
+                yield(8);
+                return 9;
+            }
+
+            def start(n : i32) -> Coroutine[(i32?) -> i32? yields i32] {
+                if n > 0 {
+                    co = start(n - 1);
+                    IO.print(n);
+                    return co;
+                }
+                co = Coroutine.new(count);
+                co.call();
+                return co;
+            }
+
+            def finish(co : Coroutine[(i32?) -> i32? yields i32], n : i32) -> i32 {
+                if n > 0 {
+                    result = finish(co, n - 1);
+                    return result + n;
+                }
+                IO.print(co.call());
+                co.call();
+                result = co.result();
+                if result is i32 { return result; }
+                return -1;
+            }
+
+            co = start(argc() % 3 + 1);
+            IO.print(finish(co, argc() - 1));
+        """
+        cases = [self.compile_to_executable(mini_code, f"coro_escape_{mode}", mode == "debug") for mode in ("debug", "release")]
+        for exe, depth in product(cases, (0, 1, 2, 3, 4, 5, 8, 16, 32, 64)):
+            lines = [*range(1, (depth + 1) % 3 + 2), 8, 9 + depth * (depth + 1) // 2]
+            output = self.run_executable(exe, args=("x",) * depth)
+            with self.subTest(mode=exe.stem, depth=depth): self.assert_output_exact(output, "\n".join(map(str, lines)))
 
     def test_coro_resume(self):
         mini_code = """
@@ -321,6 +421,42 @@ class CompilerPositiveTestsMixin:
         expected_output = "17\n20"
         self.compile_and_run(mini_code, expected_output, "coro_resume")
 
+    def test_coro_mixed(self):
+        mini_code = """
+            import io;
+            extern def argc() -> i32
+
+            def pause(n : i32) yields i32 {
+                if n > 0 { pause(n - 1); }
+                else { yield(1); }
+            }
+
+            def count(n : i32) -> i32 yields i32 {
+                pause(n);
+                reply = yield(8);
+                if reply is not i32 { return -1; }
+                pause(n);
+                return reply;
+            }
+
+            co = Coroutine.new(count, argc() + 1);
+            value = argc();
+            IO.print(co.call());
+            value = value + 10;
+            IO.print(co.call());
+            IO.print(value);
+            value = value + 20;
+            IO.print(co.call(77));
+            IO.print(value);
+            value = value + 30;
+            co.call();
+            IO.print(value);
+            IO.print(co.result());
+        """
+        expected = "1\n8\n11\n1\n31\n61\n77"
+        for debug in (True, False):
+            with self.subTest(debug=debug): self.compile_and_run(mini_code, expected, "coro_mixed", debug_mode=debug)
+
     def test_coro_result(self):
         mini_code = """
             import std;
@@ -337,6 +473,50 @@ class CompilerPositiveTestsMixin:
         """
         expected_output = "8\n9"
         self.compile_and_run(mini_code, expected_output, "coro_result")
+
+    def test_coro_reassign(self):
+        mini_code = """
+            import io;
+            extern def argc() -> i32
+            alias Co = Coroutine[(i32?) -> String? yields i32];
+
+            def make(n : i32) -> String yields i32 { return "${n}"; }
+
+            def read(co : Co, other : Co) {
+                IO.print(co.result());
+                if argc() > 0 { co = other; }
+                IO.print(co.result());
+            } ~> { co == other, all_alias(co$ret0, other$ret0) }
+
+            first = Coroutine.new(make, 1);
+            second = Coroutine.new(make, 2);
+            first.call();
+            second.call();
+            read(first, second);
+        """
+        for debug in (True, False):
+            with self.subTest(debug=debug): self.compile_and_run(mini_code, "1\n2", "coro_reassign", debug_mode=debug)
+
+    def test_coro_object(self):
+        mini_code = """
+            import io;
+
+            def inner() -> String yields i32 {
+                yield(1);
+                return "nested";
+            }
+
+            def outer() -> String yields i32 { return inner(); }
+
+            co = Coroutine.new(outer);
+            co.call();
+            co.call();
+            result = co.result();
+            if result is String { IO.print(result); }
+        """
+        expected_output = "nested"
+        for debug in (True, False):
+            with self.subTest(debug=debug): self.compile_and_run(mini_code, expected_output, "coro_object", debug_mode=debug)
 
     def test_coro_nil(self):
         mini_code = """
@@ -355,6 +535,40 @@ class CompilerPositiveTestsMixin:
         """
         expected_output = "1\ntrue\n2"
         self.compile_and_run(mini_code, expected_output, "coro_nil")
+
+    def test_coro_alias(self):
+        mini_code = """
+            import io;
+
+            def keep(input : Buffer[i32]) -> Buffer[i32] yields i32 {
+                yield(input.[0]);
+                return input;
+            }
+
+            def read_back(input : Buffer[i32]) -> i32 {
+                co = Coroutine.new(keep, input);
+                co.call();
+                co.call();
+                result = co.result();
+                if result is Buffer[i32] { return result.[0]; }
+                return 0;
+            }
+
+            input = Buffer[i32].new(1);
+            input.[0] = 77;
+            IO.print(read_back(input));
+            co = Coroutine.new(keep, input);
+            IO.print(co.call());
+            input.[0] = 88;
+            co.call();
+            result = co.result();
+            other = Buffer[i32].new(1);
+            other.[0] = 99;
+            IO.print(other.[0]);
+            if result is Buffer[i32] { IO.print(result.[0]); }
+        """
+        for debug in (True, False):
+            with self.subTest(debug=debug): self.compile_and_run(mini_code, "77\n77\n99\n88", "coro_alias", debug_mode=debug)
 
     def test_coro_nested(self):
         mini_code = """
@@ -400,6 +614,22 @@ class CompilerPositiveTestsMixin:
         """
         expected_output = "boom"
         self.compile_and_run(mini_code, expected_output, "coro_exc")
+
+    def test_coro_uncaught(self):
+        mini_code = """
+            import io;
+
+            class ReportedError extends Exception {
+                def report() { IO.print("exception root reached report"); }
+            }
+
+            yield(ReportedError{});
+        """
+        for debug in (True, False):
+            exe = self.compile_to_executable(mini_code, "coro_uncaught", debug_mode=debug)
+            output = self.run_executable(exe, expected_code=1)
+            self.assertIn("uncaught exception", output)
+            self.assertIn("exception root reached report", output)
 
     def test_coro_done(self):
         mini_code = """
