@@ -26,14 +26,14 @@ Take a look at the source code files in [lib](https://github.com/anonymous-autho
 
 ## What's not to like?
 
-If you like functional programming, this is not the language for you. This is not a multi-paradigm language. It is an object-oriented language and it makes no apologies for that. PaulTalk reflects the view that OO has been significantly overhated due to inessential implementation shortcomings in other OO languages.
+If you like functional programming, this is not the language for you. This is not a multi-paradigm language. It is an object-oriented language. PaulTalk reflects the view that OO has been significantly overhated due to inessential implementation shortcomings in other OO languages.
 
 ## Syntax Nuts and Bolts
 
 *   **Object-Oriented:** Classes, multiple inheritance, Ruby-like `@field` syntax, `init` constructors.
 *   **Multiple Dispatch:** Method dispatch automata constructed at compile time. Especially useful for operator overloading.
 *   **Generics:** Parameterized types (`Map[K, V]`), type bounds (`where K <: Hashable`).
-*   **First-Class Functions:** Anonymous functions with `(a : i32, a : i32) => ( a*b; )` syntax. No closures yet.
+*   **First-Class Functions:** Anonymous functions with `(a : i32, b : i32) => ( a*b; )` syntax. No closures yet.
 *   **Coroutines:** Asymmetric cooperative coroutines with stackful semantics and `yield(x)` syntax
 *   **Type System:** Static typing, local flow-sensitive inference, Unions (`T | U`), `Nil`, `Any`, `if x is T` type checks.
 *   **Iteration:** `for..in` loops, range literals (`start...end`), `Iterable`/`Iterator` protocols.
@@ -45,7 +45,7 @@ If you like functional programming, this is not the language for you. This is no
 Not 1.0 yet! Things that should be completed before 1.0 include:
 
 *	Changing the source-code file extension from .mini to .ptk or something similar
-*	Error-handling facilities (which may involve a longjmp-based effect-handler system)
+*	Error-handling facilities (which may involve a condition-handler system)
 *	Dogfooding the compiler (the current compiler written in Python is absurdly slow)
 *	Generic bounds (being able to call .hash() on instance of type parameter K where K <: Hashable)
 *	A stable well-defined ABI
