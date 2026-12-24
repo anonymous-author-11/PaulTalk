@@ -1,0 +1,156 @@
+import frames.results.stored;
+import syntax.relations;
+
+// A virtual region can be named by several inherited equations. Use a physical
+// backing in its equivalence class when one exists, otherwise keep its hidden cell.
+class ClassRegions {
+    @rules : RegionRules
+
+    def init(@rules : RegionRules) {}
+
+    def equivalents(name : String) -> Set[String] {
+        seen = SwissSet[String]{};
+        pending = [name];
+        while not pending.is_empty() {
+            path = pending.pop();
+            if path is not String { continue; }
+            if not seen.insert(path) { continue; }
+            self.neighbors(path, pending);
+        }
+        return seen;
+    }
+    def backing(scope : ModuleReader, typ : NamedType, name : String) -> String? {
+        best : String? = nil;
+        for path in self.equivalents(name) {
+            if not self.physical(path) or not self.preferred(path, best) { continue; }
+            if self.recoverable(scope, typ, path) { best = path; }
+        }
+        return best;
+    }
+    def neighbors(path : String, pending : Array[String]) {
+        for rule in @rules {
+            if rule is not Equality { continue; }
+            if rule.left() == path { pending.append(rule.right()); }
+            if rule.right() == path { pending.append(rule.left()); }
+        }
+    }
+    def physical(path : String) -> Bool {
+        if not path.starts_with("@") { return false; }
+        virtual = path.index_of("$");
+        if virtual is i32 and path.slice_bytes_from(virtual).contains(".") {
+            return false;
+        }
+        return true;
+    }
+    def recoverable(scope : ModuleReader, owner : NamedType, path : String) -> Bool {
+        typ : ValueType = owner;
+        pieces = path.remove_prefix("@").split(".");
+        for piece in pieces {
+            if typ is not NamedType { return false; }
+            name = piece.to_string();
+            layout = scope.selectors(typ);
+            if name.starts_with("$") { return layout.has_field(name); }
+            key = "@${name}";
+            if not layout.has_field(key) { return false; }
+            field = layout.field(key);
+            view = scope.specialization(typ).views().[field.owner()];
+            typ = view.value_type(field.node().children().[3]);
+        }
+        return typ is NamedType or typ is BufferType;
+    }
+    def preferred(path : String, other : String?) -> Bool {
+        if other is Nil { return true; }
+        direct = not path.contains("$");
+        if direct != not other.contains("$") { return direct; }
+        if path.byte_length() != other.byte_length() {
+            return path.byte_length() < other.byte_length();
+        }
+        return path.compare(other) < 0;
+    }
+    def bind(scope : ModuleReader, cls : ClassDef, invariants : RegionRules) {
+        for edge in @rules {
+            self.require_region(cls, edge.left());
+            self.require_region(cls, edge.right());
+            self.relate(edge.left(), invariants);
+            self.relate(edge.right(), invariants);
+        }
+        for field in cls.fields() {
+            if field is not RegionField { continue; }
+            source = self.backing(scope, cls.typ(), field.name());
+            if source is Nil { continue; }
+            path = source.remove_prefix("@").to_string();
+            field.bind(stored_region(scope, cls.typ(), path));
+        }
+    }
+    def require_region(cls : ClassDef, path : String) {
+        if not path.starts_with("$") { return; }
+        end = path.index_of(".");
+        name = path;
+        if end is i32 { name = path.slice_bytes(0, end).to_string(); }
+        if not has_field(cls.fields(), name) { err.raise("Unknown virtual region '${name}'."); }
+    }
+    def relate(path : String, out : RegionRules) {
+        if not self.physical(path) { return; }
+        best : String? = nil;
+        for candidate in self.equivalents(path) {
+            if self.physical(candidate) and self.preferred(candidate, best) { best = candidate; }
+        }
+        if best is Nil or best == path { return; }
+        for rule in out {
+            if rule.left() == path and rule.right() == best { return; }
+            if rule.left() == best and rule.right() == path { return; }
+        }
+        out.append(Equality{path, best});
+    }
+}
+
+// Instantiate a class's declared equalities at the object being constructed.
+def object_equations(scope : ModuleReader, typ : NamedType, name : String) -> RegionRules {
+    result = [] of RegionRelation;
+    for view in scope.specialization(typ).views().values() {
+        node = view.node().children().[7];
+        if node is not Tree or node.label() != "class_regions" { continue; }
+        block = view.tree(view.inner(node.children().[1]), "relations").children().[1];
+        list = view.tree(block, "some_relations").children().[0];
+        for edge in view.comma_list(list, "one_relation", "more_relations") {
+            if edge is not Tree or edge.label() != "equality" { continue; }
+            object_equation(view, edge, name, result);
+        }
+    }
+    return result;
+}
+
+def object_equation(view : ClassScope, edge : Tree, name : String, result : RegionRules) {
+    paths = equal_paths(view, edge);
+    for i in 1..paths.size() {
+        a = slot_path(view.module(), paths.[i - 1]);
+        b = slot_path(view.module(), paths.[i]);
+        result.append(Equality{"${name}${a}", "${name}${b}"});
+    }
+}
+
+// Instantiate class effects on the named operand, including the backing that
+// an iterator's next-result region can already retain.
+def object_relations(m : ModuleReader, typ : NamedType, root : String) -> RegionRules {
+    rules = [] of RegionRelation;
+    use = RegionUse{m, typ, [] of Variable, ValueType{0}};
+    for view in m.specialization(typ).views().values() {
+        clause = view.node().children().[7];
+        if clause is not Tree or clause.label() != "class_regions" { continue; }
+        block = view.tree(view.inner(clause.children().[1]), "relations").children().[1];
+        list = view.tree(block, "some_relations").children().[0];
+        for edge in region_relations(view, list) {
+            if not use.active(edge) { continue; }
+            left = object_path(root, edge.left());
+            right = object_path(root, edge.right());
+            rules.append(edge.with_paths(left, right));
+        }
+    }
+    return rules;
+}
+
+def object_path(root : String, path : String) -> String {
+    if path == "self" { return root; }
+    if path.starts_with("self.") { return "${root}${path.remove_prefix("self")}"; }
+    return "${root}.${path.remove_prefix("@")}";
+}

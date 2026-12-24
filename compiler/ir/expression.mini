@@ -1,0 +1,80 @@
+import emitter, types.value;
+
+// The operands that can contribute references to a value. Keep slot identities
+// even when assignment shadows a name or narrows the current type of a local.
+class ValueSources {
+    @slots : Array[i32]
+    @unproven : bool
+    @private : bool
+    getters @slots, @unproven
+    setter @private
+
+    def init() {
+        @slots = [];
+        @unproven = false;
+        @private = false;
+    }
+
+    def borrow(slot : i32) { @slots.append(slot); }
+    def unknown() { @unproven = true; }
+    def allocate() { if @private { @unproven = true; } }
+
+    def include(value : Expr) {
+        if not value.typ().is_value() { value.underlying().trace(self); }
+    } ~> no_alias
+}
+
+class Expr {
+
+    abstract def emit(code : Emitter) -> i32
+    def width() -> i32 { return 32; }
+    def typ() -> ValueType { return ValueType{self.width()}; }
+    def region_path() -> String? { return nil; }
+    def retained_path() -> String? { return self.region_path(); }
+    def tuple_sources() -> Array[Expr]? { return nil; }
+    def underlying() -> Expr { return self; }
+    def needs_handlers() -> bool { return true; }
+    def trace(inputs : ValueSources) { inputs.unknown(); } ~> no_alias
+
+}
+
+class ConstantExpr extends Expr {
+
+    def needs_handlers() -> bool { return false; }
+
+}
+
+// An SSA operand already evaluated in the current block.
+class Operand extends Expr {
+    @typ : ValueType
+    @id : i32
+    getter @typ
+
+    def init(@typ : ValueType, @id : i32) {}
+    def width() -> i32 { return @typ.width(); }
+    def emit(code : Emitter) -> i32 { return @id; }
+
+}
+
+class OperandSlot extends Operand {
+
+    def init(@typ : ValueType) { @id = 0; }
+    def bind(value : i32) { @id = value; }
+
+}
+
+class SavedOperand extends Operand {
+    @expression : Expr
+    getter @expression
+
+    def init(@expression : Expr) {
+        @typ = @expression.typ();
+        @id = 0;
+    }
+
+    def trace(inputs : ValueSources) { inputs.include(@expression); }
+    def region_path() -> String? { return @expression.region_path(); }
+    def retained_path() -> String? { return @expression.retained_path(); }
+    def evaluate(code : Emitter) { @id = @expression.emit(code); }
+
+}

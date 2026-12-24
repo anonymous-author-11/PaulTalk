@@ -1,0 +1,16 @@
+import std;
+
+class Wrapped {
+    @value : i32
+
+    def Self.new(value : i32) -> Self {
+        return Self{value + 3};
+    }
+
+    def init(@value : i32) {}
+    def value() -> i32 { return @value; }
+
+}
+
+wrapped = 4 into Wrapped;
+IO.print(wrapped.value());

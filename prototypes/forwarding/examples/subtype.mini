@@ -1,0 +1,45 @@
+import io;
+
+class Named {
+    @name : String
+    getter @name
+    setter @name
+
+    def init(@name : String)
+
+}
+
+class Person extends Named {}
+class Badge {
+
+    abstract def number() -> i32
+
+}
+
+class Employee extends Badge, Person {
+    @number : i32
+    getter @number
+
+    def init(@number : i32, @name : String)
+    def salary() -> i32 { return 100; }
+
+}
+
+class Contact extends Named, Badge {
+    @employee : Employee
+    forwards @employee
+
+    def init(@employee : Employee)
+
+}
+
+def name(person : Named) -> String { return person.name(); } ~> { ret == person.name }
+def number(badge : Badge) -> i32 { return badge.number(); }
+
+employee = Employee{7, "Ada"};
+contact = Contact{employee};
+IO.print(name(contact));
+IO.print(number(contact));
+IO.print(contact.salary());
+contact.name() = "Grace";
+IO.print(employee.name());

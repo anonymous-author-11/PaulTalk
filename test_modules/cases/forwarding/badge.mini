@@ -1,0 +1,23 @@
+import records, io;
+
+class StaffBadge extends Badge {}
+
+def show(record : Record) {
+    IO.print(record.label());
+    IO.print(record.id());
+    text = record.text();
+    if text is String { IO.print(text); }
+}
+
+entry = Employee{nil};
+counter = Counter{};
+badge = StaffBadge{entry, counter, Color{7}};
+IO.print(badge.text() is Nil);
+entry.text() = "Ada";
+show(badge);
+badge.text() = "Grace";
+show(entry);
+badge.advance();
+IO.print(counter.count());
+IO.print(badge.rgb());
+IO.print(badge is Color);

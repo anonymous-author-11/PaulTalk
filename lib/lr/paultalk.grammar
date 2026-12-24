@@ -1,0 +1,306 @@
+%start program
+%token ID TYPE SELF QTYPE SETNAME FIELD REGION INT HEX BIN FLOAT CHAR QUOTE TEXT INTERP IMPORT
+%token EXPORT NO_EXPORT MODULE ALIAS CLASS EXTENDS WHERE DEF EXTERN ABSTRACT GETTER GETTERS
+%token SETTER SETTERS REGIONS USES ALSO YIELDS IF ELSE WHILE FOR IN RETURN BREAK CONTINUE BEGIN
+%token WITH TAKING COMPACT TRUE FALSE NIL AND OR NOT IS AS INTO OF FROM HOLDS NO_ALIAS ALL_ALIAS SIZEOF YIELD X
+%token LPAREN RPAREN LBRACKET RBRACKET LBRACE RBRACE DOT COMMA COLON SEMI ASSIGN ARROW RESULT
+%token CONTRACT BOUND PLUS MINUS TIMES DIVIDE MODULO LSHIFT BIT_AND BIT_OR BIT_XOR RSHIFT EQ NEQ
+%token LT GT LE GE PIPE QUESTION RANGE INCLUSIVE INDEX INDEX_SET POWER
+
+%shift upper_name LBRACE
+%shift generic_value LBRACE
+%shift qualified_value LBRACE
+%shift self_value LBRACE
+%shift type PIPE
+%shift single_type QUESTION
+%shift union QUESTION
+%shift identifier COLON
+%shift no_array_type OF
+%shift named_type LBRACKET
+%shift no_yields YIELDS
+%shift no_uses USES
+%shift no_contract CONTRACT
+
+program : program -> module statements
+no_module : module ->
+module : module -> MODULE qualified SEMI
+no_statements : statements ->
+statements : statements -> statement_list
+first_statement : statement_list -> statement
+more_statements : statement_list -> statement_list statement
+import : statement -> IMPORT imports SEMI
+one_import : imports -> import_path
+more_imports : imports -> imports COMMA import_path
+import_path : import_path -> qualified
+import_alias : import_path -> qualified AS ident
+import_group : import_path -> qualified DOT LBRACE selections RBRACE
+one_selection : selections -> selection
+more_selections : selections -> selections COMMA selection
+selection : selection -> ident
+renamed : selection -> ident AS ident
+export : statement -> EXPORT names SEMI
+no_export : statement -> NO_EXPORT names SEMI
+alias : statement -> ALIAS alias_name ASSIGN type SEMI
+alias_name : alias_name -> ident
+alias_self : alias_name -> SELF
+function_statement : statement -> function
+extern_statement : statement -> EXTERN DEF ident LPAREN extern_parameters RPAREN result yields contract
+no_extern_parameters : extern_parameters ->
+extern_parameters : extern_parameters -> parameter_list
+varargs : extern_parameters -> parameter_list COMMA INCLUSIVE
+empty_varargs : extern_parameters -> COMMA INCLUSIVE
+class_statement : statement -> class
+expression_statement : statement -> expression SEMI
+assignment : statement -> postfix ASSIGN expression SEMI
+declaration : statement -> ident COLON type initializer SEMI
+block_statement : statement -> block
+if : statement -> IF expression block otherwise
+while : statement -> WHILE expression block
+for : statement -> FOR pattern IN expression block
+return : statement -> RETURN optional_expression SEMI
+break : statement -> BREAK SEMI
+continue : statement -> CONTINUE SEMI
+compact : statement -> COMPACT ID SEMI
+handler_statement : statement -> BEGIN handled WITH bindings SEMI
+resource_statement : statement -> TAKING ident annotation ASSIGN expression resource_body
+next_resource : resource_body -> COMMA ident annotation ASSIGN expression resource_body
+resource_block : resource_body -> block
+handled_block : handled -> block
+handled_expression : handled -> expression
+binding : bindings -> ident expression
+bindings : bindings -> bindings COMMA ident expression
+no_annotation : annotation ->
+annotation : annotation -> COLON type
+no_initializer : initializer ->
+initializer : initializer -> ASSIGN expression
+no_otherwise : otherwise ->
+otherwise : otherwise -> ELSE block
+no_expression : optional_expression ->
+optional_expression : optional_expression -> expression
+pattern : pattern -> ident
+tuple_pattern : pattern -> tuple_literal
+block : block -> LBRACE statements RBRACE
+
+function : function -> DEF ident LPAREN parameters RPAREN result yields uses block contract
+no_parameters : parameters ->
+parameters : parameters -> parameter_list
+first_parameter : parameter_list -> parameter
+more_parameters : parameter_list -> parameter_list COMMA parameter
+parameter : parameter -> ident COLON type
+no_method_parameters : method_parameters ->
+method_parameters : method_parameters -> method_parameter_list
+first_method_parameter : method_parameter_list -> method_parameter
+more_method_parameters : method_parameter_list -> method_parameter_list COMMA method_parameter
+ordinary_parameter : method_parameter -> parameter
+field_parameter : method_parameter -> FIELD COLON type
+no_result : result ->
+result : result -> RESULT type
+no_yields : yields ->
+yields : yields -> YIELDS type
+no_uses : uses ->
+uses : uses -> USES addition LPAREN parameters RPAREN
+no_addition : addition ->
+addition : addition -> ALSO
+
+class : class -> CLASS type_head type_parameters parents bounds LBRACE fields class_regions methods RBRACE
+no_type_parameters : type_parameters ->
+type_parameters : type_parameters -> LBRACKET type_parameter_list RBRACKET
+type_parameter : type_parameter_list -> variance ident
+more_type_parameters : type_parameter_list -> type_parameter_list COMMA variance ident
+no_method_types : method_types ->
+method_types : method_types -> LBRACKET identifiers RBRACKET
+identifier_list : identifiers -> ident
+more_identifiers : identifiers -> identifiers COMMA ident
+no_variance : variance ->
+covariant : variance -> PLUS
+contravariant : variance -> MINUS
+no_parents : parents ->
+parents : parents -> EXTENDS parent_list
+one_parent : parent_list -> parent
+more_parents : parent_list -> parent_list COMMA parent
+plain_parent : parent -> type
+conditional_parent : parent -> LPAREN type WHERE bound_list RPAREN
+no_bounds : bounds ->
+bounds : bounds -> WHERE bound_list
+bound : bound_list -> ident BOUND type
+more_bounds : bound_list -> bound_list COMMA ident BOUND type
+no_fields : fields ->
+field : fields -> fields FIELD COLON type
+region : fields -> fields REGION COLON type
+no_class_regions : class_regions ->
+class_regions : class_regions -> REGIONS constraints
+no_methods : methods ->
+forward : methods -> methods ID field_list
+method : methods -> methods abstract DEF method_name method_types LPAREN method_parameters RPAREN result yields uses bounds body method_contract
+getter : methods -> methods GETTER FIELD
+getters : methods -> methods GETTERS field_list
+setter : methods -> methods SETTER FIELD
+setters : methods -> methods SETTERS field_list
+one_field : field_list -> FIELD
+more_fields : field_list -> field_list COMMA FIELD
+no_abstract : abstract ->
+abstract : abstract -> ABSTRACT
+method_name : method_name -> ident
+setter_name : method_name -> SETNAME
+class_method : method_name -> SELF DOT ident
+operator_name : method_name -> operator
+operator_plus : operator -> PLUS
+operator_minus : operator -> MINUS
+operator_times : operator -> TIMES
+operator_divide : operator -> DIVIDE
+operator_power : operator -> POWER
+operator_left : operator -> LSHIFT
+operator_right : operator -> RSHIFT
+operator_equal : operator -> EQ
+operator_not_equal : operator -> NEQ
+operator_less : operator -> LT
+operator_greater : operator -> GT
+operator_less_equal : operator -> LE
+operator_greater_equal : operator -> GE
+operator_index : operator -> INDEX
+operator_index_set : operator -> INDEX_SET
+no_body : body ->
+body : body -> block
+no_contract : contract ->
+contract : contract -> CONTRACT contract_terms
+method_contract : method_contract -> contract
+additive_contract : method_contract -> CONTRACT PLUS relations
+contract_no_alias : contract_terms -> NO_ALIAS
+contract_all_alias : contract_terms -> ALL_ALIAS
+contract_relations : contract_terms -> LBRACE nonempty_relations RBRACE
+no_alias : constraints -> NO_ALIAS
+all_alias : constraints -> ALL_ALIAS
+constraints : constraints -> relations
+relations : relations -> LBRACE relation_list RBRACE
+no_relations : relation_list ->
+some_relations : relation_list -> nonempty_relations
+one_relation : nonempty_relations -> relation
+more_relations : nonempty_relations -> nonempty_relations COMMA relation
+equality : relation -> region_path equal_paths
+equal_path : equal_paths -> EQ region_path
+more_equal_paths : equal_paths -> equal_paths EQ region_path
+holds : relation -> region_path HOLDS region_side
+many_hold : relation -> region_group HOLDS region_path
+alias_group : relation -> ALL_ALIAS region_group
+one_region_side : region_side -> region_path
+many_region_side : region_side -> region_group
+region_group : region_group -> LPAREN region_paths RPAREN
+region_path_list : region_paths -> region_path
+more_region_paths : region_paths -> region_paths COMMA region_path
+named_region : region_path -> ident
+field_region : region_path -> FIELD
+virtual_region : region_path -> REGION
+region_field : region_path -> region_path DOT member_name
+region_at_field : region_path -> region_path DOT FIELD
+region_virtual : region_path -> region_path REGION
+
+lower_name : ident -> ID
+upper_name : ident -> TYPE
+member_name : member_name -> ident
+qualified : qualified -> member_name
+qualified_member : qualified -> qualified DOT member_name
+one_name : names -> qualified
+more_names : names -> names COMMA qualified
+type : type -> union_type
+union : union_type -> union_type PIPE nullable_type
+single_type : union_type -> nullable_type
+nullable : nullable_type -> nullable_type QUESTION
+plain_type : nullable_type -> type_atom
+self_type : type_atom -> SELF
+named_type : type_atom -> type_head
+generic_type_atom : type_atom -> generic_type
+generic_type : generic_type -> type_head LBRACKET type_items RBRACKET
+simple_head : type_head -> ident
+qualified_head : type_head -> QTYPE
+type_arguments : type_items -> types
+counted_type : type_items -> count X type
+decimal_count : count -> INT
+hex_count : count -> HEX
+binary_count : count -> BIN
+function_type : type_atom -> LPAREN types RPAREN result yields uses contract
+no_types : types ->
+types : types -> type_list
+one_type : type_list -> type
+more_types : type_list -> type_list COMMA type
+
+expression : expression -> logical
+or : logical -> logical OR conjunction
+logical_operand : logical -> conjunction
+and : conjunction -> conjunction AND comparison
+and_operand : conjunction -> comparison
+comparison_operand : comparison -> arithmetic
+equal : comparison -> comparison EQ arithmetic
+not_equal : comparison -> comparison NEQ arithmetic
+less : comparison -> comparison LT arithmetic
+greater : comparison -> comparison GT arithmetic
+less_equal : comparison -> comparison LE arithmetic
+greater_equal : comparison -> comparison GE arithmetic
+is : comparison -> comparison IS type
+is_not : comparison -> comparison IS NOT type
+addition_operand : arithmetic -> term
+add : arithmetic -> arithmetic PLUS term
+subtract : arithmetic -> arithmetic MINUS term
+term_operand : term -> vector
+multiply : term -> term TIMES vector
+divide : term -> term DIVIDE vector
+modulo : term -> term MODULO vector
+shift_left : term -> term LSHIFT vector
+shift_right : term -> term RSHIFT vector
+bit_and : term -> term BIT_AND vector
+bit_or : term -> term BIT_OR vector
+bit_xor : term -> term BIT_XOR vector
+vector_operand : vector -> cast
+splat : vector -> cast OF vector
+ramp : vector -> cast FROM vector
+cast_operand : cast -> unary
+as : cast -> cast AS type
+into : cast -> cast INTO type
+unary_operand : unary -> primary
+power : unary -> primary POWER unary
+negative : unary -> MINUS unary
+not : unary -> NOT unary
+primary : primary -> postfix
+range : primary -> postfix RANGE postfix
+inclusive_range : primary -> postfix INCLUSIVE postfix
+postfix : postfix -> atom
+call : postfix -> postfix LPAREN expressions RPAREN
+member : postfix -> postfix DOT member_name
+typed_call : postfix -> postfix DOT member_name LBRACKET types RBRACKET LPAREN expressions RPAREN
+index : postfix -> postfix DOT LBRACKET expressions RBRACKET
+identifier : atom -> ident
+field_access : atom -> FIELD
+generic_value : atom -> generic_type
+qualified_value : atom -> QTYPE
+self_value : atom -> SELF
+construct : atom -> TYPE LBRACE expressions RBRACE
+construct_generic : atom -> generic_type LBRACE expressions RBRACE
+construct_qualified : atom -> QTYPE LBRACE expressions RBRACE
+construct_self : atom -> SELF LBRACE expressions RBRACE
+integer : atom -> INT
+hexadecimal : atom -> HEX
+binary : atom -> BIN
+float : atom -> FLOAT
+character : atom -> CHAR
+true : atom -> TRUE
+false : atom -> FALSE
+nil : atom -> NIL
+parenthesized : atom -> LPAREN expression RPAREN
+tuple : atom -> tuple_literal
+tuple_literal : tuple_literal -> LPAREN expression COMMA expression_list RPAREN
+function_literal : atom -> LPAREN parameters RPAREN yields uses ARROW block
+array : atom -> LBRACKET expressions RBRACKET array_type
+dictionary : atom -> LBRACE pairs RBRACE
+first_pair : pairs -> expression COLON expression
+more_pairs : pairs -> pairs COMMA expression COLON expression
+no_array_type : array_type ->
+array_type : array_type -> OF type
+string : atom -> QUOTE string_parts QUOTE
+no_string_parts : string_parts ->
+string_text : string_parts -> string_parts TEXT
+string_interpolation : string_parts -> string_parts INTERP expression RBRACE
+sizeof : atom -> SIZEOF LPAREN type RPAREN
+yield : atom -> YIELD LPAREN optional_expression RPAREN
+no_expressions : expressions ->
+expressions : expressions -> expression_list
+one_expression : expression_list -> expression
+more_expressions : expression_list -> expression_list COMMA expression

@@ -1,0 +1,42 @@
+module examples.forms;
+import net.tcp.TcpSocket;
+export a.b.C, Upper, lower;
+alias Bound = a.b.C[i32];
+alias Vector = Tuple[4 x u8];
+alias CompactVector = Tuple[4xi8];
+alias EmptyVector = Tuple[0xi8];
+alias Callback = (i32) -> i32 yields Exception uses (err : ErrHandler) ~> no_alias;
+
+class lower[-T] extends a.b.Parent[T] where T <: a.Hashable {
+    @Class : T
+    regions no_alias
+
+    def init(@Class : T) {}
+    def Upper(value : T) {} ~> +{ self holds value }
+    def value=(value : T) { @Class = value; }
+    def class(uses : i32) -> i32 { return uses; }
+    def Self.new[U](value : U) -> Self where U <: T { return Self{value}; }
+    def []=(index : i32, value : T) {}
+
+}
+
+extern def Print(format : Buffer[u8]) -> i32
+
+def Upper(class : i32, f : (i32) -> i32 uses ()) { return; }
+
+value = net.tcp.TcpSocket{"host", 80};
+value.class(1);
+value.Upper[i32](1);
+get().a.B[i32](1);
+map = {key: 1, "text": (x : i32) => { return x; }};
+{"key": 1};
+{ local : i32 = 1; }
+lanes = 4 of 1;
+mask = 0b0101_1010;
+compact = 4of1;
+boolean = 1andtrue;
+ramp = 4 from 0;
+bytes = [] of u8;
+for (first, (second, third)) in items { continue; }
+begin first() with err handler, sched loop;
+taking resource : a.Resource = create() { return; }

@@ -1,0 +1,51 @@
+import array;
+import io;
+
+def compact(words : Array[String], others : Array[String]) {
+    kept = 0;
+    for word in words {
+        words.[kept] = word;
+        others.[kept] = others.[kept];
+        kept = kept + 1;
+    }
+} ~> no_alias
+
+ary = [1,2,3,4];
+popped = ary.pop();
+if popped is i32 { IO.print(popped); }
+
+removed = ary.remove_at(1);
+IO.print(removed);
+IO.print(ary.length());
+
+ary.reverse();
+for x in ary { IO.print(x); }
+
+ary.clear();
+IO.print(ary.size());
+empty_pop = ary.pop();
+if empty_pop is Nil { IO.print("nil"); }
+
+ary2 = [5,6,7];
+IO.print(ary2.remove_at(-1));
+for x in ary2 { IO.print(x); }
+
+words = ["first", "second"];
+others = ["third", "fourth"];
+compact(words, others);
+for word in words { IO.print(word); }
+for word in others { IO.print(word); }
+
+source = [10,20,30].iterator();
+target = Array[i32]{};
+writer = target.writer();
+IO.print(writer.write_from(source, 0));
+IO.print(source.next());
+IO.print(writer.write_from(source, 1));
+IO.print(source.next());
+IO.print(target.[0]);
+
+buffer = Buffer[i32]{1};
+buffer.[0] = 42;
+buffers = [buffer];
+IO.print(buffers.[0].[0]);

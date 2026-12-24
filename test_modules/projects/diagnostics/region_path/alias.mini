@@ -1,0 +1,16 @@
+class Item {}
+class Base {
+
+    def keep(a : Item, b : Item) {} ~> { self holds a }
+
+}
+class Child extends Base {
+    @slot : Item
+
+    def init(@slot : Item) {}
+
+    def keep(a : Item, b : Item) {} ~> {
+        @slot == a,
+        @slot == b
+     }
+}

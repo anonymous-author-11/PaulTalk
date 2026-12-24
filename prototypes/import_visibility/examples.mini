@@ -1,0 +1,61 @@
+import graph;
+import io;
+import program_args;
+
+class Headers extends HeaderReader {
+    @local : Header
+    @empty : Header
+    @private : Header
+
+    def init(@local : Header, @empty : Header, @private : Header) {}
+
+    def header(path : String) -> Header {
+        if path == "unused" { err.raise("Read an unrelated header."); }
+        if path == "local" { return @local; }
+        if path == "private" { return @private; }
+        return @empty;
+    }
+
+    def source(path : String) -> Source { return Source{path, ""}; }
+    def declarations(path : String) -> Syntax { return Token{0, "", 0, 0}; }
+
+}
+
+args = ProgramArgs{} into Array;
+(root, left, right, leaf) = ("root", "left", "right", "leaf");
+(item, empty, local) = ("Item", "empty", "local");
+defined = Header{nil};
+defined.define(item, true);
+facade = Header{nil};
+facade.hide(leaf);
+headers = Headers{defined, Header{nil}, facade};
+graph = IndexedImports{headers};
+graph.file(root, empty);
+graph.file(left, empty);
+graph.file(right, empty);
+graph.file(leaf, local);
+graph.file("unused", "unused");
+graph.add(root, left, left, nil);
+graph.add(root, right, right, nil);
+graph.add(left, leaf, leaf, nil);
+graph.add(left, root, root, nil);
+graph.add(right, "leaf.Item", leaf, item);
+graph.add(right, "unused.Other", "unused", "Other");
+found = graph.origins(root, item);
+if found.size() != 1 or not found.contains(leaf) { err.raise("Wrong diamond result."); }
+owner = graph.qualified(root, right, item);
+if owner is Nil or owner != leaf { err.raise("Missing selected type."); }
+graph.file(leaf, empty);
+if graph.origin(root, item) is String { err.raise("Retained a replaced module."); }
+graph.file(leaf, local);
+graph.file(left, "private");
+graph.add(left, leaf, leaf, nil);
+if graph.exported_type(left, item) is String { err.raise("Reexported a private import."); }
+owner = graph.origin(left, item);
+if owner is Nil or owner != leaf { err.raise("Lost the owner's private import."); }
+graph.file("second", local);
+graph.add(root, "second", "second", nil);
+found = graph.origins(root, item);
+if found.size() != 2 { err.raise("Lost a distinct definition."); }
+if not args.is_empty() { graph.origin(root, item); }
+IO.print("passed");

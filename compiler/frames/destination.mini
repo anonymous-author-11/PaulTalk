@@ -1,0 +1,360 @@
+import ir.expression, types.union_type, handlers.frame;
+
+// Operands are evaluated in the caller. The call can then build its private
+// table without extending the lifetime of that table to the enclosing method.
+class FrameTable {
+    @table : i32
+
+    def init(@table : i32) {}
+    def emit(code : Emitter) -> i32 { return @table; }
+    def dynamic() -> bool { return false; }
+    def allocation_prefix() -> i32? { return nil; }
+
+}
+
+// A call can forward the caller's frame unchanged. An allocation needs a
+// concrete region for the object and may have a distinct backing region.
+// A uniform destination supplies the same region for every output slot.
+class Destination {
+
+    def init() {}
+
+    def outlives_loop() -> bool { return false; }
+    def uniform() -> bool { return false; }
+    def same_root(other : Destination) -> bool { return false; } ~> no_alias
+    def within(outer : Destination) -> bool { return self.same_root(outer); }
+    def in_field() -> bool { return false; }
+
+    abstract def region(code : Emitter) -> i32
+    def region_at(code : Emitter, index : i32) -> i32 { return self.region(code); }
+    def backing(code : Emitter, object : i32) -> i32 { return object; }
+    def with_inputs(code : Emitter, values : Array[i32]) -> i32? { return self.group(code); }
+
+    def prepare(code : Emitter, values : Array[i32]) -> FrameTable? {
+        group = self.with_inputs(code, values);
+        if group is i32 { return FrameTable{group}; }
+        return nil;
+    }
+
+    def cell(code : Emitter) -> i32 { return region_cell(code, self.region(code)); }
+    def group(code : Emitter) -> i32? { return cell_group(code, self.cell(code)); }
+
+}
+
+class CallerResult extends Destination {
+    
+    def outlives_loop() -> bool { return true; }
+
+    def region(code : Emitter) -> i32 { return self.region_at(code, 0); }
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        return caller_region(code, index);
+    }
+
+    def group(code : Emitter) -> i32? { return code.bound_output(); }
+
+}
+
+class CurrentContinuation extends Destination {
+
+    def region(code : Emitter) -> i32 {
+        cell = code.next_value();
+        id = code.next_value();
+        out = code.out();
+        out << "%v${cell} = \"mid.region_continuation\"() : () -> !ptr\n";
+        out << "%v${id} = \"mid.materialize_region\"(%v${cell}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+class ContinuationRegion extends Destination {
+    @name : String
+
+    def init(@name : String) {}
+    def region(code : Emitter) -> i32 { return capture_region(code, @name); }
+
+}
+
+// Read the declared owner's binding before a nested installation shadows it.
+class IncomingRegion extends Destination {
+    @name : String
+    @id : i32
+
+    def init(@name : String) { @id = 0; }
+    def region(code : Emitter) -> i32 { return @id; }
+
+    def enter(code : Emitter) { @id = capture_region(code, @name); }
+
+}
+
+def capture_region(code : Emitter, name : String) -> i32 {
+    binding = named_binding(code, name);
+    id = code.next_value();
+    code.out() << "%v${id} = func.call @EffectOwner(%v${binding}) : (!ptr) -> !ptr\n";
+    return id;
+}
+
+// An all_alias return equates the root with every named part of the result.
+// Intermediate calls can have a different number of slots.
+class ResultRoot extends Destination {
+
+    def uniform() -> bool { return true; }
+    def outlives_loop() -> bool { return true; }
+    def same_root(other : Destination) -> bool { return other is ResultRoot; }
+
+    def region(code : Emitter) -> i32 { return caller_region(code, 0); }
+
+    def cell(code : Emitter) -> i32 { return slot_cell(code, caller_group(code, 0)); }
+
+}
+
+def caller_group(code : Emitter, index : i32) -> i32 {
+    bound = code.bound_output();
+    group = 0;
+    out = code.out();
+    if bound is i32 {
+        code.read_output();
+        group = bound;
+    }
+    else { group = code.current_output(); }
+    if index == 0 { return group; }
+    pos = code.next_value();
+    slot = code.next_value();
+    out << "%v${pos} = arith.constant ${index} : i64\n";
+    out << "%v${slot} = \"mid.region_slice\"(%v${group}, %v${pos}) : ";
+    out << "(!ptr, i64) -> !ptr\n";
+    return slot;
+}
+
+def caller_region(code : Emitter, index : i32) -> i32 {
+    slot = caller_group(code, index);
+    return materialize_slot(code, slot);
+}
+
+def slot_cell(code : Emitter, slot : i32) -> i32 {
+    cell = code.next_value();
+    code.out() << "%v${cell} = \"mid.region_load\"(%v${slot}) : (!ptr) -> !ptr\n";
+    return cell;
+}
+
+def materialize_slot(code : Emitter, slot : i32) -> i32 {
+    cell = slot_cell(code, slot);
+    region = code.next_value();
+    code.out() << "%v${region} = \"mid.materialize_region\"(%v${cell}) : (!ptr) -> !ptr\n";
+    return region;
+}
+
+// In an initializer the field and its children occupy a slice of Self's output table.
+class FieldResult extends Destination {
+    @first : i32
+    @backing : i32
+    @parent : Destination?
+
+    def init(@first : i32, @backing : i32) {}
+    def in_field() -> bool { return true; }
+    def relative_to(parent : Destination) { @parent = parent; } ~> { @parent == parent }
+    def region(code : Emitter) -> i32 { return self.region_at(code, 0); }
+
+    def base_group(code : Emitter) -> i32 {
+        parent = @parent;
+        if parent is Destination {
+            base = parent.group(code);
+            if base is i32 { return base; }
+        }
+        return caller_group(code, 0);
+    }
+    def group(code : Emitter) -> i32? {
+        if @parent is Nil { return caller_group(code, @first); }
+        base = self.base_group(code);
+        if @first == 0 { return base; }
+        offset = code.next_value();
+        group = code.next_value();
+        out = code.out();
+        out << "%v${offset} = arith.constant ${@first} : i64\n";
+        out << "%v${group} = \"mid.region_slice\"(%v${base}, %v${offset})";
+        out << " : (!ptr, i64) -> !ptr\n";
+        return group;
+    }
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        parent = @parent;
+        if parent is Destination { return parent.region_at(code, @first + index); }
+        return caller_region(code, @first + index);
+    }
+
+    def backing(code : Emitter, object : i32) -> i32 {
+        if @backing == 0 { return object; }
+        return self.region_at(code, @backing);
+    }
+}
+
+def object_region(code : Emitter, ptr : i32) -> i32 {
+    region = code.next_value();
+    code.out() << "%v${region} = \"mid.region_of\"(%v${ptr}) : (!ptr) -> !ptr\n";
+    return region;
+}
+
+class InputResult extends Destination {
+    @slot : i32
+    getter @slot
+
+    def init(@slot : i32) {}
+    def uniform() -> bool { return true; }
+
+    def outlives_loop() -> bool { return true; }
+
+    def region(code : Emitter) -> i32 {
+        ptr = code.next_value();
+        out = code.out();
+        out << "%v${ptr} = \"mid.wrap\"(%arg${@slot}) : (${receiver_type()}) -> !ptr\n";
+        return object_region(code, ptr);
+    }
+}
+
+class ReceiverResult extends Destination {
+
+    def uniform() -> bool { return true; }
+    def outlives_loop() -> bool { return true; }
+    def same_root(other : Destination) -> bool { return other is ReceiverResult; }
+
+    def region(code : Emitter) -> i32 {
+        region = code.next_value();
+        code.out() << "%v${region} = \"mid.region_of\"(%self) : (!ptr) -> !ptr\n";
+        return region;
+    }
+}
+
+class Result extends Expr {
+
+    def allocates() -> bool { return false; }
+    def movable() -> bool { return false; }
+
+    abstract def emit_at(code : Emitter, destination : Destination) -> i32
+    def emit(code : Emitter) -> i32 { return self.emit_at(code, CallerResult{}); }
+
+}
+
+class NilResult extends Result {
+    @typ : NullableType
+    getter @typ
+
+    def init(@typ : NullableType) {}
+    def width() -> i32 { return 0; }
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        value = NullableValue{@typ, nil}.emit(code);
+        region = destination.region(code);
+        shape = @typ.ir_type();
+        ptr = code.spill(value, shape);
+        bound = code.next_value();
+        out = code.out();
+        out << "%v${bound} = \"mid.with_region\"(%v${ptr}, %v${region}) : ";
+        out << "(!ptr, !ptr) -> !ptr\n";
+        return code.load(bound, shape);
+    }
+}
+
+class PlacedResult extends Expr {
+    @value : Result
+    @destination : Destination
+    getters @value, @destination
+
+    def init(@value : Result, @destination : Destination) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+    def emit(code : Emitter) -> i32 { return @value.emit_at(code, @destination); }
+
+    def place(dest : Destination) { @destination = dest; } ~> { @destination == dest }
+
+    def trace(inputs : ValueSources) {
+        inputs.allocate();
+        inputs.include(@value);
+    }
+
+    def shares_root(dest : Destination) -> bool {
+        return @destination.same_root(dest);
+    } ~> no_alias
+
+}
+
+// A fresh object retained in one part of a result uses that slot for its storage.
+class ResultRegion extends Destination {
+    @result : Destination
+    @slot : i32
+    getters @result, @slot
+    setter @result
+
+    def init(@result : Destination, @slot : i32) {}
+    def region(code : Emitter) -> i32 { return @result.region_at(code, @slot); }
+
+    def same_root(other : Destination) -> bool {
+        if other is not ResultRegion or @slot != other.slot() { return false; }
+        return @result.same_root(other.result());
+    }
+
+}
+
+// The buffer and its owning object must follow the same placement decision.
+class BufferedResult extends PlacedResult {
+    @backing : ResultRegion
+    @elements : Destination?
+    @fresh_elements : bool
+    getters @elements, @fresh_elements
+
+    def init(@value : Result, @destination : Destination, @backing : ResultRegion) {
+        @fresh_elements = false;
+    }
+    def own_elements(storage : Destination?, fresh : bool) {
+        (@elements, @fresh_elements) = (storage, fresh);
+    }
+
+    def place(dest : Destination) {
+        @destination = dest;
+        @backing.result() = dest;
+    } ~> +{ @backing.result == dest }
+}
+
+// Every descendant of a field declared all_alias may use this single cell.
+class SharedField extends ResultRegion {
+    @path : String
+    getter @path
+
+    def init(@result : Destination, @path : String) { @slot = 0; }
+    def in_field() -> bool { return true; }
+
+}
+
+def region_cell(code : Emitter, region : i32) -> i32 {
+    id = code.next_value();
+    code.out().instructions().cell(id, region);
+    return id;
+}
+
+def uniform_group(code : Emitter, region : i32) -> i32 {
+    return cell_group(code, region_cell(code, region));
+}
+
+def cell_group(code : Emitter, cell : i32) -> i32 {
+    group = code.next_value();
+    code.out().instructions().uniform(group, cell);
+    return group;
+}
+
+// A Self factory uses the caller's full subclass layout for the allocation.
+class DynamicSelf extends Destination {
+
+    def group(code : Emitter) -> i32? {
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = llvm.getelementptr %dynamic_self[0] : (!ptr) -> !ptr, i8\n";
+        return id;
+    }
+    def region(code : Emitter) -> i32 {
+        cell = code.next_value();
+        id = code.next_value();
+        out = code.out();
+        out << "%v${cell} = \"mid.region_load\"(%dynamic_self) : (!ptr) -> !ptr\n";
+        out << "%v${id} = \"mid.materialize_region\"(%v${cell}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+}

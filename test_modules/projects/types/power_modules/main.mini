@@ -1,0 +1,6 @@
+import powers;
+
+def power_of_three(n : i32) -> i32 { return 3 ^ n; }
+
+print(power_of_two(3));
+print(power_of_three(4));

@@ -1,0 +1,48 @@
+import std;
+
+class Plain {
+
+    def init()
+
+}
+
+class Label {
+
+    def label() -> i32 { return 42; }
+
+}
+
+class Box[T] extends (Label where T <: Hashable) {
+
+    def init()
+
+}
+
+class Nested[T] extends Box[Array[T]] {}
+
+class Choose {
+
+    def init()
+    def pick(x : Label) -> i32 { return x.label(); }
+    def pick(x : Object) -> i32 { return 0; }
+
+}
+
+def pick(x : Object) -> i32 { return Choose{}.pick(x); }
+def label(x : Label) -> i32 { return x.label(); }
+def hash(x : Hashable) -> i32 { return x.hash(); }
+def can_hash(x : Any) -> bool { return x is Hashable; }
+def equal(x : Any) -> bool { return x is Equatable[Pair[i32, bool]]; }
+
+IO.print(label(Nested[i32]{}) == 42);
+IO.print(pick(Nested[i32]{}) == 42 and pick(Nested[Plain]{}) == 0);
+IO.print(can_hash([1, 2]) and not can_hash([Plain{}]));
+IO.print(can_hash(Pair{1, true}) and not can_hash(Pair{1, Plain{}}));
+IO.print(not can_hash(Pair{Plain{}, true}));
+IO.print(equal(Pair{1, false}) and not equal(Pair{1, 2}));
+IO.print(Pair{1, true} != Pair{1, false});
+keys = {Pair{1, [2, 3]}: 42};
+IO.print(keys.[Pair{1, [2, 3]}] == 42);
+text = "ab\u00e9\U0001f642";
+chars = text into Array;
+IO.print(chars == text and hash(chars) == hash(text));

@@ -1,0 +1,135 @@
+import range, exception;
+
+// Fixed-length Boolean storage, packed into 64-bit words.
+class Bitmap extends Hashable, Equatable[Bitmap] {
+    @words : Buffer[u64]
+    @size : i32
+    @width : i32
+    @hash : i32
+    @hashed : bool
+
+    def init(@size : i32) {
+        if @size < 0 { err.raise("Negative bitmap size."); }
+        @width = (((@size as i64) + 63) / 64) as i32;
+        @words = Buffer{@width};
+        for index in 0..@width { @words.[index] = 0; }
+        @hash = 0;
+        @hashed = false;
+    }
+
+    // Copy packed input. size counts bits; start is an offset in words.
+    def init(@size : i32, source : Buffer[u64], start : i32) {
+        if @size < 0 or start < 0 { err.raise("Invalid bitmap input range."); }
+        @width = (((@size as i64) + 63) / 64) as i32;
+        @words = Buffer{@width};
+        mask = u64.max();
+        tail = @size % 64;
+        if tail != 0 { mask = ((1) << (tail as u64)) - (1); }
+        hash = @size;
+        for index in 0..@width {
+            word = source.[start + index];
+            if index == @width - 1 { word = word bit_and mask; }
+            @words.[index] = word;
+            hash = (hash * 31) bit_xor (word as i32) bit_xor ((word >> 32) as i32);
+        }
+        @hash = hash.hash();
+        @hashed = true;
+    }
+
+    def size() -> i32 { return @size; }
+    def word_count() -> i32 { return @width; }
+
+    def word(index : i32) -> u64 {
+        if index < 0 or index >= @width { err.raise("Bitmap word index out of bounds."); }
+        return @words.[index];
+    }
+    def get(index : i32) -> bool? {
+        if index < 0 or index >= @size { return nil; }
+        mask = 1 << ((index % 64) as u64);
+        return (@words.[index / 64] bit_and mask) != 0;
+    }
+    def [](index : i32) -> bool {
+        value = self.get(index);
+        if value is bool { return value; }
+        err.raise(OutOfBounds{@size, index});
+    }
+    def put(index : i32, value : bool) -> bool {
+        if index < 0 or index >= @size { return false; }
+        column = index / 64;
+        mask = 1 << ((index % 64) as u64);
+        old = @words.[column];
+        word = old bit_or mask;
+        if not value { word = old bit_and (mask bit_xor u64.max()); }
+        if word == old { return true; }
+        @words.[column] = word;
+        @hashed = false;
+        return true;
+    }
+    def []=(index : i32, value : bool) {
+        if not self.put(index, value) { err.raise(OutOfBounds{@size, index}); }
+    }
+    def union_with(other : Bitmap) -> bool {
+        if @size != other.size() { err.raise("Bitmap sizes differ."); }
+        changed = other.merge_into(@words, 0);
+        if changed { @hashed = false; }
+        return changed;
+    } ~> no_alias
+
+    def merge_into(target : Buffer[u64], offset : i32) -> bool {
+        return merge_words(target, offset, @words, 0, @width);
+    } ~> no_alias
+    def ==(other : Bitmap) -> bool {
+        if @size != other.size() { return false; }
+        for index in 0..@width {
+            if @words.[index] != other.word(index) { return false; }
+        }
+        return true;
+    }
+    def hash() -> i32 {
+        if @hashed { return @hash; }
+        hash = @size;
+        for index in 0..@width {
+            word = @words.[index];
+            hash = (hash * 31) bit_xor (word as i32) bit_xor ((word >> 32) as i32);
+        }
+        @hash = hash.hash();
+        @hashed = true;
+        return @hash;
+    }
+
+    def copy() -> Bitmap { return Bitmap{@size, @words, 0}; } ~> no_alias
+    def set_indices() -> Iterator[i32] { return BitmapIndices{self}; } ~> { ret holds self }
+
+}
+
+// A row of packed bits can also be part of a larger table.
+def merge_words(left : Buffer[u64], i : i32, right : Buffer[u64], j : i32, count : i32) -> bool {
+    changed = false;
+    for k in 0..count {
+        old = left.[i + k];
+        value = old bit_or right.[j + k];
+        left.[i + k] = value;
+        changed = changed or value != old;
+    }
+    return changed;
+} ~> no_alias
+
+class BitmapIndices extends Iterator[i32] {
+    @source : Bitmap
+    @column : i32
+    @bits : u64
+    def init(@source : Bitmap) {
+        @column = 0;
+        @bits = 0;
+    }
+    def next() -> i32? {
+        while @bits == 0 {
+            if @column >= @source.word_count() { return nil; }
+            @bits = @source.word(@column);
+            @column = @column + 1;
+        }
+        value = (@column - 1) * 64 + cttz(@bits);
+        @bits = @bits bit_and (@bits - (1));
+        return value;
+    }
+}

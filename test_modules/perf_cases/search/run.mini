@@ -1,0 +1,26 @@
+import project;
+
+args = ProgramArgs{};
+mode = args.[0];
+preset = args.[1];
+files = Array[Document]{};
+paths = FileSystem.read(args.[2]);
+for path in paths.split("\n") {
+    name = path.to_string();
+    if name.byte_length() == 0 { continue; }
+    files.append(Document{FileSystem.read(name), "def "});
+}
+foreground = Document{FileSystem.read(args.[3]), "def "};
+period = 16_666_667 as i64;
+if args.[4] == "stress" { period = 1_000_000 as i64; }
+monitor = Monitor{foreground, period};
+project = Project{files, monitor};
+quantum = 16384;
+if preset == "small" { quantum = 4096; }
+if preset == "large" { quantum = 65536; }
+monitor.start();
+if mode == "sequential" { project.sequential(); }
+if mode == "chunked" { project.chunks(quantum); }
+if mode == "coro" { project.coroutines(quantum); }
+monitor.finish();
+project.print();

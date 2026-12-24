@@ -1,0 +1,60 @@
+import io;
+
+class Edge[T] {
+    @left : T
+    @right : T
+    getters @left, @right
+
+    def init(@left : T, @right : T) {}
+
+}
+
+class Point {
+    @label : String
+    getter @label
+
+    def init(@label : String) {}
+
+}
+
+class Triangle {
+    @base : Edge[Point]
+    @side : Edge[Point]
+    @closing : Edge[Point]?
+    getters @base, @side, @closing
+
+    def init(@base : Edge[Point], @side : Edge[Point], @closing : Edge[Point]?) {}
+
+}
+
+class Model {
+    @shape : Triangle
+    getter @shape
+
+    def init(@shape : Triangle) {}
+
+}
+
+class Drawing {
+    @shape : Triangle
+    getter @shape
+
+    def init(model : Model) { @shape = model.shape(); } ~> { @shape == model.shape }
+
+}
+
+def draw(join : bool) -> Drawing {
+    (a, b, c) = (Point{"A"}, Point{"B"}, Point{"C"});
+    base = Edge{a, b};
+    side = Edge{b, c};
+    if join { return Drawing{Model{Triangle{base, side, Edge{c, a}}}}; }
+    return Drawing{Model{Triangle{base, side, nil}}};
+}
+
+for join in [false, true] {
+    shape = draw(join).shape();
+    IO.print(shape.base().left().label());
+    IO.print(shape.side().right().label());
+    last = shape.closing();
+    if last is Edge[Point] { IO.print(last.right().label()); }
+}

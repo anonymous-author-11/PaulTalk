@@ -1,0 +1,6 @@
+class Parent {
+
+    def init()
+    def copy() -> Self { return self; }
+
+}

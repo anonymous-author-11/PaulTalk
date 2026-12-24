@@ -1,0 +1,39 @@
+import nodes, result_calls, io;
+
+class MarkedEmitter extends Emitter {
+
+    def out() -> IRWriter {
+        @out << ".";
+        return @out;
+    }
+}
+
+def type_of(value : Expr) -> ValueType { return value.typ(); }
+def emit(value : Expr, code : Emitter) -> i32 { return value.emit(code); }
+
+plain = PlainExpr{};
+bit = BitExpr{};
+code = Emitter{IRWriter{ModuleText{0}, StaticTypes{}, nil}, 0};
+direct = plain.typ();
+overridden = bit.typ();
+inherited = type_of(plain);
+dispatched = type_of(bit);
+IO.print(direct.width());
+IO.print(overridden.width());
+IO.print(inherited.width());
+IO.print(dispatched.width());
+IO.print(emit(plain, code));
+IO.print(emit(bit, code));
+IO.print(width_of(plain));
+IO.print(local_width(bit));
+first = String{};
+second = ModuleText{2};
+marked = MarkedEmitter{IRWriter{second, StaticTypes{}, nil}, 0};
+IO.print(send(TextWriter{first}, marked));
+IO.print(first);
+IO.print(String.from_bytes(Span{second.buffer(), second.size()}));
+a = forward_width(23);
+b = WidthFactory{}.small();
+IO.print(a.width());
+IO.print(b.width());
+IO.print(WidthFactory{}.from_choice().width());

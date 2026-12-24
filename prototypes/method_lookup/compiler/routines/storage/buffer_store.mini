@@ -1,0 +1,84 @@
+import routines.body;
+
+class BufferTarget {
+    @path : String
+    @destination : Destination
+
+    def init(@path : String, @destination : Destination) {}
+
+    def place(call : MethodCall) -> Bool {
+        storage = call.root_destination();
+        if storage is Nil { return false; }
+        if storage is LocalPlacement { return self.use(call, storage); }
+        return self.use(call, LocalPlacement{storage});
+    }
+    def use(call : MethodCall, storage : LocalPlacement) -> Bool {
+        if not storage.use(@path, @destination) { return false; }
+        call.place(storage);
+        return true;
+    }
+}
+
+// A physical store must be allowed for each instantiation in which its element
+// contains a reference. A Region[T] permission disappears when T is scalar.
+class BufferRegions extends RegionUse {
+    @parameters : Array[TypeParameter]
+    @scalars : Array[TypeParameter]
+    @facts : TypeBounds?
+
+    def init(reader : BodyReader, @facts : TypeBounds?) {
+        @scope = reader.module();
+        @owner = reader.owner().typ();
+        fn = reader.signature();
+        (@params, @result) = (fn.params(), fn.result());
+        @parameters = [];
+        @scalars = [];
+    } ~> { @scope == reader.module, @owner == reader.owner.typ, @params == reader.signature.params,
+           @result == reader.signature.result }
+
+    def references(typ : ValueType) -> Bool {
+        if typ is NullableType { return self.references(typ.element()); }
+        if typ is UnionType { return self.references(typ.left()) or self.references(typ.right()); }
+        if typ is TupleType {
+            for part in typ.elements() { if self.references(part) { return true; } }
+            return false;
+        }
+        if typ is not TypeParameter { return not typ.is_value(); }
+        if not @parameters.contains(typ) { @parameters.append(typ); }
+        return not @scalars.contains(typ);
+    }
+    def permits(store : Retention, element : ValueType, rules : RegionRules, start : i32) -> Bool {
+        if not self.references(element) { return true; }
+        active = self.filter(rules);
+        if not CallRelations{"self", active}.allows(store) { return false; }
+        i = start;
+        while i < @parameters.size() {
+            param = @parameters.[i];
+            i = i + 1;
+            if not self.can_be_scalar(param) { continue; }
+            @scalars.append(param);
+            allowed = self.permits(store, element, rules, i);
+            @scalars.pop();
+            if not allowed { return false; }
+        }
+        return true;
+    }
+    def can_be_scalar(param : TypeParameter) -> Bool {
+        bounds = param.bounds();
+        facts = @facts;
+        if facts is TypeBounds { bounds = facts.bounds(param); }
+        for bound in bounds {
+            if bound is NamedType and not self.scalar_implements(bound) { return false; }
+        }
+        return true;
+    }
+    def scalar_implements(bound : NamedType) -> Bool {
+        builtins = @scope.imports().ids().get("lib.builtins");
+        if builtins is Nil { return false; }
+        for typ in builtins.exported_types() {
+            if integer_type(typ.name()) is Nil { continue; }
+            if @scope.specialization(typ).views().has_key(bound.symbol()) { return true; }
+        }
+        return false;
+    }
+}

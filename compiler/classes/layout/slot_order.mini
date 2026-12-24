@@ -1,0 +1,147 @@
+import array;
+
+// A class selects a small portion of the numbered paths in its module.
+// Clear only the selected bits. Unions need two independent selections.
+class SlotSelection {
+    @ids : Array[i32]
+    @marks : Buffer[bool]
+    @limit : i32
+    @inner : SlotSelection?
+    getter @ids
+
+    def init() {
+        @ids = [];
+        @limit = 256;
+        @marks = Buffer{@limit};
+    }
+
+    def size() -> i32 { return @ids.size(); }
+    def contains(id : i32) -> bool { return id < @limit and @marks.[id]; }
+
+    def insert(id : i32) {
+        if id >= @limit {
+            next = 2 * (id + 1);
+            marks = Buffer[bool]{next};
+            marks.copy_from(@marks, 0, 0, @limit);
+            (@marks, @limit) = (marks, next);
+        }
+        if @marks.[id] { return; }
+        @marks.[id] = true;
+        @ids.append(id);
+    }
+    def clear() {
+        for id in @ids { @marks.[id] = false; }
+        @ids.clear();
+    }
+    def nested() -> SlotSelection {
+        inner = @inner;
+        if inner is Nil {
+            inner = SlotSelection{};
+            @inner = inner;
+        }
+        inner.clear();
+        return inner;
+    }
+}
+
+// Siblings are ordered by the next UTF-8 byte. Extending a path visits only
+// its suffix. Reading a shape walks the prefixes of its selected slots.
+class SlotOrder {
+    @ends : Array[i32]
+    // First child, next sibling, parent, byte, name index, and selection count.
+    // Child and sibling links use zero as their end; the root occupies slot zero.
+    @nodes : Buffer[i32]
+    @capacity : i32
+    @used : i32
+
+    def init() {
+        @ends = [0];
+        @capacity = 256;
+        @nodes = Buffer{6 * @capacity};
+        @used = 1;
+    }
+
+    def size() -> i32 { return @ends.size(); }
+
+    def append(parent : i32, suffix : String) {
+        node = @ends.get_unchecked(parent);
+        bytes = suffix.c_string();
+        length = suffix.byte_length();
+        i = 0;
+        while i < length {
+            node = self.child(node, bytes.[i] as i32);
+            i = i + 1;
+        }
+        // Distinct spellings such as .@field and .field can share a terminal.
+        @nodes.[node + 4] = @ends.size();
+        @ends.append(node);
+    }
+    def child(parent : i32, byte : i32) -> i32 {
+        data = @nodes;
+        link = parent;
+        node = data.[link];
+        while node != 0 and data.[node + 3] < byte {
+            link = node + 1;
+            node = data.[link];
+        }
+        if node != 0 and data.[node + 3] == byte { return node; }
+        if @used == @capacity { self.grow(); }
+        data = @nodes;
+        added = 6 * @used;
+        @used = @used + 1;
+        data.[link] = added;
+        data.[added + 1] = node;
+        data.[added + 2] = parent;
+        data.[added + 3] = byte;
+        return added;
+    }
+    def grow() {
+        limit = i32.max() / 6;
+        if @capacity == limit { err.raise("Too many region path bytes."); }
+        capacity = limit;
+        if @capacity <= limit / 2 { capacity = @capacity * 2; }
+        data = Buffer[i32]{6 * capacity};
+        data.copy_from(@nodes, 0, 0, 6 * @used);
+        @nodes = data;
+        @capacity = capacity;
+    }
+    def mark(id : i32) {
+        data = @nodes;
+        end = @ends.get_unchecked(id);
+        node = end;
+        while data.[node + 5] == 0 {
+            data.[node + 5] = 1;
+            if node == 0 { break; }
+            node = data.[node + 2];
+        }
+        node = end + 5;
+        data.[node] = data.[node] + 1;
+    }
+    def select(ids : Array[i32], names : Indexed[String]) -> Array[String] {
+        result = Array[String]{ids.size()};
+        for id in ids { self.mark(id); }
+        node = 0;
+        data = @nodes;
+        while true {
+            marks = data.[node + 5];
+            data.[node + 5] = 0;
+            // A mark of one just leads to a descendant. Only a selected
+            // terminal has a name to emit, once for each distinct spelling.
+            if marks > 1 { result.append(names.get_unchecked(data.[node + 4])); }
+            if marks > 2 { self.repeat(result, marks - 2); }
+            child = data.[node];
+            if marks == 0 or child == 0 { child = self.following(node); }
+            if child == 0 { return result; }
+            node = child;
+        }
+    }
+    def repeat(result : Array[String], count : i32) {
+        value = result.[-1];
+        for i in 0..count { result.append(value); }
+    }
+    def following(node : i32) -> i32 {
+        data = @nodes;
+        while node != 0 and data.[node + 1] == 0 { node = data.[node + 2]; }
+        return data.[node + 1];
+    }
+}

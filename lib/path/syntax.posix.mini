@@ -1,8 +1,10 @@
 import core;
 
+def path_list_separator() -> String { return ":"; } ~> no_alias
+
 def path_text(text : String) -> String { return text; }
 
 def path_root_length(text : String) -> i32 {
     if text.starts_with("/") { return 1; }
     return 0;
-} ~> no_alias
+}

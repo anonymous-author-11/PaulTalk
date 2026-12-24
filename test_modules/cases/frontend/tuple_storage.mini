@@ -1,0 +1,24 @@
+alias Padded = Tuple[u8, i64, u8];
+alias Triple = Tuple[3 x i32];
+
+class Tuples {
+
+    def Self.at[T](values : Buffer[T], index : i32) -> T { return values.[index]; }
+    def Self.second[T](pair : Tuple[T, T]) -> T { return pair.[1]; }
+    def Self.pair[T](x : T, y : T) -> Tuple[T, T] { return (x, y); }
+
+}
+
+def show(value : Padded?) {
+    if value is Nil { return; }
+    print(value.[1] as i32);
+    print(value.[2] as i32);
+}
+
+values = Buffer[Triple]{2};
+values.[1] = (4, 5, 6);
+print(Tuples.at(values, 1).[2]);
+pair = Tuples.pair(19, 23);
+print(pair.[0]);
+print(Tuples.second[i32](pair));
+show((7 as u8, 46 as i64, 9 as u8));

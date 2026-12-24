@@ -1,0 +1,6 @@
+import string;
+
+   def read(b : Buffer[String], other : String, mask : Tuple[2 x bool]) -> Tuple[2 x String] {
+       return b.[(0, 1), mask, other];
+   }
+~> { ret holds b }

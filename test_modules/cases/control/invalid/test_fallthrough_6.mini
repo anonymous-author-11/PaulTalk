@@ -1,0 +1,6 @@
+def f(ok : bool) -> i32 {
+    if ok { return 1; }
+    begin {
+        err.raise("caught");
+    } with err (e : Exception) => { return; };
+}

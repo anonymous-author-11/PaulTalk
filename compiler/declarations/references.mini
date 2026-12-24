@@ -1,0 +1,123 @@
+import syntax.parser, spellings, swiss.swiss_set;
+
+// Names in signatures and bodies contribute to the dependency key. Type
+// annotations and constructors also give the driver work it can schedule
+// before the worker reports the full set of resolved names.
+class LookupTerms {
+    @words : String
+    @types : String
+    getters @words, @types
+
+    def init(@words : String, @types : String) {}
+
+}
+
+class ReferenceRules {
+    @identifiers : Buffer[bool]
+    @typed : Buffer[bool]
+    @parameters : Buffer[i32]
+    @count : i32
+    @literals : Array[Pair[i32, String]]
+    getter @typed
+
+    def init(grammar : Grammar) {
+        @identifiers = Buffer{grammar.symbols().size()};
+        for name in ["ID", "TYPE", "QTYPE"] { @identifiers.[grammar.symbol(name)] = true; }
+        count = grammar.rules().size();
+        @count = count;
+        @typed = Buffer{count};
+        @parameters = Buffer{count};
+        @literals = Array{4};
+        for (i, rule) in grammar.rules().enumerate() { self.include(i, rule.label()); }
+    }
+    def include(i : i32, label : Text) {
+        @typed.[i] = label == "named_type" or label == "generic_type" or label == "construct";
+        if label == "type_parameter" { @parameters.[i] = 2; }
+        if label == "more_type_parameters" { @parameters.[i] = 4; }
+        if label == "identifier_list" { @parameters.[i] = 1; }
+        if label == "more_identifiers" { @parameters.[i] = 3; }
+        if label == "array" { @literals.append(Pair{i, "Array"}); }
+        if label == "dictionary" { @literals.append(Pair{i, "DefaultMap"}); }
+        if label == "range" or label == "inclusive_range" { @literals.append(Pair{i, "Range"}); }
+    } ~> no_alias
+    def read(file : ParseFile) -> LookupTerms {
+        (source, tree) = (file.source().text(), file.tree());
+        names = ReferenceNames{source, tree.nodes()};
+        (tokens, typed, params) = (@identifiers, @typed, @parameters);
+        nodes = tree.nodes();
+        seen = Buffer[bool]{@count};
+        for i in 0..tree.count() {
+            rule = nodes.[i * 4];
+            if rule < 0 and tokens.[-1 - rule] { names.word(i); }
+            if rule < 0 { continue; }
+            if typed.[rule] { names.named(tree.child(i, 0)); }
+            if params.[rule] > 0 { names.parameter(tree.child(i, params.[rule] - 1)); }
+            seen.[rule] = true;
+        }
+        for (rule, name) in @literals { if seen.[rule] { names.implicit(name); } }
+        return names.finish();
+    }
+    // A subclass may have to resolve arbitrary expressions in Self{...}.
+    // Retain the names from that block, excluding comments and string text.
+    def body(file : ParseFile, id : i32) -> String {
+        (tree, text) = (file.tree(), file.source().text());
+        (nodes, tokens) = (tree.nodes(), @identifiers);
+        words = String{};
+        seen = Buffer[bool]{@count};
+        for i in tree.child(id, 0)..id {
+            kind = nodes.[i * 4];
+            if kind >= 0 { seen.[kind] = true; }
+            if kind >= 0 or not tokens.[-1 - kind] { continue; }
+            words.extend(text.slice_bytes(nodes.[i * 4 + 1], nodes.[i * 4 + 2])).extend(" ");
+        }
+        for (rule, name) in @literals { if seen.[rule] { words.extend(name).extend(" "); } }
+        return words;
+    } ~> no_alias
+}
+
+// The same spelling can occur as a value before its first use as a type.
+// Check the original bytes in both sets and copy each distinct name once.
+class ReferenceNames {
+    @source : String
+    @bytes : Buffer[u8]
+    @nodes : Buffer[i32]
+    @words : String
+    @seen : Spellings
+    @type_names : Spellings
+    @types : Set[String]
+    @parameters : Set[String]
+
+    def init(@source : String, @nodes : Buffer[i32]) {
+        @bytes = @source.c_string();
+        @words = String{@source.byte_length()};
+        @seen = Spellings{};
+        @type_names = Spellings{};
+        @types = SwissSet{};
+        @parameters = SwissSet{};
+    }
+    def remember(i : i32, group : Spellings) -> bool {
+        start = @nodes.[4 * i + 1];
+        length = @nodes.[4 * i + 2] - start;
+        return group.insert(bytes_at(@bytes, start), length);
+    } ~> no_alias
+    def text(i : i32) -> StringView {
+        return @source.slice_bytes(@nodes.[4 * i + 1], @nodes.[4 * i + 2]);
+    } ~> { ret.str == @source }
+    def word(i : i32) {
+        if self.remember(i, @seen) { @words.extend(self.text(i)).extend(" "); }
+    }
+    def named(i : i32) {
+        if self.remember(i, @type_names) { @types.insert(self.text(i).to_string()); }
+    }
+
+    def parameter(i : i32) { @parameters.insert(self.text(i).to_string()); }
+
+    def implicit(name : String) {
+        @types.insert(name);
+        @words.extend(name).extend(" ");
+    }
+    def finish() -> LookupTerms {
+        for name in @parameters { @types.remove(name); }
+        return LookupTerms{@words, " ".join(@types)};
+    }
+}

@@ -1,0 +1,86 @@
+import io, io.error, io.native.handle_close, process, program_args;
+import scheduler, time;
+
+class Pending extends Scheduler {
+    @next : Coro?
+    getter @next
+    def init() { @next = nil; }
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+    def wait(condition : Waitable, next : Coro) { @next = next; } ~> { @next == next }
+}
+
+def started(child : Process) {
+    byte = child.stdout().next();
+    if byte is not u8 { err.raise("Child stdout closed before startup."); }
+    if byte != 42 { err.raise("Child did not start."); }
+}
+
+def finished(child : Process) {
+    IO.print(not child.wait().success());
+    child.release();
+    input = child.stdin();
+    output = child.stdout();
+    errors = child.stderr();
+    begin {
+        input.write(1);
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is IOError); };
+    IO.print(output.next() is Nil);
+    IO.print(errors.next() is Nil);
+}
+
+def scopes(program : String) {
+    command = Command{program}.arg("child");
+    command.pipe_stdin().capture_stdout().capture_stderr();
+    child = command.spawn();
+    taking running = child { started(running); }
+    finished(child);
+
+    child = command.spawn();
+    begin {
+        taking running = child {
+            started(running);
+            err.raise("stop");
+        }
+        IO.print(999);
+    } with err (e : Exception) => { IO.print(e.message()); };
+    finished(child);
+
+    child = command.spawn();
+    started(child);
+    pending = Pending{};
+    begin {
+        taking running = child {
+            running.wait();
+            IO.print(999);
+        }
+    } with sched pending;
+    next = pending.next();
+    if next is Nil { err.raise("Process wait did not suspend."); }
+    next.cancel();
+    finished(child);
+
+    child = command.spawn();
+    begin {
+        taking running = child {
+            started(running);
+            input = running.stdin();
+            // Force the native close inside Process.release to report an error.
+            handle_close(input.native_handle());
+        }
+        IO.print(999);
+    } with err (e : Exception) => { IO.print(e is IOError); };
+    finished(child);
+    IO.print(Command{program}.arg("child").arg("done").status().success());
+} ~> { cont holds (err, program) }
+
+args = ProgramArgs{};
+if args.size() > 0 and args.[0] == "child" {
+    if args.size() == 1 {
+        IO.stdout().write(42);
+        // A failed test must not leave a permanent child behind.
+        Clock.sleep(10000);
+    }
+} else {
+    scopes(args.program_name());
+}

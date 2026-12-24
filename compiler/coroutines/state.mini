@@ -1,0 +1,123 @@
+import calls.generic_slot, frames.destination;
+
+def coroutine_core() -> String { return "struct<(ptr, ptr, i8, i8, ptr)>"; }
+
+// A checkpoint contains the three jump words and its saved stack image.
+// The remaining pointers match the runtime's Task record.
+def active_coroutine_layout() -> String {
+    point = "struct<(array<3 x ptr>, struct<(ptr, i64, i64)>)>";
+    return "!llvm.struct<(${point}, array<12 x ptr>)>";
+}
+
+// The first three fields have identical offsets for all entry functions with
+// the same exchange and result types. Saved arguments follow this prefix.
+def state_prefix(co : CoroutineType) -> String {
+    result = co.result().ir_type();
+    if co.result().is_void() { result = "array<0 x i8>"; }
+    return "${coroutine_core()}, ${co.exchange().ir_type()}, ${result}";
+}
+
+def state_pointer(code : Emitter, value : Expr) -> i32 {
+    handle = value.emit(code);
+    state = code.next_value();
+    code.out() << "%v${state} = llvm.extractvalue %v${handle}[0] : ${value.typ().ir_type()}\n";
+    return state;
+}
+
+def state_field(code : Emitter, state : i32, layout : String, field : i32) -> i32 {
+    slot = code.next_value();
+    code.out() << "%v${slot} = llvm.getelementptr %v${state}[0, ${field}] : ";
+    code.out() << "(!ptr) -> !ptr, ${layout}\n";
+    return slot;
+}
+
+class CoroutineAccess extends Expr {
+    @coroutine : Expr
+    @state : CoroutineType
+    getter @coroutine
+}
+
+class CoroutineResult extends CoroutineAccess {
+    @typ : ValueType
+    getter @typ
+
+    def init(@coroutine : Expr, @state : CoroutineType, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        state = state_pointer(code, @coroutine);
+        slot = state_field(code, state, "!llvm.struct<(${state_prefix(@state)})>", 2);
+        result = code.next_value();
+        code.out() << "%v${result} = llvm.load %v${slot} : !ptr -> ${@typ.ir_type()}\n";
+        return result;
+    }
+}
+
+class CoroutineCall extends CoroutineAccess {
+    @input : Expr?
+    getter @input
+
+    def init(@coroutine : Expr, @state : CoroutineType, @input : Expr?) {}
+    def typ() -> ValueType { return @state.exchange(); }
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        handle = @coroutine.emit(code);
+        state = code.next_value();
+        active = code.next_value();
+        out = code.out();
+        out << "%v${state} = llvm.extractvalue %v${handle}[0] : ${@state.ir_type()}\n";
+        out << "%v${active} = llvm.extractvalue %v${handle}[1] : ${@state.ir_type()}\n";
+        layout = "!llvm.struct<(${state_prefix(@state)})>";
+        slot = state_field(code, state, layout, 1);
+        input = @input;
+        if input is Expr {
+            value = input.emit(code);
+            out << "llvm.store %v${value}, %v${slot} : ${input.typ().ir_type()}, !ptr\n";
+        }
+        out << "%flag${state} = llvm.getelementptr %v${state}[0, 0, 2] : ";
+        out << "(!ptr) -> !ptr, ${layout}\n";
+        out << "%byte${state} = llvm.load %flag${state} : !ptr -> i8\n";
+        out << "%started${state} = arith.trunci %byte${state} : i8 to i1\n";
+        out << "%ran${state} = llvm.call @coroutine_call(";
+        out << "%v${state}, %v${active}, %started${state})";
+        out << " : (!ptr, !ptr, i1) -> i1\n";
+        result = code.next_value();
+        out << "%v${result} = llvm.load %v${slot} : !ptr -> ${self.typ().ir_type()}\n";
+        return result;
+    }
+}
+
+class CoroutineYield extends Expr {
+    @value : Expr?
+    @exchange : ValueType
+    @cold : bool
+
+    def init(@value : Expr?, @exchange : ValueType, @cold : bool) {}
+    def width() -> i32 { return 0; }
+
+    def typ() -> ValueType {
+        if @value is Nil { return ValueType{0}; }
+        return @exchange;
+    }
+    def emit(code : Emitter) -> i32 {
+        out = code.out();
+        value = @value;
+        if value is Nil {
+            out << "llvm.call @coroutine_yield() : () -> ()\n";
+            return 0;
+        }
+        raw = value.emit(code);
+        state = code.next_value();
+        out << "%v${state} = llvm.call @get_current_coroutine() : () -> !ptr\n";
+        typ = @exchange.ir_type();
+        slot = state_field(code, state, "!llvm.struct<(${coroutine_core()}, ${typ})>", 1);
+        out << "llvm.store %v${raw}, %v${slot} : ${typ}, !ptr\n";
+        name = "coroutine_yield";
+        if @cold { name = "coroutine_yield_cold"; }
+        out << "llvm.call @${name}() : () -> ()\n";
+        result = code.next_value();
+        out << "%v${result} = llvm.load %v${slot} : !ptr -> ${typ}\n";
+        return result;
+    }
+}

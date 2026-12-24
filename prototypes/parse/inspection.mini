@@ -1,0 +1,59 @@
+import syntax.nodes;
+
+class TreeInspection {
+    @tree : SyntaxBuffer
+
+    def init(@tree : SyntaxBuffer) {}
+
+    def checksum(table : Tables) -> u64 {
+        stack = Buffer[i32].new(@tree.count());
+        stack.[0] = @tree.count() - 1;
+        top = 1;
+        hash = 2166136261 as u64;
+        lengths = table.lengths();
+        data = @tree.nodes();
+        while top > 0 {
+            top = top - 1;
+            pos = stack.[top] * 4;
+            kind = data.[pos];
+            hash = mix(mix(mix(hash, data.[pos + 1]), data.[pos + 2]), kind);
+            if kind < 0 { continue; }
+            count = lengths.[kind];
+            hash = mix(hash, count);
+            if count > @tree.count() - top { err.raise("Invalid tree traversal."); }
+            stack.copy_from(@tree.children(), data.[pos + 3], top, count);
+            top = top + count;
+        }
+        return hash;
+    }
+    def validate(table : Tables, bytes : i32) {
+        grammar = table.parser().grammar();
+        (rules, terminals) = (grammar.rules().size(), grammar.terminals());
+        lengths = table.lengths();
+        next = 0;
+        data = @tree.nodes();
+        for node in 0..@tree.count() {
+            pos = node * 4;
+            (kind, start, end) = (data.[pos], data.[pos + 1], data.[pos + 2]);
+            if kind >= rules or kind < -terminals { err.raise("Invalid syntax tag."); }
+            if start < 0 or start > end or end > bytes { err.raise("Invalid syntax span."); }
+            if kind < 0 { continue; }
+            if @tree.nodes().[pos + 3] != next { err.raise("Invalid child offset."); }
+            n = lengths.[kind];
+            if n > @tree.edges() - next { err.raise("Invalid child count."); }
+            self.check_children(node, next, n);
+            next = next + n;
+        }
+        if next != @tree.edges() { err.raise("Unused syntax edges."); }
+    }
+    def check_children(parent : i32, first : i32, count : i32) {
+        for i in first..(first + count) {
+            id = @tree.children().[i];
+            if id < 0 or id >= parent { err.raise("Invalid child node."); }
+        }
+    }
+}
+
+def mix(hash : u64, value : i32) -> u64 {
+    return (hash bit_xor ((value as u32) as u64)) * (16777619 as u64);
+}

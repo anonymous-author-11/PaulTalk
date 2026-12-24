@@ -1,0 +1,46 @@
+name: Set up PaulTalk
+description: Verify the pinned seed and tools used to compile a checkout
+inputs:
+  bootstrap:
+    description: Optional URL for the Windows bootstrap zip
+    required: false
+outputs:
+  cpu:
+    description: Host CPU recognized by LLVM
+    value: ${{ steps.host.outputs.cpu }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+        cache: pip
+        cache-dependency-path: requirements-ci.txt
+    - shell: pwsh
+      env:
+        BOOTSTRAP_URL: ${{ inputs.bootstrap }}
+      run: |
+        if ($env:BOOTSTRAP_URL) {
+          $bundle = Join-Path $env:RUNNER_TEMP 'bootstrap.zip'
+          Invoke-WebRequest -Uri $env:BOOTSTRAP_URL -OutFile $bundle
+          ./.github/bootstrap/windows.ps1 -Archive $bundle
+        } else {
+          ./.github/bootstrap/windows.ps1
+        }
+        $tools = 'llvm-link','llvm-ar','llvm-extract','opt','llc','lld','debugir','clang'
+        foreach ($name in $tools) {
+          if (!(Test-Path "executables/$name.exe")) { throw "Missing tool $name" }
+        }
+        python -m pip install -r requirements-ci.txt
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python -c "from mlir_api import library; print('Loaded native MLIR:', library().dll._name)"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        ./executables/llvm-link.exe --version
+        ./executables/opt.exe --version
+        ./executables/lld.exe -flavor link --version
+    - id: host
+      shell: pwsh
+      run: |
+        $line = ./executables/llc.exe --version | Where-Object { $_ -match 'Host CPU:' }
+        if ($line -notmatch 'Host CPU:\s*([A-Za-z0-9._-]+)') { throw 'Unrecognized host CPU' }
+        "cpu=$($Matches[1])" >> $env:GITHUB_OUTPUT

@@ -1,0 +1,69 @@
+import routines.storage.requirements;
+
+// Begin the region at the defining statement. Place a release on each path
+// from that statement to the last use, including paths which exit early.
+class Reclamation {
+    @id : i32
+    @uses : RegionUses
+    @storage : BlockStorage
+
+    def init(@id : i32, @uses : RegionUses, @storage : BlockStorage) {}
+
+    def finish(block : ResolvedBlock, start : i32, last : i32) {
+        plan = block.schedule();
+        if last < plan.first() {
+            plan.add(0, CloseRegion{@storage});
+            return;
+        }
+        steps = block.steps();
+        i = start;
+        while plan.points().[i + 1] <= last {
+            self.exits(block, i, steps.[i], false);
+            i = i + 1;
+        }
+        self.end_at(block, i, steps.[i]);
+    }
+    def end_at(block : ResolvedBlock, index : i32, step : Operation) {
+        if step is BranchSite {
+            self.arm(step.yes());
+            self.arm(step.no());
+            return;
+        }
+        if step is ReturnSite or step is JumpSite or step is AbortSite {
+            self.leave(block, index, step);
+            return;
+        }
+        // A loop can reach the same read on its next iteration. A region
+        // created outside the loop therefore lives through the loop exit.
+        if step is BlockSite { self.exits(block, index, step, false); }
+        block.schedule().add(index + 1, CloseRegion{@storage});
+    }
+    def arm(block : ResolvedBlock) {
+        self.finish(block, 0, @uses.last(@id, block.schedule()));
+    }
+
+    // A jump within a nested loop still reaches the enclosing lifetime.
+    // A return bypasses every remaining statement in the routine.
+    def exits(block : ResolvedBlock, index : i32, step : Operation, nested : bool) {
+        if step is BranchSite {
+            self.scan(step.yes(), nested);
+            self.scan(step.no(), nested);
+        }
+        if step is BlockSite { self.scan(step.body(), nested or step is LoopSite); }
+        if step is ReturnSite or (step is JumpSite and not nested) {
+            self.leave(block, index, step);
+        }
+    }
+    def scan(block : ResolvedBlock, nested : bool) {
+        for (i, step) in block.steps().enumerate() {
+            self.exits(block, i, step, nested);
+        }
+    }
+    def leave(block : ResolvedBlock, index : i32, step : Operation) {
+        if step is ReturnSite and step.value() is Expr {
+            step.release(@storage);
+            return;
+        }
+        block.schedule().add(index, CloseRegion{@storage});
+    }
+}

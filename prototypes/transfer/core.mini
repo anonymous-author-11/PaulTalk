@@ -1,0 +1,69 @@
+import builtins;
+import exception;
+import math;
+
+// Proposed additions to the existing Iterator and Writer, not parallel interfaces.
+// Unrelated methods and existing region declarations are omitted from this sketch.
+class Iterator[T] {
+    abstract def next() -> T?
+
+    // Transfer a prefix, possibly shorter than limit. Zero means this source has ended.
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        return output.receive(self, limit);
+    }
+
+    // Terminal fallback: do not redispatch the same source/destination pair here.
+    def copy_to(output : Writer[T], limit : i32) -> i32 {
+        count = 0;
+        while count < limit {
+            value = self.next();
+            if value is not T { return count; }
+            output.write(value);
+            count = count + 1;
+        }
+        return count;
+    }
+}
+
+// Iterators that can supply blocks without being pulled element by element.
+// BufferedWriter may delegate these; computed iterators still fill its buffer.
+class BulkIterator[T] extends Iterator[T] {}
+
+class Writer[T] {
+    abstract def write(value : T)
+
+    // Low-level block acceptance. Writers with a native or contiguous path override it.
+    // Scalar write remains abstract, so these defaults cannot call each other recursively.
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        for i in 0..count { self.write(source.[start + i]); }
+        return count;
+    }
+
+    // Receivers specialize this operation on the offered source type.
+    def receive(source : Iterator[T], limit : i32) -> i32 {
+        return source.copy_to(self, limit);
+    }
+
+    def write_from(source : Iterator[T], limit : i32) -> i32 {
+        if limit < 0 { err.raise("Negative transfer limit."); }
+        total = 0;
+        while total < limit {
+            count = source.transfer_to(self, limit - total);
+            if count == 0 { return total; }
+            total = total + count;
+        }
+        return total;
+    }
+
+    // Existing iterable conveniences retain the concrete iterator's bulk operations.
+    def write_from(source : Iterable[T], limit : i32) -> i32 {
+        return self.write_from(source.iterator(), limit);
+    }
+
+    def <<(source : Iterator[T]) -> Self {
+        while self.write_from(source, i32.max()) == i32.max() {}
+        return self;
+    }
+
+    def <<(source : Iterable[T]) -> Self { return self << source.iterator(); }
+}

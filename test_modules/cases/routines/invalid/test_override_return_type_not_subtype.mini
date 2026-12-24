@@ -1,0 +1,10 @@
+class Animal {
+
+    def speak() -> f64 { return 0.0; }
+
+}
+class Dog extends Animal {
+
+    def speak() -> i32 { return 0; } // Invalid return type not subtype
+
+}

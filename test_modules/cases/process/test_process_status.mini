@@ -1,0 +1,16 @@
+import process, program_args, io;
+
+extern def exit(code : i32)
+
+args = ProgramArgs{};
+if not args.is_empty() { exit(7); }
+
+command = Command{args.program_name()}.arg("child");
+(out, log) = (String{}, String{});
+input = Array[u8]{};
+plain = command.run(out, log);
+timed = command.run(input.iterator(), out, log, 5000);
+deadline = command.run(input.iterator(), out, log, Timer{5000});
+IO.print(plain.code());
+IO.print(timed.code());
+IO.print(deadline.code());

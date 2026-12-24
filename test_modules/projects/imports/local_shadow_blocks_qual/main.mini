@@ -1,0 +1,3 @@
+import pkg.types;
+pkg = 0;
+value = pkg.types.make();

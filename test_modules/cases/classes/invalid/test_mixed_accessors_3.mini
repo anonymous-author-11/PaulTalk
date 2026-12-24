@@ -1,0 +1,1 @@
+class Box { @a : i32 @b : i32 @c : i32 setter @a setters @b, @c }

@@ -1,0 +1,15 @@
+class Item {
+
+    def init()
+
+}
+
+class Box {
+    @item : Item
+    getter @item
+
+    def init(@item : Item)
+
+}
+
+def wrong(a : Item, b : Item) -> Box { return Box{b}; } ~> { ret.item == a }

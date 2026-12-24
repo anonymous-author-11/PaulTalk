@@ -1,0 +1,22 @@
+import io;
+
+class Label {
+    @text : String
+    getter @text
+
+    def init(@text : String) {}
+
+}
+
+class Record {
+    @label : Label
+    getter @label
+
+    def init(input : Text) {
+        value = input.to_string();
+        @label = Label{value};
+    }
+}
+
+record = Record{"example"};
+IO.print(record.label().text());

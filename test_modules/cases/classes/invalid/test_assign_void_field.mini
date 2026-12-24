@@ -1,0 +1,13 @@
+class Box {
+    @text : String
+
+    def init() {
+        @text = "";
+    }
+
+    def clear() {}
+
+    def set() {
+        @text = self.clear();
+    }
+}

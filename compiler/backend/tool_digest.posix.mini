@@ -1,0 +1,6 @@
+import checksums.keys;
+
+// Tool hashes use the same contents on every host.
+def tool_digest(path : Path, directory : Path) -> String {
+    return KeyWriter.file(path);
+}

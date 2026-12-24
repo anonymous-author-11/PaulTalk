@@ -1,0 +1,5 @@
+class Mix[T, U] {
+
+    def wrong(value : U) -> T { return value; }
+
+}

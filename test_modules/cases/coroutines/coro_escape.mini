@@ -1,0 +1,35 @@
+import io;
+
+extern def argc() -> i32
+
+def count() -> i32 yields i32 {
+    yield(7);
+    yield(8);
+    return 9;
+}
+
+def start(n : i32) -> Coroutine[(i32?) -> i32? yields i32] {
+    if n > 0 {
+        co = start(n - 1);
+        IO.print(n);
+        return co;
+    }
+    co = Coroutine.new(count);
+    co.call();
+    return co;
+}
+
+def finish(co : Coroutine[(i32?) -> i32? yields i32], n : i32) -> i32 {
+    if n > 0 {
+        result = finish(co, n - 1);
+        return result + n;
+    }
+    IO.print(co.call());
+    co.call();
+    result = co.result();
+    if result is i32 { return result; }
+    return -1;
+}
+
+co = start(argc() % 3 + 1);
+IO.print(finish(co, argc() - 1));

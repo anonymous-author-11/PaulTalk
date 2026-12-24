@@ -1,0 +1,11 @@
+import array, io;
+
+def names(a : StringView, b : StringView, c : StringView) -> Array[String] {
+    return [a, b, c] of String;
+} ~> no_alias
+
+s = "abc";
+a = s.slice_bytes(0, 1);
+b = s.slice_bytes(1, 2);
+c = s.slice_bytes(2, 3);
+for name in names(a, b, c) { IO.print(name); }

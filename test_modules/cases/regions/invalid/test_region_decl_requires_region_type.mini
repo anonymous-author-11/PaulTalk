@@ -1,0 +1,6 @@
+class Bad {
+    $x : i32
+
+    def init() {}
+
+}

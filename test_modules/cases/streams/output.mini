@@ -1,0 +1,82 @@
+import io, io.output.Output, io.chunk_writer, io.native, io.pipe;
+import array, queue_scheduler, text.output;
+
+class Source extends Iterator[u8] {
+    @output : Writer[u8]
+    @pause : bool
+    @index : i32
+    getter @index
+
+    def init(@output : Writer[u8], @pause : bool) { @index = 0; }
+
+    def next() -> u8? {
+        if @index == 3 { return nil; }
+        if @index == 1 {
+            if @pause { sched.yield(); }
+            else { @output.write('X' as u8); }
+        }
+        value = (97 + @index) as u8;
+        @index = @index + 1;
+        return value;
+    }
+}
+
+class ShortOutput extends Output {
+    def write_native(buffer : Buffer[u8], start : i32, count : i32) -> i32 {
+        self.ensure_open();
+        if count > 1 { count = 1; }
+        return handle_write(@handle, bytes_at(buffer, start), count);
+    }
+}
+
+class StalledWriter extends ChunkWriter {
+    def init() {}
+    def write_native(buffer : Buffer[u8], start : i32, count : i32) -> i32 { return 0; }
+}
+
+class Closing extends Iterator[u8] {
+    @output : Output
+    @done : bool
+    def init(@output : Output) { @done = false; }
+    def next() -> u8? {
+        if @done { return nil; }
+        @done = true;
+        @output.close();
+        return 42 as u8;
+    }
+}
+
+output = IO.stdout();
+bytes = [] of u8;
+bytes.writer() << "ok".bytes() << ('|' as u8);
+output << bytes;
+count = output.write_from(Source{output, false});
+output << ('|' as u8);
+taking queue = QueueScheduler{} {
+    begin output << Source{output, true} with sched queue;
+    output.write('X' as u8);
+    queue.run();
+}
+output << "|".bytes();
+source = Source{output, false};
+bounded = output.write_from(source, 1);
+output.write('|' as u8);
+short = ShortOutput{stdout_handle()};
+short << Source{short, false};
+IO.print(count);
+IO.print(bounded == 1 and source.index() == 1);
+taking pipe = Pipe{} {
+    begin pipe.output().write_from(Closing{pipe.output()}) with err (e : Exception) => {
+        IO.print(e.message() == "Output is closed.");
+    };
+    source = Source{pipe.output(), false};
+    begin pipe.output().write_from(source, 0) with err (e : Exception) => {
+        IO.print(e.message() == "Output is closed.");
+    };
+    begin TextWriter{pipe.output()} << "" with err (e : Exception) => {
+        IO.print(e.message() == "Output is closed.");
+    };
+    IO.print(source.index() == 0);
+}
+stalled = StalledWriter{};
+begin stalled.write(0) with err (e : Exception) => { IO.print(e is IOError); };

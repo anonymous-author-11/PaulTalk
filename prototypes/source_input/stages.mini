@@ -1,0 +1,55 @@
+import file_system;
+import program_args;
+import text.output;
+import time;
+
+class Timings {
+    @open : i64
+    @size : i64
+    @read : i64
+    @end : i64
+    @scan : i64
+    @close : i64
+    @total : i64
+    @ascii : i32
+
+    def init() {
+        (@open, @size, @read, @end) = (0 as i64, 0 as i64, 0 as i64, 0 as i64);
+        (@scan, @close, @total, @ascii) = (0 as i64, 0 as i64, 0 as i64, 0);
+    }
+    def file(name : String) {
+        start = Clock.nanoseconds();
+        closed = start;
+        taking file = File{name, "rb"} {
+            opened = Clock.nanoseconds();
+            size = file.size();
+            bytes = Buffer[u8].new(size);
+            measured = Clock.nanoseconds();
+            if not file.read_exact(0 as i64, bytes, size) { err.raise("Short read."); }
+            read = Clock.nanoseconds();
+            extra = Buffer[u8].new(1);
+            if file.read(size as i64, extra, 1) != 0 { err.raise("File grew."); }
+            eof = Clock.nanoseconds();
+            i = 0;
+            while i < size and bytes.[i] < 128 { i = i + 1; }
+            @ascii = @ascii + i;
+            closed = Clock.nanoseconds();
+            @open = @open + opened - start;
+            @size = @size + measured - opened;
+            @read = @read + read - measured;
+            @end = @end + eof - read;
+            @scan = @scan + closed - eof;
+        }
+        now = Clock.nanoseconds();
+        @close = @close + now - closed;
+        @total = @total + now - start;
+    } ~> no_alias
+    def report() {
+        IO.print("${@open} ${@size} ${@read} ${@end} ${@scan} ${@close} ${@total} ${@ascii}");
+    }
+}
+
+args = ProgramArgs{} into Array;
+times = Timings{};
+for name in FileSystem.read(args.[0]).lines() { times.file(name.to_string()); }
+times.report();

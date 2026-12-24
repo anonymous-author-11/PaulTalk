@@ -1,0 +1,187 @@
+--- a/compiler/types/environment.mini
++++ b/compiler/types/environment.mini
+@@ -1,16 +1,24 @@
+ import types.specialization;
++import types.class_index;
++import declarations.imports.spellings;
+ 
+ class ModuleEnvironment {
+     @files : ModuleFiles
+     @shapes : RegionShapes
+-    @classes : Map[i32, Array[Specialization]]
++    @classes : ClassIndex
++    @instances : Array[Specialization?]
+     @selectors : Map[i32, Selectors]
++    @names : Spellings
++    @descendants : Descendants
+     getter @files
+ 
+     def init(@files : ModuleFiles) {
+         @shapes = RegionShapes{@files.modules()};
+-        @classes = SwissMap{};
++        @classes = ClassIndex{@files.modules()};
++        @instances = [];
+         @selectors = SwissMap{};
++        @names = Spellings{};
++        @descendants = Descendants{};
+     }
+ 
+     def imports() -> Imports { return @files.modules(); }
+@@ -21,19 +29,75 @@
+         if saved is Selectors { return saved; }
+         layout = Selectors{self.imports(), typ};
+         @selectors.[index] = layout;
++        @descendants.track(index, layout.order(typ.symbol()));
+         return layout;
+     }
+     def refresh(typ : NamedType) {
+-        index = self.imports().number(typ);
+-        @classes.remove(index);
++        self.discard(self.imports().number(typ));
++        children = @descendants.of(typ.symbol());
++        if children is Nil { return; }
++        for id in children { self.discard(id); }
++    }
++    def discard(index : i32) {
++        removed = @classes.forget(index);
++        if removed is Array[ClassRow] {
++            for row in removed { @instances.put_unchecked(row.index(), nil); }
++        }
+         @selectors.remove(index);
+     }
++    def field(typ : NamedType, name : String) -> FieldAccess {
++        if typ is ReceiverType { typ = typ.bound(); }
++        key = @names.intern(name);
++        receiver = self.get(typ);
++        locations = receiver.fields().locations();
++        saved = locations.get(key);
++        if saved is FieldAccess { return saved; }
++        item = self.selectors(typ).field(name);
++        if item.node().label() != "field" { err.raise("Missing data field '${name}'."); }
++        view = receiver.views().[item.owner()];
++        owner = view.typ();
++        declared = locations;
++        if item.owner() != typ.symbol() { declared = self.get(owner).fields().locations(); }
++        value = declared.get(key);
++        if value is Nil {
++            offset = self.selectors(owner).field_start();
++            value = field_access(view, item.node(), offset + item.index());
++            declared.[key] = value;
++        }
++        locations.[key] = value;
++        return value;
++    }
+     def get(typ : NamedType) -> Specialization {
+-        index = self.imports().number(typ);
+-        instances = @classes.get_or_insert_with(index, (id : i32) => { [] of Specialization; });
+-        for item in instances { if item.typ().same_shape(typ) { return item; } }
++        index = @classes.number(typ);
++        if index < @instances.size() {
++            item = @instances.get_unchecked(index);
++            if item is Specialization { return item; }
++        }
+         item = Specialization{self.imports(), typ, @shapes};
+-        instances.append(item);
++        // A live key can still match its row after its arguments have changed.
++        // The row number survives that change. Its elaborated fields and methods do not.
++        if index == @instances.size() {
++            if typ.fixed_shape() { @instances.append(item); }
++            else { @instances.append(nil); }
++        }
+         return item;
+     }
+ }
++
++class Descendants {
++    @descendants : Map[String, SwissSet[i32]]
++
++    def init() { @descendants = SwissMap{}; }
++
++    def of(symbol : String) -> Set[i32]? { return @descendants.get(symbol); }
++
++    def track(id : i32, order : Indexed[String]) {
++        empty = (symbol : String) => { SwissSet[i32]{}; };
++        for i in 1..order.size() {
++            ancestor = order.get_unchecked(i);
++            children = @descendants.get_or_insert_with(ancestor, empty);
++            children.insert(id);
++        }
++    }
++
++}
+--- a/compiler/types/specialization.mini
++++ b/compiler/types/specialization.mini
+@@ -13,15 +13,15 @@
+     @views : Map[String, ClassScope]?
+     @declared : Map[String, MemberSignature]
+     @families : Map[String, MemberDeclarations]
+-    @projections : Map[String, StoredRegion]
++    @fields : InstanceFields
+     @groups : RegionGroups?
+     @storage : StorageGroups?
+-    getters @typ, @declared, @projections, @storage
++    getters @typ, @declared, @fields, @storage
+ 
+     def init(@imports : Imports, @typ : NamedType, @shapes : RegionShapes) {
+         @declared = SwissMap[String, MemberSignature]{};
+         @families = SwissMap{};
+-        @projections = SwissMap{};
++        @fields = InstanceFields{};
+     }
+ 
+     def paths() -> Array[String] {
+@@ -67,6 +67,17 @@
+     }
+ }
+ 
++class InstanceFields {
++    @locations : Map[i32, FieldAccess]
++    @projections : Map[String, StoredRegion]
++    getters @projections, @locations
++
++    def init() {
++        @locations = SwissMap{};
++        @projections = SwissMap{};
++    }
++}
++
+ def collect_views(imports : Imports, typ : NamedType, views : Map[String, ClassScope]) {
+     prior = views.get(typ.symbol());
+     if prior is ClassScope and prior.typ() == typ { return; }
+@@ -92,6 +103,7 @@
+     }
+ 
+     def get(typ : NamedType) -> RegionShape {
++        if not typ.fixed_shape() { return @layout.shape(typ); }
+         key = @imports.number(typ);
+         entries = @entries.get_or_insert_with(key, (id : i32) => { [] of ShapeEntry; });
+         for item in entries { if item.first().same_shape(typ) { return item.second(); } }
+--- a/compiler/types/module_types.mini
++++ b/compiler/types/module_types.mini
+@@ -77,12 +77,9 @@
+     }
+ 
+     def field(typ : NamedType, name : String) -> FieldAccess {
+-        field = self.selectors(typ).field(name);
+-        if field.node().label() != "field" { err.raise("Missing data field '${name}'."); }
+-        view = self.specialization(typ).views().[field.owner()];
+-        offset = self.selectors(view.typ()).field_start();
+-        self.require_vtable(field.owner());
+-        return field_access(view, field.node(), offset + field.index());
++        field = @layouts.field(typ, name);
++        self.require_vtable(field.owner().symbol());
++        return field;
+     }
+ 
+     def region_width(shape : RegionShape, before : String?) -> RegionWidth {
+--- a/compiler/frames/results/stored.mini
++++ b/compiler/frames/results/stored.mini
+@@ -215,7 +215,7 @@
+ }
+ 
+ def stored_region(scope : ModuleReader, typ : NamedType, path : String) -> StoredRegion {
+-    paths = scope.specialization(typ).projections();
++    paths = scope.specialization(typ).fields().projections();
+     saved = paths.get(path);
+     if saved is StoredRegion {
+         for step in saved.steps() { scope.require_vtable(step.owner().symbol()); }

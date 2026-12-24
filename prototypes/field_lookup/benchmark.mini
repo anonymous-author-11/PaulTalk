@@ -1,0 +1,43 @@
+import lookup;
+import frontend;
+import scalar_tables;
+import digest.sha256;
+import program_args;
+import io;
+
+class FieldSample extends Frontend {
+    @times : LookupTimes
+    getter @times
+
+    def init(@parser : FileParser) {
+        @args = [];
+        @times = LookupTimes{};
+    }
+
+    def compile(source : Source, name : String, main : Bool, out : Writer[u8]) -> Bool {
+        project = @project;
+        if project is Nil { err.raise("Missing source project."); }
+        types = FieldLookup{project, @times};
+        unit = ModuleReader{source, @parser.grammar(), name, types};
+        symbol : String? = nil;
+        if main { symbol = "main"; }
+        return self.emit(unit, @parser.parse(source), symbol, out);
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+reader = FileParser{make_parser(), DeclarationCache{Path{args.[1]}, sources.[0]}};
+frontend = FieldSample{reader};
+frontend.open_project(packet((stage / "imports").to_string()));
+jobs = packet(args.[2]);
+i = 0;
+while i < jobs.size() {
+    target = SHA256{};
+    frontend.compile(frontend.source(jobs.[i + 1]), jobs.[i], jobs.[i + 2] == "--main", target);
+    IO.print("module ${jobs.[i]} ${target.hex()}");
+    i = i + 4;
+}
+times = frontend.times();
+IO.print("fields ${times.count()} ${times.elapsed()}");

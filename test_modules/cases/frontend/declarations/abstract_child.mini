@@ -1,0 +1,8 @@
+class A {
+
+    def init()
+    abstract def need() -> i32
+
+}
+
+class B extends A {}

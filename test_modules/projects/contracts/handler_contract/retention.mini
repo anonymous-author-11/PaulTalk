@@ -1,0 +1,9 @@
+import io;
+
+def retain() {} ~> { cont holds err }
+
+def check() {
+    retain();
+    handler = (e : Exception) => { IO.print(e.message()); } into ErrHandler;
+} ~> { cont holds err }
+check();

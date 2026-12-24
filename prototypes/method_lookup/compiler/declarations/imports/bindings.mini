@@ -1,0 +1,76 @@
+import spellings;
+import array;
+
+// Each spelling links only the modules with a declaration or exclusion for
+// it. Select one spelling to read these sparse facts by module number.
+// Flags describe a local declaration (1), type (2), hidden name (4), or
+// qualified exclusion to validate (8). Several may apply in one file.
+class NameBindings {
+    @names : Spellings
+    @heads : Buffer[i32]
+    @key_capacity : i32
+    @facts : Buffer[i32]
+    @fact_capacity : i32
+    @used : i32
+    @selected : i32
+    @flags : Buffer[u8]
+    getter @flags
+
+    def init(files : i32) {
+        @names = Spellings{};
+        @key_capacity = 256;
+        @heads = Buffer.new(@key_capacity);
+        @fact_capacity = 256;
+        @facts = Buffer.new(@fact_capacity * 3);
+        @used = 1;
+        @selected = -1;
+        @flags = Buffer.new(files);
+    }
+    def number(name : String) -> i32 {
+        id = @names.intern(name);
+        if id == @key_capacity {
+            if @key_capacity > i32.max() / 2 { err.raise("Too many identifiers."); }
+            old = @heads;
+            @heads = Buffer.new(2 * @key_capacity);
+            @heads.copy_from(old, 0, 0, @key_capacity);
+            @key_capacity = 2 * @key_capacity;
+        }
+        return id;
+    } ~> no_alias
+    def record(name : String, file : i32, flag : u8) {
+        id = self.number(name);
+        if @used == @fact_capacity { self.grow(); }
+        pos = 3 * @used;
+        @used = @used + 1;
+        @facts.[pos] = file;
+        @facts.[pos + 1] = flag as i32;
+        @facts.[pos + 2] = @heads.[id];
+        @heads.[id] = pos;
+        if @selected == id { @flags.[file] = @flags.[file] bit_or flag; }
+    } ~> no_alias
+    def grow() {
+        if @fact_capacity > i32.max() / 6 { err.raise("Too many declaration names."); }
+        table = Buffer[i32].new(6 * @fact_capacity);
+        table.copy_from(@facts, 0, 0, 3 * @used);
+        @fact_capacity = 2 * @fact_capacity;
+        @facts = table;
+    }
+    def select(id : i32) {
+        if id == @selected { return; }
+        if @selected >= 0 { self.apply(@selected, false); }
+        self.apply(id, true);
+        @selected = id;
+    }
+    def apply(id : i32, selected : Bool) {
+        pos = @heads.[id];
+        facts = @facts;
+        flags = @flags;
+        while pos != 0 {
+            file = facts.[pos];
+            mask = 0 as u8;
+            if selected { mask = flags.[file] bit_or (facts.[pos + 1] as u8); }
+            flags.[file] = mask;
+            pos = facts.[pos + 2];
+        }
+    }
+}

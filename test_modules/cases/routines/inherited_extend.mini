@@ -1,0 +1,13 @@
+import array, io;
+
+class Bytes extends Array[u8] {
+    def add_byte(source : Buffer[u8]) {
+        self.extend(source, 0, 1);
+    }
+}
+
+bytes = Bytes{8};
+source = Buffer[u8]{1};
+source.[0] = 42;
+bytes.add_byte(source);
+IO.print(bytes.[0]);

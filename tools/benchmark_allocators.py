@@ -52,6 +52,12 @@ class Sample:
     page_faults: int
 
 
+@dataclass(frozen=True)
+class Capture:
+    sample: Sample
+    stdout: str
+
+
 KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
 PSAPI = ctypes.WinDLL("psapi", use_last_error=True)
 KERNEL32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
@@ -76,10 +82,10 @@ PSAPI.GetProcessMemoryInfo.argtypes = (
 PSAPI.GetProcessMemoryInfo.restype = wintypes.BOOL
 
 
-def measure(executable: Path, expected: str, timeout: float) -> Sample:
+def capture(executable: Path, timeout: float, args: tuple[str, ...] = ()) -> Capture:
     start = time.perf_counter()
     options = {"stdout":subprocess.PIPE, "stderr":subprocess.PIPE, "text":True, "encoding":"utf-8"}
-    process = subprocess.Popen([str(executable)], **options)
+    process = subprocess.Popen([str(executable), *args], **options)
     handle = KERNEL32.OpenProcess(0x410, False, process.pid)
     if not handle:
         process.kill()
@@ -114,10 +120,7 @@ def measure(executable: Path, expected: str, timeout: float) -> Sample:
         KERNEL32.CloseHandle(handle)
 
     if process.returncode != 0:
-        raise RuntimeError(f"{executable} exited with {process.returncode}:\n{stderr}")
-    if stdout.strip() != expected:
-        raise RuntimeError(f"{executable} printed {stdout.strip()!r}; expected {expected!r}")
-
+        raise RuntimeError(f"{executable} exited with {process.returncode}:\n{stdout}\n{stderr}")
     user_seconds = ((user.high << 32) | user.low) / 10_000_000
     kernel_seconds = ((kernel.high << 32) | kernel.low) / 10_000_000
     values = {
@@ -130,7 +133,15 @@ def measure(executable: Path, expected: str, timeout: float) -> Sample:
         "peak_commit_bytes":memory.peak_pagefile,
         "page_faults":memory.page_faults,
     }
-    return Sample(**values)
+    return Capture(Sample(**values), stdout)
+
+
+def measure(executable: Path, expected: str, timeout: float) -> Sample:
+    run = capture(executable, timeout)
+    sample, stdout = run.sample, run.stdout
+    if stdout.strip() != expected:
+        raise RuntimeError(f"{executable} printed {stdout.strip()!r}; expected {expected!r}")
+    return sample
 
 
 def compile_case(source: Path, executable: Path, build_dir: Path, backend: str, mode: str, timeout: float) -> float:
@@ -202,8 +213,10 @@ def main() -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     source_dir = output_dir / "sources"
     source_dir.mkdir(parents=True, exist_ok=True)
-    for source in PERF_DIR.glob("*.mini"):
-        (source_dir / source.name).write_bytes(source.read_bytes())
+    for source in PERF_DIR.rglob("*.mini"):
+        destination = source_dir / source.relative_to(PERF_DIR)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(source.read_bytes())
     sources = {name: source_dir / all_cases[name]["file"] for name in args.cases}
     records = []
 

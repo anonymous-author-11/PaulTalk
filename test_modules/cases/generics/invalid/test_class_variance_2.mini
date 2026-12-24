@@ -1,0 +1,2 @@
+class Source[-A] { abstract def Self.get() -> A }
+class Caller[T] where T <: Source[i32] { def call() -> i32 { return T.get(); } }

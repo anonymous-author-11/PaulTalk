@@ -1,0 +1,10 @@
+import std;
+
+def fail() yields Exception {
+    yield(Exception.new("boom"));
+}
+
+co = Coroutine.new(fail);
+error = co.call();
+if error is Exception { IO.print(error.message()); }
+co.call();

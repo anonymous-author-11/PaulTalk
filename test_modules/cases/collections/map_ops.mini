@@ -1,0 +1,80 @@
+import std;
+
+def forty_two(key : String) -> i32 { return 42; }
+def ninety_nine(key : String) -> i32 { return 99; }
+
+def digit(key : i32) -> i32 { return key % 10; }
+def same_digit(a : i32, b : i32) -> bool { return digit(a) == digit(b); }
+
+def copy(source : Map[i32, String]) {
+    value = "shared";
+    source.[1] = value;
+    other = source.copy();
+    value.append('!');
+    IO.print(other.[11]);
+    other.insert({21:"updated", 2:"two"});
+    IO.print(other.size() == 2 and other.[1] == "updated");
+    IO.print(source.size() == 1 and source.[21] == "shared!");
+}
+
+def lookup() {
+    IO.print("lookup");
+    map = {"a":11, "b":22};
+    IO.print(map.has_key("a"));
+    IO.print(map.has_key("z"));
+    IO.print(map.get_or("b", 99));
+    IO.print(map.get_or("missing", 99));
+}
+
+def insert() {
+    IO.print("insert");
+    map = {"a":11};
+    IO.print(map.get_or_insert("a", 99));
+    IO.print(map.get_or_insert("b", 22));
+    IO.print(map.["b"]);
+    IO.print(map.size());
+    other = map.copy();
+    other.remove("a");
+    IO.print(map.has_key("a") and not other.has_key("a"));
+}
+
+def update() {
+    IO.print("update");
+    map = {"a":11, "b":7};
+    updated_a = map.update("a", (x : i32) => { x * 3; });
+    updated_z = map.update("z", (x : i32) => { x * 3; });
+    IO.print(updated_a);
+    IO.print(updated_z);
+    IO.print(map.["a"]);
+    IO.print(map.remove_or("b", -1));
+    IO.print(map.remove_or("missing", -1));
+    IO.print(map.size());
+}
+
+def callbacks() {
+    IO.print("callbacks");
+    map = {"a":10};
+    IO.print(map.get_or_insert_with("a", forty_two));
+    IO.print(map.get_or_insert_with("b", forty_two));
+    IO.print(map.["b"]);
+    updated_b = map.update_or_insert("b", (x : i32) => { x + 8; }, ninety_nine);
+    inserted_c = map.update_or_insert("c", (x : i32) => { x + 8; }, ninety_nine);
+    IO.print(updated_b);
+    IO.print(map.["b"]);
+    IO.print(inserted_c);
+    IO.print(map.["c"]);
+    IO.print(map.size());
+}
+
+lookup();
+insert();
+update();
+callbacks();
+copy(SwissMap[i32, String]{digit, same_digit});
+groups = MultiMap[String, i32]{};
+groups.add("a", 2);
+groups.add("b", 7);
+groups.add("a", 3);
+groups.add("a", 2);
+IO.print(groups.values("a") == [2, 3, 2] and groups.values("b") == [7]);
+IO.print(groups.values("missing").is_empty() and groups.get("missing") is Nil);

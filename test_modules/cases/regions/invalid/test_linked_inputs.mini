@@ -1,0 +1,24 @@
+class Cell {
+    @text : String
+    getter @text
+
+    def init(@text : String)
+
+    def take(other : Cell) { @text = other.text(); }
+
+}
+
+class Link {
+    @cell : Cell
+    getter @cell
+
+    def init(@cell : Cell)
+
+    def Self.join(left : Link, right : Link) {
+        left.cell().take(right.cell());
+    }
+}
+
+def change(a : Cell, b : Cell) {
+    Link.join(Link{a}, Link{b});
+} ~> no_alias

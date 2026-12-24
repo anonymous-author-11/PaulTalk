@@ -1,0 +1,1 @@
+class Data { @x : i32 } class Bad[T] extends (Data where T <: Hashable) {}

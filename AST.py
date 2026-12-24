@@ -4,8 +4,12 @@ It includes classes for representing various language constructs and provides
 methods for type checking and code generation.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
+from enum import Flag, auto
 from typing import List, Optional
+from conformance import BehaviorSlot, ClassContract, FieldSlot, FunctionContract, MethodContract, MethodSlot, RegionSlot
+from type_bounds import Bound, check_variance
+from type_codegen import type_comparison
 from export_surface import ExportSurface, ResolvedAliasExport, ResolvedClassExport, ResolvedFunctionExport
 from hi import *
 from mid import *
@@ -13,23 +17,24 @@ import hi
 import mid
 from utils import *
 from scope import (
-    Scope, Constraints, TypeEnvironment, ScopeExit, PointsToGraph, InsertionPoint, insertion_key,
-    add_expression_region_points, add_downcast_region_facts, add_insertion_points,
-    CallableRegions, check_callable_lifetime_constraints, coalesce_output_regions, expand_alias_groups, expand_alias_groups_for_types,
+    Scope, Handler, LocalHandler, ScopedName, Constraints, TypeEnvironment, ScopeExit, PointsToGraph, InsertionPoint, insertion_key,
+    add_expression_region_points, add_dispatch_region_facts, add_downcast_region_facts, add_insertion_points, created_region_points,
+    CallableRegions, Captures, check_callable_lifetime_constraints, coalesce_output_regions,
+    expand_alias_groups, expand_alias_groups_for_types,
     expand_call_constraints,
     check_function_lifetime_constraints, function_entry_region_names, type_region_param_names,
-    init_output_region_layout, record_lifetime_results,
-    build_hashtable, build_offset_table
+    init_output_region_layout, record_lifetime_results, record_region_signature, captured_region_facts, preserve_output_destinations,
+    make_region_signature, build_hashtable, build_offset_table, warn_region_annotations
 )
 from method_dispatch import *
 from xdsl.dialects import llvm, arith, builtin, memref, cf, func
-from xdsl.ir import Block, Region, TypeAttribute
+from xdsl.ir import Block, Region, SSAValue, TypeAttribute
 from xdsl.dialects.builtin import (
     ModuleOp, IntegerType, IntegerAttr, StringAttr, BytesAttr, VectorType, Signedness,
     SymbolRefAttr, SymbolNameAttr, DenseArrayBase, FunctionType, DenseIntOrFPElementsAttr, FloatAttr
 )
-from itertools import product, chain
-from functools import cmp_to_key
+from itertools import product, chain, combinations
+from functools import cached_property, cmp_to_key
 from pathlib import Path
 import sys
 from qualified_names import (
@@ -37,10 +42,41 @@ from qualified_names import (
     qualified_file_stem, safe_name_part, type_symbol_name
 )
 from module_identity import ModuleId
+from region_frames import RegionCall, RegionResult, RegionShape, RegionSignature, generic_projections, input_paths, region_type
+from region_frames import init_needs_root, needs_region_frame, region_counts
+from stored_regions import has_projector, projectable, projection, result_sources
+from region_views import Condition, encode_guards
+from conformance import RegionFacts
+from region_codegen import RegionAdapter, RegionEmitter, call_regions
+from region_compaction import TraceLayout, compact_region
+from self_codegen import SelfEntry, SelfAllocation, SelfDescriptor, allocate_self, initialize_fields, receiver_entry
+from dispatch_codegen import emit_dispatch
+from forwarding import Forwarding
 from variants import ModuleSources, Variants
 
 silent = [False]
+BYTE_BUFFER = Buffer([Integer(8, Signedness.UNSIGNED)])
 INTEGER_RECEIVERS = {name.removesuffix("_typ"): typ for name, typ in builtin_types.items() if isinstance(typ, Integer)}
+@dataclass(frozen=True)
+class DefaultHandler:
+    typ: QualifiedType
+    implementation: QualifiedType
+
+    @classmethod
+    def make(cls, module, name, implementation=None):
+        core = Path(__file__).parent.resolve() / "lib/core.mini"
+        return cls(QualifiedType.make(core, (module, name)), QualifiedType.make(core, (module, implementation or name)))
+
+
+DEFAULT_HANDLERS = {
+    "err":DefaultHandler.make("exception", "ErrHandler"),
+    "sched":DefaultHandler.make("scheduler", "Scheduler", "BlockingScheduler"),
+}
+DEFAULT_YIELD_TYPE = Union.from_list([FatPtr.basic("Exception"), Nil()])
+
+
+def default_uses(info):
+    return [VarDecl(NodeInfo(name, info.filepath, info.line_number), name, handler.typ) for name, handler in DEFAULT_HANDLERS.items()]
 
 def debug_print(message):
     if silent[0]: return
@@ -52,37 +88,50 @@ class AST:
     typed: bool
     root: "Program"
 
-    def __init__(self, root, repository):
+    def __init__(self, root, repository, members=None):
         self.root = root
+        self.members = members
         self.global_scope = Scope()
         self.global_scope.comp_unit.repository = repository
+        self.global_scope.comp_unit.source = root.info.filepath
         self.global_scope.type_env.comp_unit = self.global_scope.comp_unit
         repository.remember_program(root, self.global_scope)
         self.typed = False
 
     def typeflow(self):
-        self.root.typeflow(self.global_scope)
+        self.root.typeflow(self.global_scope, self.members)
+        pending = self.global_scope.comp_unit.constructor_classes
+        while pending:
+            cls, _unused = pending.popitem()
+            cls.check_constructions(self.global_scope)
         self.typed = True
 
+    def body_inputs(self):
+        """Source files whose method bodies were checked, including negative inherited construction checks."""
+        return {definition.info.filepath for definition in self.global_scope.comp_unit.constructions}
+
     def codegen(self) -> ModuleOp:
-        if not self.typed: self.root.typeflow(self.global_scope)
+        if not self.typed: self.typeflow()
         self.global_scope.type_table = {}
         self.global_scope.symbol_table = {}
-        self.root.codegen(self.global_scope)
+        self.root.codegen(self.global_scope, self.members)
         #debug_print("codegen complete")
         func_ops = [op.parent_block().detach_op(op) for op in self.global_scope.comp_unit.toplevel_ops]
         ops = chain.from_iterable([block.ops for block in self.global_scope.region.blocks])
         class_ops = [op.parent_block().detach_op(op) for op in ops if isinstance(op, TypeDefOp) or isinstance(op, ExternalTypeDefOp)]
         typ_ops = []
+        declared_types = {op.class_name.data for op in class_ops}
         for typ_name, typ in builtin_types.items():
 
+            if self.root.info.filepath.name != "builtins.mini" and typ_name in declared_types: continue
             if self.root.info.filepath.name != "builtins.mini":
                 attr_dict = {"class_name":StringAttr(typ_name)}
                 typ_ops.append(ExternalTypeDefOp.create(attributes=attr_dict))
                 continue
 
             data_size_fn_name = StringAttr("_data_size_" + typ_name)
-            if typ_name not in ["tuple_typ", "union_typ"]:
+            primitive = self.global_scope.type_env.primitive_class(typ)
+            if primitive is None and typ_name not in ["tuple_typ", "union_typ"]:
                 data_size_fn = DataSizeDefOp.create(attributes={
                     "meth_name":data_size_fn_name,
                     "types":ArrayAttr([typ.base_typ()])
@@ -91,17 +140,16 @@ class AST:
 
             box_fn_name = StringAttr("_box_" + typ_name)
             unbox_fn_name = StringAttr("_unbox_" + typ_name)
-            if typ_name == "any_typ":
+            if typ_name in ("any_typ", "coro_typ"):
                 box_fn_name = StringAttr("_box_Default")
                 unbox_fn_name = StringAttr("_unbox_Default")
             if typ_name == "union_typ":
                 box_fn = BoxUnionDefOp.make("_box_" + typ_name)
                 func_ops.append(box_fn)
-            if typ_name not in ["any_typ", "union_typ"]:
-                box_fn = BoxDefOp.make("_box_" + typ_name)
-                unbox_fn = UnboxDefOp.make("_unbox_" + typ_name)
-                func_ops.extend([box_fn, unbox_fn])
+            boxed = typ_name not in ("any_typ", "union_typ", "coro_typ")
+            func_ops.extend([BoxDefOp.make("_box_" + typ_name, typ), UnboxDefOp.make("_unbox_" + typ_name)] if boxed else [])
 
+            if primitive is not None: continue
             hash_tbl, prime = build_hashtable(self.global_scope, typ)
             offset_tbl = build_offset_table(self.global_scope, typ)
             hashid = IntegerAttr.from_int_and_width(hash_id(typ_name), 64)
@@ -116,16 +164,29 @@ class AST:
                 "data_size_fn":data_size_fn_name,
                 "box_fn":box_fn_name,
                 "unbox_fn":unbox_fn_name,
-                "size_fn":data_size_fn_name
+                "size_fn":data_size_fn_name,
+                "match_fn":StringAttr("type_union" if typ_name == "union_typ" else "type_leaf"),
+                "project_fn":ArrayAttr([IntegerAttr(0, 64), IntegerAttr(0, 64)])
             }
             typ_ops.append(TypeDefOp.create(attributes=attr_dict))
         module_name = StringAttr(qualified_file_stem(self.root.info.filepath))
         if self.global_scope.comp_unit.main and self.root.info.filepath.samefile(self.global_scope.comp_unit.main):
             main_name = StringAttr(main_symbol_name(self.root.module_id))
-            main = MainOp.create(regions=[self.global_scope.region], attributes={"main_name":main_name})
-            module = ModuleOp([PreludeOp.create(), *typ_ops, *class_ops, *func_ops, main], {"sym_name":module_name})
+            attributes = {"main_name":main_name}
+            if self.global_scope.comp_unit.borrowing: attributes["borrowing"] = UnitAttr()
+            main = MainOp.create(regions=[self.global_scope.region], attributes=attributes)
+            module = ModuleOp([PreludeOp.create(), EffectsApiOp.create(), *typ_ops, *class_ops, *func_ops, main], {"sym_name":module_name})
         else:
-            module = ModuleOp([PreludeOp.create(), *typ_ops, *class_ops, *func_ops], {"sym_name":module_name})
+            module = ModuleOp([PreludeOp.create(), EffectsApiOp.create(), *typ_ops, *class_ops, *func_ops], {"sym_name":module_name})
+        # Field access, casts, and ancestry tables can reference types absent from imported interfaces.
+        declared = {op.class_name for op in (*typ_ops, *class_ops)}
+        assumed = {op.assumed_type for op in module.walk() if isinstance(op, GetFieldOp) and op.assumed_type}
+        cast_types = chain.from_iterable((op.from_typ, op.to_typ) for op in module.walk() if isinstance(op, CastOp))
+        casts = {typ.symbol() for typ in cast_types if isinstance(typ, FatPtr)}
+        tables = (op.hash_tbl for op in (*typ_ops, *class_ops) if isinstance(op, TypeDefOp))
+        ancestors = {entry.root_reference for entry in chain.from_iterable(tables) if isinstance(entry, SymbolRefAttr)}
+        for typ in sorted((assumed | casts | ancestors) - declared, key=lambda typ: typ.data):
+            module.body.block.add_op(ExternalTypeDefOp.create(attributes={"class_name":typ}))
         return module
 
 @dataclass
@@ -226,6 +287,16 @@ class EntityImportTarget(ImportTarget):
 @dataclass
 class Node:
     info: NodeInfo
+    region_signature = None
+    local_callback_regions = frozenset()
+
+    def children(self):
+        members = (member for member in fields(self) if member.name not in ("info", "defining_class"))
+        pending = [vars(self).get(member.name) for member in members]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, Node): yield value
+            elif isinstance(value, (list, tuple)): pending.extend(value)
 
     def codegen(self, scope):
         pass
@@ -234,8 +305,17 @@ class Node:
     def typeflow(self, scope):
         pass
 
+class Flow(Flag):
+    STOP = 0
+    NEXT = auto()
+    BREAK = auto()
+
+
 @dataclass
 class Statement(Node):
+
+    def flow(self) -> Flow:
+        return Flow.NEXT
     
     def liveness(self, live_tbl, points_to_graph, insertion_points):
         return live_tbl
@@ -247,6 +327,21 @@ class ModuleDecl(Statement):
 @dataclass
 class BlockNode(Node):
     statements: List[Statement]
+
+    def flow(self) -> Flow:
+        edges = Flow.NEXT
+        for stmt in self.statements:
+            if Flow.NEXT not in edges: break
+            edges = (edges & Flow.BREAK) | stmt.flow()
+        return edges
+
+    def check_result(self, routine: "FunctionDef | MethodDef") -> None:
+        result = routine.return_type()
+        if not result or Flow.NEXT not in self.flow(): return
+        if routine.hasreturn:
+            raise Exception(f"{routine.info}: This path can reach the end without returning {result}.")
+        kind = "Function" if isinstance(routine, FunctionDef) else "Method"
+        raise Exception(f"{routine.info}: {kind} declares return type {result} yet has no return statement.")
 
     def codegen(self, scope):
         for stmt in self.statements:
@@ -279,14 +374,7 @@ class NewScope(BlockNode, Statement):
         self.restore_outer_scope(scope, old_type_table, old_symbol_table)
 
     def restore_outer_scope(self, scope, old_type_table, old_symbol_table):
-        new_type_table = scope.type_table.copy()
-        new_symbol_table = scope.symbol_table.copy()
-        for k,v in new_type_table.items():
-            if k in old_type_table: continue
-            scope.type_table.pop(k)
-        for k,v in new_symbol_table.items():
-            if k in old_symbol_table: continue
-            scope.symbol_table.pop(k)
+        scope.restore_locals(old_type_table, old_symbol_table)
 
 @dataclass
 class ProgramNamespace:
@@ -303,7 +391,7 @@ class ProgramNamespace:
         return next(iter(self.statements_of(ModuleDecl)), None)
 
     def private_import_names(self):
-        imports = {imp.qualified_name.parts for imp in self.imports() if imp.target.opens_namespace()}
+        imports = {imp.namespace for imp in self.imports() if imp.namespace}
         return {
             name.parts
             for stmt in self.statements_of(NoExportList)
@@ -320,7 +408,7 @@ class ProgramNamespace:
         for stmt in self.program.statements:
             if isinstance(stmt, ModuleDecl): continue
             phase = self.next_declaration_phase(stmt, phase)
-        roots = {imp.qualified_name.parts[0] for imp in self.imports() if imp.target.opens_namespace()}
+        roots = {imp.namespace[0] for imp in self.imports() if imp.namespace}
         conflict = next((stmt for stmt in self.statements_of(ClassDef, FunctionDef, ExternDef, Alias) if stmt.name in roots), None)
         if conflict: raise Exception(f"{conflict.info}: Top-level declaration {conflict.name} conflicts with imported namespace {conflict.name}.")
         self.validated = True
@@ -350,12 +438,18 @@ class ProgramNamespace:
     def surface_info(self):
         return next((stmt.info for stmt in self.program.statements if stmt.info.source_line), self.program.info)
 
-    def raw_visible_surface(self, scope):
+    def imported_names(self, scope, public_only=False):
         surface = ExportSurface()
         private_imports = self.private_import_names()
         for imp in self.imports():
-            if imp.qualified_name.parts in private_imports: continue
-            surface.merge(imp.target.compute_surface(imp, scope))
+            public = not imp.namespace_only and imp.namespace not in private_imports
+            if public_only and not public: continue
+            imported = imp.surface(scope, public)
+            if not imp.namespace_only: surface.merge(imported)
+        return surface
+
+    def raw_visible_surface(self, scope):
+        surface = self.imported_names(scope, public_only=True)
         for name in self.local_names():
             surface.remove_name(name)
         for cls in self.statements_of(ClassDef):
@@ -417,7 +511,9 @@ class Program(BlockNode):
     module_id: Optional[ModuleId] = field(default=None, init=False, repr=False, compare=False)
     insertion_points: dict = field(default_factory=dict)
     region_mapping: dict = field(default_factory=dict)
+    borrowed_regions: set[str] = field(default_factory=set)
     liveness_at_start: dict = field(default_factory=dict)
+    default_scope: Optional["HandleScope"] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self.namespace = ProgramNamespace(self)
@@ -429,11 +525,28 @@ class Program(BlockNode):
             if isinstance(stmt, FunctionDef): stmt.module_id = module_id
             if isinstance(stmt, ClassDef): stmt.bind_module_id(module_id)
 
-    def codegen(self, scope):
+    @property
+    def declarations(self):
+        return self.namespace.statements_of(Import, ExportList, NoExportList, ModuleDecl, Alias, ClassDef, FunctionDef, ExternDef)
+
+    def codegen(self, scope, members=None):
         scope.comp_unit.repository.codegen_core_prelude_interfaces(scope, self)
+        # Core's own dependencies also use the default handlers, without importing the core prelude.
+        for handler in DEFAULT_HANDLERS.values():
+            cls = scope.get_class(self.info, scope.simplify(handler.typ))
+            if cls.info.filepath != self.info.filepath: cls.definition.interface_codegen(scope)
         scope.set_region_plan(self)
         scope.set_live_regions(self.liveness_at_start)
-        for stmt in self.statements: stmt.codegen(scope)
+        if self.default_scope:
+            for stmt in self.declarations: stmt.codegen(scope)
+            return self.default_scope.codegen(scope)
+        for stmt in self.statements:
+            if self.omitted(stmt, members): stmt.interface_codegen(scope)
+            else: stmt.codegen(scope)
+
+    @staticmethod
+    def omitted(stmt, members):
+        return members is not None and isinstance(stmt, (ClassDef, FunctionDef)) and stmt.name not in members
 
     def interface_codegen(self, scope):
         for stmt in self.statements:
@@ -447,37 +560,69 @@ class Program(BlockNode):
         classes = [stmt for stmt in self.statements if isinstance(stmt, ClassDef)]
         functions = (stmt for stmt in self.statements if isinstance(stmt, FunctionDef) or isinstance(stmt, ExternDef))
         aliases = (stmt for stmt in self.statements if isinstance(stmt, Alias))
-        imports = (stmt for stmt in self.statements if isinstance(stmt, Import))
 
         scope.comp_unit.repository.add_core_prelude(scope, self)
         for cls in classes: scope.add_class(cls.cls)
-        for fn in functions: scope.add_function(fn)
-        for imp in imports:
-            imp.name_resolution(scope)
+        for fn in functions:
+            if isinstance(fn, FunctionDef): fn.type_env = scope.type_env
+            scope.add_function(fn)
+        scope.add_surface(self.namespace.imported_names(scope), self.namespace.local_names())
+        # A union alias can ask for a local class's ancestors during name resolution.
+        for cls in classes: cls.declaration_env = scope.type_env
         for alias in aliases:
             meaning = scope.type_env.alias_meaning(alias.info, alias.meaning)
             scope.type_env.add_declared_alias(alias.name, alias.info.filepath, meaning)
         for cls in classes:
             if not cls._type_env: cls.register_type_env(scope.type_env)
 
-    def typeflow(self, scope):
+    def typeflow(self, scope, members=None):
         scope.comp_unit.dependency_graph.add_node(self.info.filepath.resolve())
+        scope.cont_root = self.info.id + "_cont"
         self.name_resolution(scope)
         self.namespace.export_surface(scope)
-        for stmt in self.statements:
-            if isinstance(stmt, Import) or isinstance(stmt, ExportList) or isinstance(stmt, NoExportList): continue
-            stmt.typeflow(scope)
+        declarations = (Import, ExportList, NoExportList)
+        statements = [stmt for stmt in self.statements if not isinstance(stmt, declarations)]
+        definitions = (ModuleDecl, Alias, ClassDef, FunctionDef, ExternDef)
+        has_entry = any(not isinstance(stmt, definitions) for stmt in statements)
+        if members is not None and (has_entry or scope.comp_unit.main == self.info.filepath):
+            raise ValueError("Cannot partition a module with an entry point")
+        if DEFAULT_HANDLERS and (scope.comp_unit.main == self.info.filepath or has_entry):
+            self.install_defaults(scope, statements)
+            self.default_scope.typeflow(scope)
+        else:
+            included = (stmt for stmt in statements if not self.omitted(stmt, members))
+            for stmt in included: stmt.typeflow(scope)
         self.check_lifetime_constraints(scope)
+
+    def install_defaults(self, scope, statements):
+        declared = self.declarations
+        for stmt in [stmt for stmt in statements if stmt in declared]: stmt.typeflow(scope)
+        body = BlockNode(self.info, [stmt for stmt in statements if stmt not in declared])
+        for name, default in reversed(DEFAULT_HANDLERS.items()):
+            info = NodeInfo.from_info(self.info, "default_" + name)
+            value = ObjectCreation(info, info.id + "_handler", default.implementation, [])
+            handler = HandleScope(info, body, [HandlerBinding(info, name, value)])
+            handler.rooted = True
+            handler.handler_type = default.typ
+            body = BlockNode(self.info, [handler])
+        self.default_scope = handler
+        handler.terminal = not scope.type_env.can_capture([default.typ])
+
+    def liveness(self, live_tbl, points_to_graph, insertion_points):
+        if self.default_scope: return self.default_scope.liveness(live_tbl, points_to_graph, insertion_points)
+        return super().liveness(live_tbl, points_to_graph, insertion_points)
 
     def check_lifetime_constraints(self, scope):
         found_facts = scope.points_to_facts.copy()
         for required_name in scope.required_region_names:
             found_facts.add((required_name, "==", required_name))
+        found_facts = captured_region_facts(self, found_facts, set(), scope.captures)
         discovered_graph = PointsToGraph(found_facts, [])
-        record_lifetime_results(self, self, discovered_graph, {})
+        record_lifetime_results(self, self, discovered_graph, {}, scope.captures.borrowed)
 
 @dataclass
 class Expression(Node):
+    implicit: tuple['Expression', ...] = field(default=(), init=False, repr=False, compare=False)
     
     def exprtype(self, scope):
         pass
@@ -486,6 +631,15 @@ class Expression(Node):
         return
 
     def narrow_false(self, scope, codegen=False):
+        return
+
+    def untype_variables(self, scope):
+        return
+
+    def as_statement(self, info, scope):
+        return None
+
+    def bind_type(self, scope, expected):
         return
 
     @property
@@ -498,7 +652,7 @@ class Expression(Node):
 
     @property
     def evaluation_subexpressions(self):
-        return self.present_subexpressions
+        return [*self.present_subexpressions, *self.implicit]
 
     @property
     def used_ids(self):
@@ -523,6 +677,7 @@ class Expression(Node):
         scope.type_table.update(type_table)
         for fact in facts: scope.points_to_facts.add(fact)
         for node in nodes: node.typeflow(scope)
+        self.implicit = tuple(node for node in nodes if isinstance(node, Expression))
         scope.type_table = old_type_table
 
     def __hash__(self):
@@ -531,8 +686,17 @@ class Expression(Node):
 @dataclass
 class ExpressionStatement(Statement):
     expr : Expression
+    desugared: Optional[Statement] = field(default=None, init=False)
+    result_type: TypeAttribute | None = field(default=None, init=False)
+
+    def flow(self) -> Flow:
+        if self.desugared: return self.desugared.flow()
+        call = self.expr.resolved if isinstance(self.expr, DeferredNameAccessCall) else self.expr
+        if isinstance(call, HandlerCall) and call.continuation is None: return Flow.STOP
+        return Flow.NEXT
 
     def liveness(self, live_tbl, points_to_graph, insertion_points):
+        if self.desugared: return self.desugared.liveness(live_tbl, points_to_graph, insertion_points)
         temporary_ids = self.expr.temporary_ids
         active_tbl = live_tbl | {id:True for id in self.expr.used_ids | temporary_ids}
         stmt_insertion_points = points_to_graph.region_insertion_points(self, active_tbl, live_tbl)
@@ -541,15 +705,30 @@ class ExpressionStatement(Statement):
         return active_tbl | {id:False for id in temporary_ids}
 
     def codegen(self, scope):
-        scope.insert_region_creations(self)
-        self.expr.codegen(scope)
-        if isinstance(self.expr, CoYield): self.expr.untype_variables(scope)
-        scope.insert_region_removals(self)
+        if self.desugared: return self.desugared.codegen(scope)
+        expr = self.expr.resolve(scope) if isinstance(self.expr, DeferredNameAccessCall) else self.expr
+        cold = isinstance(expr, HandlerCall) and expr.continuation is None and expr.is_cold(scope)
+        outer = scope.region
+        if cold: scope.region = Region(Block())
+        try:
+            scope.insert_region_creations(self)
+            self.expr.codegen(scope)
+            self.expr.untype_variables(scope)
+            scope.insert_region_removals(self)
+        finally:
+            body = scope.region
+            scope.region = outer
+        if cold:
+            binding = scope.handler_binding(expr.receiver.name)
+            attrs = {"func_name":StringAttr("_error_invoke_" + self.info.id), "cold":UnitAttr()}
+            invocation = EffectInvokeOp.create(operands=[binding], attributes=attrs, regions=[body])
+            outer.last_block.add_op(invocation)
 
     def typeflow(self, scope):
-        self.expr.exprtype(scope)
-        if isinstance(self.expr, CoYield):
-            self.expr.untype_variables(scope)
+        self.result_type = self.expr.exprtype(scope)
+        self.desugared = self.expr.as_statement(self.info, scope)
+        if self.desugared: return self.desugared.typeflow(scope)
+        self.expr.untype_variables(scope)
 
 @dataclass
 class BinaryOp(Expression):
@@ -561,6 +740,10 @@ class BinaryOp(Expression):
     @property
     def subexpressions(self):
         return [self.left, self.right]
+
+    @property
+    def evaluation_subexpressions(self):
+        return [self.desugared] if self.desugared else super().evaluation_subexpressions
 
     def standard_codegen(self, scope):
         left_type = self.left.exprtype(scope)
@@ -579,22 +762,22 @@ class BinaryOp(Expression):
     def codegen(self, scope):
         return self.desugared.codegen(scope)
 
-    def conform_literals(self, left_type, right_type, scope):
-        # For int-int ops where one is a literal, set the literal's width equal to the other
-        if isinstance(left_type, Integer) and isinstance(self.right, IntegerLiteral):
-            self.right.width = left_type.bitwidth
-            self.right.signed = left_type.signedness.data == Signedness.SIGNED
-            right_type = self.right.exprtype(scope)
-        if isinstance(right_type, Integer) and isinstance(self.left, IntegerLiteral):
-            self.left.width = right_type.bitwidth
-            self.left.signed = right_type.signedness.data == Signedness.SIGNED
-            left_type = self.left.exprtype(scope)
-        return left_type, right_type
+    def bind_literals(self, scope):
+        if self.operator == "POW": return
+        left, right = self.left, self.right
+        if isinstance(left, IntegerLiteral) and isinstance(right, IntegerLiteral):
+            common = left.common_type(right)
+            left.fit(common)
+            right.fit(common)
+        elif isinstance(left, IntegerLiteral):
+            left.fit(right.exprtype(scope))
+        elif isinstance(right, IntegerLiteral):
+            right.fit(left.exprtype(scope))
 
     def widen_operands(self, left_type, right_type, scope):
         # For int-int ops with different width, extend the smaller int to the size of the larger one
         # Or if one is unsigned and the other is signed, cast the unsigned one
-        if isinstance(left_type, Integer) and isinstance(right_type, Integer):
+        if isinstance(left_type, (Integer, Float)) and type(left_type) is type(right_type):
             if left_type.bitwidth < right_type.bitwidth:
                 as_info = NodeInfo.from_info(self.info, "lhs_widen")
                 self.left = As(as_info, self.left, right_type)
@@ -606,12 +789,11 @@ class BinaryOp(Expression):
         return left_type, right_type
 
     def floatify_ints(self, left_type, right_type, scope):
-        # For int-float ops of the same width, convert the int to a float
-        if isinstance(left_type, Integer) and isinstance(right_type, Float) and left_type.bitwidth == right_type.bitwidth:
+        if isinstance(right_type, Float) and right_type.represents(left_type):
             as_info = NodeInfo.from_info(self.info, "lhs_floatify")
             self.left = As(as_info, self.left, right_type)
             left_type = self.left.exprtype(scope)
-        if isinstance(right_type, Integer) and isinstance(left_type, Float) and left_type.bitwidth == right_type.bitwidth:
+        if isinstance(left_type, Float) and left_type.represents(right_type):
             as_info = NodeInfo.from_info(self.info, "rhs_floatify")
             self.right = As(as_info, self.right, left_type)
             right_type = self.right.exprtype(scope)
@@ -625,13 +807,12 @@ class BinaryOp(Expression):
             raise Exception(f"{self.info}: Operator {self.operator} not available between types {(left_type, right_type)}")
 
     def desugar(self, scope):
-        left_type = self.left.exprtype(scope)
+        left_type = None if isinstance(self.left, IntegerLiteral) else self.left.exprtype(scope)
         if isinstance(left_type, FatPtr) or isinstance(left_type, TypeParameter):
             return OverloadedBinaryOp(self.info, self.left, self.operator, self.right)
-        right_type = self.right.exprtype(scope)
-        if isinstance(left_type, Tuple) and isinstance(right_type, Tuple):
+        if isinstance(left_type, Tuple) and isinstance(self.right.exprtype(scope), Tuple):
             return TuplesOp(self.info, self.left, self.operator, self.right)
-        if self.operator in ("ADD", "SUB", "MUL", "DIV", "bit_or", "bit_and", "bit_xor", "MOD", "LSHIFT", "RSHIFT"):
+        if self.operator in ("ADD", "SUB", "MUL", "DIV", "POW", "bit_or", "bit_and", "bit_xor", "MOD", "LSHIFT", "RSHIFT"):
             return Arithmetic(self.info, self.left, self.operator, self.right)
         if self.operator in ("EQ","NEQ","LT","GT","LE","GE"):
             return Comparison(self.info, self.left, self.operator, self.right)
@@ -649,6 +830,10 @@ class BinaryOp(Expression):
 
 @dataclass
 class TuplesOp(BinaryOp):
+
+    @property
+    def evaluation_subexpressions(self):
+        return [*self.present_subexpressions, self.desugared] if self.desugared else super().evaluation_subexpressions
 
     def temp_id(self, name):
         return Identifier(self.info, self.info.id + f"_{name}")
@@ -671,12 +856,11 @@ class TuplesOp(BinaryOp):
         return TupleLiteral(self.info, result_elems)
 
     def codegen(self, scope):
+        left_type = self.left.exprtype(scope)
+        if left_type.vector_like and self.operator != "POW": return self.standard_codegen(scope)
         self.temp_assign("left", self.temp_id("left"), self.left).codegen(scope)
         self.temp_assign("right", self.temp_id("right"), self.right).codegen(scope)
-        left_type = self.temp_id("left").exprtype(scope)
-        if not left_type.vector_like: return self.desugared.codegen(scope)
-
-        return self.standard_codegen(scope)
+        return self.desugared.codegen(scope)
 
     def concrete_op(self, operands, attributes, result_types):
         if self.operator in ("ADD", "SUB", "MUL", "DIV", "bit_or", "bit_and", "bit_xor", "MOD", "LSHIFT", "RSHIFT"):
@@ -688,7 +872,9 @@ class TuplesOp(BinaryOp):
         left_type = self.left.exprtype(scope)
         right_type = self.right.exprtype(scope)
 
-        if left_type != right_type:
+        if len(left_type.types.data) != len(right_type.types.data):
+            raise Exception(f"{self.info}: Tuple lengths differ.")
+        if self.operator != "POW" and left_type != right_type:
             raise Exception(f"{self.info}: Operator {self.operator} not available between types {(left_type, right_type)}")
         if self.operator in ("or", "and"):
             raise Exception(f"{self.info}: Operator {self.operator} not available between types {(left_type, right_type)}")
@@ -710,19 +896,21 @@ class Arithmetic(BinaryOp):
         return self.standard_codegen(scope)
 
     def exprtype(self, scope):
+        self.bind_literals(scope)
         left_type = self.left.exprtype(scope)
         right_type = self.right.exprtype(scope)
-
         self.ensure_numbers(left_type, right_type)
 
-        left_type, right_type = self.conform_literals(left_type, right_type, scope)
+        if self.operator == "POW" and (isinstance(left_type, Bool) or isinstance(right_type, Bool)):
+            raise Exception(f"{self.info}: Cannot apply '^' to {left_type} and {right_type}.")
+        if self.operator == "POW" and isinstance(right_type, Integer): return left_type
 
         # These operations are asymmetric
         if not self.operator in ("MOD", "LSHIFT", "RSHIFT"):
             left_type, right_type = self.widen_operands(left_type, right_type, scope)
             left_type, right_type = self.floatify_ints(left_type, right_type, scope)
 
-        needs_same_types = self.operator in ("ADD", "SUB", "MUL", "DIV", "MOD", "LSHIFT", "RSHIFT")
+        needs_same_types = self.operator in ("ADD", "SUB", "MUL", "DIV", "POW", "MOD", "LSHIFT", "RSHIFT")
         if needs_same_types and left_type != right_type:
             raise Exception(f"{self.info}: tried to use {self.operator} on different types: {left_type} and {right_type}")
 
@@ -753,10 +941,10 @@ class Comparison(BinaryOp):
         return self.standard_codegen(scope)
 
     def exprtype(self, scope):
+        self.bind_literals(scope)
         left_type = self.left.exprtype(scope)
         right_type = self.right.exprtype(scope)
         self.ensure_numbers(left_type, right_type)
-        left_type, right_type = self.conform_literals(left_type, right_type, scope)
         left_type, right_type = self.widen_operands(left_type, right_type, scope)
         left_type, right_type = self.floatify_ints(left_type, right_type, scope)
 
@@ -787,11 +975,16 @@ class Logical(BinaryOp):
         scope.region.last_block.add_op(logical)
         return logical.results[0]
 
-    def exprtype(self, scope):
+    def typeflow(self, scope):
+        self.exprtype(scope, flow=True)
+
+    def exprtype(self, scope, flow=False):
+        if flow: self.left.typeflow(scope)
         left_type = self.left.exprtype(scope)
         right_scope = Scope(scope)
         if self.operator == "and": self.left.narrow_true(right_scope)
         if self.operator == "or": self.left.narrow_false(right_scope)
+        if flow: self.right.typeflow(right_scope)
         right_type = self.right.exprtype(right_scope)
         scope.points_to_facts = scope.points_to_facts.union(right_scope.points_to_facts)
         scope.required_region_names = scope.required_region_names.union(right_scope.required_region_names)
@@ -809,6 +1002,14 @@ class Logical(BinaryOp):
         self.left.narrow_false(scope, codegen)
         self.right.narrow_false(scope, codegen)
 
+def boolean_operand(scope, value, context):
+    typ = value.exprtype(scope)
+    if typ == Bool(): return value
+    if isinstance(typ, TypeParameter) and scope.subtype(typ, Bool()):
+        return As(NodeInfo.from_info(value.info, "condition"), value, Bool())
+    raise Exception(f"{value.info}: {context} must be a bool, not {typ}")
+
+
 @dataclass
 class Not(Expression):
     operand: Expression
@@ -822,9 +1023,7 @@ class Not(Expression):
         return Comparison(self.info, false, "EQ", self.operand).codegen(scope)
 
     def exprtype(self, scope):
-        operand_type = self.operand.exprtype(scope)
-        if not operand_type == Bool():
-            raise Exception(f"{self.inf}: 'not' operator can only accept a boolean, not {operand_type}")
+        self.operand = boolean_operand(scope, self.operand, "operand of 'not'")
         return Bool()
 
     def narrow_true(self, scope, codegen=False):
@@ -837,12 +1036,10 @@ class Not(Expression):
 class OverloadedBinaryOp(BinaryOp):
 
     def codegen(self, scope):
-        mangled_operator = "_" + self.operator
-        method_call = MethodCall(self.info, self.left, mangled_operator, [self.right])
-        return method_call.codegen(scope)
+        return self.desugared.codegen(scope)
 
     def ensure_object_receiver(self, scope, left_type):
-        if not isinstance(left_type, FatPtr):
+        if not isinstance(left_type, FatPtr) and scope.type_env.primitive_class(left_type) is None:
             raise Exception(f"{self.info}: no overloaded operators for non-object {left_type}")
 
     def ensure_existing_overload(self, scope, left_type, mangled_operator, right_type):
@@ -854,13 +1051,13 @@ class OverloadedBinaryOp(BinaryOp):
     def exprtype(self, scope):
         left_type = self.left.exprtype(scope)
         right_type = self.right.exprtype(scope)
-        if isinstance(left_type, TypeParameter): left_type = left_type.bound
+        if isinstance(left_type, TypeParameter): left_type = scope.type_env.method_bound(left_type, "_" + self.operator)
         left_type = scope.type_env.validated_type(self.info, left_type)
         self.ensure_object_receiver(scope, left_type)
         mangled_operator = "_" + self.operator
         self.ensure_existing_overload(scope, left_type, mangled_operator, right_type)
-        method_call = MethodCall(self.info, self.left, mangled_operator, [self.right])
-        return method_call.exprtype(scope)
+        if not self.desugared: self.desugared = MethodCall(self.info, self.left, mangled_operator, [self.right])
+        return self.desugared.exprtype(scope)
 
 @dataclass
 class NegativeOp(Expression):
@@ -872,9 +1069,8 @@ class NegativeOp(Expression):
 
     def codegen(self, scope):
         typ = self.exprtype(scope)
-        zero_int = IntegerLiteral(NodeInfo.from_info(self.info, "zero_int"), 0, 32)
-        zero_double = DoubleLiteral(NodeInfo.from_info(self.info, "zero_double"), 0.0)
-        zero = zero_int if typ == Integer(32) else zero_double
+        info = NodeInfo.from_info(self.info, "zero")
+        zero = DoubleLiteral(info, -0.0, typ.bitwidth) if isinstance(typ, Float) else IntegerLiteral(info, 0, typ.bitwidth)
         return Arithmetic(self.info, zero, "SUB", self.operand).codegen(scope)
 
     def ensure_is_number(self, t):
@@ -897,15 +1093,34 @@ class IntegerLiteral(Expression):
     value: int
     width: int
     signed: bool = True
+    parameter_type: Integer | None = field(default=None, init=False, repr=False, compare=False)
+
+    def fit(self, typ):
+        self.parameter_type = typ if isinstance(typ, Integer) else None
+
+    def bind_type(self, scope, expected):
+        self.fit(expected)
+
+    def check_count(self):
+        if not 0 < self.value < 2**31:
+            raise Exception(f"{self.info}: Expected a positive lane count fitting in i32.")
+
+    def common_type(self, other: "IntegerLiteral") -> Integer:
+        width = max(self.width, other.width)
+        if self.value < 0 or other.value < 0 or (self.signed and other.signed):
+            return Integer(width)
+        return Integer.unsigned(width)
 
     def codegen(self, scope):
         typ = self.exprtype(scope)
-        attr_dict = {"value": IntegerAttr.from_int_and_width(self.value, self.width), "typ":typ.base_typ()}
+        attr_dict = {"value": IntegerAttr.from_int_and_width(self.value, typ.bitwidth), "typ":typ.base_typ()}
         const_op = LiteralOp.create(result_types=[typ], attributes=attr_dict)
         scope.region.last_block.add_op(const_op)
         return const_op.results[0]
 
     def reinterpret(self, width: int, signed: bool):
+        if self.value.bit_length() > 128:
+            raise Exception(f"{self.info}: Integer literal exceeds 128 bits.")
         if width <= 0:
             raise Exception(f"{self.info}: Invalid integer width {width} for reinterpretation.")
         mask = (1 << width) - 1
@@ -917,26 +1132,30 @@ class IntegerLiteral(Expression):
         self.signed = signed
 
     def exprtype(self, scope):
-        typ = Integer(self.width, Signedness.SIGNED if self.signed else Signedness.UNSIGNED)
+        typ = self.parameter_type or Integer(self.width, Signedness.SIGNED if self.signed else Signedness.UNSIGNED)
         min_val, max_val = typ.value_range()
         if self.value < min_val or self.value >= max_val:
-            print(self.signed)
-            print(typ.signedness.data)
             raise Exception(f"{self.info}: Integer literal value {self.value} cannot be represented by type {typ}, which has value range [{min_val}, {max_val})")
         return typ
 
 @dataclass
 class DoubleLiteral(Expression):
     value: float
+    width: int = 64
 
     def codegen(self, scope):
-        attr_dict = {"value": FloatAttr(self.value, Float64Type()), "typ":Float64Type()}
-        const_op = LiteralOp.create(result_types=[Float()], attributes=attr_dict)
+        typ = self.exprtype(scope)
+        attr_dict = {"value": FloatAttr(self.value, typ.base_typ()), "typ":typ.base_typ()}
+        const_op = LiteralOp.create(result_types=[typ], attributes=attr_dict)
         scope.region.last_block.add_op(const_op)
         return const_op.results[0]
 
     def exprtype(self, scope):
-        return Float()
+        return Float(self.width)
+
+def argument_type(scope, arg, param):
+    if isinstance(arg, IntegerLiteral): arg.fit(param)
+    return arg.exprtype(scope)
 
 @dataclass
 class BoolLiteral(Expression):
@@ -964,8 +1183,14 @@ class NilLiteral(Expression):
 
 @dataclass
 class ArrayLiteral(Expression):
-    elements: tuple[Expression]
-    specified_elem_type: TypeAttribute
+    elements: tuple[Expression, ...]
+    specified_elem_type: TypeAttribute | None
+    context_type: TypeAttribute | None = field(default=None, init=False)
+
+    def bind_type(self, scope, expected):
+        if self.specified_elem_type or self.context_type: return
+        typ = scope.type_env.constructor_context(self.info, FatPtr.basic("Array"), expected)
+        if isinstance(typ, FatPtr) and typ.type_params != NoneAttr(): self.context_type = typ.type_params.data[0]
 
     @property
     def subexpressions(self):
@@ -997,21 +1222,33 @@ class ArrayLiteral(Expression):
         ary = ObjectCreation(self.info, self.info.id + "_array_literal", self_type, [temp_var, sizelit, capacitylit])
         return temp_info, temp_var, buf, indexations, ary
 
-    def exprtype(self, scope):
-        if len(self.elements) == 0 and not self.specified_elem_type:
+    def typed_element(self, scope, elem, target):
+        actual = argument_type(scope, elem, target)
+        if scope.convertible(actual, target): return elem
+        return Into(NodeInfo(None, elem.info.filepath, elem.info.line), elem, target)
+
+    def element_type(self, scope):
+        expected = self.specified_elem_type or self.context_type
+        if not expected and not self.elements:
             raise Exception(f"{self.info}: An empty array literal must specify its element type, like '[] of i32'")
-        if len(self.elements) == 0:
-            elem_type = scope.simplify(self.specified_elem_type)
-            self_type = scope.visible_fatptr(self.info, "Array", [elem_type])
-            self.apply_constraints(scope, self_type)
-            return self_type
-        elem_types = [elem.exprtype(scope) for elem in self.elements]
-        inferred_elem_type = scope.simplify(Union.from_list(elem_types))
-        elem_type = inferred_elem_type if not self.specified_elem_type else scope.simplify(self.specified_elem_type)
-        if self.specified_elem_type and not scope.subtype(inferred_elem_type, elem_type):
-            message = f"{self.info}: Inferred element type of array literal ({inferred_elem_type})"
-            message += f" is not a subtype of specified type ({elem_type})"
+        if not expected:
+            return scope.simplify(Union.from_list([elem.exprtype(scope) for elem in self.elements]))
+        target = scope.simplify(expected)
+        if not self.elements: return target
+        for elem in self.elements: elem.bind_type(scope, expected)
+        if self.specified_elem_type:
+            self.elements = tuple(self.typed_element(scope, elem, target) for elem in self.elements)
+            return target
+        types = [argument_type(scope, elem, target) for elem in self.elements]
+        inferred = scope.simplify(Union.from_list(types))
+        if not scope.convertible(inferred, target):
+            message = f"{self.info}: Inferred element type of array literal ({inferred})"
+            message += f" is not a subtype of specified type ({target})"
             raise Exception(message)
+        return target
+
+    def exprtype(self, scope):
+        elem_type = self.element_type(scope)
         self_type = scope.visible_fatptr(self.info, "Array", [elem_type])
         self.apply_constraints(scope, self_type)
         return self_type
@@ -1029,7 +1266,9 @@ class ArrayLiteral(Expression):
 @dataclass
 class DictionaryLiteral(Expression):
     pairs: list[tuple[Expression, Expression]]
-    construction: Optional[tuple] = field(default=None, init=False, repr=False, compare=False)
+    assignment: Optional["Assignment"] = field(default=None, init=False, repr=False, compare=False)
+    inserts: list["MethodCall"] = field(default_factory=list, init=False, repr=False, compare=False)
+    variable: Optional["Identifier"] = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def subexpressions(self):
@@ -1041,42 +1280,21 @@ class DictionaryLiteral(Expression):
 
     @property
     def evaluation_subexpressions(self):
-        if not self.construction: return super().evaluation_subexpressions
-        assign, inserts, dict_var = self.construction
-        return [assign.value, *inserts, dict_var]
+        if not self.assignment: return super().evaluation_subexpressions
+        return [self.assignment.value, *self.inserts, self.variable]
 
     def codegen(self, scope):
         self.exprtype(scope)
-        assign, inserts, dict_var = self.construction
-        assign.codegen(scope)
-        for insert in inserts: insert.codegen(scope)
-        return dict_var.codegen(scope)
+        self.assignment.codegen(scope)
+        for insert in self.inserts: insert.codegen(scope)
+        return self.variable.codegen(scope)
 
-    def construction_nodes(self, scope, self_type):
-        key_type = self_type.type_params.data[0]
-        hasher = self.get_hasher(scope, key_type)
-        eq = self.get_eq(scope, key_type)
-        dict_obj = ObjectCreation(self.info, self.info.id + "_dict_literal", self_type, [hasher, eq])
-        dict_var = Identifier(self.info, self.info.id + "_dict_literal_var")
-        assign = Assignment(NodeInfo.from_info(self.info, "assign"), dict_var, dict_obj)
+    def construct(self, self_type):
+        dict_obj = ObjectCreation(self.info, self.info.id + "_dict_literal", self_type, [])
+        self.variable = Identifier(self.info, self.info.id + "_dict_literal_var")
+        self.assignment = Assignment(NodeInfo.from_info(self.info, "assign"), self.variable, dict_obj)
         pairs = enumerate(self.pairs)
-        inserts = [MethodCall(NodeInfo.from_info(self.info, f"pair_{i}"), dict_var, "insert", [k, v]) for i, (k, v) in pairs]
-        return assign, inserts, dict_var
-
-    def is_string_key(self, scope, key_type):
-        return is_named_fatptr(key_type, "String")
-
-    def get_hasher(self, scope, key_type):
-        if key_type == Integer(32):
-            return FunctionIdentifier(NodeInfo.from_info(self.info, "hasher"), "i32_hasher")
-        if self.is_string_key(scope, key_type):
-            return FunctionIdentifier(NodeInfo.from_info(self.info, "hasher"), "string_hasher")
-
-    def get_eq(self, scope, key_type):
-        if key_type == Integer(32):
-            return FunctionIdentifier(NodeInfo.from_info(self.info, "eq"), "i32_eq")
-        if self.is_string_key(scope, key_type):
-            return FunctionIdentifier(NodeInfo.from_info(self.info, "eq"), "string_eq")
+        self.inserts = [MethodCall(NodeInfo.from_info(self.info, f"pair_{i}"), self.variable, "insert", [k, v]) for i, (k, v) in pairs]
 
     def exprtype(self, scope):
         if len(self.pairs) == 0:
@@ -1087,17 +1305,13 @@ class DictionaryLiteral(Expression):
         inferred_key_type = scope.simplify(Union.from_list(key_types))
         inferred_value_type = scope.simplify(Union.from_list(value_types))
 
-        if not (self.is_string_key(scope, inferred_key_type) or inferred_key_type == Integer(32)):
-            raise Exception(f"Currently only support i32 and String as dictionary key type, not {inferred_key_type}")
-        
         self_type = scope.type_env.validated_type(self.info, FatPtr.generic("DefaultMap", [inferred_key_type, inferred_value_type]))
         self.apply_constraints(scope, self_type)
         return self_type
 
     def apply_constraints(self, scope, self_type):
-        self.construction = self.construction_nodes(scope, self_type)
-        assign, inserts, _dict_var = self.construction
-        self.typeflow_temp(scope, {}, [], [assign, *inserts])
+        self.construct(self_type)
+        self.typeflow_temp(scope, {}, [], [self.assignment, *self.inserts])
 
     def typeflow(self, scope):
         self.exprtype(scope)
@@ -1108,28 +1322,33 @@ class StringLiteral(Expression):
 
     @property
     def created_ids(self):
-        return {self.info.id, NodeInfo.from_info(self.info, "buffer").id}
+        return {self.info.id, NodeInfo.from_info(self.info, "buffer").id} | super().created_ids
 
     def codegen(self, scope):
         n_bytes, temp_info, temp_var, buf, string = self.construction_nodes(self.exprtype(scope))
         assign = Assignment(NodeInfo.from_info(self.info, "assign"), temp_var, buf)
         assign.codegen(scope)
-        llvmtype = llvm.LLVMArrayType.from_size_and_type(n_bytes, IntegerType(8))
-        lit = LiteralOp.create(attributes={"typ":llvmtype, "value":BytesAttr(self.value.encode('utf-8'))}, result_types=[llvm.LLVMPointerType.opaque()])
-        attr_dict = {"typ":IntegerType(32), "value":IntegerAttr.from_int_and_width(0, 32)}
-        zero = LiteralOp.create(attributes=attr_dict, result_types=[llvm.LLVMPointerType.opaque()])
-        operands = [temp_var.codegen(scope), zero.results[0], lit.results[0]]
-        buffer_set = BufferSetOp.create(operands=operands, attributes={"typ": llvmtype})
-        scope.region.last_block.add_ops([lit, zero, buffer_set])
+        self.write_bytes(scope, temp_var.codegen(scope), self.value.encode("utf-8"))
         return string.codegen(scope)
 
+    @staticmethod
+    def write_bytes(scope, buffer, data):
+        typ = llvm.LLVMArrayType.from_size_and_type(len(data), IntegerType(8))
+        ptr = llvm.LLVMPointerType.opaque()
+        literal = LiteralOp.create(attributes={"typ":typ, "value":BytesAttr(data)}, result_types=[ptr])
+        attributes = {"typ":IntegerType(64), "value":IntegerAttr.from_int_and_width(0, 64)}
+        zero = LiteralOp.create(attributes=attributes, result_types=[ptr])
+        operands = [buffer, zero.results[0], literal.results[0]]
+        store = BufferSetOp.create(operands=operands, attributes={"typ":typ})
+        scope.region.last_block.add_ops([literal, zero, store])
+
     def construction_nodes(self, self_type):
-        n_bytes = len(self.value.encode('utf-8'))
+        n_bytes = len(self.value.encode("utf-8"))
         n_codepoints = len(self.value)
         size_lit = IntegerLiteral(NodeInfo.from_info(self.info, "size"), n_codepoints, 32)
         n_bytes_lit = IntegerLiteral(NodeInfo.from_info(self.info, "n_bytes"), n_bytes, 32)
         capacity_lit = IntegerLiteral(NodeInfo.from_info(self.info, "capacity"), n_bytes + 1, 32)
-        buf = CreateBuffer(NodeInfo.from_info(self.info, "buffer"), Buffer([Integer(8)]), capacity_lit)
+        buf = CreateBuffer(NodeInfo.from_info(self.info, "buffer"), BYTE_BUFFER, capacity_lit)
         temp_info = NodeInfo.from_info(self.info, "temp_buf")
         temp_var = Identifier(temp_info, temp_info.id)
         obj_name = self.info.id + "_string_literal"
@@ -1152,21 +1371,183 @@ class StringLiteral(Expression):
         self.exprtype(scope)
 
 @dataclass
-class InterpolationPrimitive:
-    expr: Expression
-    typ: TypeAttribute
-    spec: Optional[str]
+class InterpolationStringCopy:
+    write: "MethodCall"
+    storage: "CreateBuffer | None" = None
+    saved: "Identifier | None" = None
+    transfer: "BufferCopyRange | None" = None
+
 
 @dataclass
-class InterpolationStringCopy:
-    index: int
-    value: "Identifier"
+class StringWrite:
+    buffer: "Identifier"
     offset: Expression
+
+    def address(self, scope):
+        base = llvm.LoadOp(self.buffer.codegen(scope), llvm.LLVMPointerType.opaque())
+        index = UnwrapOp.create(operands=[self.offset.codegen(scope)], result_types=[IntegerType(32)])
+        dest = llvm.GEPOp.from_mixed_indices(base.results[0], [index.result], pointee_type=IntegerType(8))
+        scope.region.last_block.add_ops([base, index, dest])
+        return dest.results[0]
+
+
+@dataclass
+class LiteralWrite(StringWrite):
+    data: bytes
+
+    def codegen(self, scope):
+        buffer = WrapOp.make(self.address(scope))
+        scope.region.last_block.add_op(buffer)
+        StringLiteral.write_bytes(scope, buffer.results[0], self.data)
+
+
+@dataclass
+class ByteWrite(StringWrite):
+    source: SSAValue
+    size: SSAValue
+
+    def codegen(self, scope):
+        copy = BufferCopyOp.create(operands=[self.source, self.address(scope), self.size])
+        scope.region.last_block.add_op(copy)
+
+
+class InterpolationCode:
+    def __init__(self, string, scope):
+        self.string = string
+        self.scope = scope
+        self.block = scope.region.last_block
+        info = NodeInfo.from_info(string.info, "interp_buffer")
+        self.buffer = Identifier(info, f"{string.info.id}_interp_buffer")
+        self.bytes = string.integer("interp_total_bytes_start", 0)
+        self.chars = string.integer("interp_total_chars_start", 0)
+        self.writes = []
+
+    def bind(self, suffix, raw):
+        name = f"{self.string.info.id}_{suffix}"
+        wrap = WrapOp.make(raw)
+        self.block.add_op(wrap)
+        self.scope.symbol_table[name] = wrap.results[0]
+        self.scope.type_table[name] = Integer(32)
+        return Identifier(NodeInfo.from_info(self.string.info, suffix), name)
+
+    def advance(self, length, chars):
+        index = len(self.writes)
+        self.bytes = self.string.add(self.bytes, length, f"interp_total_bytes_{index}")
+        self.chars = self.string.add(self.chars, chars, f"interp_total_chars_{index}")
+
+    def append(self, index, part):
+        if isinstance(part, StringLiteral):
+            self.literal(index, part.value)
+            return
+        typ = part.exprtype(self.scope)
+        if typ == Nil():
+            part.codegen(self.scope)
+            self.literal(index, "nil")
+        elif isinstance(typ, (Integer, Float, Bool)):
+            self.scalar(index, part, typ)
+        else:
+            self.text(index, part)
+
+    def literal(self, index, text):
+        if not text: return
+        data = text.encode("utf-8")
+        self.writes.append(LiteralWrite(self.buffer, self.bytes, data))
+        length = self.string.integer(f"interp_literal_bytes_{index}", len(data))
+        self.advance(length, self.string.integer(f"interp_literal_chars_{index}", len(text)))
+
+    def call(self, name, *args):
+        result = IntegerType(32)
+        if name not in self.scope.comp_unit.codegenned:
+            typ = llvm.LLVMFunctionType([arg.type for arg in args], result)
+            declaration = llvm.FuncOp(name, typ, llvm.LinkageAttr("external"))
+            self.scope.comp_unit.toplevel_ops.append(declaration)
+            self.scope.comp_unit.codegenned.add(name)
+            self.block.add_op(declaration)
+        call = llvm.CallOp(name, *args, return_type=result)
+        self.block.add_op(call)
+        return call.results[0]
+
+    def scalar(self, index, part, typ):
+        value = part.codegen(self.scope)
+        raw = UnwrapOp.create(operands=[value], result_types=[typ.base_typ()])
+        self.block.add_op(raw)
+        if isinstance(typ, Bool):
+            start = self.scratch(5)
+            self.formatted(index, start, self.call("FormatBool", start, raw.result))
+        elif isinstance(typ, Float):
+            self.floating(index, raw.result, typ)
+        else:
+            self.integer(index, raw.result, typ)
+
+    def scratch(self, capacity):
+        storage = AllocateOp.make(llvm.LLVMArrayType.from_size_and_type(capacity, IntegerType(8)))
+        self.block.add_op(storage)
+        return storage.results[0]
+
+    def floating(self, index, number, typ):
+        if typ.bitwidth < 64:
+            extend = arith.ExtFOp(number, Float64Type())
+            self.block.add_op(extend)
+            number = extend.results[0]
+        start = self.scratch(320)
+        self.formatted(index, start, self.call("FormatFloat", start, number))
+
+    def integer(self, index, number, typ):
+        signed = typ.signedness.data == Signedness.SIGNED
+        if typ.bitwidth < 64:
+            extend = arith.ExtSIOp if signed else arith.ExtUIOp
+            widened = extend(number, IntegerType(64))
+            self.block.add_op(widened)
+            number = widened.results[0]
+        capacity = 40 if typ.bitwidth == 128 else 20
+        end = llvm.GEPOp(self.scratch(capacity), [capacity], pointee_type=IntegerType(8))
+        sign = llvm.ConstantOp(IntegerAttr.from_int_and_width(int(signed), 1), IntegerType(1))
+        self.block.add_ops([end, sign])
+        name = "FormatWideInteger" if typ.bitwidth == 128 else "FormatInteger"
+        length = self.call(name, end.results[0], number, sign.results[0])
+        zero = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 32), IntegerType(32))
+        offset = arith.Subi(zero.results[0], length)
+        start = llvm.GEPOp.from_mixed_indices(end.results[0], [offset.results[0]], pointee_type=IntegerType(8))
+        self.block.add_ops([zero, offset, start])
+        self.formatted(index, start.results[0], length)
+
+    def formatted(self, index, source, length):
+        size = arith.ExtUIOp(length, IntegerType(64))
+        self.block.add_op(size)
+        self.writes.append(ByteWrite(self.buffer, self.bytes, source, size.results[0]))
+        count = self.bind(f"interp_primitive_bytes_{index}", length)
+        self.advance(count, count)
+
+    def text(self, index, part):
+        value = self.string.assign(self.scope, f"interp_string_part_{index}", part)
+        byte_info = NodeInfo.from_info(self.string.info, f"interp_byte_length_{index}")
+        char_info = NodeInfo.from_info(self.string.info, f"interp_char_length_{index}")
+        length = self.string.assign(self.scope, f"interp_string_bytes_{index}", MethodCall(byte_info, value, "byte_length", []))
+        chars = self.string.assign(self.scope, f"interp_string_chars_{index}", MethodCall(char_info, value, "char_length", []))
+        copy = self.string.string_copy(index, value, length, self.bytes)
+        if copy.storage is not None:
+            Assignment(copy.storage.info, copy.saved, copy.storage).codegen(self.scope)
+            copy.write.codegen(self.scope)
+        self.writes.append(copy.transfer or copy.write)
+        self.advance(length, chars)
+
+    def finish(self, typ):
+        string = self.string
+        total = string.assign(self.scope, "interp_total_bytes", self.bytes)
+        chars = string.assign(self.scope, "interp_total_chars", self.chars)
+        capacity = string.add(total, string.integer("interp_null_byte", 1), "interp_capacity")
+        size = string.assign(self.scope, "interp_capacity", capacity)
+        create = CreateBuffer(NodeInfo.from_info(string.info, "interp_create_buffer"), BYTE_BUFFER, size)
+        buffer = string.assign(self.scope, "interp_buffer", create)
+        for write in self.writes: write.codegen(self.scope)
+        name = f"{string.info.id}_interp_string"
+        return ObjectCreation(string.info, name, typ, [buffer, total, chars, size]).codegen(self.scope)
+
 
 @dataclass
 class InterpolatedStringLiteral(Expression):
-    parts: tuple[Expression]
-    evaluation: tuple[Expression, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
+    parts: tuple[Expression, ...]
+    evaluation: tuple[Expression, ...] = field(default=(), init=False, repr=False, compare=False)
 
     @property
     def subexpressions(self):
@@ -1181,174 +1562,27 @@ class InterpolatedStringLiteral(Expression):
         return {self.info.id, NodeInfo.from_info(self.info, "interp_create_buffer").id} | super().created_ids
 
     def codegen(self, scope):
-        fmt_parts = []
-        final_args = []
-        copies = []
-        total_bytes = self.integer("interp_total_bytes_start", 0)
-        total_chars = self.integer("interp_total_chars_start", 0)
-        offset = self.integer("interp_offset_start", 0)
+        typ = self.exprtype(scope)
+        output = InterpolationCode(self, scope)
+        for i, part in enumerate(self.parts): output.append(i, part)
+        return output.finish(typ)
 
-        for i, part in enumerate(self.parts):
-            total_bytes, total_chars, offset = self.append_part(
-                scope, part, fmt_parts, final_args, copies, total_bytes, total_chars, offset, i
-            )
+    @cached_property
+    def last_substitution(self):
+        return max((i for i, part in enumerate(self.parts) if not isinstance(part, StringLiteral)), default=-1)
 
-        total_id = self.assign(scope, "interp_total_bytes", total_bytes)
-        chars_id = self.assign(scope, "interp_total_chars", total_chars)
-        one = self.integer("interp_null_byte", 1)
-        capacity = self.add(total_id, one, "interp_capacity")
-        capacity_id = self.assign(scope, "interp_capacity", capacity)
-
-        buf_type = Buffer([Integer(8)])
-        create_buffer = CreateBuffer(NodeInfo.from_info(self.info, "interp_create_buffer"), buf_type, capacity_id)
-        buf_id = self.assign(scope, "interp_buffer", create_buffer)
-
-        fmt_text = "".join(fmt_parts) + "\0"
-        fmt_ptr = self.global_c_string(scope, "format", fmt_text)
-        raw_buf = llvm.LoadOp(buf_id.codegen(scope), llvm.LLVMPointerType.opaque())
-        raw_capacity = self.unwrap(scope, capacity_id, Integer(32))
-        snprintf = SnprintFOp.create(
-            operands=[raw_buf.results[0], raw_capacity, fmt_ptr, *final_args],
-            result_types=[IntegerType(32)]
-        )
-        scope.region.last_block.add_ops([raw_buf, snprintf])
-
-        for copy in copies:
-            copy_info = NodeInfo.from_info(self.info, f"interp_copy_{copy.index}")
-            copy_call = MethodCall(copy_info, copy.value, "copy_into", [buf_id, copy.offset])
-            copy_call.codegen(scope)
-
-        string_name = f"{self.info.id}_interp_string"
-        string = ObjectCreation(
-            self.info,
-            string_name,
-            self.exprtype(scope),
-            [buf_id, total_id, chars_id, capacity_id]
-        )
-        return string.codegen(scope)
-
-    def append_part(self, scope, part, fmt_parts, final_args, copies, total_bytes, total_chars, offset, index):
-        if isinstance(part, StringLiteral) and "\0" not in part.value:
-            return self.append_literal(part.value, fmt_parts, total_bytes, total_chars, offset, index)
-
-        primitive = self.primitive_part(part, scope)
-        if primitive:
-            return self.append_primitive(scope, primitive, fmt_parts, final_args, total_bytes, total_chars, offset, index)
-
-        return self.append_string(scope, part, fmt_parts, final_args, copies, total_bytes, total_chars, offset, index)
-
-    def append_literal(self, text, fmt_parts, total_bytes, total_chars, offset, index):
-        if text == "":
-            return total_bytes, total_chars, offset
-        fmt_parts.append(text.replace("%", "%%"))
-        bytes_expr = self.integer(f"interp_literal_bytes_{index}", len(text.encode("utf-8")))
-        chars_expr = self.integer(f"interp_literal_chars_{index}", len(text))
-        total_bytes = self.add(total_bytes, bytes_expr, f"interp_total_bytes_{index}")
-        total_chars = self.add(total_chars, chars_expr, f"interp_total_chars_{index}")
-        offset = self.add(offset, bytes_expr, f"interp_offset_{index}")
-        return total_bytes, total_chars, offset
-
-    def append_primitive(self, scope, primitive, fmt_parts, final_args, total_bytes, total_chars, offset, index):
-        if primitive.typ == Nil():
-            primitive.expr.codegen(scope)
-            return self.append_literal("nil", fmt_parts, total_bytes, total_chars, offset, index)
-
-        value_id = self.assign(scope, f"interp_primitive_{index}", primitive.expr)
-        raw_value = self.printf_arg(scope, value_id, primitive.typ)
-        byte_id = self.formatted_size(scope, primitive.spec, raw_value, index)
-        fmt_parts.append(primitive.spec)
-        final_args.append(raw_value)
-        total_bytes = self.add(total_bytes, byte_id, f"interp_total_bytes_{index}")
-        total_chars = self.add(total_chars, byte_id, f"interp_total_chars_{index}")
-        offset = self.add(offset, byte_id, f"interp_offset_{index}")
-        return total_bytes, total_chars, offset
-
-    def append_string(self, scope, part, fmt_parts, final_args, copies, total_bytes, total_chars, offset, index):
-        part_id = self.assign(scope, f"interp_string_part_{index}", part)
-        byte_id = self.assign(
-            scope,
-            f"interp_string_bytes_{index}",
-            MethodCall(NodeInfo.from_info(self.info, f"interp_byte_length_{index}"), part_id, "byte_length", [])
-        )
-        char_id = self.assign(
-            scope,
-            f"interp_string_chars_{index}",
-            MethodCall(NodeInfo.from_info(self.info, f"interp_char_length_{index}"), part_id, "char_length", [])
-        )
-        fmt_parts.append("%*s")
-        final_args.append(self.unwrap(scope, byte_id, Integer(32)))
-        final_args.append(self.global_c_string(scope, "empty", "\0"))
-        copies.append(InterpolationStringCopy(index, part_id, offset))
-        total_bytes = self.add(total_bytes, byte_id, f"interp_total_bytes_{index}")
-        total_chars = self.add(total_chars, char_id, f"interp_total_chars_{index}")
-        offset = self.add(offset, byte_id, f"interp_offset_{index}")
-        return total_bytes, total_chars, offset
-
-    def primitive_part(self, part, scope):
-        expr = part
-        if isinstance(part, Into):
-            part.exprtype(scope)
-            if not isinstance(part.method, Format): return None
-            expr = part.operand
-
-        typ = expr.exprtype(scope)
-        if typ == Nil():
-            return InterpolationPrimitive(expr, typ, None)
-
-        spec = self.printf_spec(typ)
-        if not spec: return None
-        return InterpolationPrimitive(expr, typ, spec)
-
-    def printf_spec(self, typ):
-        if typ == Float():
-            return "%f"
-        if not isinstance(typ, Integer):
-            return None
-        unsigned = typ.signedness.data == Signedness.UNSIGNED
-        if typ.bitwidth <= 32:
-            return "%u" if unsigned else "%d"
-        if typ.bitwidth == 64:
-            return "%llu" if unsigned else "%lld"
-        return None
-
-    def printf_arg(self, scope, expr, typ):
-        value = expr.codegen(scope)
-        unwrap = UnwrapOp.create(operands=[value], result_types=[typ.base_typ()])
-        scope.region.last_block.add_op(unwrap)
-        result = unwrap.results[0]
-        if not isinstance(typ, Integer): return result
-        if typ.bitwidth >= 32: return result
-        if typ.signedness.data == Signedness.UNSIGNED:
-            ext = arith.ExtUIOp(result, IntegerType(32))
-        else:
-            ext = arith.ExtSIOp(result, IntegerType(32))
-        scope.region.last_block.add_op(ext)
-        return ext.results[0]
-
-    def formatted_size(self, scope, spec, raw_value, index):
-        fmt_ptr = self.global_c_string(scope, f"spec_{index}", spec + "\0")
-        null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
-        zero = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 32), IntegerType(32))
-        size = SnprintFOp.create(
-            operands=[null.results[0], zero.results[0], fmt_ptr, raw_value],
-            result_types=[IntegerType(32)]
-        )
-        scope.region.last_block.add_ops([null, zero, size])
-        return self.bind_raw_i32(scope, f"interp_primitive_bytes_{index}", size.results[0])
-
-    def bind_raw_i32(self, scope, suffix, raw_value):
-        name = f"{self.info.id}_{suffix}"
-        wrap = WrapOp.make(raw_value)
-        scope.region.last_block.add_op(wrap)
-        scope.symbol_table[name] = wrap.results[0]
-        scope.type_table[name] = Integer(32)
-        return Identifier(NodeInfo.from_info(self.info, suffix), name)
-
-    def unwrap(self, scope, expr, typ):
-        value = expr.codegen(scope)
-        unwrap = UnwrapOp.create(operands=[value], result_types=[typ.base_typ()])
-        scope.region.last_block.add_op(unwrap)
-        return unwrap.results[0]
+    def string_copy(self, index, value, size, offset):
+        dest = Identifier(NodeInfo.from_info(self.info, "interp_buffer"), f"{self.info.id}_interp_buffer")
+        info = NodeInfo.from_info(self.info, f"interp_copy_{index}")
+        if index == self.last_substitution:
+            return InterpolationStringCopy(MethodCall(info, value, "copy_into", [dest, offset]))
+        # Finish this substitution before a later expression can change its source.
+        buf = CreateBuffer(NodeInfo.from_info(info, "storage"), BYTE_BUFFER, size)
+        saved = Identifier(NodeInfo.from_info(info, "saved"), f"{info.id}_saved")
+        zero = self.integer(f"interp_zero_{index}", 0)
+        write = MethodCall(info, value, "copy_into", [saved, zero])
+        transfer = BufferCopyRange(NodeInfo.from_info(info, "transfer"), dest, "copy_from", [saved, zero, offset, size])
+        return InterpolationStringCopy(write, buf, saved, transfer)
 
     def add(self, left, right, suffix):
         if self.is_zero(left): return right
@@ -1365,36 +1599,21 @@ class InterpolatedStringLiteral(Expression):
     def integer(self, suffix, value):
         return IntegerLiteral(NodeInfo.from_info(self.info, suffix), value, 32)
 
-    def global_c_string(self, scope, suffix, value):
-        symbol = self.global_symbol(scope, suffix)
-        if symbol not in scope.comp_unit.codegenned:
-            raw_value = value.encode("utf-8")
-            typ = llvm.LLVMArrayType.from_size_and_type(len(raw_value), IntegerType(8))
-            glob = GlobalStrOp.create(
-                attributes={"value": BytesAttr(raw_value), "sym_name": StringAttr(symbol), "str_type": typ}
-            )
-            scope.region.last_block.add_op(glob)
-            scope.comp_unit.toplevel_ops.append(glob)
-            scope.comp_unit.codegenned.add(symbol)
-        addr = AddrOfOp.from_string(symbol)
-        scope.region.last_block.add_op(addr)
-        return addr.result
-
-    def global_symbol(self, scope, suffix):
-        module_id = scope.comp_unit.repository.module_id(self.info.filepath)
-        id_part = safe_name_part(self.info.id)
-        suffix_part = safe_name_part(suffix)
-        return f"_interp_{module_id}${id_part}_{suffix_part}"
-
     def is_zero(self, expr):
         return isinstance(expr, IntegerLiteral) and expr.value == 0
 
     def exprtype(self, scope):
-        # parser will have inserted implicit conversions to String
-        for part in self.parts: part.exprtype(scope)
         self_type = scope.visible_fatptr(self.info, "String")
+        self.parts = tuple(self.convert(scope, part, self_type) for part in self.parts)
         self.apply_constraints(scope, self_type)
         return self_type
+
+    def convert(self, scope, part, target):
+        typ = part.exprtype(scope)
+        if typ == target or formats_as_string(typ): return part
+        conversion = Into(NodeInfo.from_info(part.info, "interp"), part, target)
+        conversion.exprtype(scope)
+        return conversion
 
     def apply_constraints(self, scope, self_type):
         names = (
@@ -1404,7 +1623,7 @@ class InterpolatedStringLiteral(Expression):
         )
         types = {name:Integer(32) for name in names}
         capacity_id = Identifier(NodeInfo.from_info(self.info, "interp_capacity"), names[2])
-        create_buffer = CreateBuffer(NodeInfo.from_info(self.info, "interp_create_buffer"), Buffer([Integer(8)]), capacity_id)
+        create_buffer = CreateBuffer(NodeInfo.from_info(self.info, "interp_create_buffer"), BYTE_BUFFER, capacity_id)
         buffer_name = f"{self.info.id}_interp_buffer"
         old_type_table = scope.type_table.copy()
         scope.type_table.update(types)
@@ -1423,8 +1642,7 @@ class InterpolatedStringLiteral(Expression):
         copies = []
         for index, part in enumerate(self.parts):
             evaluation.append(part)
-            if isinstance(part, StringLiteral) and "\0" not in part.value: continue
-            if self.primitive_part(part, scope): continue
+            if isinstance(part, StringLiteral) or formats_as_string(part.exprtype(scope)): continue
             part_name = f"{self.info.id}_interp_string_part_{index}"
             part_type = part.exprtype(scope)
             part_id = Identifier(NodeInfo.from_info(self.info, f"interp_string_part_{index}"), part_name)
@@ -1434,14 +1652,19 @@ class InterpolatedStringLiteral(Expression):
             facts.extend((target, "==", value) for target, value in zip(targets, values))
             byte_info = NodeInfo.from_info(self.info, f"interp_byte_length_{index}")
             char_info = NodeInfo.from_info(self.info, f"interp_char_length_{index}")
-            copy_info = NodeInfo.from_info(self.info, f"interp_copy_{index}")
             copy_offset = self.integer(f"interp_copy_offset_{index}", 0)
             byte_call = MethodCall(byte_info, part_id, "byte_length", [])
             char_call = MethodCall(char_info, part_id, "char_length", [])
-            copy_call = MethodCall(copy_info, part_id, "copy_into", [buf_id, copy_offset])
+            size = self.integer(f"interp_copy_size_{index}", 0)
+            copy = self.string_copy(index, part_id, size, copy_offset)
             evaluation.extend((byte_call, char_call))
             calls.extend((byte_call, char_call))
-            copies.append(copy_call)
+            copies.append(copy.transfer or copy.write)
+            if copy.storage is None: continue
+            types[copy.saved.name] = copy.storage.exprtype(scope)
+            facts.append((copy.saved.name, "==", copy.storage.info.id))
+            evaluation.extend((copy.storage, copy.write))
+            calls.append(copy.write)
         evaluation.extend((create_buffer, *copies, string))
         self.evaluation = tuple(evaluation)
         self.typeflow_temp(scope, types, facts, [*calls, *copies, string])
@@ -1455,7 +1678,7 @@ class CharLiteral(Expression):
 
     @property
     def created_ids(self):
-        return {self.info.id}
+        return {self.info.id} | super().created_ids
 
     @property
     def n_codepoints(self):
@@ -1470,16 +1693,20 @@ class CharLiteral(Expression):
         return ord(self.value)
 
     def codegen(self, scope):
-        cp_info = NodeInfo.from_info(self.info, "codepoint")
-        codepoint_literal = IntegerLiteral(cp_info, self.codepoint, 32)
-        char = ObjectCreation(self.info, self.info.id + "_char_literal", self.exprtype(scope), [codepoint_literal])
-        return char.codegen(scope)
+        self.exprtype(scope)
+        return self.implicit[0].codegen(scope)
 
     def exprtype(self, scope):
         if self.n_codepoints != 1:
             raise Exception(f"{self.info}: Character literal '{self.value}' is not a single Unicode codepoint; it is {self.n_codepoints}")
-        scope.points_to_facts.add((self.info.id, "==", self.info.id))
-        return scope.visible_fatptr(self.info, "Character")
+        typ = scope.visible_fatptr(self.info, "Character")
+        if self.value.isascii() and typ.module.data == "lib.char":
+            typ = FatPtr.with_path(FatPtr.basic("ASCIICharacter"), typ.path, typ.module)
+        cp_info = NodeInfo.from_info(self.info, "codepoint")
+        codepoint = IntegerLiteral(cp_info, self.codepoint, 32)
+        char = ObjectCreation(self.info, self.info.id + "_char_literal", typ, [codepoint])
+        self.typeflow_temp(scope, {}, [], [char])
+        return typ
 
     def typeflow(self, scope):
         pass
@@ -1500,8 +1727,8 @@ class RangeLiteral(Expression):
         return {self.info.id} | super().created_ids
 
     def ensure_i32_args(self, scope):
-        start_type = self.start.exprtype(scope)
-        end_type = self.end.exprtype(scope)
+        start_type = argument_type(scope, self.start, Integer(32))
+        end_type = argument_type(scope, self.end, Integer(32))
         if start_type == Integer(32) and end_type == Integer(32): return
         raise Exception(f"{self.info}: Range literals take i32 arguments, not {start_type} and {end_type}")
 
@@ -1513,7 +1740,8 @@ class InclusiveRangeLiteral(RangeLiteral):
 
     def constructor(self):
         if not self.desugared:
-            self.desugared = ObjectCreation(self.info, self.info.id + "_inclusive_range", FatPtr.basic("Range"), [self.start, self.end])
+            args = [self.start, self.end, BoolLiteral(self.info, 1)]
+            self.desugared = ObjectCreation(self.info, self.info.id + "_inclusive_range", FatPtr.basic("Range"), args)
         return self.desugared
 
     def codegen(self, scope):
@@ -1528,10 +1756,9 @@ class ExclusiveRangeLiteral(RangeLiteral):
 
     def constructor(self):
         if not self.desugared:
-            one = IntegerLiteral(self.info, 1, 32)
-            end_minus_one = Arithmetic(self.info, self.end, "SUB", one)
+            args = [self.start, self.end, BoolLiteral(self.info, 0)]
             name = self.info.id + "_exclusive_range"
-            self.desugared = ObjectCreation(self.info, name, FatPtr.basic("Range"), [self.start, end_minus_one])
+            self.desugared = ObjectCreation(self.info, name, FatPtr.basic("Range"), args)
         return self.desugared
 
     def codegen(self, scope):
@@ -1566,8 +1793,9 @@ class TupleLiteral(Expression):
     def apply_constraints(self, scope):
         for i, elem in enumerate(self.elems):
             index_string = self.info.id + "." + str(i)
-            scope.points_to_facts.add((index_string, "==", elem.info.id))
-            scope.points_to_facts.add((self.info.id, "<", index_string))
+            condition = Condition.references(scope.simplify(elem.exprtype(scope)))
+            scope.points_to_facts.add((index_string, "==", elem.info.id), condition)
+            scope.points_to_facts.add((self.info.id, "<", index_string), condition)
 
     def typeflow(self, scope):
         self.exprtype(scope)
@@ -1581,17 +1809,20 @@ class FunctionLiteral(Expression):
     _return_type: TypeAttribute
     yield_type: TypeAttribute
 
-    def __init__(self, info, name, params, body, yield_type):
+    def __init__(self, info, name, params, body, yield_type, uses=None):
         self.info = info
         self.name = name
         self.params = params
         self.arity = len(params)
         self.body = body
         self.yield_type = yield_type
+        self.uses = default_uses(info) if uses is None else uses
+        self.inferred = Constraints()
         self._return_type = Any()
         self.has_return = False
         self.insertion_points = {}
         self.region_mapping = {}
+        self.borrowed_regions = set()
         self.liveness_at_start = {}
         self.lifetime_checked = False
         self.output_region_slots = ()
@@ -1608,20 +1839,33 @@ class FunctionLiteral(Expression):
         body_scope.type_table = {}
         body_scope.symbol_table = {}
         body_scope.set_live_regions(self.liveness_at_start)
+        body_scope.type_context = body_scope.region.block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
         self.wrap_params(body_scope)
+        body_scope.receive_handlers(self.uses)
         body_scope.receive_output_regions(self.output_region_slots)
-        self.body.codegen(body_scope)
+        body_scope.codegen_body(self.body)
         attr_dict = {
             "func_name":StringAttr(self.name),
             "result_type":self.return_type().base_typ() if self.return_type() else llvm.LLVMVoidType(),
             "yield_type":scope.simplify(self.yield_type)
         }
+        if body_scope.type_captures: attr_dict["type_context"] = UnitAttr()
+        else: body_scope.region.block.erase_arg(body_scope.type_context)
         func_op = FunctionDefOp.create(attributes=attr_dict, regions=[body_scope.region])
         scope.comp_unit.toplevel_ops.append(func_op)
         addr_of = AddrOfOp.from_string(self.name)
+        scope.region.last_block.add_ops([func_op, addr_of])
+        code = addr_of.results[0]
+        if body_scope.type_captures:
+            region = scope.region_for_expr(self.info.id)
+            values = [scope.get_parameterization(typ) for typ in body_scope.type_captures]
+            context = CaptureTypesOp.build(operands=[region, values], result_types=[llvm.LLVMPointerType.opaque()])
+            trampoline = TrampolineOp.build(operands=[code, context.result, region], result_types=[llvm.LLVMPointerType.opaque()])
+            scope.region.last_block.add_ops([context, trampoline])
+            code = trampoline.result
         alloca = AllocateOp.make(llvm.LLVMPointerType.opaque())
-        store = llvm.StoreOp(addr_of.results[0], alloca.results[0])
-        scope.region.last_block.add_ops([func_op, addr_of, alloca, store])
+        store = llvm.StoreOp(code, alloca.results[0])
+        scope.region.last_block.add_ops([alloca, store])
         scope.comp_unit.codegenned.add(self.name)
         return alloca.results[0]
 
@@ -1629,29 +1873,29 @@ class FunctionLiteral(Expression):
         body_block = body_scope.region.block
         for i, param in enumerate(self.params):
             param_type = param.type(body_scope.type_env)
-            arg = body_block.insert_arg(param_type.base_typ(), i)            
-            refer = WrapOp.make(body_block.args[i], param_type)
+            arg = body_block.insert_arg(param_type.base_typ(), i + 1)
+            refer = WrapOp.make(arg, param_type)
             body_block.add_ops([refer])
             body_scope.symbol_table[param.name] = refer.results[0]
             body_scope.type_table[param.name] = param_type
 
     def insert_implicit_return(self, scope):
         if self.has_return: return
-        last_stmt = self.body.statements[-1]
+        last_stmt = self.body.statements[-1] if self.body.statements else None
         if isinstance(last_stmt, ReturnValue):
             self.has_return = True
-            self._return_type = last_stmt.value.exprtype(scope)
+            self._return_type = last_stmt.result_type
             return
         if isinstance(last_stmt, Return):
             self.has_return = True
             self._return_type = None
             return
         ret_info = NodeInfo.from_info(self.info, "implicit_return")
-        if isinstance(last_stmt, ExpressionStatement) and last_stmt.expr.exprtype(scope) and last_stmt.expr.exprtype(scope) != llvm.LLVMVoidType():
+        if isinstance(last_stmt, ExpressionStatement) and last_stmt.result_type and last_stmt.result_type != llvm.LLVMVoidType():
 
             self.body.statements[-1] = ReturnValue(ret_info, last_stmt.expr)
             self.has_return = True
-            self._return_type = last_stmt.expr.exprtype(scope)
+            self._return_type = last_stmt.result_type
             self.body.statements[-1].typeflow(scope)
             return
         self.body.statements.append(Return(ret_info))
@@ -1665,61 +1909,112 @@ class FunctionLiteral(Expression):
     def check_lifetime_constraints(self, body_scope):
         if self.lifetime_checked: return
         output_layout = body_scope.type_env.region_layout("ret", self.return_type())
-        self.output_region_slots = output_layout.slots
+        result_layout = RegionResult.for_type(body_scope.type_env, self._return_type)
+        runtime_outputs = tuple(dict.fromkeys((*output_layout.names, *result_layout.names(body_scope.type_env, "ret"))))
+        extra_outputs = set(runtime_outputs) - set(output_layout.names)
+        self.output_region_slots = (*output_layout.slots, "cont") if self.uses else output_layout.slots
+        self.output_region_slots = (*self.output_region_slots, *(name for name in runtime_outputs if name in extra_outputs))
         found_facts = body_scope.points_to_facts.copy()
         for required_name in body_scope.required_region_names:
             found_facts.add((required_name, "==", required_name))
         param_names = [*function_entry_region_names(self, body_scope), *output_layout.names]
-        discovered_graph = PointsToGraph(found_facts, param_names)
-        live_at_return = {"ret":True} if self.return_type() else {}
-        record_lifetime_results(self, self.body, discovered_graph, live_at_return)
+        runtime_names = list(dict.fromkeys((*param_names, *runtime_outputs)))
+        if extra_outputs: found_facts = preserve_output_destinations(found_facts, Constraints(), param_names, runtime_outputs)
+        returned = self.return_type()
+        live_at_return = {"ret":True} if returned and not is_value_type(returned) else {}
+        if self.uses:
+            entries = function_entry_region_names(self, body_scope)
+            roots = {param.name:param.type(body_scope.type_env) for param in self.params}
+            roots.update({handler.root:handler.typ for handler in body_scope.handlers.values()})
+            captures = body_scope.type_env.can_capture(handler.typ for handler in body_scope.handlers.values())
+            mentioned = any(lhs != rhs and "cont" in (lhs, rhs) for lhs, _op, rhs in found_facts._set)
+            live_at_return.update({name:True for name in entries if name != "cont" or captures or mentioned})
+            held = body_scope.type_env.handler_effects({handler.root:handler.typ for handler in body_scope.handlers.values()})
+            found_facts = found_facts.union(held)
+            found_facts = captured_region_facts(self.body, found_facts, set(param_names), body_scope.captures)
+            found_facts = coalesce_output_regions(found_facts, runtime_names, live_at_return, runtime_names, self.info)
+        discovered_graph = PointsToGraph(found_facts, runtime_names)
+        record_lifetime_results(self, self.body, discovered_graph, live_at_return, body_scope.captures.borrowed, body_scope.type_env)
+        references = PointsToGraph(found_facts.facts_only(), param_names)
+        self.inferred = references.as_constraints(param_names)
+        names = sorted(set(param_names) & set(discovered_graph.var_mapping))
+        regions = discovered_graph.var_mapping
+        aliases = references.var_mapping
+        pairs = ((a, b) for a, b in combinations(names, 2) if regions[a] == regions[b] and aliases[a] != aliases[b])
+        self.inferred = Constraints(self.inferred._set, region_merges=pairs, guards=self.inferred.guards)
+        record_region_signature(self, body_scope, runtime_outputs, found_facts, result_layout)
         self.lifetime_checked = True
 
     def return_type(self):
         return self._return_type
 
     def exprtype(self, scope):
+        if self.uses and any(param.name == "cont" for param in (*self.params, *self.uses)):
+            raise Exception(f"{self.info}: cont is reserved for the continuation region in effectful functions.")
         body_scope = Scope(scope, method=self)
         body_scope.behavior = None
+        body_scope.points_to_facts = Constraints()
         body_scope.type_table = {}
         body_scope.symbol_table = {}
         param_types = [param.type(body_scope.type_env) for param in self.params]
         for i, param in enumerate(self.params):
             param.typeflow(body_scope)
             body_scope.type_table[param.name] = param_types[i]
+        body_scope.receive_handlers(self.uses)
         self.body.typeflow(body_scope)
         self.insert_implicit_return(body_scope)
         self.check_lifetime_constraints(body_scope)
         return_type = self.return_type() if self.return_type() else Nothing()
-        return Function([ArrayAttr(param_types), scope.simplify(self.yield_type), return_type])
+        uses = {param.name:param.type(body_scope.type_env) for param in self.uses}
+        mapping = {param.name:f"arg${i}" for i, param in enumerate(self.params)}
+        mapping.update({name:name for name in (*uses, "ret", "cont")})
+        inferred = self.inferred.map(mapping)
+        guards = encode_guards(inferred.guards)
+        yielded = scope.simplify(self.yield_type)
+        typ = Function.make(param_types, yielded, return_type, uses, inferred._set, inferred.region_merges, guards=guards)
+        return scope.type_env.visible_type(self.info, typ)
 
 @dataclass
 class Identifier(Expression):
     name: str
+    function: Optional["FunctionIdentifier"] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self.info = NodeInfo(self.name, self.info.filepath, self.info.line_number)
 
+    @property
+    def used_ids(self):
+        return self.function.used_ids if self.function else super().used_ids
+
     def codegen(self, scope):
+        if self.name in scope.handlers: return scope.handler_reference(self.name)
         if "@" in self.name and scope.cls and "self" in scope.symbol_table: return FieldIdentifier(self.info, self.name).codegen(scope)
         if self.name in scope.symbol_table: return scope.symbol_table[self.name]
-        return FunctionIdentifier(self.info, self.name).codegen(scope)
-
-    def disallow_self_in_init(self, scope):
-        if self.name == "self" and scope.method and scope.method.definition.name == "init":
-            raise Exception(f"{self.info}: Cannot refer to 'self' within .init() method, as self is not yet initialized")
+        return (self.function or FunctionIdentifier(self.info, self.name)).codegen(scope)
 
     def ensure_previously_declared(self, scope):
         if (self.name not in scope.type_table) and (self.name not in scope.functions):
             raise Exception(f"{self.info}: identifier {self.name} not previously declared!")
 
     def exprtype(self, scope):
-        self.disallow_self_in_init(scope)
+        self.function = None
+        # setup_init withholds self during typeflow while the fields are being assigned.
+        if self.name == "self" and self.name not in scope.type_table and scope.method and scope.method.definition.name == "init":
+            scope.method.ensure_proper_init(scope, self.info)
+            return scope.simplify(FatPtr.basic("Self"))
+        if self.name in scope.handlers:
+            handler = scope.handlers[self.name]
+            self.info = NodeInfo(handler.root, self.info.filepath, self.info.line_number)
+            return handler.typ
         if "@" in self.name and scope.cls and "self" in scope.type_table:
             return FieldIdentifier(self.info, self.name).exprtype(scope)
         self.ensure_previously_declared(scope)
-        if self.name in scope.type_table: return scope.type_table[self.name]
-        if self.name in scope.functions: return FunctionIdentifier(self.info, self.name).exprtype(scope)
+        if self.name in scope.type_table:
+            self.info = NodeInfo(scope.local_root(self.name), self.info.filepath, self.info.line_number)
+            return scope.type_env.visible_type(self.info, scope.type_table[self.name])
+        if self.name in scope.functions:
+            self.function = FunctionIdentifier(self.info, self.name)
+            return self.function.exprtype(scope)
 
 @dataclass
 class FieldIdentifier(Identifier):
@@ -1752,11 +2047,17 @@ class FieldIdentifier(Identifier):
     def exprtype(self, scope):
         field = next(iter(field for field in scope.cls.fields() if field.declaration.name == self.name), None)
         self.ensured_field_declared(scope, field)
-        return field.type()
+        field.check_access(self.info)
+        return scope.type_env.visible_type(self.info, field.type())
 
 @dataclass
 class FunctionIdentifier(Identifier):
     function_path: Optional[Path] = None
+
+    @property
+    def used_ids(self):
+        # A static code address does not keep a caller's allocation region alive.
+        return set()
 
     def codegen(self, scope):
         func = scope.get_function(self.info, self.name, self.function_path)
@@ -1769,7 +2070,15 @@ class FunctionIdentifier(Identifier):
         func = scope.get_function(self.info, self.name, self.function_path)
         type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
         return_type = type_env.simplify(func.return_type()) if func.return_type() else Nothing()
-        return Function([ArrayAttr([param.type(type_env) for param in func.params]), type_env.simplify(func.yield_type), return_type])
+        params = [param.type(type_env) for param in func.params]
+        uses = {param.name:param.type(type_env) for param in func.uses}
+        mapping = {param.name:f"arg${i}" for i, param in enumerate(func.params)}
+        mapping.update({name:name for name in (*uses, "ret", "cont")})
+        facts = func.constraints.map(mapping)
+        yielded = type_env.simplify(func.yield_type)
+        guards = encode_guards(facts.guards)
+        typ = Function.make(params, yielded, return_type, uses, facts._set, facts.region_merges, facts.alias_groups, guards)
+        return scope.type_env.visible_type(self.info, typ)
 
 @dataclass
 class ExportList(Statement):
@@ -1800,18 +2109,17 @@ class TypeCheck(Expression):
 
         right_type = scope.simplify(self.right)
 
-        # if the operand is a builtin type, we know statically the result of the check
+        # Concrete builtins have a statically known runtime type; Any must inspect its tag.
         nil_buffer_check = isinstance(left_type, Buffer) and right_type == Nil()
-        if not nil_buffer_check and left_type in builtin_types.values():
+        if right_type == Any() or (not nil_buffer_check and left_type != Any() and left_type in builtin_types.values()):
             return self.resolve_statically(left_type, right_type, scope)
 
-        parameterization = scope.get_parameterization(right_type) if isinstance(right_type, TypeParameter) else None
-
-        # This is so that Exception? doesn't get simplified to a nil-check I think
-        exception_type = FatPtr.basic("Exception")
-        allow_simplify = not scope.subtype(right_type, exception_type)
-
-        check_flag = CheckFlagOp.make(leftval, left_type, right_type, parameterization, allow_simplify)
+        if scope.type_env.tests_presence(left_type, right_type):
+            check_flag = CheckFlagOp.present(leftval)
+        else:
+            needs_descriptor = isinstance(right_type, (TypeParameter, SelfType, FatPtr))
+            parameterization = scope.get_parameterization(right_type) if needs_descriptor else None
+            check_flag = CheckFlagOp.make(leftval, left_type, right_type, parameterization)
         scope.region.last_block.add_op(check_flag)
         return check_flag.results[0]
 
@@ -1884,6 +2192,7 @@ class TypeCheck(Expression):
         self.left.exprtype(scope)
         right_type = scope.simplify(self.right)
         right_type = scope.type_env.validated_type(self.info, right_type)
+        scope.type_env.visible_type(self.info, right_type)
         return Bool()
 
     def typeflow(self, scope):
@@ -1972,7 +2281,7 @@ class TupleToArray(Expression):
 
 
 def formats_as_string(typ):
-    return isinstance(typ, Integer) or typ == Float() or typ == Nil()
+    return isinstance(typ, (Integer, Float, Bool)) or typ == Nil()
 
 
 def string_type_visible(scope, info):
@@ -1988,21 +2297,11 @@ class As(Expression):
     operand: Expression
     typ: TypeAttribute
     force: bool = False
+    formatting: Optional[InterpolatedStringLiteral] = field(default=None, init=False)
 
     @property
     def subexpressions(self):
-        return [self.operand]
-
-    @property
-    def created_ids(self):
-        if self.targets_string():
-            return Format(self.info, self.operand).created_ids
-        return super().created_ids
-
-    def targets_string(self):
-        if is_named_fatptr(self.typ, "String"): return True
-        if isinstance(self.typ, QualifiedType): return self.typ.text() == "String"
-        return False
+        return [self.formatting] if self.formatting else [self.operand]
 
     def conform_integer_literal(self, to_typ):
         if not isinstance(self.operand, IntegerLiteral):
@@ -2020,22 +2319,27 @@ class As(Expression):
     def string_unambiguous(self, scope):
         return string_type_visible(scope, self.info)
 
-    def bind_array_literal_type(self, to_typ):
-        if not isinstance(self.operand, ArrayLiteral): return
-        if self.operand.specified_elem_type: return
-        if not is_named_fatptr(to_typ, "Array"): return
-        if to_typ.type_params == NoneAttr(): return
-        self.operand.specified_elem_type = to_typ.type_params.data[0]
+    def check_native_function(self, from_typ, to_typ):
+        # A native address provides neither handler bindings nor the returned-region protocol.
+        if from_typ.bitwidth != 64:
+            raise Exception(f"{self.info}: Native function addresses must be i64 or u64.")
+        if to_typ.uses.data:
+            raise Exception(f"{self.info}: Native function signatures must specify uses ().")
+        if to_typ.yield_type not in (Any(), Nothing()):
+            raise Exception(f"{self.info}: Native functions cannot yield.")
+        if any(not isinstance(typ, (Integer, Float, Buffer)) for typ in to_typ.param_types.data):
+            raise Exception(f"{self.info}: Native function parameters must be integers, floats, or Buffers.")
+        if to_typ.return_type != Nothing() and not isinstance(to_typ.return_type, (Integer, Float)):
+            raise Exception(f"{self.info}: Native function results must be integers, floats, or void.")
+        integers = (typ for typ in to_typ.signature_types if isinstance(typ, Integer))
+        if any(typ.bitwidth not in (8, 16, 32, 64) for typ in integers):
+            raise Exception(f"{self.info}: Native function integers must be 8, 16, 32, or 64 bits wide.")
 
     def codegen(self, scope):
 
         to_typ = self.exprtype(scope)
         operand_type = self.operand.exprtype(scope)
-
-        stringable = formats_as_string(operand_type)
-
-        if stringable and is_named_fatptr(to_typ, "String") and self.string_unambiguous(scope):
-            return Format(self.info, self.operand).codegen(scope)
+        if self.formatting: return self.formatting.codegen(scope)
             
         if self.conform_integer_literal(to_typ):
             operand = self.operand.codegen(scope)
@@ -2043,7 +2347,7 @@ class As(Expression):
 
         to_integer = isinstance(to_typ, Integer)
         if isinstance(self.operand, CharLiteral) and to_integer:
-            return IntegerLiteral(self.info, self.operand.codepoint, to_typ.bitwidth).codegen(scope)
+            return self.character_integer(to_typ).codegen(scope)
 
         operand = self.operand.codegen(scope)
         
@@ -2056,20 +2360,25 @@ class As(Expression):
     def exprtype(self, scope):
         to_typ = scope.simplify(self.typ)
         to_typ = scope.type_env.validated_type(self.info, to_typ)
-        self.bind_array_literal_type(to_typ)
+        scope.type_env.visible_type(self.info, to_typ)
+        self.operand.bind_type(scope, to_typ)
+        if self.conform_integer_literal(to_typ):
+            return self.operand.exprtype(scope)
         operand_type = self.operand.exprtype(scope)
         if not operand_type or operand_type == llvm.LLVMVoidType():
             raise Exception(f"{self.info}: Cannot cast Nothing to {to_typ}.")
         stringable = formats_as_string(operand_type)
         if stringable and is_named_fatptr(to_typ, "String") and self.string_unambiguous(scope):
-            return Format(self.info, self.operand).exprtype(scope)
-        if self.conform_integer_literal(to_typ):
-            return self.operand.exprtype(scope)
+            if not self.formatting: self.formatting = InterpolatedStringLiteral(self.info, (self.operand,))
+            return self.formatting.exprtype(scope)
         to_integer = isinstance(to_typ, Integer)
         if operand_type == to_typ:
             if not is_value_type(operand_type): scope.points_to_facts.add((self.info.id, "==", self.operand.info.id))
             return operand_type
         from_integer = isinstance(operand_type, Integer)
+        if from_integer and isinstance(to_typ, Function):
+            self.check_native_function(operand_type, to_typ)
+            return to_typ
         if from_integer and to_integer:
             from_min, from_max = operand_type.value_range()
             to_min, to_max = to_typ.value_range()
@@ -2078,17 +2387,20 @@ class As(Expression):
             return to_typ
         to_float = isinstance(to_typ, Float)
         if from_integer and to_float: return to_typ
+        if isinstance(operand_type, Float) and to_float:
+            if self.force or operand_type.bitwidth <= to_typ.bitwidth or isinstance(self.operand, DoubleLiteral): return to_typ
 
         if isinstance(self.operand, CharLiteral) and to_integer:
-            if self.operand.n_bytes * 8 > to_typ.bitwidth:
-                raise Exception(f"{self.info} Char literal {self.operand.value} requires {self.operand.n_bytes} bytes to be represented, and cannot fit in a {to_typ}")
-            return IntegerLiteral(self.info, self.operand.codepoint, to_typ.bitwidth).exprtype(scope)
+            return self.character_integer(to_typ).exprtype(scope)
 
         if not scope.subtype(operand_type, to_typ):
             raise Exception(f"{self.info} Can't cast {operand_type} to {to_typ}")
         if not is_value_type(operand_type) and not is_value_type(to_typ):
             scope.points_to_facts.add((self.info.id, "==", self.operand.info.id))
         return to_typ
+
+    def character_integer(self, typ):
+        return IntegerLiteral(self.info, self.operand.codepoint, typ.bitwidth, typ.signedness.data == Signedness.SIGNED)
 
 @dataclass
 class Into(Expression):
@@ -2117,14 +2429,18 @@ class Into(Expression):
         return cast.results[0]
 
     def exprtype(self, scope):
-        if self.method: return scope.simplify(self.typ)
+        if self.method:
+            self.method.exprtype(scope)
+            return scope.simplify(self.typ)
         operand_type = self.operand.exprtype(scope)
         to_type = scope.type_env.qualify(self.typ, self.info)
         direct_type = self.exact_target_type(scope, to_type)
 
-        if operand_type == direct_type: return direct_type
+        if operand_type == direct_type:
+            if not is_value_type(direct_type): scope.points_to_facts.add((self.info.id, "==", self.operand.info.id))
+            return direct_type
         if self.can_format_to_string(scope, operand_type, to_type):
-            self.method = Format(self.info, self.operand)
+            self.method = InterpolatedStringLiteral(self.info, (self.operand,))
             return self.method.exprtype(scope)
 
         # Precedence order: 1) .to_ method 2) .from_ method 3) constructor
@@ -2201,6 +2517,9 @@ class Into(Expression):
             if not to_type: return None
             self.typ = to_type
         to_type = scope.type_env.validated_type(self.info, to_type)
+        candidate_behaviors = [behavior.bind_types(scope, expected=to_type) for behavior in candidate_behaviors]
+        candidate_behaviors = [behavior for behavior in candidate_behaviors if behavior is not None]
+        candidate_behaviors = [behavior for behavior in candidate_behaviors if behavior.applicable(operand_type, scope, behavior.name, [])]
         candidate_behaviors = [behavior for behavior in candidate_behaviors if scope.subtype(behavior.specialized_return_type(operand_type, [], scope), to_type)]
         if len(candidate_behaviors) == 0: return None
         if len(candidate_behaviors) > 1:
@@ -2209,6 +2528,7 @@ class Into(Expression):
             raise Exception(f"{self.info}: There are multiple equally applicable {operand_type}.to_ methods that return a subtype of {to_type}")
         to_behavior = candidate_behaviors[0]
         call = MethodCall(self.info, self.operand, to_behavior.name, [])
+        call.bind_type(scope, to_type)
         call.exprtype(scope)
         return call
 
@@ -2269,6 +2589,7 @@ class Splat(Expression):
     def exprtype(self, scope):
         if not isinstance(self.lanes, IntegerLiteral):
             raise Exception(f"{self.info}: left-hand side of 'of' literal must be an integer literal")
+        self.lanes.check_count()
         val_type = self.value.exprtype(scope)
         return Tuple.make([val_type for i in range(self.lanes.value)])
 
@@ -2292,6 +2613,7 @@ class Ramp(Expression):
     def exprtype(self, scope):
         if not isinstance(self.lanes, IntegerLiteral):
             raise Exception(f"{self.info}: left-hand side of 'from' literal must be an integer literal")
+        self.lanes.check_count()
         val_type = self.value.exprtype(scope)
         if not isinstance(val_type, Integer):
             raise Exception(f"{self.info}: right-hand side of 'from' literal must be an integer, not {val_type}")
@@ -2304,6 +2626,13 @@ class FunctionCall(Expression):
     function_path: Optional[Path] = None
     output_region_names: tuple[str, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
     output_region_ids: tuple[str, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
+    handler_roots: tuple[str, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
+    cont_region: str | None = field(default=None, init=False, repr=False, compare=False)
+    needs_cont: bool = field(default=True, init=False, repr=False, compare=False)
+
+    @property
+    def used_ids(self):
+        return super().used_ids | set(self.handler_roots)
 
     @property
     def subexpressions(self):
@@ -2311,11 +2640,15 @@ class FunctionCall(Expression):
 
     @property
     def created_ids(self):
-        return {*self.output_region_ids} | super().created_ids
+        outputs = set(self.output_region_ids)
+        if not self.needs_cont: outputs.discard(self.cont_region)
+        return outputs | super().created_ids
 
     @property
     def deferred_region_ids(self):
-        return {*self.output_region_ids} | super().deferred_region_ids
+        outputs = set(self.output_region_ids)
+        if not self.needs_cont: outputs.discard(self.cont_region)
+        return outputs | super().deferred_region_ids
 
     def resolved_function(self, scope):
         return scope.get_function(self.info, self.function, self.function_path)
@@ -2331,9 +2664,27 @@ class FunctionCall(Expression):
         ret_schema = ret_typ.base_typ() if ret_typ else llvm.LLVMVoidType()
         attr_dict = {"func_name":StringAttr(func.symbol_name()), "ret_type":ret_schema}
         result_types = [ret_typ] if ret_typ else []
-        previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids)
+        unused = None if self.needs_cont else self.cont_region
+        mapping = {param.name:arg.info.id for param, arg in zip(func.params, self.arguments)} | {"ret":self.info.id}
+        mapping.update({param.name:scope.handlers[param.name].root for param in func.uses})
+        if self.cont_region: mapping["cont"] = self.cont_region
+        types = {arg.info.id:typ for arg, typ in zip(self.arguments, arg_types)} | {self.info.id:ret_typ}
+        scope.check_output_regions(self.info, self.output_region_ids, func.constraints.map(mapping), types)
+        roots = {f"arg${i}":(arg.info.id, typ) for i, (arg, typ) in enumerate(zip(self.arguments, param_types))}
+        if not func.provides_output_regions: roots = {}
+        names = tuple(name for name in self.output_region_names if name != self.cont_region)
+        frame = call_regions(scope, self.info.id, ret_typ, names, roots)
+        frame.layout = RegionResult.for_type(type_env, func.return_type())
+        if isinstance(func, FunctionDef):
+            frame.derived = frozenset(func.derived_results(scope, frame.layout))
+        previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids, True, self.cont_region, unused, frame)
+        handler_names = tuple(param.name for param in func.uses)
+        rearrange = handler_names and handler_names != tuple(scope.handlers)
+        previous_handlers = scope.set_handler_frame(handler_names) if rearrange else None
         call_op = FunctionCallOp.create(operands=args, attributes=attr_dict, result_types=result_types)
         scope.region.last_block.add_op(call_op)
+        if previous_handlers is not None:
+            scope.region.last_block.add_op(llvm.CallOp("SetEffectFrame", previous_handlers, return_type=llvm.LLVMPointerType.opaque()))
         scope.restore_output_region_frame(previous_frame)
         if len(call_op.results) == 0: return None
         return call_op.results[0]
@@ -2342,9 +2693,9 @@ class FunctionCall(Expression):
         if len(self.arguments) != func.arity: raise Exception(f"{self.info}: Wrong number of arguments for {func.name}: expected {func.arity}, got {len(self.arguments)}.")
         type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
         for arg, param in zip(self.arguments, func.params):
-            arg_type = arg.exprtype(scope)
             param_type = param.type(type_env)
-            if scope.subtype(arg_type, param_type): continue
+            arg_type = argument_type(scope, arg, param_type)
+            if scope.convertible(arg_type, param_type): continue
             if self.extern_buffer_null(func, arg_type, param_type): continue
             raise Exception(f"{self.info}: argument type {arg_type} not subtype of declared parameter type {param_type} for parameter {param.name}")
 
@@ -2353,41 +2704,61 @@ class FunctionCall(Expression):
         return isinstance(func.definition, ExternDef) and arg_type == Nil() and isinstance(param_type, Buffer)
 
     def codegen_arg(self, scope, func, expression, arg_type, param_type):
-        arg = expression.codegen(scope)
+        arg = scope.evaluate(expression)
         if self.extern_buffer_null(func, arg_type, param_type):
             null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
             scope.region.last_block.add_op(null)
             return null.results[0]
-        unwrap = UnwrapOp(operands=[arg], result_types=[arg_type.base_typ()])
-        scope.region.last_block.add_op(unwrap)
+        cast = scope.cast(arg, arg_type, param_type)
+        unwrap = UnwrapOp(operands=[cast.results[0]], result_types=[param_type.base_typ()])
+        scope.region.last_block.add_ops([cast, unwrap])
         return unwrap.results[0]
 
     def apply_constraints(self, scope, ret_type):
         func = self.resolved_function(scope)
         formal_constraints = func.constraints
+        if self.needs_cont and self.cont_region in scope.captures.roots:
+            type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
+            uses = {param.name:param.type(type_env) for param in func.uses}
+            names = [arg.info.id for arg in self.arguments]
+            scope.capture_inputs(self.cont_region, names, uses)
         mapping = {param.name:arg.info.id for param, arg in zip(func.params, self.arguments)} | {"ret":self.info.id}
+        mapping.update({param.name:scope.handlers[param.name].root for param in func.uses})
+        if self.cont_region: mapping["cont"] = self.cont_region
         formal_constraints = formal_constraints.map(mapping)
 
         arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        types = (ret_type, *arg_types)
+        types = (ret_type, *arg_types, *(scope.handlers[param.name].typ for param in func.uses))
 
         if len(types) == 0 or all(is_value_type(t) for t in types): return
 
         root_types = {arg.info.id:arg_type for arg, arg_type in zip(self.arguments, arg_types)}
+        root_types.update({scope.handlers[param.name].root:scope.handlers[param.name].typ for param in func.uses})
+        if self.cont_region:
+            root_types[self.cont_region] = Coro()
         if ret_type: root_types[self.info.id] = ret_type
         default_roots = [arg.info.id for arg in self.arguments]
         if ret_type: default_roots.append(self.info.id)
-        expanded_constraints = expand_call_constraints(scope, formal_constraints, root_types, default_roots)
+        expanded_constraints = expand_call_constraints(scope.type_env, formal_constraints, root_types, default_roots)
         scope.points_to_facts = scope.points_to_facts.union(expanded_constraints)
 
     def exprtype(self, scope):
         func = self.resolved_function(scope)
         self.ensure_valid_arg_types(scope, func)
         type_env = scope.comp_unit.repository.current_program_context(scope.comp_unit, current_path=func.info.filepath)[1].type_env
+        scope.require_handlers(self.info, {param.name:param.type(type_env) for param in func.uses})
+        self.handler_roots = tuple(scope.handlers[param.name].root for param in func.uses)
         ret_type = type_env.simplify(func.return_type()) if func.return_type() else None
+        scope.type_env.visible_type(self.info, ret_type)
         layout = scope.type_env.region_layout(self.info.id, ret_type)
         self.output_region_names = layout.names if func.provides_output_regions else ()
         self.output_region_ids = layout.slots if func.provides_output_regions else ()
+        if func.uses:
+            uses = {param.name:param.type(type_env) for param in func.uses}
+            self.needs_cont = type_env.can_capture(uses.values()) or func.constraints.relates("cont")
+            self.cont_region = scope.call_continuation(self.info, uses)
+            self.output_region_names = (*self.output_region_names, self.cont_region)
+            self.output_region_ids = (*self.output_region_ids, self.cont_region)
         self.apply_constraints(scope, ret_type)
         return ret_type
 
@@ -2400,6 +2771,16 @@ class DeferredNameAccessCall(Expression):
     attrs: tuple[str, ...]
     arguments: List[Expression]
     resolved: Optional[Expression] = None
+    type_args: tuple[TypeAttribute, ...] = field(default=(), init=False)
+
+    def bind_type(self, scope, expected):
+        self.resolve(scope).bind_type(scope, expected)
+
+    def untype_variables(self, scope):
+        self.resolve(scope).untype_variables(scope)
+
+    def as_statement(self, info, scope):
+        return self.resolve(scope).as_statement(info, scope)
 
     @property
     def subexpressions(self):
@@ -2416,6 +2797,11 @@ class DeferredNameAccessCall(Expression):
         return super().created_ids
 
     @property
+    def temporary_ids(self):
+        if self.resolved: return self.resolved.temporary_ids
+        return super().temporary_ids
+
+    @property
     def deferred_region_ids(self):
         if self.resolved: return self.resolved.deferred_region_ids
         return super().deferred_region_ids
@@ -2428,13 +2814,21 @@ class DeferredNameAccessCall(Expression):
         resolvers = (self.resolve_type_receiver, self.resolve_value_receiver, self.resolve_namespace_function) if (not prefer_value) and has_prefix else (self.resolve_value_receiver, self.resolve_type_receiver, self.resolve_namespace_function)
         for resolve in resolvers:
             self.resolved = resolve(scope)
-            if self.resolved: return self.resolved
+            if not self.resolved: continue
+            valid = isinstance(self.resolved, MethodCall) or not self.type_args
+            if not valid: raise Exception(f"{self.info}: Type arguments require a method call.")
+            if self.type_args: self.resolved.type_args = self.type_args
+            return self.resolved
         imports = scope.comp_unit.repository.current_program_context(scope.comp_unit, self.info)[0].namespace.imports()
-        if any(imp.target.opens_namespace() and imp.qualified_name.parts[0] == self.base_name for imp in imports):
+        if any(imp.namespace and imp.namespace[0] == self.base_name for imp in imports):
             scope.comp_unit.repository.resolve_qualified_exportable_symbol(scope.comp_unit, scope, self.info, (self.base_name, *self.attrs))
         raise Exception(f"{self.info}: identifier {self.base_name} not previously declared!")
 
     def resolve_value_receiver(self, scope):
+        if self.base_name in scope.handlers:
+            if len(self.attrs) != 1: raise Exception(f"{self.info}: Unsupported dotted handler access.")
+            receiver = Identifier(self.info, self.base_name)
+            return HandlerCall(self.info, receiver, self.attrs[0], self.arguments)
         if self.base_name in scope.type_table or self.base_name in scope.functions:
             if len(self.attrs) != 1: raise Exception(f"{self.info}: Unsupported dotted access on value {self.base_name}.")
             return MethodCall(self.info, Identifier(self.info, self.base_name), self.attrs[0], self.arguments)
@@ -2450,15 +2844,16 @@ class DeferredNameAccessCall(Expression):
             return None
         method = self.attrs[-1]
         if isinstance(receiver, Integer):
-            return self.integer_receiver(receiver, method)
-        if receiver == Float():
-            return self.float_receiver(method)
+            if method in ("min", "max"): return self.integer_receiver(receiver, method)
+        if isinstance(receiver, Float):
+            return self.float_receiver(receiver, method)
         if method != "new":
             return ClassMethodCall(self.info, receiver, method, self.arguments)
         if isinstance(receiver, Buffer):
-            return CreateBuffer(self.info, receiver, self.arguments[0])
+            raise Exception(f"{self.info}: Use Buffer[T]{{size}} to allocate a buffer.")
         if isinstance(receiver, FatPtr) and receiver.cls.data == "Coroutine":
             return CoCreate(self.info, "coroutine_" + random_letters(10), self.arguments)
+        if isinstance(receiver, Coro): return CoroCreation(self.info, self.arguments, receiver)
         return ObjectCreation(self.info, random_letters(10), receiver, self.arguments)
 
     def receiver_type(self, scope):
@@ -2469,11 +2864,16 @@ class DeferredNameAccessCall(Expression):
         int_type = INTEGER_RECEIVERS.get(name)
         if int_type:
             return int_type
-        if name == "f64":
-            return Float()
+        if name in ("f16", "f32", "f64"):
+            return Float(int(name[1:]))
         if name == "Coroutine":
             return FatPtr.basic(name)
+        if name == "Coro": return Coro()
         typ = FatPtr.basic(name)
+        if name == "Buffer" and self.attrs[-1] == "new":
+            raise Exception(f"{self.info}: Use Buffer{{size}} to allocate a buffer.")
+        if self.attrs[-1] == "new" and (name[0].isupper() or name in scope.type_env.declared_aliases):
+            return scope.simplify(typ)
         if name == "Self" or name[0].isupper():
             return scope.type_env.validated_type(self.info, typ)
         try:
@@ -2488,6 +2888,7 @@ class DeferredNameAccessCall(Expression):
         if isinstance(resolved, ResolvedAliasExport):
             return scope.simplify(resolved.resolved_meaning(self.info))
         if isinstance(resolved, ResolvedClassExport):
+            resolved.definition.ensure_type_conformant(self.info)
             return FatPtr.with_path(FatPtr.basic(resolved.definition.name), resolved.path, resolved.definition.module_id)
         return None
 
@@ -2499,12 +2900,13 @@ class DeferredNameAccessCall(Expression):
             return IntegerLiteral(self.info, int_type.value_range()[0], int_type.bitwidth, signed)
         raise Exception(f"{self.info}: {int_type}.{method} is not a valid builtin class method.")
 
-    def float_receiver(self, method):
+    def float_receiver(self, typ, method):
+        maximum = {16: 65504.0, 32: float.fromhex("0x1.fffffep127"), 64: sys.float_info.max}[typ.bitwidth]
         if method == "max":
-            return DoubleLiteral(self.info, sys.float_info.max)
+            return DoubleLiteral(self.info, maximum, typ.bitwidth)
         if method == "min":
-            return DoubleLiteral(self.info, -1 * sys.float_info.max)
-        raise Exception(f"{self.info}: f64.{method} is not a valid builtin class method.")
+            return DoubleLiteral(self.info, -maximum, typ.bitwidth)
+        raise Exception(f"{self.info}: {typ}.{method} is not a valid builtin class method.")
 
     def resolve_namespace_function(self, scope):
         qualified_name = (self.base_name, *self.attrs)
@@ -2513,6 +2915,7 @@ class DeferredNameAccessCall(Expression):
         resolved = scope.comp_unit.repository.resolve_qualified_exportable_symbol(scope.comp_unit, scope, self.info, qualified_name)
         if not isinstance(resolved, ResolvedFunctionExport):
             raise Exception(f"{self.info}: {'.'.join(qualified_name)} does not name a function.")
+        resolved.definition.ensure_conformant(scope.comp_unit, self.info)
         return FunctionCall(self.info, resolved.definition.name, self.arguments, resolved.path)
 
     def codegen(self, scope): return self.resolve(scope).codegen(scope)
@@ -2534,7 +2937,7 @@ class DeferredNameAccessValue(Expression):
         if self.resolved:
             return self.resolved
         imports = scope.comp_unit.repository.current_program_context(scope.comp_unit, self.info)[0].namespace.imports()
-        if any(imp.target.opens_namespace() and imp.qualified_name.parts[0] == self.base_name for imp in imports):
+        if any(imp.namespace and imp.namespace[0] == self.base_name for imp in imports):
             scope.comp_unit.repository.resolve_qualified_exportable_symbol(scope.comp_unit, scope, self.info, (self.base_name, *self.attrs))
         raise Exception(f"{self.info}: Unsupported dotted value access {self.base_name}.{'.'.join(self.attrs)}.")
 
@@ -2545,6 +2948,7 @@ class DeferredNameAccessValue(Expression):
         resolved = scope.comp_unit.repository.resolve_qualified_exportable_symbol(scope.comp_unit, scope, self.info, qualified_name)
         if not isinstance(resolved, ResolvedFunctionExport):
             raise Exception(f"{self.info}: {'.'.join(qualified_name)} does not name a value.")
+        resolved.definition.ensure_conformant(scope.comp_unit, self.info)
         return FunctionIdentifier(self.info, resolved.definition.name, resolved.path)
 
     def codegen(self, scope):
@@ -2556,16 +2960,76 @@ class DeferredNameAccessValue(Expression):
     def typeflow(self, scope):
         self.resolve(scope).typeflow(scope)
 
+def method_argument_types(scope, receiver, behaviors, arguments):
+    if not any(isinstance(arg, IntegerLiteral) for arg in arguments):
+        return [arg.exprtype(scope) for arg in arguments]
+    # Resolve from the receiver and nonliteral arguments only. A literal's
+    # magnitude must never select a method or infer a method type parameter.
+    known = [None if isinstance(arg, IntegerLiteral) else arg.exprtype(scope) for arg in arguments]
+    hints = [set() for _ in arguments]
+    possible = {}
+    def accepts_integer(param):
+        if isinstance(param, Integer) or get_nested_type_parameters(param): return True
+        if param not in possible: possible[param] = any(scope.convertible(t, param) for t in INTEGER_RECEIVERS.values())
+        return possible[param]
+    for behavior in behaviors:
+        for method in behavior.methods:
+            params = method.call_arguments(receiver, known, scope, partial=True)
+            if params is None: continue
+            if any(t is None and not accepts_integer(p) for t, p in zip(known, params)): continue
+            for choices, typ in zip(hints, params): choices.add(typ)
+    for i, arg in enumerate(arguments):
+        if not isinstance(arg, IntegerLiteral): continue
+        arg.fit(next(iter(hints[i])) if len(hints[i]) == 1 else None)
+        known[i] = arg.exprtype(scope)
+    return known
+
 @dataclass
 class MethodCall(Expression):
     receiver: Expression
     method: str
     arguments: List[Expression]
+    type_args: tuple[TypeAttribute, ...] = field(default=(), init=False)
+    expected_type: TypeAttribute | None = field(default=None, init=False)
     adapter_arg_indexes: tuple[int, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
     adapter_result: bool = field(default=False, init=False, repr=False, compare=False)
     output_region_names: tuple[str, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
     output_region_ids: tuple[str, ...] = field(default_factory=tuple, init=False, repr=False, compare=False)
     needs_output_regions: bool = field(default=True, init=False, repr=False, compare=False)
+    handler_roots: tuple[str, ...] = field(default_factory=tuple, init=False)
+    handler_types: dict[str, TypeAttribute] = field(default_factory=dict, init=False)
+    cont_region: str | None = field(default=None, init=False)
+    needs_cont: bool = field(default=True, init=False)
+
+    def bind_type(self, scope, expected):
+        self.expected_type = scope.type_env.validated_type(self.info, expected)
+
+    def named_behaviors(self, scope, rec_typ, name):
+        cls = scope.get_class(self.info, rec_typ)
+        candidates = [behavior for behavior in cls.behaviors if behavior.name == name and behavior.arity == len(self.arguments)]
+        types = tuple(scope.type_env.validated_type(self.info, typ) for typ in self.type_args)
+        for typ in types: scope.type_env.visible_type(self.info, typ)
+        candidates = [behavior.bind_types(scope, types, self.expected_type) for behavior in candidates]
+        return [behavior for behavior in candidates if behavior is not None]
+
+    def candidates(self, scope, rec_typ, name, arg_types):
+        return [b for b in self.named_behaviors(scope, rec_typ, name) if b.applicable(rec_typ, scope, name, arg_types)]
+
+    def result_parameterizations(self, behavior, scope):
+        if behavior is None: return []
+        types = [tuple(method.type_env.simplify(typ) for typ in method.result_parameters()) for method in behavior.methods]
+        if not types or not types[0]: return []
+        if any(typ != types[0] for typ in types):
+            raise Exception(f"{self.info}: Overloads require incompatible result type arguments.")
+        return [scope.get_parameterization(typ) for typ in types[0]]
+
+    @property
+    def used_ids(self):
+        return super().used_ids | set(self.handler_roots)
+
+    @property
+    def result_id(self):
+        return self.info.id
 
     @property
     def subexpressions(self):
@@ -2587,14 +3051,21 @@ class MethodCall(Expression):
         adapter_ids = {self.arg_adapter_id(i) for i in self.adapter_arg_indexes}
         if self.adapter_result: adapter_ids.add(self.result_adapter_id())
         output_ids = set(self.output_region_ids) if self.needs_output_regions else set()
+        if self.cont_region: output_ids.add(self.cont_region)
+        if not self.needs_cont: output_ids.discard(self.cont_region)
         return adapter_ids | output_ids | super().created_ids
 
     @property
     def deferred_region_ids(self):
         output_ids = set(self.output_region_ids) if self.needs_output_regions else set()
+        if self.cont_region: output_ids.add(self.cont_region)
+        if not self.needs_cont: output_ids.discard(self.cont_region)
         return output_ids | super().deferred_region_ids
 
     def desugar(self, scope, rec_typ):
+        if isinstance(rec_typ, Coro):
+            if self.method == "cancel": return CancelCall(self.info, self.receiver, self.method, self.arguments)
+            return ResumeCall(self.info, self.receiver, self.method, self.arguments)
         if isinstance(rec_typ, Coroutine):
             return CoroutineCall(self.info, self.receiver, self.method, self.arguments)
         if isinstance(rec_typ, Function):
@@ -2604,6 +3075,7 @@ class MethodCall(Expression):
                 return BufferScatter(self.info, self.receiver, self.method, self.arguments)
             return BufferSetIndex(self.info, self.receiver, self.method, self.arguments)
         if isinstance(rec_typ, Buffer):
+            if self.method == "copy_from": return BufferCopyRange(self.info, self.receiver, self.method, self.arguments)
             if len(self.arguments) > 0 and isinstance(self.arguments[0].exprtype(scope), Tuple):
                 return BufferGather(self.info, self.receiver, self.method, self.arguments)
             return BufferIndexation(self.info, self.receiver, self.method, self.arguments)
@@ -2616,80 +3088,170 @@ class MethodCall(Expression):
             return MethodCall(self.info, to_array, self.method, self.arguments)
         return None
 
-    def codegen(self, scope):
+    def codegen(self, scope, arguments=None):
         rec_typ = self.receiver.exprtype(scope)
-        if isinstance(rec_typ, TypeParameter): rec_typ = rec_typ.bound
+        if isinstance(rec_typ, TypeParameter): rec_typ = scope.type_env.method_bound(rec_typ, self.method)
 
         desugared = self.desugar(scope, rec_typ)
         if desugared: return desugared.codegen(scope)
 
         rec_class = scope.get_class(self.info, rec_typ)
 
-        arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        behavior = next(iter(behavior for behavior in rec_class.behaviors if behavior.applicable(rec_typ, scope, self.method, arg_types)))
-        behavior_args = behavior.broad_param_types()
-        
-        args = [arg.codegen(scope) for arg in self.arguments]
-        adapter_arg_indexes = set(self.adapter_arg_indexes)
-        for (i, arg) in enumerate(args):
-            region = scope.region_for_expr(self.arg_adapter_id(i)) if i in adapter_arg_indexes else None
-            cast = scope.cast(arg, arg_types[i], behavior_args[i], region)
-            unwrap = UnwrapOp(operands=[cast.results[0]], result_types=[behavior_args[i].base_typ()])
-            scope.region.last_block.add_ops([cast, unwrap])
-            args[i] = unwrap.results[0]
-        broad, specialized = self.simple_exprtype(scope, rec_typ)
-        ret_typ = broad
         vtable_size = IntegerAttr.from_int_and_width(rec_class.vtable_size(), 64)
+        arg_types = [arg.exprtype(scope) for arg in self.arguments]
+        behavior = self.candidates(scope, rec_typ, self.method, arg_types)[0]
+        
+        if arguments is None: arguments = [scope.evaluate(arg) for arg in self.arguments]
+        args = arguments.copy()
+        unready = {self.receiver.info.id} if self.method == "init" else set()
+        if unready and isinstance(self.receiver, Identifier): unready.add(self.receiver.name)
+        scope.uninitialized_regions.update(unready)
+        converted_types = self.codegen_arguments(scope, behavior, rec_typ, arg_types, args)
+        broad, specialized = self.simple_exprtype(scope, rec_typ)
+        self.check_output_regions(scope, behavior, rec_typ, specialized)
+        ret_typ = broad
 
         offset = IntegerAttr.from_int_and_width(behavior.offset, 32)
-        vptrs = ArrayAttr([t.symbol() if not isinstance(t, FatPtr) else NoneAttr() for t in arg_types])
+        vptrs = ArrayAttr([t.symbol() if not isinstance(t, FatPtr) else NoneAttr() for t in converted_types])
         ret_schema = ret_typ.base_typ() if ret_typ else llvm.LLVMVoidType()
         attr_dict = {
             "offset":offset,"vptrs":vptrs, "vtable_size":vtable_size,
             "ret_type":ret_schema, "ret_type_unq":ret_schema
         }
-        rec_instance = self.receiver.codegen(scope)
-        unwrap = UnwrapOp.create(operands=[rec_instance], result_types=[rec_typ.base_typ()])
+        rec_instance = scope.evaluate(self.receiver)
+        receiver = rec_instance
+        source_type = self.receiver.exprtype(scope)
+        if source_type != rec_typ:
+            cast = scope.cast(receiver, source_type, rec_typ)
+            scope.region.last_block.add_op(cast)
+            receiver = cast.results[0]
+        if not boxed_type(rec_typ):
+            boxed = BoxOp.receiver(receiver, rec_typ)
+            scope.region.last_block.add_op(boxed)
+            receiver = boxed.results[0]
+        unwrap = UnwrapOp.create(operands=[receiver], result_types=[FatPtr.basic("").base_typ()])
         scope.region.last_block.add_op(unwrap)
         result_types = [ret_typ] if ret_typ else []
 
-        ary_type = llvm.LLVMArrayType.from_size_and_type(len(args), llvm.LLVMPointerType.opaque())
-        parameterizations = self.parameterizations(arg_types, scope)
-        operands = [parameterizations, unwrap.results[0], *args]
-        previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids, self.needs_output_regions)
+        unused = None if self.needs_cont else self.cont_region
+        regions = self.output_region_ids
+        frame = self.region_frame(scope, behavior, rec_typ, specialized)
+        getter = behavior.stored_getter()
+        typ = region_type(specialized)
+        if getter and projectable(scope, typ):
+            context = RegionEmitter(scope).parameter(typ)
+            regions = ()
+            frame.typ = None
+            frame.required = bool(frame.roots)
+        elif getter: context = RegionEmitter(scope).null()
+        else:
+            context = self.parameterizations(converted_types, scope, behavior)
+        operands = [context, unwrap.results[0], *args]
+        previous_frame = scope.set_output_region_frame(self.info, regions, self.needs_output_regions, self.cont_region, unused, frame)
+        scope.uninitialized_regions.difference_update(unready)
         call_op = MethodCallOp.create(operands=operands, attributes=attr_dict, result_types=result_types)
-        scope.region.last_block.add_op(call_op)
+        values = [(rec_instance, rec_typ), *zip(arguments, arg_types)]
+        result = self.invoke(scope, call_op, values, previous_frame)
         scope.restore_output_region_frame(previous_frame)
-        if len(call_op.results) == 0: return None
+        if result is None: return None
         if not specialized:
             debug_print(self)
             raise Exception()
         region = scope.region_for_expr(self.result_adapter_id()) if self.adapter_result else None
-        cast = scope.cast(call_op.results[0], broad, specialized, region)
+        cast = behavior.cast_result(scope, result, broad, specialized, rec_typ, arg_types, region)
         scope.region.last_block.add_op(cast)
         return cast.results[0]
 
-    def parameterizations(self, arg_types, scope):
+    def codegen_arguments(self, scope, behavior, receiver_type, types, args):
+        converted = behavior.argument_types(receiver_type, types, scope)
+        broad = behavior.broad_param_types()
+        for i, arg in enumerate(args):
+            region = scope.region_for_expr(self.arg_adapter_id(i)) if i in self.adapter_arg_indexes else None
+            conversion = scope.cast(arg, types[i], converted[i], region) if types[i] != converted[i] else None
+            if conversion is not None: scope.region.last_block.add_op(conversion)
+            value = conversion.results[0] if conversion is not None else arg
+            boxed = scope.cast(value, converted[i], broad[i], region)
+            unwrap = UnwrapOp(operands=[boxed.results[0]], result_types=[broad[i].base_typ()])
+            scope.region.last_block.add_ops([boxed, unwrap])
+            args[i] = unwrap.results[0]
+        return converted
+
+    def region_frame(self, scope, behavior, receiver_type, result_type):
+        args = [arg.exprtype(scope) for arg in self.arguments]
+        combinations = behavior.argument_cases(receiver_type, args, scope)
+        pairs = ((method, combo) for combo in combinations for method in behavior.methods)
+        pairs = [(method, combo) for method, combo in pairs if method.applicable_for(receiver_type, combo, scope)]
+        types = (method.specialized_param_types(receiver_type, combo, scope) for method, combo in pairs)
+        params = [scope.simplify(Union.from_list(column)) for column in zip(*types)]
+        roots = {f"arg${i}":(arg.info.id, typ) for i, (arg, typ) in enumerate(zip(self.arguments, params))}
+        mapping = self.additional_constraint_mappings()
+        if behavior.name != "init" and "self" in mapping: roots["self"] = (mapping["self"], receiver_type)
+        names = tuple(name for name in self.output_region_names if name != self.cont_region)
+        root = self.receiver.info.id if behavior.name == "init" else self.result_id
+        typ = receiver_type if behavior.name == "init" else result_type
+        call = call_regions(scope, root, typ, names, roots)
+        if behavior.name != "init": call.layout = behavior.result_layout(scope, receiver_type, args)
+        if call.layout is not None and not behavior.stored_getter():
+            call.derived = frozenset(behavior.derived_results(scope, receiver_type, call.layout))
+        native = behavior.abstract_temp_env()
+        inputs = behavior.broad_param_types()
+        if not isinstance(behavior, ClassBehavior) and behavior.name != "init": inputs = [behavior.cls.type(), *inputs]
+        result = behavior.cls.type() if behavior.name == "init" else behavior.broad_return_type()
+        if behavior.name == "init" and init_needs_root(scope.type_env, native, receiver_type, behavior.methods):
+            call.names = (*call.names, root)
+        call.required = call.required or needs_region_frame(native, result, inputs)
+        return call
+
+    def check_output_regions(self, scope, behavior, receiver_type, result_type):
+        if behavior.name == "init": return
+        mapping = {str(i):arg.info.id for i, arg in enumerate(self.arguments)} | self.additional_constraint_mappings()
+        mapping.update({name:scope.handlers[name].root for name in self.handler_types})
+        if self.cont_region: mapping["cont"] = self.cont_region
+        types = {arg.info.id:arg.exprtype(scope) for arg in self.arguments}
+        if "self" in mapping: types[mapping["self"]] = receiver_type
+        if result_type: types[self.result_id] = result_type
+        scope.check_output_regions(self.info, self.output_region_ids, behavior.constraints().map(mapping), types)
+
+    def invoke(self, scope, call_op, values, output_frame):
+        names = tuple(self.handler_types)
+        rearrange = names and names != tuple(scope.handlers)
+        previous = scope.set_handler_frame(names) if rearrange else None
+        scope.region.last_block.add_op(call_op)
+        if previous is not None:
+            scope.region.last_block.add_op(llvm.CallOp("SetEffectFrame", previous, return_type=llvm.LLVMPointerType.opaque()))
+        return call_op.results[0] if call_op.results else None
+
+    def parameterizations(self, arg_types, scope, behavior=None):
 
         # for each passed argument, add a parameterization representing its static type to the parameterizations array
         parameterizations = [scope.get_parameterization(t) for t in arg_types]
+        parameterizations.extend(self.result_parameterizations(behavior, scope))
+        if not parameterizations: return RegionEmitter(scope).null()
         ary = ParameterizationsArrayOp.create(operands=parameterizations, result_types=[llvm.LLVMPointerType.opaque()])
         scope.region.last_block.add_op(ary)
         return ary.results[0]
 
     def additional_constraint_mappings(self):
-        return { "ret":self.info.id, "self":self.receiver.info.id }
+        return { "ret":self.result_id, "self":self.receiver.info.id }
 
     def apply_constraints(self, scope, behavior, specialized, rec_typ):
+        invoked = self.receiver.name if isinstance(self, HandlerCall) else None
+        handlers = scope.passed_handlers(self.handler_types, invoked)
         arg_types = [arg.exprtype(scope) for arg in self.arguments]
         behavior_args = behavior.broad_param_types()
         adapter_arg_indexes = set(self.adapter_arg_indexes)
         arg_region_roots = [self.arg_adapter_id(i) if i in adapter_arg_indexes else arg.info.id for i, arg in enumerate(self.arguments)]
-        types = (specialized, *arg_types)
+        types = (specialized, *arg_types, *self.handler_types.values())
         if "self" in self.additional_constraint_mappings(): types = (*types, rec_typ)
-        if len(types) == 0 or all(is_value_type(t) for t in types): return
+        formal_constraints = behavior.call_constraints(scope, rec_typ, arg_types, arg_region_roots)
+        formal_constraints = formal_constraints.prune_roots(set(self.handler_types) - handlers.keys())
+        self.needs_cont = scope.type_env.can_capture(self.handler_types.values()) or formal_constraints.relates("cont")
+        if self.needs_cont and self.cont_region in scope.captures.roots:
+            receiver = [self.receiver.info.id] if "self" in self.additional_constraint_mappings() else []
+            names = [*receiver, *(arg.info.id for arg in self.arguments)]
+            scope.capture_inputs(self.cont_region, names, self.handler_types, invoked)
+        if not self.output_region_names and (len(types) == 0 or all(is_value_type(t) for t in types)): return
 
-        formal_constraints = behavior.constraints()
         if specialized and not is_value_type(specialized):
             return_constraints = scope.type_env.constraints_of(specialized).map({"self":"ret"})
             formal_constraints = formal_constraints.union(return_constraints)
@@ -2700,29 +3262,38 @@ class MethodCall(Expression):
 
         mapping = {str(i):arg_region_roots[i] for i in range(len(self.arguments))}
         mapping = mapping | self.additional_constraint_mappings()
+        mapping.update({name:handler.root for name, handler in handlers.items()})
+        if self.cont_region: mapping["cont"] = self.cont_region
         formal_constraints = formal_constraints.map(mapping)
 
         # Exclude trivial value types from alias graph
         
         value_type_names = {root for (root, arg_t) in zip(arg_region_roots, arg_types) if is_value_type(arg_t)}
-        if specialized and is_value_type(specialized): value_type_names.add(self.info.id)
-        formal_constraints = formal_constraints.prune(value_type_names)
+        if specialized and is_value_type(specialized): value_type_names.add(self.result_id)
+        # Other overloads may mention subregions that a scalar argument cannot have.
+        formal_constraints = formal_constraints.prune_roots(value_type_names)
 
         root_types = {root:behavior_args[i] if i in adapter_arg_indexes else arg_types[i] for i, root in enumerate(arg_region_roots)}
         if "self" in self.additional_constraint_mappings(): root_types[self.receiver.info.id] = rec_typ
-        if specialized: root_types[self.info.id] = specialized
+        if specialized: root_types[self.result_id] = specialized
+        root_types.update({handler.root:self.handler_types[name] for name, handler in handlers.items()})
+        if self.cont_region: root_types[self.cont_region] = Coro()
         default_roots = [*arg_region_roots]
         if "self" in self.additional_constraint_mappings(): default_roots.append(self.receiver.info.id)
-        if specialized: default_roots.append(self.info.id)
-        expanded_constraints = expand_call_constraints(scope, formal_constraints, root_types, default_roots)
+        if specialized: default_roots.append(self.result_id)
+        expanded_constraints = expand_call_constraints(scope.type_env, formal_constraints, root_types, default_roots)
+        definitions = [method.definition for method in behavior.methods if not method.constraints().no_alias]
+        definitions.extend(parent for method in tuple(definitions) for parent in method.overridden_methods())
+        projections = generic_projections(scope.type_env, self.result_id, specialized, definitions)
+        expanded_constraints.expose(projections)
         region_types = [(root, typ) for root, typ in root_types.items() if not is_value_type(scope.simplify(typ))]
         input_names = [name for root, typ in region_types for name in type_region_param_names(scope, root, typ)]
         if behavior.name == "init":
             output_names = set(self.output_region_names)
             input_names = [name for name in input_names if name not in output_names]
         has_region_return = specialized and not is_value_type(scope.simplify(specialized))
-        specialized_outputs = type_region_param_names(scope, self.info.id, specialized) if has_region_return else []
-        live_roots = [self.info.id] if has_region_return else []
+        specialized_outputs = type_region_param_names(scope, self.result_id, specialized) if has_region_return else []
+        live_roots = [self.result_id] if has_region_return else []
         if behavior.name == "init": live_roots.append(self.receiver.info.id)
         boundary_names = (*self.output_region_names, *input_names)
         param_names = {*self.output_region_names, *input_names, *specialized_outputs}
@@ -2730,24 +3301,36 @@ class MethodCall(Expression):
         scope.points_to_facts = scope.points_to_facts.union(expanded_constraints)
 
     def configure_output_regions(self, scope, behavior, broad, specialized, rec_typ):
-        layouts = [scope.type_env.region_layout(self.info.id, typ) for typ in (broad, specialized)]
-        physical_layouts = [layouts[1]]
+        # The erased signature belongs to the callee, not the caller's type substitutions.
+        layouts = [behavior.abstract_temp_env().return_region_layout(self.result_id, broad)]
+        layouts.append(scope.type_env.region_layout(self.result_id, specialized))
         if behavior.name == "init":
             definition = behavior.methods[0].definition
             init_layout = init_output_region_layout(scope, self.receiver.info.id, rec_typ, definition.params)
             layouts.append(init_layout)
-            physical_layouts.append(init_layout)
         self.output_region_names = tuple(dict.fromkeys(name for layout in layouts for name in layout.names))
         self.output_region_ids = tuple(dict.fromkeys(name for layout in layouts for name in layout.slots))
-        self.needs_output_regions = any(layout.slots for layout in physical_layouts)
+        # A generic callee can materialize its output cells even when the result specializes to a value type.
+        self.needs_output_regions = any(layout.slots for layout in layouts)
+        self.handler_types = behavior.handler_types()
+        scope.require_handlers(self.info, self.handler_types)
+        self.handler_roots = tuple(scope.handlers[name].root for name in self.handler_types)
+        if not self.handler_types: return
+        invoked = self.receiver.name if isinstance(self, HandlerCall) else None
+        self.cont_region = scope.call_continuation(self.info, self.handler_types, invoked)
+        self.output_region_names = (*self.output_region_names, self.cont_region)
+        self.output_region_ids = (*self.output_region_ids, self.cont_region)
 
     def simple_exprtype(self, scope, rec_typ):
-        arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        if not isinstance(rec_typ, FatPtr):
+        if self.method == "init" and not isinstance(self, InitCall):
+            raise Exception(f"{self.info}: init is only callable through construction syntax.")
+        if not isinstance(rec_typ, FatPtr) and scope.type_env.primitive_class(rec_typ) is None:
             debug_print(scope.type_table)
             raise Exception(f"{self.info}: receiver type {rec_typ} for method call .{self.method} is not an object!")
         rec_class = scope.get_class(self.info, rec_typ)
-        behaviors = [behavior for behavior in rec_class.behaviors if behavior.applicable(rec_typ, scope, self.method, arg_types)]
+        named = self.named_behaviors(scope, rec_typ, self.method)
+        arg_types = method_argument_types(scope, rec_typ, named, self.arguments)
+        behaviors = [b for b in named if b.applicable(rec_typ, scope, self.method, arg_types)]
         if len(behaviors) == 0:
             raise Exception(f"{self.info}: there exists no overload of method {rec_typ}.{self.method} compatible with argument types {arg_types}")
         if len(behaviors) > 1:
@@ -2756,6 +3339,7 @@ class MethodCall(Expression):
         behavior_args = behavior.broad_param_types()
         broad = behavior.broad_return_type()
         specialized = behavior.specialized_return_type(rec_typ, arg_types, scope)
+        scope.type_env.visible_type(self.info, specialized)
         self.configure_output_regions(scope, behavior, broad, specialized, rec_typ)
         needs_reabstraction = function_needs_reabstraction
         self.adapter_arg_indexes = tuple(i for i, arg_type in enumerate(arg_types) if needs_reabstraction(arg_type, behavior_args[i]))
@@ -2775,19 +3359,328 @@ class MethodCall(Expression):
 
     def exprtype(self, scope):
         rec_typ = self.receiver.exprtype(scope)
-        if isinstance(rec_typ, TypeParameter): rec_typ = rec_typ.bound
+        if isinstance(rec_typ, TypeParameter): rec_typ = scope.type_env.method_bound(rec_typ, self.method)
         desugared = self.desugar(scope, rec_typ)
         if desugared:
             result = desugared.exprtype(scope)
             self.output_region_names = desugared.output_region_names
             self.output_region_ids = desugared.output_region_ids
             self.needs_output_regions = desugared.needs_output_regions
+            self.handler_roots = desugared.handler_roots
+            self.cont_region = desugared.cont_region
+            self.needs_cont = desugared.needs_cont
             return result
         broad, specialized = self.simple_exprtype(scope, rec_typ)
         return specialized
 
     def typeflow(self, scope):
         self.exprtype(scope)
+
+@dataclass
+class InitCall(MethodCall):
+    def region_frame(self, scope, behavior, receiver_type, result_type):
+        call = super().region_frame(scope, behavior, receiver_type, result_type)
+        if isinstance(receiver_type, SelfType): return call
+        owner = behavior.methods[0].definition.defining_class
+        if owner is behavior.cls.definition: return call
+        if any(method.definition.defining_class is not owner for method in behavior.methods): return call
+        # An inherited initializer indexes cells in its declaring class's field order.
+        ancestors = (typ for typ in scope.ancestors(receiver_type) if isinstance(typ, FatPtr))
+        parent = next(typ for typ in ancestors if scope.get_class(self.info, typ).definition is owner)
+        expected = RegionShape.of(scope.type_env, parent)
+        if not expected.prefix_of(RegionShape.of(scope.type_env, receiver_type)): call.typ = parent
+        return call
+
+
+@dataclass
+class HandlerCall(MethodCall):
+    continuation: Optional['Continuation'] = field(default=None, init=False)
+    retaining: bool = field(default=False, init=False)
+
+    @property
+    def result_id(self):
+        return self.info.id + "_return"
+
+    def prepare(self, scope, rec_typ):
+        if self.continuation is not None: return
+        cls = scope.get_class(self.info, rec_typ)
+        named = [b for b in cls.behaviors if b.name == self.method and b.arity in (len(self.arguments), len(self.arguments) + 1)]
+        arg_types = method_argument_types(scope, rec_typ, named, self.arguments)
+        types = set()
+        for behavior in cls.behaviors:
+            if behavior.name != self.method or behavior.arity != len(arg_types) + 1: continue
+            params = [cls.type_env.simplify(param) for param in behavior.broad_param_types()]
+            tails = params[-1].types if isinstance(params[-1], Union) else (params[-1],)
+            tails = [tail for tail in tails if isinstance(tail, Coro)]
+            formals = [cls.type(), *params[:-1]]
+            pairs = zip(formals, [rec_typ, *arg_types])
+            actuals = [next((anc for anc in scope.ancestors(arg) if scope.matches(anc, param)), None) for param, arg in pairs]
+            if None in actuals: continue
+            tails = [scope.specialize(formals, actuals, tail) for tail in tails]
+            tails = [tail for tail in tails if behavior.applicable(rec_typ, scope, self.method, [*arg_types, tail])]
+            types.update(tails)
+        if not types: return
+        if len(types) != 1: raise Exception(f"{self.info}: Invocation of {self.method} has ambiguous continuation input types.")
+        typ = next(iter(types))
+        scope.type_env.visible_type(self.info, typ)
+        object_input = isinstance(typ.input_type, FatPtr) and not get_nested_type_parameters(typ.input_type)
+        if typ.input_type != Nothing() and not (is_value_type(typ.input_type) or object_input):
+            raise NotImplementedError(f"{self.info}: Continuation inputs currently require concrete value or object types.")
+        self.continuation = Continuation(NodeInfo.from_info(self.info, "continuation"), self.receiver.name, typ)
+        self.arguments = [*self.arguments, self.continuation]
+
+    def exprtype(self, scope):
+        rec_typ = self.receiver.exprtype(scope)
+        if not isinstance(rec_typ, FatPtr):
+            raise NotImplementedError(f"{self.info}: Handler invocation currently supports object methods only.")
+        self.prepare(scope, rec_typ)
+        super().exprtype(scope)
+        if self.continuation is None: return None
+        graph = PointsToGraph(scope.points_to_facts, set())
+        graph.transform_until_stable()
+        captured = graph.var_mapping[self.continuation.info.id]
+        inputs = {arg.info.id for arg in [self.receiver, *self.arguments[:-1]]}
+        required = scope.passed_handlers(self.handler_types, self.receiver.name)
+        inputs.update(handler.root for handler in required.values())
+        roots = [graph.var_mapping[name] for name in inputs if name in graph.var_mapping]
+        retaining = any(root == captured or captured in graph.graph.descendants(root) for root in roots)
+        self.retaining = retaining
+        handler = scope.handlers[self.receiver.name]
+        root = handler.continuation
+        scope.points_to_facts.merge_regions(self.continuation.info.id, root)
+        scope.points_to_facts.add((root, "==", root))
+        local = isinstance(handler, LocalHandler) and not handler.rooted
+        scope.captures.add(self.continuation.info.id, inputs, local)
+        handler.captures.add(self.continuation.info.id)
+        typ = self.continuation.typ.input_type
+        if typ != Nothing() and not is_value_type(typ):
+            inputs = type_region_param_names(scope, self.continuation.info.id + ".$input", typ)
+            outputs = type_region_param_names(scope, self.info.id, typ)
+            for source, target in zip(inputs, outputs): scope.points_to_facts.add((source, "==", target))
+        return None if typ == Nothing() else typ
+
+    def is_cold(self, scope):
+        if self.method != "raise": return False
+        return scope.subtype(self.receiver.exprtype(scope), scope.simplify(DEFAULT_HANDLERS["err"].typ))
+
+    def codegen(self, scope):
+        if self.continuation is None: return super().codegen(scope)
+        arguments = [argument.codegen(scope) for argument in self.arguments[:-1]]
+        binding = scope.handler_binding(self.receiver.name)
+        body = Scope(scope)
+        arguments.append(self.continuation.codegen(body))
+        super().codegen(body, arguments)
+        attrs = {"func_name":StringAttr("_effect_invoke_" + self.info.id)}
+        if self.retaining: attrs["retained"] = UnitAttr()
+        invocation = EffectInvokeOp.create(operands=[binding], attributes=attrs, regions=[body.region])
+        scope.region.last_block.add_op(invocation)
+        if self.continuation.typ.input_type == Nothing(): return None
+        received = llvm.CallOp("EffectInput", return_type=EffectLayout.input_type.base_typ())
+        wrapped = WrapOp.make(received.results[0], EffectLayout.input_type)
+        cast = scope.cast(wrapped.results[0], EffectLayout.input_type, self.continuation.typ.input_type)
+        scope.region.last_block.add_ops([received, wrapped, cast])
+        return cast.results[0]
+
+    def invoke(self, scope, call_op, values, output_frame):
+        binding = scope.handler_binding(self.receiver.name)
+        scope.comp_unit.borrowing = True
+        if self.continuation:
+            objects = [(v, t) for v, t in values[1:] if not is_value_type(t) and not isinstance(t, Coro)]
+            # Arguments keep their identity across transfer, even if the body reassigns its source variables.
+            shared = [EffectFenceOp.make(value, typ, publish=True) for value, typ in objects]
+            scope.region.last_block.add_ops(shared)
+            borrowing = self.borrowing_input(scope, values)
+            capture = AllocateOp.make(EffectLayout.capture)
+            empty = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
+            if not self.retaining: scope.region.last_block.add_op(empty)
+            cell = scope.output_region_frame_operand(self.info, self.continuation.info.id) if self.retaining else empty.results[0]
+            boundary = AllocateOp.make(EffectLayout.boundary)
+            state = scope.symbol_table[self.continuation.info.id].owner.state
+            operands = [state, capture.results[0], boundary.results[0], cell, borrowing]
+            entry = llvm.CallOp("EffectCapture", *operands, return_type=EffectLayout.entry)
+            indices = [DenseArrayBase.from_list(IntegerType(64), [i]) for i in range(len(EffectLayout.entry.types))]
+            parts = [llvm.ExtractValueOp(index, entry.results[0], typ) for index, typ in zip(indices, EffectLayout.entry.types)]
+            initial, *frames, progress, environment = parts
+            scope.region.last_block.add_ops([capture, boundary, entry, *parts])
+            dispatch = Scope(scope)
+            # Capture clears TLS even when the incoming frame was reused for this call.
+            if output_frame or self.handler_types: dispatch.region.last_block.add_op(RestoreOutputRegionFrameOp.make(frames[1].results[0]))
+        else:
+            dispatch = scope
+            boundary = AllocateOp.make(EffectLayout.boundary)
+            enter = llvm.CallOp("EnterHandlerBoundary", boundary.results[0])
+            cleanup = llvm.CallOp("ResourceAbort", binding)
+            dispatch.region.last_block.add_ops([cleanup, boundary, enter])
+        replacements = {}
+        if self.receiver.name in self.handler_types:
+            parent = llvm.CallOp("EffectParent", binding, return_type=llvm.LLVMPointerType.opaque())
+            dispatch.region.last_block.add_op(parent)
+            replacements[self.receiver.name] = parent.results[0]
+        dispatch.set_handler_frame(self.handler_types, replacements)
+        if self.is_cold(scope): call_op.attributes["cold"] = UnitAttr()
+        if self.continuation is not None and self.continuation.typ == Coro():
+            call_op.attributes["handler_call"] = UnitAttr()
+        dispatch.region.last_block.add_op(call_op)
+        if not self.continuation:
+            dispatch.region.last_block.add_op(llvm.CallOp("EffectAbort", binding))
+            return
+        returned = llvm.CallOp("EffectReturned", state, capture.results[0], environment.results[0], borrowing)
+        dispatch.region.last_block.add_op(returned)
+        scope.region.last_block.add_op(IfOp.create(operands=[initial.results[0]], regions=[dispatch.region]))
+        saved = [state, progress.results[0], *[frame.results[0] for frame in frames]]
+        scope.region.last_block.add_op(llvm.CallOp("EffectContinue", *saved))
+        addresses = [argument.results[0] for argument in shared]
+        fences = [llvm.CallOp("EffectMemory", address) for address in addresses]
+        if output_frame:
+            cells = output_frame.entries
+            captures = scope.type_env.can_capture(self.handler_types.values())
+            if self.cont_region and not captures and not scope.points_to_facts.relates(self.cont_region): cells = cells[:-1]
+            fences.extend(scope.effect_fence(cell, None) for cell in cells)
+        # The other fences still cover program memory when this receiver has no fields.
+        receiver = scope.effect_fence(*values[0]) if fences else llvm.CallOp("EffectMemory", scope.handler_data[self.receiver.name])
+        fences.insert(0, receiver)
+        scope.region.last_block.add_ops(fences)
+
+    def borrowing_input(self, scope, values):
+        names = [name for name, typ in self.handler_types.items() if not is_value_type(typ)]
+        handlers = scope.passed_handlers(names, self.receiver.name)
+        explicit = any(not is_value_type(typ) for _, typ in values[1:-1])
+        local = any(isinstance(handler, LocalHandler) and not handler.rooted for handler in handlers.values())
+        needed = llvm.ConstantOp(IntegerAttr.from_int_and_width(int(explicit or local), 1), IntegerType(1))
+        scope.region.last_block.add_op(needed)
+        result = needed.results[0]
+        if explicit or local: return result
+        binding = scope.handler_binding(self.receiver.name)
+        crossed = llvm.CallOp("BorrowScope", binding, return_type=IntegerType(1))
+        scope.region.last_block.add_op(crossed)
+        result = crossed.results[0]
+        for name, handler in handlers.items():
+            if handler is None or isinstance(handler, LocalHandler): continue
+            binding = scope.handler_binding(name)
+            if name == self.receiver.name: binding = self.parent_binding(scope, binding)
+            required = llvm.CallOp("BorrowBinding", binding, return_type=IntegerType(1))
+            combined = llvm.OrOp(result, required.results[0])
+            scope.region.last_block.add_ops([required, combined])
+            result = combined.results[0]
+        return result
+
+    def parent_binding(self, scope, binding):
+        parent = llvm.CallOp("EffectParent", binding, return_type=EffectLayout.pointer)
+        scope.region.last_block.add_op(parent)
+        return parent.results[0]
+
+    def untype_variables(self, scope):
+        if not self.continuation: Return.untype_variables(self, scope)
+
+@dataclass
+class Continuation(Expression):
+    handler: str
+    typ: Coro
+    input_regions: tuple[str, ...] = field(default=(), init=False)
+
+    @property
+    def created_ids(self):
+        return {self.info.id, *self.input_regions}
+
+    @property
+    def temporary_ids(self):
+        return {self.info.id}
+
+    def exprtype(self, scope):
+        layout = scope.type_env.region_layout(self.info.id + ".$input", self.typ.input_type)
+        self.input_regions = layout.slots
+        constraints = scope.type_env.constraints_of(self.typ).map({"self":self.info.id})
+        scope.points_to_facts = scope.points_to_facts.union(constraints)
+        scope.points_to_facts.add((self.info.id, "==", self.info.id))
+        return self.typ
+
+    def codegen(self, scope):
+        binding = scope.handler_binding(self.handler)
+        region = llvm.CallOp("EffectOwner", binding, return_type=EffectLayout.pointer)
+        scope.region.last_block.add_op(region)
+        inputs = [scope.region_for_expr(name) for name in self.input_regions]
+        missing = [scope.region_mapping.get(name, name) for name, handle in zip(self.input_regions, inputs) if handle is None]
+        if missing: raise Exception(f"{self.info}: Could not retrieve continuation input regions: {', '.join(missing)}.")
+        state = llvm.CallOp("EffectCreate", region.results[0], binding, return_type=EffectLayout.pointer)
+        value = CreateCoroOp.make(state.results[0], region.results[0], self.typ, inputs)
+        scope.region.last_block.add_ops([state, value])
+        scope.symbol_table[self.info.id] = value.results[0]
+        return value.results[0]
+
+@dataclass
+class ResumeCall(MethodCall):
+
+    def exprtype(self, scope):
+        typ = self.receiver.exprtype(scope).input_type
+        if typ == Nothing() and (self.method != "call" or self.arguments):
+            raise Exception(f"{self.info}: Coro supports only .call() without arguments.")
+        if typ == Nothing(): return None
+        if self.method != "call" or len(self.arguments) != 1:
+            raise Exception(f"{self.info}: Coro[{typ}] requires .call(value) with one argument.")
+        actual = argument_type(scope, self.arguments[0], typ)
+        if not scope.convertible(actual, typ):
+            raise Exception(f"{self.info}: Cannot resume Coro[{typ}] with {actual}.")
+        object_input = isinstance(typ, FatPtr) and not get_nested_type_parameters(typ)
+        if not (is_value_type(typ) or object_input or isinstance(typ, TypeParameter)):
+            raise NotImplementedError(f"{self.info}: Unsupported continuation input type {typ}.")
+        if not is_value_type(typ):
+            root = self.receiver.info.id
+            facts = scope.type_env.constraints_of(Coro(typ)).map({"self":root})
+            facts = facts.union(scope.type_env.constraints_of(actual).map({"self":self.arguments[0].info.id}))
+            facts.add((root + ".$input", "==", self.arguments[0].info.id), Condition.references(actual))
+            scope.points_to_facts = scope.points_to_facts.union(facts)
+        return None
+
+    def codegen(self, scope):
+        value = self.receiver.codegen(scope)
+        unwrap = UnwrapOp.create(operands=[value], result_types=[Coro().base_typ()])
+        scope.comp_unit.borrowing = True
+        index = DenseArrayBase.from_list(IntegerType(64), [1])
+        state = llvm.ExtractValueOp(index, unwrap.results[0], llvm.LLVMPointerType.opaque())
+        scope.region.last_block.add_ops([unwrap, state])
+        if self.arguments:
+            argument = self.arguments[0]
+            operand = argument.codegen(scope)
+            typ = self.receiver.exprtype(scope).input_type
+            converted = scope.cast(operand, argument.exprtype(scope), typ)
+            region = RegionOfOp.make(value)
+            boxed = scope.cast(converted.results[0], typ, EffectLayout.input_type, region.results[0])
+            raw = UnwrapOp.create(operands=[boxed.results[0]], result_types=[EffectLayout.input_type.base_typ()])
+            send = llvm.CallOp("EffectSend", state.results[0], raw.results[0])
+            scope.region.last_block.add_ops([converted, region, boxed, raw, send])
+            return
+        token = scope.tail_resumes.get(self.info.id)
+        if token is None: call = llvm.CallOp("EffectResume", state.results[0])
+        else: call = TailResumeOp.create(operands=[state.results[0], token])
+        scope.region.last_block.add_op(call)
+
+@dataclass
+class CancelCall(MethodCall):
+
+    def exprtype(self, scope):
+        self.receiver.exprtype(scope)
+        if self.arguments: raise Exception(f"{self.info}: Coro.cancel() takes no arguments.")
+        self.handler_types = {param.name:param.type(scope.type_env) for param in default_uses(self.info)}
+        scope.require_handlers(self.info, self.handler_types)
+        self.handler_roots = tuple(scope.handlers[name].root for name in self.handler_types)
+        self.cont_region = scope.call_continuation(self.info, self.handler_types)
+        self.output_region_ids = (self.cont_region,)
+        scope.capture_inputs(self.cont_region, [self.receiver.info.id], self.handler_types)
+        return None
+
+    def codegen(self, scope):
+        self.exprtype(scope)
+        value = self.receiver.codegen(scope)
+        unwrap = UnwrapOp.create(operands=[value], result_types=[Coro().base_typ()])
+        index = DenseArrayBase.from_list(IntegerType(64), [1])
+        state = llvm.ExtractValueOp(index, unwrap.results[0], EffectLayout.pointer)
+        scope.region.last_block.add_ops([unwrap, state])
+        frame = scope.make_handler_frame(self.handler_types)
+        output = scope.set_output_region_frame(self.info, self.output_region_ids, continuation=self.cont_region)
+        scope.comp_unit.borrowing = True
+        scope.region.last_block.add_op(llvm.CallOp("EffectCancel", state.results[0], frame))
+        scope.restore_output_region_frame(output)
+
 
 @dataclass
 class CoroutineCall(MethodCall):
@@ -2797,6 +3690,8 @@ class CoroutineCall(MethodCall):
         if self.method == "result": return self.result(scope)
 
     def call(self, scope):
+        # A typed coroutine can suspend and protect borrowed inputs just like a Coro.
+        scope.comp_unit.borrowing = True
         coro = self.receiver.codegen(scope)
         operands = [coro]
         self_type = self.exprtype(scope)
@@ -2838,10 +3733,8 @@ class CoroutineCall(MethodCall):
                 raise Exception(f"{self.info}: Coroutine.call() takes only one argument.")
             yield_type = self.receiver.exprtype(scope).yield_type
             union = scope.simplify(Union.from_list([Nil(), yield_type]))
-            if len(self.arguments) > 0:
-                arg_type = self.arguments[0].exprtype(scope)
-                if not scope.subtype(arg_type, union):
-                    raise Exception(f"{self.info}: Coroutine.call() expects a {union}, not a {arg_type}")
+            arg_type = self.arguments[0].exprtype(scope) if self.arguments else Nil()
+            if not scope.convertible(arg_type, union): raise Exception(f"{self.info}: Coroutine.call() expects a {union}, not a {arg_type}")
             return union
         if self.method != "result":
             raise Exception(f"{self.info}: Method {self.method} not available for type Coroutine.")
@@ -2864,7 +3757,7 @@ class FunctionLiteralCall(MethodCall):
 
     def codegen(self, scope):
         arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        args = [arg.codegen(scope) for arg in self.arguments]
+        args = [scope.evaluate(arg) for arg in self.arguments]
         rec_typ = self.receiver.exprtype(scope)
         for (i, arg) in enumerate(args):
             cast = scope.cast(arg, arg_types[i], rec_typ.param_types.data[i])
@@ -2878,13 +3771,39 @@ class FunctionLiteralCall(MethodCall):
         unwrap = UnwrapOp.create(operands=[self.receiver.codegen(scope)], result_types=[llvm.LLVMPointerType.opaque()])
         call_op = FPtrCallOp.create(operands=[unwrap.results[0], *args], attributes=attr_dict, result_types=result_types)
         scope.region.last_block.add_op(unwrap)
-        previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids)
+        unused = None if self.needs_cont else self.cont_region
+        mapping = {f"arg${i}":arg.info.id for i, arg in enumerate(self.arguments)} | {"ret":self.info.id}
+        mapping.update({name:scope.handlers[name].root for name in rec_typ.uses.data})
+        if self.cont_region: mapping["cont"] = self.cont_region
+        types = {arg.info.id:typ for arg, typ in zip(self.arguments, arg_types)} | {self.info.id:ret_typ}
+        facts = scope.type_env.function_constraints(rec_typ).map(mapping)
+        scope.check_output_regions(self.info, self.output_region_ids, facts, types)
+        pairs = enumerate(zip(self.arguments, rec_typ.param_types.data))
+        roots = {f"arg${i}":(arg.info.id, typ) for i, (arg, typ) in pairs}
+        names = tuple(name for name in self.output_region_names if name != self.cont_region)
+        frame = call_regions(scope, self.info.id, ret_typ, names, roots)
+        frame.layout = RegionResult.for_type(scope.type_env, rec_typ.return_type)
+        previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids, True, self.cont_region, unused, frame)
+        handler_names = tuple(rec_typ.uses.data)
+        rearrange = handler_names and handler_names != tuple(scope.handlers)
+        previous_handlers = scope.set_handler_frame(handler_names) if rearrange else None
         scope.region.last_block.add_op(call_op)
+        if previous_handlers is not None:
+            scope.region.last_block.add_op(llvm.CallOp("SetEffectFrame", previous_handlers, return_type=llvm.LLVMPointerType.opaque()))
         scope.restore_output_region_frame(previous_frame)
         if len(call_op.results) == 0: return
         return call_op.results[0]
 
     def apply_constraints(self, scope, ret_typ):
+        typ = self.receiver.exprtype(scope)
+        if self.needs_cont:
+            scope.capture_inputs(self.cont_region, [arg.info.id for arg in self.arguments], typ.uses.data)
+        if typ.uses.data or typ.relations != NoneAttr():
+            mapping = {f"arg${i}":arg.info.id for i, arg in enumerate(self.arguments)}
+            mapping.update({name:scope.handlers[name].root for name in typ.uses.data})
+            mapping.update({"ret":self.info.id, "cont":self.cont_region})
+            facts = scope.type_env.function_constraints(typ).map(mapping)
+            scope.points_to_facts = scope.points_to_facts.union(facts)
         if not ret_typ or is_value_type(ret_typ): return
         facts = scope.type_env.constraints_of(ret_typ).map({"self":self.info.id})
         facts.add((self.info.id, "==", self.info.id))
@@ -2892,17 +3811,26 @@ class FunctionLiteralCall(MethodCall):
 
     def exprtype(self, scope):
         rec_typ = self.receiver.exprtype(scope)
+        scope.require_handlers(self.info, rec_typ.uses.data)
+        self.handler_roots = tuple(scope.handlers[name].root for name in rec_typ.uses.data)
         if self.method != "call":
             raise Exception(f"{self.info}: Method {self.method} not available for type {rec_typ}.")
         if len(rec_typ.param_types.data) != len(self.arguments):
             raise Exception(f"{self.info}: number of arguments to .call() ({len(self.arguments)}) incompatible with reciever type {rec_typ}.")
         for i, param in enumerate(rec_typ.param_types.data):
-            if not scope.subtype(self.arguments[i].exprtype(scope), param):
+            if not scope.convertible(argument_type(scope, self.arguments[i], param), param):
                 raise Exception(f"{self.info}: argument type {self.arguments[i].exprtype(scope)} not subtype of declared parameter type {param} for parameter #{i + 1}")
         ret_typ = None if rec_typ.return_type == Nothing() else rec_typ.return_type
         layout = scope.type_env.region_layout(self.info.id, ret_typ)
         self.output_region_names = layout.names
         self.output_region_ids = layout.slots
+        if rec_typ.uses.data:
+            contract = scope.type_env.function_constraints(rec_typ)
+            captures = scope.type_env.can_capture(rec_typ.uses.data.values())
+            self.needs_cont = rec_typ.relations == NoneAttr() or captures or contract.relates("cont")
+            self.cont_region = scope.call_continuation(self.info, rec_typ.uses.data)
+            self.output_region_names = (*self.output_region_names, self.cont_region)
+            self.output_region_ids = (*self.output_region_ids, self.cont_region)
         self.apply_constraints(scope, ret_typ)
         return ret_typ
 
@@ -3059,7 +3987,7 @@ class BufferScatter(MethodCall):
         if idx_elem_type.bitwidth > 64:
             raise Exception(f"{self.info}: Indexation only supported with integers up to 64 bits in width.")
 
-        if not scope.subtype(value_tuple_type.types.data[0], rec_typ.elem_type):
+        if not scope.convertible(value_tuple_type.types.data[0], rec_typ.elem_type):
             raise Exception(f"{self.info}: Value being placed in buffer is of type {value_tuple_type}, but buffer is of type {rec_typ}.")
 
         self.temp_assign("receiver", self.temp_id("receiver"), self.receiver).typeflow(scope)
@@ -3087,7 +4015,12 @@ class BufferIndexation(Indexation):
 
     def apply_constraints(self, scope, elem_type):
         if is_value_type(elem_type): return
-        scope.points_to_facts.add((self.info.id, "<", self.receiver.info.id))
+        scope.points_to_facts.add((self.info.id, "<", self.receiver.info.id), Condition.references(elem_type))
+        names = scope.type_env.region_layout(self.info.id, elem_type).names
+        if len(names) < 2: return
+        facts = scope.type_env.constraints_of(elem_type).map({"self":self.info.id})
+        scope.points_to_facts = scope.points_to_facts.union(facts)
+        scope.points_to_facts.expose({name:self.info.id for name in names if name != self.info.id})
 
     def exprtype(self, scope):
         rec_typ = self.receiver.exprtype(scope)
@@ -3100,6 +4033,32 @@ class BufferIndexation(Indexation):
         elem_type = scope.simplify(rec_typ.elem_type)
         self.apply_constraints(scope, elem_type)
         return elem_type
+
+@dataclass
+class BufferCopyRange(MethodCall):
+
+    def exprtype(self, scope):
+        if len(self.arguments) != 4:
+            raise Exception(f"{self.info}: Buffer.copy_from takes a source, source index, destination index, and count.")
+        target = scope.simplify(self.receiver.exprtype(scope))
+        source = scope.simplify(self.arguments[0].exprtype(scope))
+        if source != target:
+            raise Exception(f"{self.info}: Buffer copying requires identical element types, not {source} and {target}.")
+        for argument in self.arguments[1:]:
+            typ = argument.exprtype(scope)
+            valid = isinstance(typ, Integer) and typ.bitwidth <= 64
+            if not valid: raise Exception(f"{self.info}: Buffer copy indices and count must be integers up to 64 bits wide.")
+        scope.points_to_facts.add((self.receiver.info.id, "<", self.arguments[0].info.id), Condition.references(target.elem_type))
+
+    def codegen(self, scope):
+        target = self.receiver.codegen(scope)
+        source = self.arguments[0].codegen(scope)
+        indices = [scope.cast(arg.codegen(scope), arg.exprtype(scope), Integer(64)) for arg in self.arguments[1:]]
+        elem_type = scope.simplify(self.receiver.exprtype(scope).elem_type)
+        operands = [target, source, *[index.results[0] for index in indices]]
+        if isinstance(elem_type, TypeParameter): operands.append(scope.get_parameterization(elem_type))
+        copy = BufferCopyRangeOp.create(operands=operands, attributes={"typ":elem_type.base_typ()})
+        scope.region.last_block.add_ops([*indices, copy])
 
 @dataclass
 class BufferSetIndex(MethodCall):
@@ -3122,7 +4081,7 @@ class BufferSetIndex(MethodCall):
     def apply_constraints(self, scope):
         value_type = self.arguments[1].exprtype(scope)
         if is_value_type(value_type): return
-        scope.points_to_facts.add((self.receiver.info.id, "<", self.arguments[1].info.id))
+        scope.points_to_facts.add((self.receiver.info.id, "<", self.arguments[1].info.id), Condition.references(value_type))
 
     def exprtype(self, scope):
         rec_typ = self.receiver.exprtype(scope)
@@ -3131,8 +4090,8 @@ class BufferSetIndex(MethodCall):
             raise Exception(f"{self.info}: Indexation currently only supported with integers.")
         if id_typ.bitwidth > 64:
             raise Exception(f"{self.info}: Indexation only supported with integers up to 64 bits in width.")
-        value_type = self.arguments[1].exprtype(scope)
-        if not scope.subtype(value_type, rec_typ.elem_type):
+        value_type = argument_type(scope, self.arguments[1], rec_typ.elem_type)
+        if not scope.convertible(value_type, rec_typ.elem_type):
             raise Exception(f"{self.info}: Value being placed in buffer is of type {value_type}, but buffer is of type {rec_typ}.")
         self.apply_constraints(scope)
 
@@ -3147,8 +4106,10 @@ class TupleIndexation(Indexation):
 
     def apply_constraints(self, scope):
         index_string = str(self.arguments[0].value)
-        scope.points_to_facts.add((self.receiver.info.id + "." + index_string, "==", self.info.id))
-        scope.points_to_facts.add((self.receiver.info.id, "<", self.receiver.info.id + "." + index_string))
+        member = self.receiver.exprtype(scope).types.data[self.arguments[0].value]
+        condition = Condition.references(scope.simplify(member))
+        scope.points_to_facts.add((self.receiver.info.id + "." + index_string, "==", self.info.id), condition)
+        scope.points_to_facts.add((self.receiver.info.id, "<", self.receiver.info.id + "." + index_string), condition)
 
     def exprtype(self, scope):
         rec_typ = self.receiver.exprtype(scope)
@@ -3169,8 +4130,9 @@ class TupleSetIndex(MethodCall):
 
     def apply_constraints(self, scope):
         index_string = str(self.arguments[0].value)
-        scope.points_to_facts.add((self.receiver.info.id + "." + index_string, "==", self.arguments[1].info.id))
-        scope.points_to_facts.add((self.receiver.info.id, "<", self.receiver.info.id + "." + index_string))
+        condition = Condition.references(scope.simplify(self.arguments[1].exprtype(scope)))
+        scope.points_to_facts.add((self.receiver.info.id + "." + index_string, "==", self.arguments[1].info.id), condition)
+        scope.points_to_facts.add((self.receiver.info.id, "<", self.receiver.info.id + "." + index_string), condition)
 
     def exprtype(self, scope):
         indexation = TupleIndexation(self.info, self.receiver, "_index", [self.arguments[0]])
@@ -3184,28 +4146,29 @@ class ClassMethodCall(MethodCall):
     def subexpressions(self):
         return [*self.arguments]
 
-    def resolved_receiver(self, scope):
+    def target_type(self, scope):
         return scope.type_env.validated_type(self.info, scope.simplify(self.receiver))
+
+    def resolved_receiver(self, scope):
+        target = self.target_type(scope)
+        if isinstance(target, TypeParameter): return scope.type_env.method_bound(target, "_Self_" + self.method)
+        return target
 
     def codegen(self, scope):
         rec_typ = self.resolved_receiver(scope)
         rec_class = scope.get_class(self.info, rec_typ)
+        target = self.target_type(scope)
 
-        arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        behavior = next(iter(behavior for behavior in rec_class.behaviors if behavior.applicable(rec_typ, scope, "_Self_" + self.method, arg_types)))
-        behavior_args = behavior.broad_param_types()
-        
-        args = [arg.codegen(scope) for arg in self.arguments]
-        for (i, arg) in enumerate(args):
-            cast = scope.cast(arg, arg_types[i], behavior_args[i])
-            unwrap = UnwrapOp(operands=[cast.results[0]], result_types=[behavior_args[i].base_typ()])
-            scope.region.last_block.add_ops([cast, unwrap])
-            args[i] = unwrap.results[0]
-        broad, specialized = self.simple_exprtype(scope)
         vtable_size = IntegerAttr.from_int_and_width(rec_class.vtable_size(), 64)
-
+        arg_types = [arg.exprtype(scope) for arg in self.arguments]
+        behavior = self.candidates(scope, rec_typ, "_Self_" + self.method, arg_types)[0]
+        
+        args = [scope.evaluate(arg) for arg in self.arguments]
+        converted_types = self.codegen_arguments(scope, behavior, rec_typ, arg_types, args)
+        broad, specialized = self.simple_exprtype(scope)
+        self.check_output_regions(scope, behavior, rec_typ, specialized)
         offset = IntegerAttr.from_int_and_width(behavior.offset, 32)
-        vptrs = ArrayAttr([t.symbol() if not isinstance(t, FatPtr) else NoneAttr() for t in arg_types])
+        vptrs = ArrayAttr([t.symbol() if not isinstance(t, FatPtr) else NoneAttr() for t in converted_types])
         ret_schema = broad.base_typ() if broad else llvm.LLVMVoidType()
         attr_dict = {
             "offset":offset,
@@ -3217,7 +4180,7 @@ class ClassMethodCall(MethodCall):
         }
         result_types = [broad] if broad else []
         ary_type = llvm.LLVMArrayType.from_size_and_type(len(args), llvm.LLVMPointerType.opaque())
-        parameterizations = self.parameterizations(arg_types, scope)
+        parameterizations = self.parameterizations(converted_types, scope, behavior)
         operands = [parameterizations, *args]
 
         #if(all(t in builtin_types.values() for t in arg_types)):
@@ -3229,28 +4192,48 @@ class ClassMethodCall(MethodCall):
         #    scope.region.last_block.add_op(call_op)
         #    return call_op.results[0] if len(call_op.results) > 0 else None
 
-        previous_frame = scope.set_output_region_frame(self.info, self.output_region_ids, self.needs_output_regions)
-        call_op = ClassMethodCallOp.create(operands=operands, attributes=attr_dict, result_types=result_types)
+        unused = None if self.needs_cont else self.cont_region
+        regions = self.output_region_ids
+        frame = self.region_frame(scope, behavior, target, specialized)
+        previous_frame = scope.set_output_region_frame(self.info, regions, self.needs_output_regions, self.cont_region, unused, frame)
+        call_type = ClassMethodCallOp
+        if isinstance(target, (TypeParameter, SelfType)):
+            call_type = TypeMethodCallOp
+            operands.insert(0, scope.get_parameterization(target))
+        call_op = call_type.create(operands=operands, attributes=attr_dict, result_types=result_types)
         scope.region.last_block.add_op(call_op)
         scope.restore_output_region_frame(previous_frame)
         if len(call_op.results) == 0: return None
-        cast = scope.cast(call_op.results[0], broad, specialized)
+        cast = behavior.cast_result(scope, call_op.results[0], broad, specialized, rec_typ, arg_types)
         scope.region.last_block.add_op(cast)
         return cast.results[0]
 
-    def parameterizations(self, arg_types, scope):
+    def parameterizations(self, arg_types, scope, behavior=None):
 
         # for each passed argument, add a parameterization representing its static type to the parameterizations array
         parameterizations = [scope.get_parameterization(t) for t in arg_types]
 
-        rec_typ = self.resolved_receiver(scope)
-        if rec_typ.type_params != NoneAttr():
-            for t in rec_typ.type_params:
-                parameterizations.append(scope.get_parameterization(t))
+        parameterizations.extend(self.result_parameterizations(behavior, scope))
+        pointer = llvm.LLVMPointerType.opaque()
+        ary = ParameterizationsArrayOp.create(operands=parameterizations, result_types=[pointer])
+        parameters = self.class_parameters(scope)
+        called_type = scope.get_parameterization(self.target_type(scope))
+        context = ClassContextOp.create(operands=[ary.results[0], parameters.result, parameters.bound, called_type], result_types=[pointer])
+        scope.region.last_block.add_ops([ary, context])
+        return context.results[0]
 
-        ary = ParameterizationsArrayOp.create(operands=parameterizations, result_types=[llvm.LLVMPointerType.opaque()])
-        scope.region.last_block.add_op(ary)
-        return ary.results[0]
+    def class_parameters(self, scope):
+        target = self.target_type(scope)
+        pointer = llvm.LLVMPointerType.opaque()
+        if isinstance(target, (TypeParameter, SelfType)):
+            descriptor = scope.get_parameterization(target)
+            parameters = ClassParametersOp.create(operands=[descriptor], result_types=[pointer, pointer])
+        else:
+            types = target.type_params.data if isinstance(target, FatPtr) and target.type_params != NoneAttr() else ()
+            values = [scope.get_parameterization(typ) for typ in types]
+            parameters = ClassParametersArrayOp.create(operands=values, result_types=[pointer, pointer])
+        scope.region.last_block.add_op(parameters)
+        return parameters
 
     def additional_constraint_mappings(self):
         return { "ret":self.info.id }
@@ -3259,17 +4242,22 @@ class ClassMethodCall(MethodCall):
         rec_typ = self.resolved_receiver(scope)
         rec_class = scope.get_class(self.info, rec_typ)
 
-        arg_types = [arg.exprtype(scope) for arg in self.arguments]
-        behaviors = [behavior for behavior in rec_class.behaviors if behavior.applicable(rec_typ, scope, "_Self_" + self.method, arg_types)]
+        name = "_Self_" + self.method
+        named = self.named_behaviors(scope, rec_typ, name)
+        arg_types = method_argument_types(scope, rec_typ, named, self.arguments)
+        behaviors = [b for b in named if b.applicable(rec_typ, scope, name, arg_types)]
         if len(behaviors) == 0:
             raise Exception(f"{self.info}: there exists no overload of class method {rec_typ.cls.data}.{self.method} compatible with argument types {arg_types}")
         if len(behaviors) > 1:
             raise Exception(f"{self.info}: invocation of {rec_typ.cls.data}.{self.method} with argument types {arg_types} is ambiguous.")
         behavior_decl = behaviors[0]
-        if any(isinstance(method.definition, AbstractMethodDef) for method in behavior_decl.methods):
+        if isinstance(self.target_type(scope), TypeParameter): check_variance(rec_class, behavior_decl.methods, self.info)
+        abstract = any(isinstance(method.definition, AbstractMethodDef) for method in behavior_decl.methods)
+        if not isinstance(self.target_type(scope), TypeParameter) and abstract:
             raise Exception(f"{self.info}: Class method {rec_typ.cls.data}.{self.method} has an abstract overload, and cannot be called directly.")
         broad = behavior_decl.broad_return_type()
-        specialized = behavior_decl.specialized_return_type(rec_typ, arg_types, scope)
+        specialized = behavior_decl.specialized_return_type(self.target_type(scope), arg_types, scope)
+        scope.type_env.visible_type(self.info, specialized)
         self.configure_output_regions(scope, behavior_decl, broad, specialized, rec_typ)
         self.apply_constraints(scope, behaviors[0], specialized, rec_typ)
         return broad, specialized
@@ -3296,11 +4284,19 @@ class IntrinsicCall(ClassMethodCall):
         return wrap.results[0]
 
     def exprtype(self, scope):
+        if "f16" in self.method: return Float(16)
+        if "f32" in self.method: return Float(32)
         if "f64" in self.method: return Float()
         if "i32" in self.method: return Integer(32)
         if "i64" in self.method: return Integer(64)
         if "i1" in self.method: return Bool()
         raise Exception(f"{self.info}: not implemented intrinsic {self.method} for type yet")
+
+def promote_vararg(arg, typ):
+    if isinstance(typ, Float) and typ.bitwidth < 64: return As(NodeInfo.from_info(arg.info, "promote"), arg, Float())
+    if isinstance(typ, Integer) and typ.bitwidth < 32:
+        return As(NodeInfo.from_info(arg.info, "promote"), arg, Integer(32))
+    return arg
 
 @dataclass
 class PrintCall(Expression):
@@ -3331,6 +4327,7 @@ class PrintCall(Expression):
 
     def exprtype(self, scope):
         arg_type = self.args[0].exprtype(scope)
+        self.args = [promote_vararg(self.args[0], arg_type), *self.args[1:]]
         if not is_named_fatptr(arg_type, "String"): return Integer(32)
         if not self.conversion:
             self.conversion = MethodCall(NodeInfo.from_info(self.info, "c_string"), self.args[0], "c_string", [])
@@ -3353,83 +4350,8 @@ class PrintFCall(Expression):
         return wrap.results[0]
 
     def exprtype(self, scope):
-        self.args[0].exprtype(scope)
+        self.args = [promote_vararg(arg, arg.exprtype(scope)) for arg in self.args]
         return Integer(32)
-
-@dataclass
-class Format(Expression):
-    arg: Expression
-
-    @property
-    def subexpressions(self):
-        return [self.arg]
-
-    @property
-    def created_ids(self):
-        buffer_ids = {
-            NodeInfo.from_info(self.info, "buffer").id,
-            NodeInfo.from_info(self.info, "create_buf").id,
-        }
-        return {self.info.id, *buffer_ids} | super().created_ids
-
-    def codegen(self, scope):
-
-        arg_type = self.arg.exprtype(scope)
-
-        if arg_type == Nil():
-            return StringLiteral(self.info, "nil").codegen(scope)
-
-        if isinstance(self.arg, IntegerLiteral):
-            return StringLiteral(self.info, f"{self.arg.value}").codegen(scope)
-
-        if isinstance(self.arg, BoolLiteral):
-            return StringLiteral(self.info, ["true", "false"][arg.value]).codegen(scope)
-
-        # Future: add branch for non-literal Bool operand
-
-        create_buffer, buf_name, buf_id, n_bytes_name, string = self.construction_nodes(self.exprtype(scope))
-        assign = Assignment(NodeInfo.from_info(self.info, "assign_buf"), buf_id, create_buffer)
-        assign.codegen(scope)
-        attr_dict = {"typ":arg_type.base_typ()}
-        operands = [buf_id.codegen(scope), self.arg.codegen(scope)]
-        format_op = FormatOp.create(operands=operands, attributes=attr_dict, result_types=[Integer(32)])
-        scope.region.last_block.add_op(format_op)
-        scope.symbol_table[n_bytes_name] = format_op.results[0]
-        scope.type_table[n_bytes_name] = Integer(32)
-        return string.codegen(scope)
-
-    def construction_nodes(self, self_type):
-        capacity = IntegerLiteral(NodeInfo.from_info(self.info, "thirty_two"), 32, 32)
-        create_buffer = CreateBuffer(NodeInfo.from_info(self.info, "create_buf"), Buffer([Integer(8)]), capacity)
-        buf_name = self.info.id + "_temp_buf"
-        buf_id = Identifier(self.info, buf_name)
-        n_bytes_name = self.info.id + "_n_bytes"
-        n_bytes_id = Identifier(self.info, n_bytes_name)
-        one = IntegerLiteral(NodeInfo.from_info(self.info, "one"), 1, 32)
-        corrected_bytes = Arithmetic(NodeInfo.from_info(self.info, "n_bytes_minus_one"), n_bytes_id, "SUB", one)
-        obj_name = self.info.id + "_string_literal"
-        string = ObjectCreation(self.info, obj_name, self_type, [buf_id, corrected_bytes, corrected_bytes, capacity])
-        return create_buffer, buf_name, buf_id, n_bytes_name, string
-
-    def exprtype(self, scope):
-        arg_type = self.arg.exprtype(scope)
-        if arg_type == Nil():
-            return StringLiteral(self.info, "nil").exprtype(scope)
-        if isinstance(self.arg, IntegerLiteral):
-            return StringLiteral(self.info, f"{self.arg.value}").exprtype(scope)
-        if isinstance(self.arg, BoolLiteral):
-            return StringLiteral(self.info, ["true", "false"][self.arg.value]).exprtype(scope)
-        self_type = scope.visible_fatptr(self.info, "String")
-        self.apply_constraints(scope, self_type)
-        return self_type
-
-    def apply_constraints(self, scope, self_type):
-        create_buffer, buf_name, _buf_id, n_bytes_name, string = self.construction_nodes(self_type)
-        facts = [
-            (buf_name, "==", create_buffer.info.id),
-        ]
-        types = {buf_name:create_buffer.exprtype(scope), n_bytes_name:Integer(32)}
-        self.typeflow_temp(scope, types, facts, [string])
 
 @dataclass
 class CttzCall(Expression):
@@ -3444,14 +4366,17 @@ class CttzCall(Expression):
         arg_type = self.args[0].exprtype(scope)
         cttz_op = CttzOp.make(arg, arg_type)
         scope.region.last_block.add_op(cttz_op)
-        return cttz_op.results[0]
+        count = cttz_op.results[0]
+        cast = scope.cast(count, count.type, Integer(32))
+        scope.region.last_block.add_op(cast)
+        return cast.results[0]
 
     def exprtype(self, scope):
         if len(self.args) != 1:
             raise Exception(f"{self.info}: cttz call should take 1 argument, not {len(self.args)}")
         arg_type = self.args[0].exprtype(scope)
-        if not (isinstance(arg_type, Tuple) and arg_type.is_bitvector):
-            raise Exception(f"{self.info}: cttz call currently only implemented for Tuple[N x Bool], not {arg_type}")
+        if not isinstance(arg_type, Integer) and not (isinstance(arg_type, Tuple) and arg_type.is_bitvector):
+            raise Exception(f"{self.info}: cttz requires an integer or Tuple[N x bool], not {arg_type}")
         return Integer(32)
 
 @dataclass
@@ -3474,7 +4399,7 @@ class BlsrCall(Expression):
             raise Exception(f"{self.info}: blsr call should take 1 argument, not {len(self.args)}")
         arg_type = self.args[0].exprtype(scope)
         if not (isinstance(arg_type, Tuple) and arg_type.is_bitvector):
-            raise Exception(f"{self.info}: blsr call currently only implemented for Tuple[N x Bool], not {arg_type}")
+            raise Exception(f"{self.info}: blsr call currently only implemented for Tuple[N x bool], not {arg_type}")
         return arg_type
 
 @dataclass
@@ -3493,29 +4418,55 @@ class SizeOfCall(Expression):
         return wrap.results[0]
 
     def exprtype(self, scope):
+        scope.type_env.visible_type(self.info, scope.simplify(self.typ))
         return Integer(64)
+
+@dataclass(frozen=True)
+class Construction:
+    receiver: SelfType
+    arguments: tuple[TypeAttribute, ...]
+    info: NodeInfo = field(compare=False)
+
+    def check(self, method, scope):
+        body = Scope(scope)
+        body.type_env = TypeEnvironment(method.type_env)
+        receiver = method.cls.type()
+        body.type_env.add_alias(self.receiver, SelfType.of(receiver))
+        args = [body.simplify(arg) for arg in self.arguments]
+        candidates = [b for b in method.cls.behaviors if b.applicable(receiver, body, "init", args)]
+        name = f"{method.definition.defining_class.name}.{method.definition.name.removeprefix('_Self_')}"
+        info = f"{method.cls.info}: Inherited {name} constructs Self at {self.info}"
+        if len(candidates) != 1: raise Exception(f"{info}: No unique initializer in {method.cls.name} for {args}.")
+        candidates[0].check_constructor(info, receiver, args, body)
+
 
 @dataclass
 class ObjectCreation(Expression):
     anon_name: str
     type: TypeAttribute
     arguments: List[Expression]
-    method: "ClassMethodCall" = None
+    method: Expression | None = None
     initializer: Optional[MethodCall] = field(default=None, init=False, repr=False, compare=False)
+
+    def bind_type(self, scope, expected):
+        self.type = scope.type_env.constructor_context(self.info, self.type, expected)
 
     @property
     def subexpressions(self):
-        return [*self.arguments]
+        return [self.method] if self.method else [*self.arguments]
 
     @property
     def created_ids(self):
-        init_regions = set(self.initializer.output_region_ids) if self.initializer else set()
+        # Unused physical ABI slots must not become local regions.
+        initializer = self.initializer
+        init_regions = set(initializer.output_region_ids) & initializer.created_ids if initializer else set()
         created_ids = {self.info.id, *getattr(self, "hidden_region_ids", set()), *init_regions}
         return created_ids | self.exception_info().created_ids | super().created_ids
 
     @property
     def deferred_region_ids(self):
-        init_regions = set(self.initializer.output_region_ids) if self.initializer else set()
+        initializer = self.initializer
+        init_regions = set(initializer.output_region_ids) & initializer.deferred_region_ids if initializer else set()
         return init_regions | super().deferred_region_ids
 
     def exception_info(self):
@@ -3528,34 +4479,34 @@ class ObjectCreation(Expression):
 
         self_type = self.exprtype(scope)
         if self.method: return self.method.codegen(scope)
-        input_types = [arg.exprtype(scope) for arg in self.arguments]
-        inputs = [arg.codegen(scope) for arg in self.arguments]
-        
-        for (i, arg) in enumerate(inputs):
-            unwrap = UnwrapOp(operands=[arg], result_types=[input_types[i].base_typ()])
-            scope.region.last_block.add_op(unwrap)
-            inputs[i] = unwrap.results[0]
-        cls = scope.get_class(self.info, self_type)
-        n_data_fields = len([f for f in cls.fields() if not isinstance(f.declaration, TypeFieldDecl)])
-        parameterizations = self.parameterizations(cls, self_type, scope)
-        num_data_fields = IntegerAttr.from_int_and_width(n_data_fields, 32)
-        region_name = scope.region_mapping[self.info.id] if self.info.id in scope.region_mapping else ""
-        region = scope.region_for_expr(self.info.id)
-        class_name = StringAttr(cls.symbol_name())
-        hidden_regions = self.hidden_region_operands(scope, cls)
-        new_op = NewOp.make(parameterizations, cls.base_typ(), class_name, num_data_fields, region_name, self_type, region, hidden_regions)
-        scope.region.last_block.add_op(new_op)
-        scope.symbol_table[self.anon_name] = new_op.results[0]
+        arguments = [scope.evaluate(arg) for arg in self.arguments]
+        if isinstance(self_type, SelfType):
+            value = allocate_self(scope, self.info, self_type)
+        else:
+            cls = scope.get_class(self.info, self_type)
+            n_data_fields = len(cls.stored_data_fields())
+            parameterizations = self.parameterizations(cls, self_type, scope)
+            field_count = IntegerAttr.from_int_and_width(n_data_fields, 32)
+            region_name = scope.region_mapping[self.info.id] if self.info.id in scope.region_mapping else ""
+            region = scope.region_for_expr(self.info.id)
+            if region_name and region is None: raise Exception(f"{self.info}: No allocation handle for {cls.name} in {region_name}.")
+            class_name = StringAttr(cls.symbol_name())
+            hidden_regions = self.hidden_region_operands(scope, cls)
+            new_op = NewOp.make(parameterizations, cls.base_typ(), class_name, field_count, region_name, self_type, region, hidden_regions)
+            scope.region.last_block.add_op(new_op)
+            value = new_op.results[0]
+            initialize_fields(scope, cls, value, lambda name: scope.region_operand(f"{self.info.id}.{name}"))
+        scope.symbol_table[self.anon_name] = value
         scope.type_table[self.anon_name] = self_type
 
-        self.initializer.codegen(scope)
+        self.initializer.codegen(scope, arguments)
 
         exception_type = FatPtr.basic("Exception")
         is_exception = scope.subtype(self_type, exception_type)
         if is_exception:
             self.exception_info().codegen(scope)
 
-        return new_op.results[0]
+        return value
 
     def hidden_region_operands(self, scope, cls):
         return [self.hidden_region_operand(scope, cls, region) for region in cls.hidden_virtual_regions()]
@@ -3592,6 +4543,7 @@ class ObjectCreation(Expression):
         param_types = method.param_types()
         arg_ancestors = []
         for arg_type, param_type in zip(arg_types, param_types):
+            if isinstance(arg_type, SelfType): arg_type = arg_type.upper()
             ancestors = scope.ancestors(arg_type)
             matching_ancestor = next((anc for anc in ancestors if scope.matches(anc, param_type)), None)
             if not matching_ancestor: return None
@@ -3611,32 +4563,53 @@ class ObjectCreation(Expression):
         #print(f"deduced type {deduced_candidates[0]} for {simplified_type}.new with argument types {arg_types}")
         raise Exception(f"{self.info}: Could not deduce type parameters from {simplified_type}.new with argument types {arg_types}")
 
-    def factory_is_current_method(self, scope, behavior):
+    def factory_is_current_method(self, scope, behavior, receiver_type, input_types):
         if not scope.method: return False
         current = scope.method.definition
         if not isinstance(current, ClassMethodDef): return False
         if current.name != "_Self_new": return False
-        definitions = {method.definition for method in behavior.methods}
+        def possible(method):
+            params = [scope.specialize([method.cls.type()], [receiver_type], param) for param in method.param_types()]
+            return all(types_overlap(scope.type_env, arg, param) for arg, param in zip(input_types, params))
+        definitions = {method.definition for method in behavior.methods if possible(method)}
         if current not in definitions: return False
         if definitions == {current}: return True
         raise Exception(f"{self.info}: construction may recursively dispatch to the current Self.new")
 
+    def check_init(self, scope, behavior, receiver, args):
+        if not isinstance(receiver, SelfType) and not any(method.missing_init_fields for method in behavior.methods): return
+        converted = tuple(behavior.argument_types(receiver, args, scope))
+        behavior.check_constructor(self.info, receiver, converted, scope)
+        if not isinstance(receiver, SelfType) or scope.constructions is None: return
+        use = Construction(receiver, converted, self.info)
+        if use not in scope.constructions: scope.constructions.append(use)
+
     def exprtype(self, scope):
         if self.method: return self.method.exprtype(scope)
         simplified_type = scope.type_env.qualify(self.type, self.info)
+        if isinstance(simplified_type, TypeParameter):
+            self.method = ClassMethodCall(self.info, simplified_type, "new", self.arguments)
+            return self.method.exprtype(scope)
+        if isinstance(simplified_type, Buffer):
+            if len(self.arguments) != 1: raise Exception(f"{self.info}: Buffer construction requires one size argument.")
+            self.method = CreateBuffer(self.info, simplified_type, self.arguments[0])
+            return self.method.exprtype(scope)
         if isinstance(simplified_type, FatPtr) and simplified_type.cls.data == "Buffer":
             raise Exception(f"{self.info}: Buffer type must be parameterized, like Buffer[i8] or Buffer[f64]")
         cls = scope.get_class(self.info, simplified_type)
         cls.ensure_layout_conformant(self.info)
-        input_types = [arg.exprtype(scope) for arg in self.arguments]
+        named = [b for b in cls.behaviors if b.name in ("_Self_new", "init") and b.arity == len(self.arguments)]
         if simplified_type.type_params == NoneAttr() and len(cls.type_parameters) > 0:
+            input_types = method_argument_types(scope, cls.type(), named, self.arguments)
             simplified_type = self.deduce_type_parameters(simplified_type, input_types, scope)
         simplified_type = scope.type_env.validated_type(self.info, simplified_type)
+        input_types = method_argument_types(scope, simplified_type, named, self.arguments)
 
         factory_behaviors = [behavior for behavior in cls.behaviors if behavior.applicable(simplified_type, scope, "_Self_new", input_types)]
         if len(factory_behaviors) > 1:
             raise Exception(f"{self.info}: invocation of {simplified_type}.new with argument types {input_types} is ambiguous.")
-        if len(factory_behaviors) == 1 and not self.factory_is_current_method(scope, factory_behaviors[0]):
+        factory = factory_behaviors[0] if factory_behaviors else None
+        if factory and not self.factory_is_current_method(scope, factory, simplified_type, input_types):
             self.method = ClassMethodCall(self.info, simplified_type, "new", self.arguments)
             return self.method.exprtype(scope)
 
@@ -3647,18 +4620,19 @@ class ObjectCreation(Expression):
         if len(behaviors) > 1:
             raise Exception(f"{self.info}: invocation of {simplified_type}.init with argument types {input_types} is ambiguous.")
         behavior = behaviors[0]
-        if any(isinstance(elem.definition, AbstractMethodDef) for elem in cls.vtable() if isinstance(elem, Method)):
-            offender = next(elem for elem in cls.vtable() if isinstance(elem, Method) and isinstance(elem.definition, AbstractMethodDef))
+        self.check_init(scope, behavior, simplified_type, input_types)
+        offender = cls.abstract_method()
+        if offender:
             raise Exception(f"{self.info}: Cannot instantiate class {simplified_type} with abstract method {offender.definition.name} defined in class {offender.definition.defining_class.name}")
         hidden_suffixes = {cls.region_suffix(region.name) for region in cls.hidden_virtual_regions()}
         self.hidden_region_ids = {f"{root}.{suffix}" for root in (self.info.id, self.anon_name) for suffix in hidden_suffixes}
         for root in (self.info.id, self.anon_name):
             type_constraints = scope.type_env.constraints_of(simplified_type).map({"self":root})
-            for fact in type_constraints._set: scope.points_to_facts.add(fact)
+            scope.points_to_facts = scope.points_to_facts.union(type_constraints)
         scope.type_table[self.anon_name] = simplified_type
         anon_id = Identifier(self.info, self.anon_name)
         if not self.initializer:
-            self.initializer = MethodCall(NodeInfo.from_info(self.info, "init_call"), anon_id, "init", self.arguments)
+            self.initializer = InitCall(NodeInfo.from_info(self.info, "init_call"), anon_id, "init", self.arguments)
         self.initializer.exprtype(scope)
         result_regions = type_region_param_names(scope, self.info.id, simplified_type)
         object_regions = type_region_param_names(scope, self.anon_name, simplified_type)
@@ -3669,6 +4643,7 @@ class ObjectCreation(Expression):
 
 @dataclass
 class ExternDef(Statement):
+    uses = ()
     name: str
     constraints : Constraints
     params: List['VarDecl']
@@ -3710,7 +4685,8 @@ class ExternDef(Statement):
         return self._return_type
 
     def typeflow(self, scope):
-        for i, param in enumerate(self.params): param.typeflow(scope)
+        param_scope = Scope(scope)
+        for param in self.params: param.typeflow(param_scope)
 
 @dataclass
 class FunctionDef(Statement):
@@ -3724,9 +4700,15 @@ class FunctionDef(Statement):
     hasreturn: bool
     insertion_points: dict = field(default_factory=dict)
     region_mapping: dict = field(default_factory=dict)
+    borrowed_regions: set[str] = field(default_factory=set)
     liveness_at_start: dict = field(default_factory=dict)
     output_region_slots: tuple[str, ...] = field(default_factory=tuple)
     module_id: Optional[ModuleId] = field(default=None, repr=False, compare=False)
+    uses: tuple['VarDecl', ...] | None = None
+    type_env: TypeEnvironment = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        if self.uses is None: self.uses = default_uses(self.info)
 
     @property
     def definition(self):
@@ -3736,13 +4718,17 @@ class FunctionDef(Statement):
     def provides_output_regions(self):
         return True
 
+    def derived_results(self, scope, layout):
+        inputs = {param.name:self.type_env.simplify(param.type(self.type_env)) for param in self.params}
+        return result_sources(scope, layout, inputs, self._constraints)
+
     def ensure_conformant(self, comp_unit, node_info):
         return
 
     def symbol_name(self):
         if self.name == "report_exception":
             return self.name
-        return f"_fn_{self.module_id}${safe_name_part(self.name)}"
+        return f"{self.module_id}.{safe_name_part(self.name)}"
 
     def codegen(self, scope):
         symbol_name = self.symbol_name()
@@ -3753,8 +4739,10 @@ class FunctionDef(Statement):
         body_scope.symbol_table = {}
         body_scope.set_live_regions(self.liveness_at_start)
         self.wrap_params(body_scope)
+        body_scope.receive_handlers(self.uses)
         body_scope.receive_output_regions(self.output_region_slots)
-        self.body.codegen(body_scope)
+        body_scope.region_inputs.bind(body_scope, self.derived_results(body_scope, body_scope.region_signature.layout))
+        body_scope.codegen_body(self.body)
         result_type = self.return_type()
         result_type = scope.simplify(result_type).base_typ() if result_type else llvm.LLVMVoidType()
         attr_dict = {
@@ -3783,17 +4771,29 @@ class FunctionDef(Statement):
 
     @property
     def constraints(self):
-        constraints = self._constraints.copy()
+        return self.constraints_for()
+
+    def constraints_for(self, body_scope=None, annotations=None):
+        annotations = self._constraints if annotations is None else annotations
+        if not self.uses and "cont" in annotations.roots() and not any(param.name == "cont" for param in self.params):
+            raise Exception(f"{self.info}: The cont region requires a uses clause.")
+        constraints = annotations.copy()
         if self.should_infer_all_alias(constraints): constraints.all_alias = True
-        if not constraints.all_alias: return constraints
-        roots = [param.name for param in self.params]
-        if self.return_type(): roots.append("ret")
-        constraints = constraints.union(Constraints(alias_groups=(roots,)))
-        constraints.all_alias = False
-        return constraints
+        if constraints.all_alias:
+            roots = [param.name for param in self.params]
+            if self.return_type(): roots.append("ret")
+            constraints = constraints.union(Constraints(alias_groups=(roots,)))
+            constraints.all_alias = False
+        types = {param.name:param.type(self.type_env) for param in (*self.params, *self.uses)}
+        types["ret"] = self.return_type()
+        return constraints.typed(self.type_env, types)
 
     def should_infer_all_alias(self, constraints):
-        return (not constraints.no_alias) and len(constraints._set) == 0 and len(constraints.alias_groups) == 0
+        if constraints.no_alias or constraints._set or constraints.alias_groups: return False
+        references = sum(not is_value_type(param.type(self.type_env)) for param in self.params)
+        result = self.return_type()
+        value_result = result is None or is_value_type(self.type_env.simplify(result))
+        return not (references == 1 and value_result)
 
     def check_lifetime_constraints(self, body_scope):
         check_function_lifetime_constraints(self, body_scope)
@@ -3812,17 +4812,19 @@ class FunctionDef(Statement):
     def typeflow(self, scope):
         if self.name[0].isupper():
             raise Exception(f"{self.info}: Function names should not be capitalized.")
+        if self.uses and any(param.name == "cont" for param in (*self.params, *self.uses)):
+            raise Exception(f"{self.info}: cont is reserved for the continuation region in effectful functions.")
         body_scope = Scope(scope, method=self)
         body_scope.points_to_facts = Constraints()
         body_scope.type_table = {}
         body_scope.symbol_table = {}
         for i, param in enumerate(self.params):
             param_type = param.type(scope.type_env)
-            param.typeflow(scope)
+            param.typeflow(body_scope)
             body_scope.type_table[param.name] = param_type
+        body_scope.receive_handlers(self.uses)
         self.body.typeflow(body_scope)
-        if not self.hasreturn and self.return_type():
-            raise Exception(f"{self.info}: Function declares return type {self.return_type()} yet has no return statement.")
+        self.body.check_result(self)
         self.check_lifetime_constraints(body_scope)
 
 @dataclass
@@ -3839,10 +4841,28 @@ class MethodDef(Statement):
     insertion_points: dict
     region_mapping: dict
     liveness_at_start: dict
+    uses: tuple['VarDecl', ...] = ()
+
+    @cached_property
+    def may_construct(self):
+        pending = [self.body]
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, Node) or id(node) in seen: continue
+            seen.add(id(node))
+            if isinstance(node, (Alias, ObjectCreation, Into)): return True
+            if isinstance(node, DeferredNameAccessCall) and node.attrs[-1] == "new": return True
+            pending.extend(node.children())
+        return False
 
     @property
     def mangled_name(self):
-        return self.name + "_" + clean_param_names(self.params)
+        name = self.name + "_" + clean_param_names(self.params)
+        if self.variant: return f"{name.rstrip('_')}__case{self.variant}"
+        return name
+
+    variant = 0
 
     @property
     def arity(self):
@@ -3850,20 +4870,24 @@ class MethodDef(Statement):
 
     def __init__(self, info, name, body, params=None, constraints=None, type_params=None, return_type=None, yield_type=None):
         self.info = info
+        self.uses = default_uses(info)
         self.name = name
         self.body = body
         self._return_type = return_type
         
         self.type_params = type_params or []
+        self.bounds = []
         self.params = params or []
         
         self._constraints = constraints or Constraints()
+        self.inherit_contract = True
         self.yield_type = yield_type or Union.from_list([FatPtr.basic("Exception"), Nil()])
 
         self.defining_class = None
         self.hasreturn = False
         self.insertion_points = {}
         self.region_mapping = {}
+        self.borrowed_regions = set()
         self.liveness_at_start = {}
         self.output_region_names = ()
         self.output_region_slots = ()
@@ -3872,15 +4896,27 @@ class MethodDef(Statement):
         #debug_print(f"codegenning {self.defining_class.name}.{self.name}")
         if self.qualified_name() in scope.comp_unit.codegenned: return
         body_scope = Scope(scope)
+        self.bind_self_type(body_scope)
         body_scope.set_region_plan(self)
         arg_types = scope.behavior.broad_param_types()
         self.wrap_self(body_scope)
         self.wrap_params(body_scope, arg_types)
+        tail = self.tail_call(body_scope)
+        if tail:
+            value = body_scope.symbol_table[self.params[-1].name]
+            attrs = {"method":SymbolRefAttr(self.qualified_name())}
+            entry = TailEntryOp.create(operands=[value], attributes=attrs, result_types=[EffectLayout.tail])
+            body_scope.region.block.add_op(entry)
+            body_scope.tail_resumes[tail.info.id] = entry.results[0]
+        body_scope.receive_handlers(self.uses)
 
         body_scope.set_live_regions(self.liveness_at_start)
         body_scope.receive_output_regions(self.output_region_slots)
-        self.body.codegen(body_scope)
+        body_scope.region_inputs.bind(body_scope, self.derived_results(body_scope))
+        self.store_fields(body_scope)
+        body_scope.codegen_body(self.body)
         result_type = scope.behavior.broad_return_type().base_typ() if scope.behavior.broad_return_type() else llvm.LLVMVoidType()
+        self.verify_native_signature(body_scope, result_type)
         attr_dict = {
             "func_name":StringAttr(self.qualified_name()),
             "result_type":result_type,
@@ -3891,15 +4927,79 @@ class MethodDef(Statement):
         scope.region.last_block.add_op(func_op)
         scope.comp_unit.codegenned.add(self.qualified_name())
 
+        if not self.has_result_entry(): return
+        uses_result = any(isinstance(op, (RegionOutputOp, OutputRegionOp)) for op in func_op.walk())
+        self.emit_result_entry(scope, uses_result)
+        if isinstance(body_scope.simplify(self._return_type), SelfType):
+            receiver_entry(scope, self, uses_result)
+
+    def tail_call(self, scope):
+        if self.name == "init" or self.return_type() or not self.params: return None
+        if self.params[-1].type(scope.type_env) != Coro(): return None
+        statements = self.body.statements
+        if statements and type(statements[-1]) is Return: statements = statements[:-1]
+        if not statements or not isinstance(statements[-1], ExpressionStatement): return None
+        call = statements[-1].expr
+        if isinstance(call, DeferredNameAccessCall): call = call.resolve(scope)
+        if not isinstance(call, MethodCall) or call.method != "call" or call.arguments: return None
+        if not isinstance(call.receiver, Identifier) or call.receiver.name != self.params[-1].name: return None
+        return call
+
     def interface_codegen(self, scope):
         #debug_print(f"interface codegenning {self.defining_class.name}.{self.name}")
         if self.qualified_name() in scope.comp_unit.codegenned: return
-        arg_types = [t.base_typ() for t in scope.behavior.broad_param_types()]
-        result_type = scope.behavior.broad_return_type().base_typ() if scope.behavior.broad_return_type() else llvm.LLVMVoidType()
-        func = llvm.FuncOp(self.qualified_name(), llvm.LLVMFunctionType(arg_types, result_type), llvm.LinkageAttr("external"))
-        scope.comp_unit.toplevel_ops.append(func)
-        scope.region.last_block.add_op(func)
+        signature = self.native_signature()
+        declaration = func.FuncOp.external(self.qualified_name(), signature.inputs.data, signature.outputs.data)
+        scope.comp_unit.toplevel_ops.append(declaration)
+        scope.region.last_block.add_op(declaration)
         scope.comp_unit.codegenned.add(self.qualified_name())
+
+        if self.has_result_entry(): self.emit_result_entry(scope, None)
+
+    def has_result_entry(self):
+        return (not isinstance(self, (Getter, Setter, ClassMethodDef, AbstractMethodDef)) and self.name != "init"
+                and self.return_type() is not None and self._constraints.relates("ret"))
+
+    def emit_result_entry(self, scope, uses_result):
+        function = self.result_entry(uses_result)
+        scope.region.last_block.add_op(function)
+        scope.comp_unit.toplevel_ops.append(function)
+
+    def result_entry(self, uses_result):
+        name = self.qualified_name() + "$result_entry"
+        ptr = llvm.LLVMPointerType.opaque()
+        if uses_result is None: return func.FuncOp.external(name, [ptr], [ptr])
+        block = Block(arg_types=[ptr])
+        target = block.args[0]
+        if not uses_result:
+            addr = AddrOfOp.from_string(self.qualified_name())
+            block.add_op(addr)
+            target = addr.results[0]
+        block.add_op(func.Return(target))
+        return func.FuncOp(name, ([ptr], [ptr]), region=Region([block]))
+
+    def native_behavior(self):
+        owner = self.defining_class.cls
+        return next(item for item in owner.behaviors if any(method.definition is self for method in item.methods))
+
+    def derived_results(self, scope):
+        if self.name == "init" or not self._constraints._set: return {}
+        roots = self.root_types(scope)
+        layout = RegionResult.for_method(scope.type_env, self._return_type)
+        return result_sources(scope, layout, roots, self._constraints)
+
+    def native_signature(self):
+        behavior = self.native_behavior()
+        prefix = [] if isinstance(self, ClassMethodDef) else [FatPtr.basic("").base_typ()] * 2
+        inputs = [*prefix, llvm.LLVMPointerType.opaque(), *(typ.base_typ() for typ in behavior.broad_param_types())]
+        result = behavior.broad_return_type()
+        return FunctionType.from_lists(inputs, [result.base_typ()] if result else [])
+
+    def verify_native_signature(self, body, result):
+        results = [] if result == llvm.LLVMVoidType() else [result]
+        actual = FunctionType.from_lists([arg.type for arg in body.region.block.args], results)
+        if actual != self.native_signature():
+            raise ValueError(f"Emitted method signature does not match its declaration: {self.qualified_name()}")
 
     def qualified_name(self):
         return class_member_symbol_name(self.defining_class.module_id, self.defining_class.name, self.mangled_name)
@@ -3907,42 +5007,43 @@ class MethodDef(Statement):
     def return_type(self):
         return self.defining_class.type_env.simplify(self._return_type)
 
+    def bind_self_type(self, scope):
+        owner = scope.simplify(self.defining_class.cls.type())
+        if isinstance(owner, FatPtr): scope.type_env.add_alias(FatPtr.basic("Self"), SelfType.of(owner))
+
     def wrap_self(self, body_scope):
         body_block = body_scope.region.block
-        self_typ = body_scope.simplify(self.defining_class.cls.type())
-        self_arg = body_block.insert_arg(self_typ.base_typ(), 0)
-        unused = body_block.insert_arg(self_typ.base_typ(), 1)
-        refer = WrapOp.make(self_arg, self_typ)
-        cast = body_scope.cast(refer.results[0], self_typ, self_typ)
+        self_typ = body_scope.simplify(FatPtr.basic("Self"))
+        receiver_type = self_typ if boxed_type(self_typ) else Any()
+        self_arg = body_block.insert_arg(receiver_type.base_typ(), 0)
+        unused = body_block.insert_arg(receiver_type.base_typ(), 1)
+        refer = WrapOp.make(self_arg, receiver_type)
+        if isinstance(self.defining_class, PrimitiveDef): cast = UnboxOp.exact(refer.results[0], self_typ)
+        else: cast = body_scope.cast(refer.results[0], receiver_type, self_typ)
         body_block.add_ops([refer, cast])
         body_scope.symbol_table["self"] = cast.results[0]
         body_scope.type_table["self"] = self_typ
 
-    def wrap_params(self, body_scope, arg_types):
+    def wrap_params(self, body_scope, arg_types, param_types=None):
         body_block = body_scope.region.block
         type_param_list = body_block.insert_arg(llvm.LLVMPointerType.opaque(), 2)
         body_scope.symbol_table["local_parameterizations"] = type_param_list
         body_scope.type_table["local_parameterizations"] = ReifiedType()
         for i, param in enumerate(self.params):
-            param_type = body_scope.simplify(param.type(body_scope.type_env))
+            param_type = param.type(body_scope.type_env)
+            if param_types is not None: param_type = param_types[i]
             arg = body_block.insert_arg(arg_types[i].base_typ(), i + 3)
             wrap = WrapOp.make(arg, arg_types[i])
             cast = body_scope.cast(wrap.results[0], arg_types[i], param_type)
             body_block.add_ops([wrap, cast])
             body_scope.symbol_table[param.name] = cast.results[0]
             body_scope.type_table[param.name] = param_type
+
+    def store_fields(self, body_scope):
+        for param in self.params:
             if "@" not in param.name: continue
-            field = next(field for field in self.defining_class.cls.fields() if field.declaration.name == param.name)
-            field_type = field.type()
-            offset = IntegerAttr.from_int_and_width(field.offset, IntegerType(64))
-            operands = [body_scope.symbol_table["self"]]
-            vtable_bytes = IntegerAttr.from_int_and_width(self.defining_class.cls.vtable_size() * 8, 32)
-            original_type = field.declaration.type(body_scope.type_env)
-            attr_dict = {"offset":offset, "vtable_bytes":vtable_bytes, "original_type":original_type.base_typ()}
-            cast = body_scope.cast(body_scope.symbol_table[param.name], param_type, original_type)
-            operands = [body_scope.symbol_table["self"], cast.results[0]]
-            set_field = SetFieldOp.create(operands=operands, attributes=attr_dict)
-            body_block.add_ops([cast, set_field])
+            value = body_scope.symbol_table[param.name]
+            FieldAssignment.store(body_scope, param.info, param.name, value, body_scope.type_table[param.name])
 
     def overridden_methods(self):
         parents_methods = (meth for meth in self.defining_class.cls.parents_methods() if meth.name == self.name)
@@ -3955,27 +5056,27 @@ class MethodDef(Statement):
         return [*chain.from_iterable(m.definition.overridden_methods() for m in behavior.methods)]
 
     def ensure_return_type(self, scope):
-        if not self.hasreturn and self.return_type():
-            raise Exception(f"{self.info}: Method declares return type {self.return_type()} yet has no return statement.")
+        self.body.check_result(self)
 
     def self_type_constraints(self):
-        return self.defining_class.cls.all_constraints()
+        return self.defining_class.type_env.constraints_of(self.defining_class.cls.type())
 
     @property
     def constraints(self):
         return self.with_default_alias(self.own_constraints())
 
-    def own_constraints(self):
-        annotated_facts = self._constraints.copy()
-        for lhs, op, rhs in self._constraints._set:
-            if op == "==" and ((lhs, "<", rhs) in annotated_facts or (rhs, "<", lhs) in annotated_facts):
-                raise Exception(f"{self.info}: Constraint {lhs} {op} {rhs} is less precise than constraints from overridden methods.")
-
+    def own_constraints(self, annotations=None):
+        if self.uses and any(param.name == "cont" for param in (*self.params, *self.uses)):
+            raise Exception(f"{self.info}: cont is reserved for the continuation region in effectful functions.")
+        annotated_facts = (self._constraints if annotations is None else annotations).copy()
         if annotated_facts.all_alias:
             annotated_facts = annotated_facts.union(Constraints(alias_groups=(self.default_alias_roots(),)))
             annotated_facts.all_alias = False
 
         return annotated_facts
+
+    def handler_types(self, type_env):
+        return {param.name:type_env.simplify(param.type(self.defining_class.type_env)) for param in self.uses}
 
     def with_default_alias(self, annotated_facts):
         if not self.should_infer_all_alias(annotated_facts): return annotated_facts
@@ -3995,18 +5096,22 @@ class MethodDef(Statement):
         if self.return_type(): roots = (*roots, "ret")
         return roots
 
-    def annotated_points_to_facts(self, body_scope, param_names):
+    def annotated_points_to_facts(self, body_scope, param_names, annotations=None):
 
         # (self class + overridden methods + annotations + return type) constraints
 
-        initial_constraints = self._constraints if self._constraints.no_alias else self.constraints_for(body_scope)
+        annotations = self._constraints if annotations is None else annotations
+        initial_constraints = annotations if annotations.no_alias else self.constraints_for(body_scope, annotations)
 
         # constraints from self class
         annotated_facts = initial_constraints.union(self.self_type_constraints())
 
-        for param in self.params:
+        for param in (*self.params, *self.uses):
             param_constraints = body_scope.type_env.constraints_of(param.type(body_scope.type_env)).map({"self":param.name})
             annotated_facts = annotated_facts.union(param_constraints)
+        uses = self.handler_types(body_scope.type_env)
+        effects = body_scope.type_env.handler_effects(uses)
+        annotated_facts = annotated_facts.union(effects)
 
         # return type constraints
         return_constraints = body_scope.type_env.constraints_of(self.return_type()).map({"self":"ret"})
@@ -4015,60 +5120,77 @@ class MethodDef(Statement):
         for name in param_names: annotated_facts.add((name, "==", name))
         return expand_alias_groups(body_scope, annotated_facts, self.root_types(body_scope))
 
-    def constraints_for(self, body_scope):
-        if isinstance(body_scope.method, Method): return body_scope.method.constraints()
-        return self.constraints
+    def constraints_for(self, body_scope, annotations=None):
+        if isinstance(body_scope.method, Method): return body_scope.method.constraints(annotations)
+        return self.with_default_alias(self.own_constraints(annotations))
+
+    def contract_facts(self, body_scope, param_names, annotations=None):
+        annotations = self._constraints if annotations is None else annotations
+        facts = self.annotated_points_to_facts(body_scope, param_names, annotations)
+        parents = () if annotations.no_alias else self.overridden_methods_for(body_scope)
+        return facts.expose(generic_projections(body_scope.type_env, "ret", self.return_type(), parents))
 
     def root_types(self, body_scope):
         root_types = {"self":self.defining_class.cls.type()}
-        for param in self.params:
+        if isinstance(self, ClassMethodDef): root_types = {}
+        for param in (*self.params, *self.uses):
             root_types[param.name] = param.type(body_scope.type_env)
+        if self.uses: root_types["cont"] = Coro()
         if self.return_type(): root_types["ret"] = self.return_type()
         return root_types
 
-    def overridden_facts(self, body_scope):
-        all_overridden_methods = self.overridden_methods_for(body_scope)
-        overridden_facts = Constraints()
+    def overridden_facts(self, body_scope, group=None):
+        methods = self.overridden_methods_for(body_scope) if group is None else [method.definition for method in group]
+        contracts = [None] * len(methods) if group is None else [method.constraints() for method in group]
+        facts = (self.parent_region_facts(method, body_scope, contract) for method, contract in zip(methods, contracts))
+        overridden_facts = Constraints().union(*facts)
+        facts = expand_alias_groups(body_scope, overridden_facts, self.root_types(body_scope))
+        projections = generic_projections(body_scope.type_env, "ret", self.return_type(), methods)
+        return facts.expose(projections)
 
-        for m in all_overridden_methods:
-            overridden_facts = overridden_facts.union(m.constraints, m.self_type_constraints())
+    def parent_region_facts(self, method, scope, contract=None):
+        contract = method.constraints if contract is None else contract
+        facts = contract.union(method.self_type_constraints())
+        for param in (*method.params, *method.uses):
+            typ = scope.simplify(param.type(method.defining_class.type_env))
+            facts = facts.union(scope.type_env.constraints_of(typ).map({"self":param.name}))
+        return_type = scope.simplify(method.return_type())
+        receiver_type = scope.simplify(method.defining_class.cls.type())
+        facts = facts.union(scope.type_env.constraints_of(return_type).map({"self":"ret"}))
+        facts = facts.union(scope.type_env.constraints_of(receiver_type))
+        uses = method.handler_types(scope.type_env)
+        names = [name for root, typ in uses.items() for name in type_region_param_names(scope, root, typ)]
+        for name in names: facts.add((name, "==", name))
+        if uses: facts.add(("cont", "==", "cont"))
+        roots = {param.name:scope.simplify(param.type(method.defining_class.type_env)) for param in (*method.params, *method.uses)}
+        roots.update({"self":receiver_type, "ret":return_type})
+        for root, typ in roots.items():
+            if typ and not is_value_type(typ): facts.add((root, "==", root))
+        return facts.union(scope.type_env.handler_effects(uses)).typed(scope.type_env, roots).map(self.parameter_mapping(method))
 
-            for param in m.params:
-                param_type = body_scope.type_env.simplify(param.type(m.defining_class.type_env))
-                param_constraints = body_scope.type_env.constraints_of(param_type).map({"self": param.name})
-                overridden_facts = overridden_facts.union(param_constraints)
-
-            return_type = body_scope.type_env.simplify(m.return_type())
-            return_cls = None
-            if isinstance(return_type, FatPtr): return_cls = body_scope.get_class(self.info, return_type)
-            if isinstance(return_type, TypeParameter) and isinstance(return_type.bound, FatPtr):
-                return_cls = body_scope.get_class(self.info, return_type.bound)
-            if return_cls:
-                overridden_facts = overridden_facts.union(return_cls.all_constraints().map({"self": "ret"}))
-
-        return expand_alias_groups(body_scope, overridden_facts, self.root_types(body_scope))
+    def parameter_mapping(self, parent):
+        mapping = {source.name:target.name for source, target in zip(parent.params, self.params)}
+        mapping.update({param.name:param.name for param in parent.uses})
+        return mapping | {"self":"self", "ret":"ret", "cont":"cont"}
 
     def overridden_methods_for(self, body_scope):
         if isinstance(body_scope.method, Method): return body_scope.method.constraint_parents()
         return self.overridden_methods()
 
-    def check_override_lifetime_constraints(self, body_scope, annotated_graph, param_names):
+    def check_override_lifetime_constraints(self, body_scope, annotated_graph, param_names, values=()):
         all_overridden_methods = self.overridden_methods_for(body_scope)
         if len(all_overridden_methods) < 1: return
-        
-        overridden_facts = self.overridden_facts(body_scope)
-        if overridden_facts.all_alias: return
-
-        overridden_graph = PointsToGraph(overridden_facts, param_names)
-        overridden_graph.transform_until_stable()
         annotated_graph.transform_until_stable()
-        
-        annotated_graph_name = "points-to graph specified by signature and annotations"
-        overidden_graph_name = "points-to graph inherited from overidden methods' annotations"
-        ok, comment = annotated_graph.is_covered_by(overridden_graph, annotated_graph_name, overidden_graph_name)
-        if ok: return
-
-        raise Exception(f"{self.info}: Override check-- {comment}")
+        groups = [None] if self.name == "init" else body_scope.method.parent_contracts()
+        for group in groups:
+            overridden_facts = self.overridden_facts(body_scope, group).evaluated(values)
+            if overridden_facts.all_alias: continue
+            overridden_graph = PointsToGraph(overridden_facts, param_names)
+            overridden_graph.transform_until_stable()
+            own_name = "points-to graph specified by signature and annotations"
+            parent_name = "points-to graph inherited from overridden methods' annotations"
+            ok, comment = annotated_graph.is_covered_by(overridden_graph, own_name, parent_name)
+            if not ok: raise Exception(f"{self.info}: Override check-- {comment}")
 
     def entry_region_names(self, body_scope):
         fields = [field for field in self.defining_class.cls.fields() if not isinstance(field.declaration, TypeFieldDecl)]
@@ -4083,20 +5205,20 @@ class MethodDef(Statement):
             initialized_roots = {normalize_constraint_name(field.declaration.name) for field in fields}
             virtual_regions = [region for region in virtual_regions if self.init_region_visible(region, initialized_roots)]
 
-        type_env = body_scope.type_env
-        region_params = [param for param in self.params if not is_value_type(param.type(type_env))]
-        param_names = [name for param in region_params for name in type_region_param_names(body_scope, param.name, param.type(type_env))]
+        param_names = function_entry_region_names(self, body_scope)
         param_names.extend([*field_names, *virtual_regions, "self"])
         return param_names
 
     def callable_output_layout(self, body_scope):
         broad_return = body_scope.behavior.broad_return_type() if body_scope.behavior else self.return_type()
-        layouts = [body_scope.type_env.region_layout("ret", broad_return)]
+        layouts = [body_scope.type_env.return_region_layout("ret", broad_return)]
+        if self.name != "init": layouts.append(body_scope.type_env.return_region_layout("ret", self.return_type()))
         if self.name == "init":
             self_type = body_scope.simplify(self.defining_class.cls.type())
             layouts.append(init_output_region_layout(body_scope, "self", self_type, self.params))
-        names = tuple(name for layout in layouts for name in layout.names)
-        slots = tuple(name for layout in layouts for name in layout.slots)
+        names = tuple(dict.fromkeys(name for layout in layouts for name in layout.names))
+        slots = tuple(dict.fromkeys(name for layout in layouts for name in layout.slots))
+        if self.uses: slots = (*slots, "cont")
         return names, slots
 
     def pointsto_param_names(self, body_scope):
@@ -4112,7 +5234,10 @@ class MethodDef(Statement):
 
     def live_at_return(self, body_scope):
         result = {"self":True}
-        result.update({param.name:True for param in self.params if not is_value_type(param.type(body_scope.type_env))})
+        params = (*self.params, *self.uses)
+        result.update({param.name:True for param in params if not is_value_type(param.type(body_scope.type_env))})
+        captures = body_scope.type_env.can_capture(handler.typ for handler in body_scope.handlers.values())
+        if captures or "cont" in self.constraints_for(body_scope).roots(): result["cont"] = True
         if self.return_type() and not is_value_type(self.return_type()): result["ret"] = True
         return result
 
@@ -4120,32 +5245,40 @@ class MethodDef(Statement):
         self.output_region_names, self.output_region_slots = self.callable_output_layout(body_scope)
         entry_names = self.entry_region_names(body_scope)
         param_names = self.pointsto_param_names(body_scope)
-        annotated_facts = self.annotated_points_to_facts(body_scope, param_names)
+        annotated_facts = self.contract_facts(body_scope, param_names)
         behavior = body_scope.behavior
         mapping = {str(i):param.name for i, param in enumerate(self.params)} | {"ret":"ret", "self":"self"}
+        mapping.update({param.name:param.name for param in self.uses})
+        if self.uses: mapping["cont"] = "cont"
         behavior_constraints = behavior.constraints().map(mapping)
         behavior_facts = expand_alias_groups(body_scope, annotated_facts.union(behavior_constraints), self.root_types(body_scope))
         runtime_entry_names = [*entry_names]
         behavior_params = [pair for method in behavior.methods for pair in zip(self.params, method.param_types())]
         region_params = [(param, typ) for param, typ in behavior_params if not is_value_type(typ)]
         runtime_entry_names.extend(name for param, typ in region_params for name in type_region_param_names(body_scope, param.name, typ))
-        input_roots = {"self", *(param.name for param in self.params)}
+        input_roots = {"self", *(param.name for param in (*self.params, *self.uses))}
         constraint_names = (name for lhs, _op, rhs in behavior_constraints._set for name in (lhs, rhs))
         runtime_entry_names.extend(name for name in constraint_names if name.split(".")[0] in input_roots)
         runtime_entry_names = list(dict.fromkeys(runtime_entry_names))
         behavior_names = list(dict.fromkeys((*runtime_entry_names, *self.output_region_names)))
         for region_name in behavior_names: behavior_facts.add((region_name, "==", region_name))
-        behavior_graph = PointsToGraph(behavior_facts, set(behavior_names))
-        override_check = lambda graph: self.check_override_lifetime_constraints(body_scope, graph, param_names)
+        # Other overloads' fields remain runtime inputs, but are not promises made by this declaration.
+        behavior_graph = PointsToGraph(behavior_facts, set(param_names))
+        override_check = lambda graph, values=(): self.check_override_lifetime_constraints(body_scope, graph, param_names, values)
         regions = CallableRegions(param_names, entry_names, self.output_region_names, annotated_facts, self.live_at_return(body_scope))
         regions.override_check = override_check
         regions.runtime_entry_names = runtime_entry_names
         regions.behavior_graph = behavior_graph
         regions.behavior_names = behavior_names
-        parents = body_scope.method.constraint_parents()
+        parents = body_scope.method.constraint_parents() if self.inherit_contract else ()
         parent_names = [f"{parent.defining_class.name}.{parent.name}" for parent in parents]
         if parent_names: regions.annotated_graph_name += f" (including inherited contracts from {', '.join(parent_names)})"
         check_callable_lifetime_constraints(self, body_scope, regions)
+        if body_scope.method.cls is not self.defining_class.cls: return
+        methods = (method for behavior in self.defining_class.cls.behaviors for method in behavior.methods)
+        if not any(method is body_scope.method for method in methods): return
+        contract = lambda annotations: self.contract_facts(body_scope, param_names, annotations)
+        warn_region_annotations(self, body_scope, contract)
 
     def check_setter_num_params(self):
         if not self.name.startswith("_set_"): return
@@ -4160,12 +5293,14 @@ class MethodDef(Statement):
             if "@" not in param.name:
                 param.typeflow(body_scope)
                 continue
-            field = next((field.declaration for field in self.defining_class.cls.fields() if field.declaration.name == param.name), None)
+            field = next((field for field in self.defining_class.cls.fields() if field.declaration.name == param.name), None)
             if not field:
                 raise Exception(f"{self.info}: field {param.name} does not exist in class {self.defining_class.name}")
-            if not scope.subtype(param.type(self.defining_class.type_env), field.type(body_scope.type_env)):
-                raise Exception(f"{self.info}: field {param.name} has type {field.type(body_scope.type_env)}, not {param.type(body_scope.type_env)}")
-            body_scope.type_table[param.name] = param.type(body_scope.type_env)
+            field.check_write(body_scope, param.info)
+            declared = field.declaration.type(body_scope.type_env)
+            actual = param.type(body_scope.type_env)
+            if not scope.convertible(actual, declared): raise Exception(f"{self.info}: {param.name} has type {declared}, not {actual}")
+            body_scope.type_table[param.name] = actual
 
     def setup_init(self, body_scope):
         if self.name != "init": return
@@ -4175,6 +5310,11 @@ class MethodDef(Statement):
         for key in [*body_scope.type_table.keys()]:
             if "@" not in key: continue
             body_scope.type_table.pop(key)
+        for field in body_scope.cls.fields():
+            if field.needs_storage() and field.nullable(): body_scope.type_table[field.declaration.name] = Nil()
+
+    def assume_bounds(self, env):
+        env.assume_bounds(self.bounds, self.info, [*self.defining_class.type_parameters, *self.type_params])
 
     def enforce_capitalization(self):
         if self.name[0].isupper():
@@ -4214,18 +5354,71 @@ class Getter(MethodDef):
 class Setter(MethodDef):
     pass
 
+@dataclass(frozen=True)
+class ForwardField:
+    info: NodeInfo
+    name: str
+
+
+class ForwardedMethod(MethodDef):
+    def __init__(self, target, behavior, method, bounds):
+        source = method.definition
+        self.target = target
+        self.behavior = behavior
+        self.original = method
+        info = NodeInfo.from_info(target.site.info, source.mangled_name)
+        # Method parameters are bound anew on the wrapper, independently of
+        # the variables on the method called by its synthesized body.
+        types = TypeEnvironment(target.types)
+        owner = f"{target.owner.name}.{source.mangled_name}"
+        formals = [TypeParameter.make(t.label.data, owner, target.owner.module_id) for t in method.type_params]
+        for original, local in zip(method.type_params, formals): types.add_alias(original, local)
+        resolve = types.simplify
+        params = [VarDecl(info, p.name, resolve(t)) for p, t in zip(source.params, method.param_types())]
+        typ = resolve(method.return_type())
+        if is_named_fatptr(source._return_type, "Self"): typ = target.typ
+        args = [Identifier(NodeInfo.from_info(info, p.name), p.name) for p in params]
+        call = MethodCall(NodeInfo.from_info(info, "call"), Identifier(info, target.name), source.name, args)
+        call.type_args = tuple(formals)
+        stmt = ReturnValue if typ else ExpressionStatement
+        body = BlockNode(info, [stmt(NodeInfo.from_info(info, "body"), call)])
+        super().__init__(info, source.name, body, params, type_params=formals, return_type=typ)
+        self.defining_class = target.owner.definition
+        self.bounds = tuple(Bound(resolve(b.parameter), resolve(b.upper)) for b in bounds)
+        self.uses = [VarDecl(info, key, resolve(t)) for key, t in source.handler_types(method.type_env).items()]
+
+    def complete(self, parent):
+        source = self.original.definition
+        dependent = any(p.name.startswith("@") or is_named_fatptr(p._type, "Self") for p in source.params)
+        if dependent or source.yield_type != DEFAULT_YIELD_TYPE:
+            raise ValueError(f"{self.info}: Implement '{self.name}' explicitly.")
+        if parent is not None and is_named_fatptr(parent._return_type, "Self"):
+            raise ValueError(f"{self.info}: Implement '{self.name}' explicitly to return the wrapper's Self.")
+        if parent is not None: return
+        self._constraints = self.target.contract(self)
+        self.inherit_contract = False
+
+    def assume_bounds(self, env):
+        # Substitution can put a compound type on the left of a forwarded bound.
+        for bound in self.bounds:
+            env.assume_bound(env.simplify(bound.parameter), env.simplify(bound.upper))
+
 class ClassMethodDef(MethodDef):
 
     def codegen(self, scope):
         if self.qualified_name() in scope.comp_unit.codegenned: return
         body_scope = Scope(scope)
+        self.bind_self_type(body_scope)
         body_scope.set_region_plan(self)
         arg_types = scope.behavior.broad_param_types()
         self.wrap_params(body_scope, arg_types)
+        body_scope.receive_handlers(self.uses)
         body_scope.set_live_regions(self.liveness_at_start)
         body_scope.receive_output_regions(self.output_region_slots)
-        self.body.codegen(body_scope)
+        body_scope.region_inputs.bind(body_scope, self.derived_results(body_scope))
+        body_scope.codegen_body(self.body)
         result_type = scope.behavior.broad_return_type().base_typ() if scope.behavior.broad_return_type() else llvm.LLVMVoidType()
+        self.verify_native_signature(body_scope, result_type)
         attr_dict = {
             "func_name":StringAttr(self.qualified_name()),
             "result_type":result_type,
@@ -4236,13 +5429,21 @@ class ClassMethodDef(MethodDef):
         scope.region.last_block.add_op(func_op)
         scope.comp_unit.codegenned.add(self.qualified_name())
 
-    def wrap_params(self, body_scope, arg_types):
+    def wrap_params(self, body_scope, arg_types, param_types=None):
         body_block = body_scope.region.block
         type_param_list = body_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-        body_scope.symbol_table["local_parameterizations"] = type_param_list
+        arguments = ContextPartOp.make(type_param_list, 0)
+        parameters = ContextPartOp.make(type_param_list, 1)
+        called_type = ContextPartOp.make(type_param_list, 3)
+        body_block.add_ops([arguments, parameters, called_type])
+        body_scope.symbol_table["local_parameterizations"] = arguments.results[0]
+        body_scope.symbol_table["class_parameterizations"] = parameters.results[0]
+        body_scope.symbol_table["class_context"] = type_param_list
+        body_scope.symbol_table["called_type"] = called_type.results[0]
         body_scope.type_table["local_parameterizations"] = ReifiedType()
         for i, param in enumerate(self.params):
-            param_type = body_scope.simplify(param.type(body_scope.type_env))
+            param_type = param.type(body_scope.type_env)
+            if param_types is not None: param_type = param_types[i]
             arg = body_block.insert_arg(arg_types[i].base_typ(), i + 1)
             wrap = WrapOp.make(arg, arg_types[i])
             cast = body_scope.cast(wrap.results[0], arg_types[i], param_type)
@@ -4253,18 +5454,18 @@ class ClassMethodDef(MethodDef):
     def self_type_constraints(self):
         return Constraints()
 
-    # Class methods with all value-typed parameters should not be inferred all_alias
+    # A single reference input needs no alias group unless the result is also a reference.
     def should_infer_all_alias(self, annotated_facts) -> bool:
         has_no_constraints = not annotated_facts._set and not annotated_facts.alias_groups
         normal_conditions = self.name != "init" and not annotated_facts.no_alias and has_no_constraints
         class_env = self.defining_class.type_env
-        not_all_primitive_params = not all(is_value_type(class_env.simplify(param.type(class_env))) for param in self.params)
-        return normal_conditions and not_all_primitive_params
+        references = sum(not is_value_type(param.type(class_env)) for param in self.params)
+        result = self.return_type()
+        value_result = result is None or is_value_type(class_env.simplify(result))
+        return normal_conditions and (references > 1 or (references == 1 and not value_result))
 
     def entry_region_names(self, body_scope):
-        type_env = body_scope.type_env
-        region_params = [param for param in self.params if not is_value_type(param.type(type_env))]
-        return [name for param in region_params for name in type_region_param_names(body_scope, param.name, param.type(type_env))]
+        return function_entry_region_names(self, body_scope)
 
     def default_alias_roots(self):
         roots = tuple(param.name for param in self.params)
@@ -4277,6 +5478,7 @@ class ClassMethodDef(MethodDef):
 
     def typeflow_params(self, scope, body_scope):
         self.initialize_points_to(body_scope)
+        self.bind_self_type(body_scope)
         for i, param in enumerate(self.params):
             if "@" in param.name:
                 raise Exception(f"{self.info}: cannot access instance field ({param.name}) in class method")
@@ -4286,8 +5488,8 @@ class ClassMethodDef(MethodDef):
         body_scope.points_to_facts = Constraints()
 
     def live_at_return(self, body_scope):
-        result = {param.name:True for param in self.params if not is_value_type(param.type(body_scope.type_env))}
-        if self.return_type() and not is_value_type(self.return_type()): result["ret"] = True
+        result = super().live_at_return(body_scope)
+        result.pop("self")
         return result
 
     def ensure_capitalization(self):
@@ -4320,6 +5522,7 @@ class Method:
     _type_env: TypeEnvironment
     method_variants: Variants | None = field(default=None, init=False, repr=False, compare=False)
     _conformant: bool = field(default=False, init=False, repr=False, compare=False)
+    _regions: RegionSignature | None = field(default=None, init=False, repr=False, compare=False)
 
     def set_variants(self, variants):
         self.method_variants = variants
@@ -4336,16 +5539,19 @@ class Method:
         self._conformant = True
 
     def conformance_contract(self):
-        type_params = tuple((param.label.data, self.type_env.simplify(param.bound)) for param in self.type_params)
+        type_params = tuple(param.label.data for param in self.type_params)
         yield_type = self.type_env.simplify(self.definition.yield_type)
         definitions = (self.definition, *self.constraint_parents())
         mapping = {param.name:str(i) for method in definitions for i, param in enumerate(method.params)}
         mapping.update({"ret":"ret", "self":"self"})
+        mapping.update({param.name:param.name for param in self.definition.uses})
+        if self.definition.uses: mapping["cont"] = "cont"
         constraints = self.constraints().map(mapping)
-        return (
-            type(self.definition), type_params, tuple(self.param_types()), self.return_type(), yield_type,
-            constraints_contract(constraints)
-        )
+        regions = constraints_contract(constraints)
+        handlers = tuple(self.definition.handler_types(self.type_env).items())
+        params = tuple(self.param_types())
+        bounds = tuple(self.resolved_bounds())
+        return MethodContract(type(self.definition), type_params, params, self.return_type(), yield_type, regions, handlers, bounds)
 
     def match_key(self):
         return type(self.definition), tuple(self.param_types())
@@ -4354,8 +5560,39 @@ class Method:
     def type_env(self):
         if self._type_env: return self._type_env
         self._type_env = TypeEnvironment(self.cls.type_env)
+        for param in self.definition.defining_class.type_parameters:
+            self._type_env.add_alias(FatPtr.basic(param.label.data), param)
         self.add_type_parameters(self._type_env)
+        self.definition.assume_bounds(self._type_env)
         return self._type_env
+
+    def forward(self, target, behavior, bounds):
+        return ForwardedMethod(target, behavior, self, bounds)
+
+    def resolved_bounds(self):
+        return [Bound(self.type_env.simplify(b.parameter), self.type_env.simplify(b.upper)) for b in self.definition.bounds]
+
+    def result_parameters(self):
+        if not self.type_params: return []
+        env = TypeEnvironment(self.cls.type_env)
+        self.add_type_parameters(env)
+        inputs = [env.simplify(param._type) for param in self.definition.params]
+        inferred = set(chain.from_iterable(get_nested_type_parameters(typ) for typ in inputs))
+        return [param for param in self.type_params if param not in inferred]
+
+    def bind_types(self, scope, explicit, expected):
+        if not self.type_params: return self if not explicit else None
+        if not explicit and expected is None: return self
+        if explicit and len(explicit) != len(self.type_params): return None
+        params = self.type_params if explicit else self.result_parameters()
+        if not params: return self
+        result = self.return_type()
+        if not explicit and not scope.matches(expected, result): return None
+        actual = explicit or tuple(scope.specialize([result], [expected], param) for param in params)
+        if any(typ in params for typ in actual): return None
+        env = TypeEnvironment(self.type_env)
+        for param, typ in zip(params, actual): env.add_alias(param, typ)
+        return replace(self, _type_env=env)
 
     @property
     def type_params(self):
@@ -4366,64 +5603,121 @@ class Method:
         self_scope.type_env = self.type_env
         self.definition.codegen(self_scope)
 
+    def declare_external(self, scope, owner):
+        if isinstance(self.definition, AbstractMethodDef): return
+        origin = self.definition.defining_class.info.filepath
+        if logical_module_path(origin) != logical_module_path(owner.info.filepath):
+            self.definition.interface_codegen(scope)
+
+    def frame_signature(self, scope):
+        owner = self.definition.defining_class.cls
+        methods = (method for behavior in owner.behaviors for method in behavior.methods)
+        native = next(method for method in methods if method.definition is self.definition)
+        if native is not self: return native.frame_signature(scope)
+        if self._regions is not None: return self._regions
+        body = owner.self_scope(scope)
+        body.method = self
+        body.type_env = self.type_env
+        body.behavior = next(behavior for behavior in owner.behaviors if self in behavior.methods)
+        self.add_self(body)
+        outputs, slots = self.definition.callable_output_layout(body)
+        layout = RegionResult.for_method(body.type_env, self.definition._return_type)
+        outputs = tuple(dict.fromkeys((*outputs, *layout.names(body.type_env, "ret"))))
+        roots = self.definition.root_types(body)
+        names = [name for root, typ in roots.items() for name in body.type_env.region_layout(root, typ).names]
+        facts = self.definition.annotated_points_to_facts(body, {*names, *outputs})
+        self._regions = make_region_signature(self.definition, body, outputs, (*slots, *outputs), facts, layout)
+        return self._regions
+
     def typeflow(self, scope):
         self.definition.enforce_capitalization()
         self.check_duplicate_type_params(scope)
+        for bound in self.resolved_bounds(): self.type_env.validated_type(self.definition.info, bound.upper)
         self_scope = Scope(scope, method=self)
         self_scope.type_env = self.type_env
         body_scope = Scope(self_scope, method=self)
+        body_scope.constructions = []
         self.add_self(body_scope)
         self.definition.setup_init(body_scope)
         self.definition.typeflow_params(scope, body_scope)
+        body_scope.receive_handlers(self.definition.uses)
         self.enforce_override_rules(body_scope)
         self.definition.typeflow(body_scope)
         self.ensure_proper_init(body_scope)
         self.definition.check_lifetime_constraints(body_scope)
         self.definition.ensure_return_type(scope)
+        scope.comp_unit.constructions[self.definition] = body_scope.constructions.copy()
 
-    def ensure_proper_init(self, body_scope):
+    @cached_property
+    def missing_init_fields(self):
+        if self.definition.name != "init" or self.definition.defining_class.cls is self.cls: return []
+        initialized = {field.declaration.name for field in self.definition.defining_class.cls.fields()}
+        missing = [field for field in self.cls.fields() if field.declaration.name not in initialized]
+        return [field for field in missing if field.declaration.name.startswith("@") and field.needs_storage() and not field.nullable()]
+
+    def construction_calls(self, scope):
+        cache = scope.comp_unit.constructions
+        if self.definition in cache: return cache[self.definition]
+        if not self.definition.may_construct:
+            # The absence of Self construction is also a fact the inheriting module used.
+            cache[self.definition] = []
+            return []
+        parent = self.definition.defining_class.cls
+        behavior = next(b for b in parent.behaviors if any(m.definition is self.definition for m in b.methods))
+        native = next(m for m in behavior.methods if m.definition is self.definition)
+        body = parent.self_scope(scope)
+        for field in parent.fields(): field.declaration.typeflow(body)
+        body.behavior = behavior
+        native.typeflow(body)
+        return cache[self.definition]
+
+    def ensure_proper_init(self, body_scope, site=None):
         if self.definition.name != "init": return
         if isinstance(self.definition, ClassMethodDef): return
         if isinstance(self.definition, AbstractMethodDef): return
         for field in self.cls.fields():
             if "@" not in field.declaration.name: continue
+            if not field.needs_storage(): continue
             declared_type = field.type()
-            if field.declaration.name in body_scope.type_table and body_scope.subtype(body_scope.type_table[field.declaration.name], declared_type): continue
-            if declared_type == Nil () or isinstance(declared_type, Union) and Nil() in declared_type.types.data:
-                field_id = Identifier(NodeInfo.from_info(self.definition.info, "field_id"), field.declaration.name)
-                nil = NilLiteral(NodeInfo.from_info(self.definition.info, "nil"))
-                initialization = Assignment(NodeInfo.from_info(self.definition.info, "assign"), field_id, nil)
-                self.definition.body.statements.append(initialization)
-                initialization.typeflow(body_scope)
-                continue
-            debug_print(f"field name in body type table? {field.declaration.name in body_scope.type_table}")
+            name = field.declaration.name
+            if name in body_scope.type_table and body_scope.subtype(body_scope.type_table[name], declared_type): continue
+            if field.nullable(): continue
+            if site: raise Exception(f"{site}: Cannot refer to 'self' before initializing {name}.")
             raise Exception(f"{self.definition.info}: field {field.declaration.name} not properly initialized for class {body_scope.cls.name}. You may need to override this constructor.")
 
     def enforce_override_rules(self, scope):
         overridden_methods = self.definition.overridden_methods()
+        uses = self.definition.handler_types(self.type_env)
+        for parent in overridden_methods:
+            if parent.handler_types(self.type_env) == uses: continue
+            raise Exception(f"{self.definition.info}: Overriding method {self.definition.name} must have the same uses clause.")
+        parents = self.constraint_parents()
+        for parent in parents:
+            assumptions = TypeEnvironment(self.cls.type_env)
+            self.add_type_parameters(assumptions)
+            parent.assume_bounds(assumptions)
+            required = self.resolved_bounds()
+            if not required: continue
+            self.check_bounds(parent, assumptions, required)
         if len(overridden_methods) == 0: return
-        overridden_arg_types = [scope.simplify(Union.from_list([self.cls.type_env.simplify(meth.param_types()[k]) for meth in overridden_methods])) for k in range(self.definition.arity)]
-        if any(not scope.subtype(a,b) for a,b in zip(self.param_types(), overridden_arg_types)):
-            offender_index = next(i for i in range(self.definition.arity) if not scope.subtype(self.param_types()[i], overridden_arg_types[i]))
-            offender = self.definition.params[offender_index]
-            offender_type = self.param_types()[offender_index]
-            overridden_arg = overridden_arg_types[offender_index]
-            raise Exception(f"{self.definition.info}: Overriding method {self.cls.name}.{self.definition.name}: parameter {offender.name} with type {offender_type} is not a subtype of overridden methods' parameters {overridden_arg}.")
         if self.return_type() and any(not meth.return_type() for meth in overridden_methods):
             raise Exception(f"{self.definition.info}: Overriding method {self.cls.name}.{self.definition.name} should not have a return type.")
         if not self.return_type() and any(meth.return_type() for meth in overridden_methods):
             raise Exception(f"{self.definition.info}: Overriding method {self.cls.name}.{self.definition.name} should have a return type.")
         if not self.return_type(): return
-        ret_types = [self.cls.type_env.simplify(meth.return_type()) for meth in overridden_methods]
-        overridden_ret_type = scope.simplify(Union.from_list(ret_types))
-        is_direct_subtype = scope.subtype(self.return_type(), overridden_ret_type)
-        if is_direct_subtype: return
-        is_match = any(scope.matches(anc, overridden_ret_type) for anc in scope.ancestors(self.return_type()))
-        if is_match: return
-        #debug_print(scope.ancestors(self.return_type())[1].type_params.data[0])
-        debug_print(self.cls.type_env.aliases)
-        #debug_print(overridden_ret_type.type_params.data[0])
-        raise Exception(f"{self.definition.info}: Overriding method {self.cls.name}.{self.definition.name}: return type {self.return_type()} not a subtype of overridden methods' return types {overridden_ret_type}.")
+        for parent in parents:
+            result = self.symbolic_return_type(parent)
+            own_result = self.symbolic_return_type(self.definition)
+            if scope.subtype(own_result, result): continue
+            name = f"{self.cls.name}.{self.definition.name}"
+            error = f"Overriding method {name}: return type {own_result} violates inherited return type {result}"
+            raise Exception(f"{self.definition.info}: {error} for parameters {self.parent_param_types(parent)}.")
+
+    def symbolic_return_type(self, definition):
+        local = TypeEnvironment(definition.defining_class.type_env)
+        owner = self.cls.type()
+        if isinstance(owner, FatPtr): local.add_alias(FatPtr.basic("Self"), SelfType.of(owner))
+        return self.type_env.simplify(local.simplify(definition._return_type))
 
     def mutually_confusable(self, other):
         if self.definition.name != other.definition.name or len(self.definition.params) != len(other.definition.params): return False
@@ -4440,13 +5734,14 @@ class Method:
         return confusable_set
 
     def add_self(self, body_scope):
+        self.definition.bind_self_type(body_scope)
         if isinstance(self.definition, ClassMethodDef): return
-        self_typ = body_scope.simplify(self.cls.type())
+        self_typ = body_scope.simplify(FatPtr.basic("Self"))
         body_scope.type_table["self"] = self_typ
 
     def check_duplicate_type_params(self, scope):
         for t in self.type_params:
-            if t not in self.cls.type_parameters: continue
+            if t.label not in {param.label for param in self.cls.type_parameters}: continue
             raise Exception(f"{self.definition.info}, {self.cls.info}: Method-scoped type parameter {t.label.data} cannot have the same name as class-scoped type parameter {scope.cls.name}.{t.label.data}")
 
     def add_type_parameters(self, type_env):
@@ -4457,14 +5752,10 @@ class Method:
         # We want to alias overridden type parameters as well
         overridden_methods = [m for m in self.definition.overridden_methods() if len(m.type_params) == len(self.type_params)]
         overridden_methods = [m for m in overridden_methods if all(l1 == l2 for (l1, l2) in zip(labels, [t.label for t in m.type_params]))]
-        method_set = [self.definition, *overridden_methods]
-        
-        for i in range(len(method_set) - 1):
-            m1 = method_set[i]
-            m2 = method_set[i + 1]
-            for t1, t2 in zip(m1.type_params, m2.type_params):
-                type_env.add_alias(t2, t1)
-                #print(f"added alias from {t2} to {t1}")
+        # A diamond may revisit an ancestor. Point every inherited binder
+        # directly at this method's parameter so traversal order cannot form a cycle.
+        bindings = (zip(parent.type_params, self.type_params) for parent in overridden_methods)
+        for inherited, local in chain.from_iterable(bindings): type_env.add_alias(inherited, local)
 
     def symbol(self):
         return SymbolRefAttr(self.definition.qualified_name())
@@ -4490,29 +5781,69 @@ class Method:
         broad = [method_temp_env.simplify(t) for t in broad]
         return broad
 
-    def constraints(self):
-        constraints = self.definition.own_constraints()
-        if not constraints.no_alias:
-            constraints = constraints.union(*(method.own_constraints() for method in self.constraint_parents()))
-        constraints = self.definition.with_default_alias(constraints)
-        if isinstance(self.definition, ClassMethodDef): return constraints
+    def constraints(self, annotations=None):
+        constraints = self.definition.own_constraints(annotations)
+        has_terms = constraints._set or constraints.alias_groups or constraints.no_alias or constraints.all_alias
+        empty_trial = annotations is not None and not has_terms
+        inherits = (self.definition.inherit_contract or empty_trial) and not constraints.no_alias
+        if self.definition.name == "init":
+            parents = self.constraint_parents() if inherits else ()
+            inherited = (method.own_constraints().map(self.definition.parameter_mapping(method)) for method in parents)
+        else:
+            parents = list(chain.from_iterable(self.parent_contracts())) if inherits else ()
+            inherited = (method.constraints().map(self.definition.parameter_mapping(method.definition)) for method in parents)
+        constraints = constraints.union(*inherited)
+        # Parent contracts already include defaults. Specialization can remove
+        # their last relationship when a type parameter becomes a scalar.
+        if not parents: constraints = self.definition.with_default_alias(constraints)
         for param in self.definition.params:
             if "@" not in param.name: continue
             param_type = param.type(self.type_env)
             if is_value_type(param_type): continue
             constraints.add(("self", "<", param.name))
-        return constraints
+        roots = {param.name:typ for param, typ in zip(self.definition.params, self.param_types())}
+        roots.update(self.definition.handler_types(self.type_env))
+        roots["ret"] = self.return_type() if self.definition.return_type() else None
+        if not isinstance(self.definition, ClassMethodDef): roots["self"] = self.cls.type()
+        return constraints.typed(self.type_env, roots)
+
+    def check_bounds(self, parent, assumptions, required):
+        if not isinstance(parent, AbstractMethodDef) and not self.type_params: return
+        owner = parent.defining_class.cls.type().symbol()
+        for path in self.cls.conditions().get(owner, [()]):
+            facts = TypeEnvironment(assumptions)
+            for bound in path: facts.assume_bound(bound.parameter, bound.upper)
+            if all(facts.subtype(b.parameter, b.upper) for b in required): continue
+            raise Exception(f"{self.definition.info}: Override {self.definition.name} cannot strengthen where bounds.")
+
+    def parent_contracts(self):
+        groups = []
+        owner = self.definition.defining_class.cls
+        name, arity = self.definition.name, self.definition.arity
+        for typ in owner.direct_supertypes():
+            if not isinstance(typ, FatPtr): continue
+            parent = self.type_env.get_class(self.definition.info, typ)
+            behaviors = (behavior for behavior in parent.behaviors if behavior.name == name and behavior.arity == arity)
+            methods = chain.from_iterable(behavior.methods for behavior in behaviors)
+            group = [replace(method, _type_env=self.type_env) for method in methods if self.intercepts(method.definition)]
+            if group: groups.append(group)
+        return groups
 
     def constraint_parents(self):
-        return [method for method in self.parent_methods() if self.covers_parent(method)]
+        return [method for method in self.parent_methods() if self.intercepts(method)]
+
+    def intercepts(self, method):
+        pairs = list(zip(self.param_types(), self.parent_param_types(method)))
+        if not all(types_overlap(self.type_env, own, inherited) for own, inherited in pairs): return False
+        # A strictly narrower inherited overload still handles its own inputs.
+        inherited_wins = all(self.type_env.subtype(inherited, own) for own, inherited in pairs)
+        strict = any(not self.type_env.subtype(own, inherited) for own, inherited in pairs)
+        return not (inherited_wins and strict)
 
     def parent_methods(self):
         definition = self.definition
         methods = [method for method in self.cls.parents_methods() if method.name == definition.name and method.arity == definition.arity]
         return [method for method in methods if method.defining_class != definition.defining_class]
-
-    def covers_parent(self, method):
-        return all(self.type_env.subtype(t, u) for t, u in zip(self.param_types(), self.parent_param_types(method)))
 
     def parent_param_types(self, method):
         type_env = TypeEnvironment(self.cls.type_env)
@@ -4523,6 +5854,12 @@ class Method:
         result = self.type_env.simplify(self.definition.return_type())
         result = self.type_env.validated_type(self.definition.info, result)
         return result
+
+    def return_types(self):
+        declared = RegionResult.alternatives(self.definition._return_type)
+        resolved = (self.definition.defining_class.type_env.simplify(typ) for typ in declared)
+        resolved = (self.type_env.simplify(typ) for typ in resolved)
+        return list(chain.from_iterable(RegionResult.alternatives(typ) for typ in resolved))
 
     def broad_return_type(self):
         original_definition = next(reversed((self.definition, *self.overridden_methods())))
@@ -4536,47 +5873,76 @@ class Method:
         broad = method_temp_env.simplify(broad)
         return broad
 
-    def specialized_param_type_for(self, rec_typ, i, t, scope):
-        param_type = self.param_types()[i]
-        formal_types = [param_type, self.cls.type()]
-        arg_ancestor = next((anc for anc in scope.ancestors(t) if scope.matches(anc, param_type)), None)
-        if not arg_ancestor: return None
-        concrete_types = [arg_ancestor, rec_typ]
-        result = scope.specialize(formal_types, concrete_types, param_type)
-        return result
+    def call_arguments(self, rec_typ, arg_types, scope, convert=True, partial=False):
+        """Fix receiver parameters before inferring method parameters and accepting conversions."""
+        owner = self.definition.defining_class.cls
+        if owner is not self.cls and not self.cls.admits(scope.type_env, rec_typ, owner.type().symbol()): return None
+        local = TypeEnvironment(self.definition.defining_class.type_env)
+        local.add_alias(FatPtr.basic("Self"), rec_typ)
+        params = [self.type_env.simplify(param.type(local)) for param in self.definition.params]
+        formal = [self.cls.type()]
+        concrete = [rec_typ]
+        resolved = [scope.specialize(formal, concrete, param) for param in params]
+        inferred = set()
+        accepts = scope.convertible if convert else scope.subtype
+        # Nested type arguments constrain method parameters before direct value arguments do.
+        order = sorted(reversed(range(len(params))), key=lambda i: isinstance(resolved[i], TypeParameter))
+        matched = [None] * len(params)
+        for i in order:
+            if partial and (i >= len(arg_types) or arg_types[i] is None): continue
+            param = scope.specialize(formal, concrete, params[i])
+            variables = set(get_nested_type_parameters(param)) & set(self.type_params) - inferred
+            matched[i] = param
+            if not variables and not accepts(arg_types[i], param): return None
+            if not variables: continue
+            ancestor = next((typ for typ in scope.ancestors(arg_types[i]) if scope.matches(typ, param)), None)
+            if ancestor is None and convert and scope.convertible(arg_types[i], param): ancestor = param
+            if ancestor is None: return None
+            concrete.extend(scope.specialize([param], [ancestor], variable) for variable in variables)
+            formal.extend(variables)
+            inferred.update(variables)
+            matched[i] = scope.specialize(formal, concrete, params[i])
+        for arg, param in zip(arg_types, params):
+            if partial and arg is None: continue
+            if not accepts(arg, scope.specialize(formal, concrete, param)): return None
+        if partial: return [scope.specialize(formal, concrete, param) for param in params]
+        if not scope.type_env.bounds_hold(self.resolved_bounds(), formal, concrete): return None
+        return matched
 
-    def specialized_return_type(self, rec_typ, arg_types, scope):
-        ret_type = self.return_type()
+    def specialized_param_types(self, rec_typ, args, scope):
+        matched = self.call_arguments(rec_typ, args, scope)
+        if matched is None: return None
+        formal = [*self.param_types(), self.cls.type()]
+        concrete = [*matched, rec_typ]
+        return [scope.specialize(formal, concrete, param) for param in self.param_types()]
+
+    def specialized_return_type(self, rec_typ, arg_types, scope, target=None):
+        ret_type = self.return_type() if target is None else target
         param_types = self.param_types()
-        if is_named_fatptr(self.definition._return_type, "Self"):
-            return rec_typ
+        if target is None and is_named_fatptr(self.definition._return_type, "Self"): return rec_typ
+        if target is None:
+            local = TypeEnvironment(self.definition.defining_class.type_env)
+            local.add_alias(FatPtr.basic("Self"), rec_typ)
+            ret_type = self.type_env.simplify(local.simplify(self.definition._return_type))
         formal_types = [*param_types, self.cls.type()]
-        arg_ancestors = []
-        for arg_t, param_t in zip(arg_types, param_types):
-            nxt_ancestor = next((anc for anc in scope.ancestors(arg_t) if scope.matches(anc, param_t)), None)
-            if not nxt_ancestor: return False
-            arg_ancestors.append(nxt_ancestor)
+        arg_ancestors = self.call_arguments(rec_typ, arg_types, scope, convert=False)
+        if arg_ancestors is None: return False
         concrete_types = [*arg_ancestors, rec_typ]
         result = scope.specialize(formal_types, concrete_types, ret_type)
         result = scope.type_env.validated_type(self.definition.info, result)
         return result
 
     def applicable_for(self, rec_typ, arg_types, scope):
-        param_types = self.param_types()
-        formal_types = [*param_types, self.cls.type()]
-        concrete_types = []
+        return self.call_arguments(rec_typ, arg_types, scope) is not None
 
-        for arg_type, param_type in zip(arg_types, param_types):
-            ancestor = next((anc for anc in scope.ancestors(arg_type) if scope.matches(anc, param_type)), None)
-            if not ancestor: return False
-            concrete_types.append(ancestor)
-        concrete_types.append(rec_typ)
+    def may_apply(self, rec_typ, args, env):
+        return self.dispatch_params(rec_typ, args, env) is not None
 
-        for arg_type, param_type in zip(arg_types, param_types):
-            specialized = scope.specialize(formal_types, concrete_types, param_type)
-            if not scope.subtype(arg_type, specialized): return False
-
-        return True
+    def dispatch_params(self, receiver, args, env):
+        params = [env.specialize([self.cls.type()], [receiver], param) for param in self.param_types()]
+        for arg, param in zip(args, params):
+            if not env.convertible(arg, param) and not types_overlap(env, arg, param): return None
+        return params
 
     def overridden_methods(self):
         if self._overridden_methods: return self._overridden_methods
@@ -4603,12 +5969,21 @@ class Method:
 
     def is_override_of(self, other):
         if self is other: return False
+        if self.definition is other.definition: return False
         if self.definition.name != other.definition.name: return False
         if self.definition.arity != other.definition.arity: return False
+        if not isinstance(other.definition, AbstractMethodDef):
+            if self.conditional(): return False
+            if other.conditional() and self.definition.defining_class is not self.cls.definition: return False
         result = other.definition in self.overridden_methods()
         return result
 
+    def conditional(self):
+        if self.definition.bounds and not self.type_params: return True
+        return self.definition.defining_class.cls.type().symbol() in self.cls.conditions()
+
     def is_superfluous(self, others):
+        if self.conditional() or any(method.conditional() for method in others): return False
         param_types = self.param_types()
         for i, t in enumerate(param_types):
             types = t.types.data if isinstance(t, Union) else [t]
@@ -4643,10 +6018,12 @@ class Behavior(Statement):
     behavior_variants: Variants | None = field(default=None, init=False, repr=False, compare=False)
     _conformant: bool = field(default=False, init=False, repr=False, compare=False)
     _checking_conformance: bool = field(default=False, init=False, repr=False, compare=False)
+    _contracts: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def set_variants(self, variants):
         self.behavior_variants = variants
         self._conformant = False
+        self._contracts.clear()
 
     def ensure_conformant(self):
         if self._conformant or not self.behavior_variants or self._checking_conformance: return
@@ -4696,6 +6073,15 @@ class Behavior(Statement):
                 temp_env.add_alias(k, v)
         return temp_env
 
+    def bind_types(self, scope, explicit=(), expected=None):
+        if not explicit and expected is None: return self
+        if not any(method.type_params for method in self.methods): return self if not explicit else None
+        self.ensure_conformant()
+        methods = [method.bind_types(scope, explicit, expected) for method in self.methods]
+        if any(method is None for method in methods): return None
+        if all(method is original for method, original in zip(methods, self.methods)): return self
+        return replace(self, methods=methods)
+
     def broad_param_types(self):
         self.ensure_conformant()
         param_type_sets = [method.broad_param_types() for method in self.methods]
@@ -4710,32 +6096,186 @@ class Behavior(Statement):
         result = temp_env.simplify(Union.from_list([method.broad_return_type() for method in self.methods]))
         return result
 
+    def cast_result(self, scope, value, broad, actual, receiver, args, region=None):
+        if not self.boxed_union_result(scope, broad, actual, receiver, args):
+            return scope.cast(value, broad, actual, region)
+        # The return can be an inline boxed union (T) or a directly tagged member.
+        operands = [value, scope.get_parameterization(actual)]
+        return BoundUnionOp.create(operands=operands, attributes={"typ":actual.base_typ()}, result_types=[actual])
+
+    def boxed_union_result(self, scope, broad, actual, receiver, args):
+        if not isinstance(broad, Union) or not isinstance(actual, Union) or type_size(actual) > 128: return False
+        params = (member for member in broad.types if isinstance(member, TypeParameter))
+        instances = (self.result_type(scope, receiver, args, m, p, True) for p in params for m in self.methods)
+        return any(isinstance(t, Union) for t in instances)
+
+    def result_layout(self, scope, receiver, args=None, allow_unknown=False):
+        if self.returns_self(): return RegionResult.for_type(scope.type_env, receiver).rooted()
+        sources = [(method, typ) for method in self.methods for typ in method.return_types()]
+        native = self.abstract_temp_env()
+        layout = RegionResult.of(native, [typ for _method, typ in sources])
+        if len(self.methods) == 1 and layout.shape is not None:
+            shape = RegionResult.for_type(native, self.methods[0].return_type()).shape
+            layout = RegionResult(layout.types, shape)
+        resolve = lambda method, typ: self.result_type(scope, receiver, args, method, typ, allow_unknown)
+        actual = [resolve(method, typ) for method, typ in sources]
+        layout = layout.reify(scope.type_env, actual)
+        return layout.rooted() if native.region_layout("ret", self.broad_return_type()).names else layout
+
+    def returns_self(self):
+        return all(is_named_fatptr(method.definition._return_type, "Self") for method in self.methods)
+
+    def result_type(self, scope, receiver, args, method, typ, allow_unknown):
+        result = scope.specialize([self.cls.type()], [receiver], typ)
+        if args is None: return result
+        combinations = list(self.argument_cases(receiver, args, scope))
+        applicable = [combo for combo in combinations if method.applicable_for(receiver, combo, scope)]
+        converted = [method.call_arguments(receiver, combo, scope) for combo in applicable]
+        types = [method.specialized_return_type(receiver, args, scope, typ) for args in converted]
+        if types: return scope.simplify(Union.from_list(types))
+        possible = lambda combo: all(types_overlap(scope.type_env, a, b) for a, b in zip(combo, method.param_types()))
+        unreachable = not any(possible(combo) for combo in combinations)
+        if unreachable: return None
+        if not set(get_nested_type_parameters(result)).intersection(method.type_params): return result
+        if allow_unknown: return result
+        raise NotImplementedError(f"{self.info}: Cannot determine the output type of potentially selected generic overload {method}.")
+
+    def handler_types(self):
+        uses = self.methods[0].definition.handler_types(self.methods[0].type_env)
+        for method in self.methods[1:]:
+            if method.definition.handler_types(method.type_env) == uses: continue
+            raise Exception(f"{self.info}: Methods sharing {self.name}/{self.arity} must have the same uses clause.")
+        return uses
+
     def specialized_return_type(self, rec_typ, arg_types, scope):
         self.ensure_conformant()
         temp_env = self.abstract_temp_env()
+        arg_types = self.argument_types(rec_typ, arg_types, scope)
+        if arg_types is None: return None
         arg_type_sets = [arg_t.types.data if isinstance(arg_t, Union) else [arg_t] for arg_t in arg_types]
         all_arg_combinations = product(*arg_type_sets) if len(arg_type_sets) > 0 else [()]
         all_return_types = []
 
         # Resolve each union-typed argument path independently, then merge.
         for combo in all_arg_combinations:
-            concrete_arg_types = [*combo]
-            returns = [method.specialized_return_type(rec_typ, concrete_arg_types, scope) for method in self.methods if method.definition.return_type()]
-            all_return_types.extend(t for t in returns if t)
+            methods = self.result_methods(rec_typ, combo, scope)
+            returns = [self.call_result(method, rec_typ, combo, scope) for method in methods]
+            all_return_types.extend(result for result in returns if result)
 
         if len(all_return_types) == 0: return None
         result = temp_env.simplify(Union.from_list(all_return_types))
         #print(f"specialized return type of {self.cls.name}.{self.name} with rec_typ {rec_typ} and arg types {arg_types} is {result}")
         return result
 
+    def call_result(self, method, receiver, args, scope):
+        result = method.specialized_return_type(receiver, args, scope)
+        if result is not False or method.type_params: return result
+        return self.result_type(scope, receiver, args, method, method.return_type(), False)
+
+    def result_methods(self, receiver, args, scope):
+        methods = [method for method in self.methods if method.definition.return_type()]
+        # Inferred method parameters are not runtime dispatch guards.
+        if len(methods) < 2: return methods
+        if any(m.type_env.simplify(t) == t for m in methods for t in m.type_params): return methods
+        params = {method:[scope.specialize([self.cls.type()], [receiver], typ) for typ in method.param_types()] for method in methods}
+        return self.unshadowed(params, args, scope)
+
+    @staticmethod
+    def unshadowed(params, args, scope):
+        certain = [types for types in params.values() if all(scope.subtype(arg, typ) for arg, typ in zip(args, types))]
+
+        def narrower(left, right):
+            subset = all(scope.subtype(a, b) for a, b in zip(left, right))
+            return subset and any(not scope.subtype(b, a) for a, b in zip(left, right))
+
+        return [method for method in params if not any(narrower(other, params[method]) for other in certain)]
+
+    def check_constructor(self, info, receiver, args, scope):
+        missing = {method:method.missing_init_fields for method in self.methods}
+        if not any(missing.values()): return
+        params = {m:[scope.specialize([self.cls.type()], [receiver], t) for t in m.param_types()] for m in self.methods}
+        params = {m:m.specialized_param_types(receiver, args, scope) or types for m, types in params.items()}
+        params = {m:types for m, types in params.items() if all(types_overlap(scope.type_env, a, t) for a, t in zip(args, types))}
+        methods = self.unshadowed(params, args, scope)
+        if not methods: raise Exception(f"{info}: Could not resolve initializer for {receiver} with {args}.")
+        for method in methods:
+            if not missing[method]: continue
+            field = missing[method][0].declaration.name
+            name = method.definition.defining_class.name
+            raise Exception(f"{info}: field {field} not properly initialized for class {self.cls.name} by inherited {name}.init.")
+
+    def argument_cases(self, receiver, args, scope, expanded=frozenset()):
+        choices = [typ.types.data if isinstance(typ, Union) else (typ,) for typ in args]
+        for combo in product(*choices): yield from self.bound_cases(receiver, combo, scope, expanded)
+
+    def bound_cases(self, receiver, args, scope, expanded):
+        bounds = [scope.type_env.bound(t) if isinstance(t, TypeParameter) and t not in expanded else t for t in args]
+        split = {t for t, bound in zip(args, bounds) if t != bound and isinstance(bound, Union)}
+        # Keep symbolic arguments when a single overload accepts them, preserving generic result types.
+        if not split or any(method.applicable_for(receiver, args, scope) for method in self.methods):
+            yield args
+            return
+        branches = [bound.types.data if t in split else (t,) for t, bound in zip(args, bounds)]
+        for branch in product(*branches): yield from self.argument_cases(receiver, branch, scope, expanded | split)
+
+    def argument_types(self, receiver, args, scope):
+        if not args: return []
+        converted = [self.convert_arguments(receiver, combo, scope) for combo in self.argument_cases(receiver, args, scope)]
+        converted = [types for types in converted if types is not None]
+        if not converted: return None
+        return [scope.simplify(Union.from_list(column)) for column in zip(*converted)]
+
+    def convert_arguments(self, receiver, args, scope):
+        parameters = [method.specialized_param_types(receiver, args, scope) for method in self.methods]
+        parameters = [params for params in parameters if params is not None]
+        candidates = [[arg if scope.subtype(arg, param) else param for arg, param in zip(args, params)] for params in parameters]
+        candidates = list(dict.fromkeys(tuple(candidate) for candidate in candidates))
+        if not candidates: return None
+        narrower = lambda a, b: a != b and all(scope.convertible(x, y) for x, y in zip(a, b))
+        best = [candidate for candidate in candidates if not any(narrower(other, candidate) for other in candidates)]
+        if len(best) != 1: raise Exception(f"{self.info}: Ambiguous argument conversion for {self.name}: {args}.")
+        return list(best[0])
+
     def constraints(self):
         self.ensure_conformant()
+        if self._checking_conformance: return self.constraints_inner()
+        env = self.cls.type_env
+        bindings = tuple(method.type_env.cache_key for method in self.methods)
+        key = (env.comp_unit, env.cache_key, bindings)
+        if key not in self._contracts: self._contracts[key] = self.constraints_inner()
+        return self._contracts[key].copy()
+
+    def constraints_inner(self):
         constraints = Constraints()
         for method in self.methods: self.add_method_constraints(constraints, method)
         return constraints
 
-    def add_method_constraints(self, constraints, method):
+    def possible_overloads(self, scope, receiver, args, roots):
+        for method in self.methods:
+            params = method.dispatch_params(receiver, args, scope.type_env)
+            if params is None: continue
+            add_dispatch_region_facts(scope, roots, args, params)
+            yield method
+
+    def call_constraints(self, scope, receiver, args, roots):
+        constraints = self.constraints()
+        methods = self.methods
+        if len(methods) > 1:
+            methods = list(self.possible_overloads(scope, receiver, args, roots))
+        if methods == self.methods and not constraints.guards: return constraints
+        constraints = Constraints()
+        for method in methods:
+            matched = method.call_arguments(receiver, args, scope)
+            formal = [method.cls.type(), *(method.param_types() if matched is not None else ())]
+            actual = [receiver, *(matched or ())]
+            resolve = lambda typ: scope.specialize(formal, actual, typ)
+            self.add_method_constraints(constraints, method, resolve)
+        return constraints
+
+    def add_method_constraints(self, constraints, method, resolve=None):
         mapping = {param.name:str(i) for i,param in enumerate(method.definition.params)} | {"ret":"ret", "self":"self"}
+        mapping.update({param.name:param.name for param in method.definition.uses})
+        if method.definition.uses: mapping["cont"] = "cont"
         method_constraints = method.constraints()
         if self.name == "init": method_constraints = method_constraints.union(self.cls.all_constraints())
         constraints.all_alias = constraints.all_alias or method_constraints.all_alias
@@ -4743,23 +6283,32 @@ class Behavior(Statement):
             mapped_group = tuple(self.map_constraint_name(root, mapping)[0] for root in group)
             if mapped_group not in constraints.alias_groups: constraints.alias_groups = (*constraints.alias_groups, mapped_group)
         root_types = {param.name:typ for param, typ in zip(method.definition.params, method.param_types())}
+        root_types.update(method.definition.handler_types(method.type_env))
+        if method.definition.uses: root_types["cont"] = Coro()
         return_type = method.return_type() if method.definition.return_type() else None
         root_types["ret"] = return_type
         if not isinstance(method.definition, ClassMethodDef): root_types["self"] = method.cls.type()
         method_constraints = expand_alias_groups_for_types(method.type_env, method_constraints, root_types)
+        handlers = method.definition.handler_types(method.type_env)
         for root, typ in root_types.items():
             if not typ or is_value_type(method.type_env.simplify(typ)): continue
             method_constraints = method_constraints.union(method.type_env.constraints_of(typ).map({"self":root}))
             method_constraints.add((root, "==", root))
+            if root in handlers and method.type_env.can_capture((typ,)): method_constraints.add(("cont", "<", root))
+        if resolve: method_constraints = method_constraints.specialize(resolve)
         constraint_names = {name for lhs, _op, rhs in method_constraints._set for name in (lhs, rhs)}
-        method_constraints = PointsToGraph(method_constraints, constraint_names).as_constraints()
+        if not method_constraints.guards:
+            method_constraints = PointsToGraph(method_constraints, constraint_names).as_constraints()
+        mapped = lambda name: self.map_constraint_name(name, mapping)[0]
+        names = ((mapped(name), mapped(root)) for name, root in method_constraints.projections.items())
+        constraints.projections.update(names)
         for lhs, op, rhs in method_constraints._set:
-            self.add_behavior_constraint(constraints, mapping, lhs, op, rhs)
+            self.add_behavior_constraint(constraints, mapping, lhs, op, rhs, method_constraints.guards.get((lhs, op, rhs), Condition()))
 
-    def add_behavior_constraint(self, constraints, mapping, lhs, op, rhs):
+    def add_behavior_constraint(self, constraints, mapping, lhs, op, rhs, condition=Condition()):
         new_lhs, lhs_additional = self.map_constraint_name(lhs, mapping)
         new_rhs, rhs_additional = self.map_constraint_name(rhs, mapping)
-        constraints.add((new_lhs, op, new_rhs))
+        constraints.add((new_lhs, op, new_rhs), condition)
         if lhs_additional: constraints.add((lhs, "==", new_lhs))
         if rhs_additional: constraints.add((rhs, "==", new_rhs))
 
@@ -4779,97 +6328,65 @@ class Behavior(Statement):
         names = "__".join(meth.definition.mangled_name for meth in self.methods)
         return class_member_symbol_name(self.cls.module_id, self.cls.name, "B", names)
         
-    def codegen(self, scope):
-        if self.qualified_name() in scope.comp_unit.codegenned: return
+    def codegen(self, scope, view=None):
+        name = view.qualified_name() if view else self.qualified_name()
+        if name in scope.comp_unit.codegenned: return
 
         behavior_scope = Scope(scope, behavior=self)
         for method in self.methods:
             if method.definition.defining_class.cls == self.cls: method.codegen(behavior_scope)
-            if method.definition.defining_class.cls == self.cls: continue
-            owner_path = logical_module_path(method.definition.defining_class.info.filepath)
-            if owner_path != logical_module_path(self.cls.info.filepath): method.definition.interface_codegen(behavior_scope)
+            else: method.declare_external(behavior_scope, self.cls)
 
         scope.merge_ops(behavior_scope)
+        if view:
+            for adapter in view.adapters.values(): adapter.codegen(scope)
 
-        args_types = [arg.base_typ() for arg in self.broad_param_types()]
-        yield_typ = Nil()
-        attr_dict = {
-            "func_name":StringAttr(self.qualified_name()),
-            "result_type":llvm.LLVMPointerType.opaque(),
-            "yield_type":yield_typ
-        }
-
-        blocks = {block.name:(block, Block([])) for block in chain.from_iterable(state.blocks() for state in self.automaton._states.values())}
-
-        entry = Block([])
-        arg = entry.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-        fat_ptr = self.fat_ptr(entry)
-        #invariant = InvariantOp.make(arg, 8 * self.arity)
-        #entry.add_op(invariant)
-        offset_ptr = AllocateOp.make(llvm.LLVMPointerType.opaque())
-        if self.automaton._initial_state_id not in blocks:
-            debug_print(self.methods)
-            debug_print(self.name)
-            raise Exception()
-        br = cf.Branch.create(successors=[blocks[self.automaton._initial_state_id][1]])
-        entry.add_ops([offset_ptr, br])
-
-        exit = self.setup_exit(offset_ptr, fat_ptr)
-
-        for name, (block, bblock) in blocks.items(): self.process_block(block, bblock, blocks, offset_ptr, arg, exit, fat_ptr)
-
-        body = Region([entry, *[bblock for (block, bblock) in blocks.values()], exit])
-        function = FunctionDefOp.create(attributes=attr_dict, regions=[body])
-        scope.comp_unit.toplevel_ops.append(function)
-        scope.region.last_block.add_op(function)
-        scope.comp_unit.codegenned.add(self.qualified_name())
-
-    def setup_exit(self, offset_ptr, fat_ptr):
-        exit = Block([])
-        vptr = self.vptr(fat_ptr)
-        vtbl_type = llvm.LLVMArrayType.from_size_and_type(self.cls.vtable_size(), llvm.LLVMPointerType.opaque())
-        adjustment = llvm.LoadOp(offset_ptr.results[0], IntegerType(32))
-        gep = llvm.GEPOp.from_mixed_indices(vptr.results[0], [0, adjustment.results[0]], pointee_type=vtbl_type)
-        offset = self.get_offset(fat_ptr)
-        offsetted = llvm.GEPOp.from_mixed_indices(gep.results[0], [offset.results[0]], pointee_type=llvm.LLVMPointerType.opaque())
-        ret = ReturnOp.create(operands=[offsetted.results[0]])
-        exit.add_ops([vptr, adjustment, gep, offset, offsetted, ret])
-        return exit
+        if self.arity == 0 and not isinstance(self, ClassBehavior) and len(self.methods) == 1:
+            scope.comp_unit.codegenned.add(name)
+            return
+        emit_dispatch(self, scope, view, name)
 
     def current_method_offset(self, method):
         for i, entry in enumerate(self.cls.vtable()):
             if entry is method: return i
         raise Exception(f"{self.info}: Could not find method {method.definition.name} in vtable for class {self.cls.name}.")
 
-    def process_final_state(self, block, bblock, offset_ptr, exit, fat_ptr):
-        if not isinstance(block, FinalBlock): return False
-        method_offset = self.current_method_offset(block.associated_method)
-        offset = llvm.ConstantOp(IntegerAttr.from_int_and_width(method_offset, 32), IntegerType(32))
-        store = llvm.StoreOp(offset.results[0], offset_ptr.results[0])
-        br = cf.Branch.create(successors=[exit])
-        bblock.add_ops([offset, store, br])
-        return True
+    def stored_getter(self):
+        return len(self.methods) == 1 and isinstance(self.methods[0].definition, Getter)
 
-    def process_block(self, block, bblock, blocks, offset_ptr, arg, exit, fat_ptr):
-        if self.process_final_state(block, bblock, offset_ptr, exit, fat_ptr): return
+    def derived_results(self, scope, receiver, layout):
+        if not self.methods or self.name == "init": return {}
+        if self.cls.type_parameters: return {}
+        def bindings(method):
+            definition = method.definition
+            if not definition._constraints._set: return {}
+            inputs = {p.name:t for p, t in zip(definition.params, method.param_types())}
+            inputs["self"] = receiver
+            owner = definition.defining_class.cls.type()
+            sources = result_sources(scope, layout, inputs, definition._constraints, owner=owner)
+            params = {p.name:str(i) for i, p in enumerate(definition.params)}
+            return {p:normalize_constraint_name(rename_root(s, params)) for p, s in sources.items()}
+        first, *others = map(bindings, self.methods)
+        return {p:s for p, s in first.items() if all(other.get(p) == s for other in others)}
 
-        gep = llvm.GEPOp.from_mixed_indices(arg, [block.arg_position], pointee_type=llvm.LLVMPointerType.opaque())
-        operands = [gep.results[0]]
-        check_flag = CheckFlagOp.create(operands=operands, attributes={"typ_name":block.typ.symbol()}, result_types=[Bool()])
-        is_subtype = llvm.LoadOp(check_flag.results[0], IntegerType(1))
-
-        br = cf.ConditionalBranch(is_subtype.results[0], blocks[block.first_succ_name][1], [], blocks[block.second_succ_name][1], [])
-        bblock.add_ops([gep, check_flag, is_subtype, br])
+    def check_names(self, scope):
+        for left, right in combinations(self.methods, 2):
+            names = zip(left.definition.params, right.definition.params)
+            index = next((i for i, (a, b) in enumerate(names) if a.name != b.name), None)
+            if index is None: continue
+            pairs = zip(left.param_types(), right.param_types())
+            disjoint = self.name == "init" and any(not types_overlap(scope.type_env, a, b) for a, b in pairs)
+            if disjoint: continue
+            names = {left.definition.params[index].name, right.definition.params[index].name}
+            detail = f"For overloads of method {self.name} with arity {self.arity}, parameter {index} has multiple names ({names})."
+            raise Exception(f"{self.info}: {detail}")
 
     def typeflow(self, scope):
         if any(len(method.definition.params) != self.arity for method in self.methods):
             raise Exception(f"{self.info}: not all overloads of {self.name} have the same arity")
         if any(method.definition.return_type() == None for method in self.methods) and not all(method.definition.return_type() == None for method in self.methods):
             raise Exception(f"{self.info}: not all overloads of {self.name} have the same number of return values")
-        name_sets = [set([meth.definition.params[k].name for meth in self.methods]) for k in range(self.arity)]
-        if any(len(name_set) > 1 for name_set in name_sets):
-            k, offender = next((k, name_set) for (k, name_set) in enumerate(name_sets) if len(name_set) > 1 )
-            raise Exception(f"{self.info}: For overloads of method {self.name} with arity {self.arity}, parameter {k} has multiple names ({offender}).")
+        self.check_names(scope)
 
         behavior_scope = Scope(scope, behavior=self)
         for method in self.methods:
@@ -4878,7 +6395,8 @@ class Behavior(Statement):
 
         #debug_print(f"Constructing Automaton for behavior {self.name}")
         automaton_scope = Scope(scope)
-        self.automaton = Automaton.build(set(self.methods), automaton_scope)
+        signatures = {tuple(method.param_types()):method for method in self.methods}
+        self.automaton = Automaton.build(set(signatures.values()), automaton_scope)
 
         #for block in chain.from_iterable(state.blocks() for state in self.automaton._states.values()):
         #    debug_print(block)
@@ -4888,10 +6406,7 @@ class Behavior(Statement):
         if name != self.name or len(arg_types) != self.arity: return False
         self.ensure_conformant()
 
-        arg_sets = [arg_type.types.data if isinstance(arg_type, Union) else [arg_type] for arg_type in arg_types]
-        combos = product(*arg_sets) if arg_sets else [()]
-
-        for combo in combos:
+        for combo in self.argument_cases(rec_typ, arg_types, scope):
             if any(method.applicable_for(rec_typ, combo, scope) for method in self.methods): continue
             return False
 
@@ -4950,6 +6465,68 @@ class ClassBehavior(Behavior):
     def __repr__(self):
         return f"ClassBehavior({self.name}, {self.broad_param_types()}, {self.offset})"
 
+def rename_root(path, names):
+    root, dot, suffix = path.partition(".")
+    return names.get(root, root) + dot + suffix
+
+
+@dataclass
+class BehaviorView:
+    behavior: Behavior
+    declared: Behavior
+    target: TypeAttribute
+    owner: "Class"
+    offset: int = 0
+    adapters: dict = field(default_factory=dict)
+    prepared: bool = False
+
+    def prepare(self, scope):
+        if self.prepared: return
+        self.prepared = True
+        target = self.target
+        returns_self = self.declared.returns_self()
+        if isinstance(self.declared, ClassBehavior) and returns_self: target = self.owner.type()
+        parameters = self.declared.broad_param_types()
+        abi = tuple(typ.base_typ() for typ in parameters)
+        domain = [scope.specialize([self.declared.cls.type()], [target], typ) for typ in parameters]
+        returns = self.declared.broad_return_type() is not None
+        for method in self.behavior.methods:
+            if isinstance(method.definition, AbstractMethodDef): continue
+            if self.behavior.name == "init" and method.definition.native_signature().inputs.data[3:] == abi: continue
+            if not all(types_overlap(method.type_env, own, declared) for own, declared in zip(method.param_types(), domain)): continue
+            result = target if returns_self else None
+            if returns and not returns_self: result = self.declared.specialized_return_type(target, method.param_types(), scope)
+            layout = RegionResult.of(scope.type_env, ())
+            if returns: layout = self.declared.result_layout(scope, target, method.param_types(), allow_unknown=True)
+            inputs = {"self":self.target} if not isinstance(method.definition, ClassMethodDef) else {}
+            inputs.update({f"arg${i}":typ for i, typ in enumerate(method.param_types())})
+            adapter = RegionAdapter(self, method, result, inputs, layout, method.frame_signature(scope))
+            sources = self.declared.derived_results(scope, target, layout)
+            if sources and not self.declared.stored_getter(): self.adapt_result(scope, method.definition, adapter, sources)
+            computed = self.declared.stored_getter() and not isinstance(method.definition, Getter)
+            if computed and layout.shape is not None and layout.shape.parts: adapter.getter = self.declared.name
+            if adapter.needed(): self.adapters[method] = adapter
+
+    def adapt_result(self, scope, native, adapter, sources):
+        names = {str(i):p.name for i, p in enumerate(native.params)}
+        mapped = {path:rename_root(source, names) for path, source in sources.items()}
+        own = result_sources(scope, adapter.signature.layout, adapter.signature.roots, native._constraints)
+        # The defining module chooses whether its body reads a result frame.
+        external = native.defining_class.cls.module_id != self.owner.module_id
+        if external or mapped != own or adapter.adapts_regions(): adapter.derived = mapped
+
+    def qualified_name(self):
+        return self.behavior.qualified_name() + "_as_" + type_name(self.target)
+
+    def symbol(self):
+        return SymbolRefAttr(self.qualified_name()) if self.adapters else self.behavior.symbol()
+
+    def codegen(self, scope):
+        self.behavior.codegen(scope, self if self.adapters else None)
+
+
+
+
 @dataclass
 class VirtualRegion:
     name: str
@@ -5006,15 +6583,20 @@ class VirtualRegion:
 
 @dataclass
 class Vtable:
-    entries: List["Field | VirtualRegion | Behavior | Method"]
+    entries: List["Field | FieldView | VirtualRegion | Behavior | BehaviorView | Method | SelfEntry | None"]
     starts: dict[TypeAttribute, int]
+
+    @cached_property
+    def fields(self):
+        fields = {entry.offset:entry for entry in self.entries if isinstance(entry, Field)}
+        return [field for _, field in sorted(fields.items())]
 
     def start_of(self, typ):
         return self.starts[typ]
 
     def assign_offsets(self):
         for i, elem in reversed(list(enumerate(self.entries))):
-            if isinstance(elem, (VirtualRegion, Behavior, Method)): elem.offset = i
+            if isinstance(elem, (VirtualRegion, Behavior, BehaviorView, Method)): elem.offset = i
 
     @classmethod
     def for_class(cls, owner):
@@ -5029,21 +6611,17 @@ class Vtable:
     def field_declarations(cls, owner):
         field_declarations = owner.all_field_declarations()
         data_fields = [field for field in field_declarations if not isinstance(field, TypeFieldDecl)]
-        fixed_type_fields = [
-            field for field in field_declarations
-            if isinstance(field, TypeFieldDecl) and "subtype" not in field.scoped_name(owner._type_env)
-        ]
-        unfixed_type_fields = [
-            field for field in field_declarations
-            if isinstance(field, TypeFieldDecl) and "subtype" in field.scoped_name(owner._type_env)
-        ]
+        type_fields = [field for field in field_declarations if isinstance(field, TypeFieldDecl)]
+        fixed_type_fields = [field for field in type_fields if not field.is_generic(owner._type_env)]
+        unfixed_type_fields = [field for field in type_fields if field.is_generic(owner._type_env)]
         return [*unfixed_type_fields, *data_fields, *fixed_type_fields]
 
     @classmethod
     def field_replacement(cls, owner, fields, elem):
+        original = elem.field if isinstance(elem, FieldView) else elem
         for field in fields:
-            same_name = elem.declaration.scoped_name(owner._type_env) == field.declaration.scoped_name(owner._type_env)
-            if same_name: return field
+            same_name = original.declaration.scoped_name(owner._type_env) == field.declaration.scoped_name(owner._type_env)
+            if same_name: return field.view(elem.typ if isinstance(elem, FieldView) else elem.type())
         return elem
 
     @classmethod
@@ -5067,7 +6645,8 @@ class Vtable:
 
     @classmethod
     def replacement(cls, owner, fields, methods, superfluous_methods, elem):
-        if isinstance(elem, Field): return cls.field_replacement(owner, fields, elem)
+        if isinstance(elem, SelfEntry): return type(elem)(owner)
+        if isinstance(elem, (Field, FieldView)): return cls.field_replacement(owner, fields, elem)
         if isinstance(elem, VirtualRegion): return cls.virtual_region_replacement(owner.virtual_region_entries(), elem)
         if isinstance(elem, Behavior): return cls.behavior_replacement(owner._behaviors, elem)
         if isinstance(elem, Method): return cls.method_replacement(methods, superfluous_methods, elem)
@@ -5077,7 +6656,7 @@ class Vtable:
     def starts_for_flat(cls, owner, cache):
         classes = [owner, *owner.my_ordering()]
         sizes = [owner.marginal_vtable_size(), *[len(cache[sup].entries) for sup in owner.my_ordering()]]
-        starts = {}
+        starts = {owner.type():0}
         fat_ancestors = [owner.type_env.simplify(anc) for anc in owner.ancestors() if isinstance(anc, FatPtr)]
         for anc in fat_ancestors:
             anc = owner.type_env.simplify(anc)
@@ -5101,19 +6680,21 @@ class Vtable:
             cls.flat(sup, cache)
 
         field_declarations = cls.field_declarations(owner)
-        fields = [Field(i, owner, declaration) for (i, declaration) in enumerate(field_declarations)]
+        fields = [owner.field(i, declaration) for i, declaration in enumerate(field_declarations)]
         regions = owner.virtual_region_entries()
 
         if not isinstance(owner._behaviors, list):
             owner.initialize_behaviors()
         methods = [*chain.from_iterable(behavior.methods for behavior in owner._behaviors)]
         superfluous_methods = [*chain.from_iterable(behavior.superfluous_methods for behavior in owner._behaviors)]
-        vtables = [*chain.from_iterable(cache[sup].entries for sup in owner.my_ordering())]
-        entries = [*fields, *regions, *owner._behaviors, *methods, *vtables]
+        local = [*fields, *regions, *owner._behaviors, *methods, SelfAllocation(owner), SelfDescriptor(owner)]
+        inherited = chain.from_iterable(cache[sup].entries for sup in owner.my_ordering())
 
-        for i, elem in reversed(list(enumerate(entries))):
-            entries[i] = cls.replacement(owner, fields, methods, superfluous_methods, elem)
-            if isinstance(entries[i], (VirtualRegion, Behavior, Method)): entries[i].offset = i
+        # Only the leading slots belong to this class. A parent entry without
+        # a replacement still carries its offset in the parent's own table.
+        entries = [cls.replacement(owner, fields, methods, superfluous_methods, elem) for elem in chain(local, inherited)]
+        for i, elem in enumerate(local):
+            if isinstance(elem, (VirtualRegion, Behavior, Method)): elem.offset = i
 
         result = cls(entries, cls.starts_for_flat(owner, cache))
         cache[owner] = result
@@ -5129,6 +6710,11 @@ class Vtable:
         start = flat.start_of(target_type)
         head_len = target_class.marginal_vtable_size()
         entries = [*flat.entries[start:start + head_len]]
+        declarations = iter(target_class.behaviors)
+        for i, entry in enumerate(entries):
+            if isinstance(entry, Behavior): entries[i] = BehaviorView(entry, next(declarations), target_type, owner)
+            # Inherited Self factories still use the wrapper's replacement init.
+            if owner.excludes_initializer(entry): entries[i] = None
         starts = {target_type: 0}
         cursor = head_len
 
@@ -5172,20 +6758,26 @@ class ClassDef(Statement):
         self.info = info
         self.name = name
         self.type_parameters = type_params
+        self.bounds = []
+        self.variances = (0,) * len(type_params)
+        self.parent_bounds = {}
         self._direct_supertypes = supertypes
         self.field_declarations = fields
         self.virtual_regions = regions
+        self.region_views = {}
         self.region_constraints = constraints
         self.method_definitions = methods
+        self.forwards = []
+        self.declaration_env = None
         self._type_env = None
         self._class = None
         self.module_id = None
 
     def bind_module_id(self, module_id):
         self.module_id = module_id
-        self.type_parameters = [TypeParameter.make(param.label.data, self.name, param.bound, module_id) for param in self.type_parameters]
+        self.type_parameters = [TypeParameter.make(param.label.data, self.name, module_id) for param in self.type_parameters]
         for method in self.method_definitions:
-            method.type_params = [TypeParameter.make(param.label.data, self.name, param.bound, module_id) for param in method.type_params]
+            method.type_params = [TypeParameter.make(p.label.data, p.defining_class.data, module_id) for p in method.type_params]
 
     @property
     def cls(self):
@@ -5207,8 +6799,9 @@ class ClassDef(Statement):
         scope.region.last_block.add_op(data_size_fn)
         scope.comp_unit.toplevel_ops.append(data_size_fn)
 
-        combined = ArrayAttr([self.vtable_entry_symbol(thing) for thing in cls.vtable()])
-        hash_tbl, prime = build_hashtable(scope, cls.type())
+        self_scope = cls.self_scope(scope)
+        combined = self.vtable_symbols(self_scope)
+        hash_tbl, prime = build_hashtable(scope, cls.type(), cls.conditions())
         offset_tbl = build_offset_table(scope, cls.type())
         hashid = IntegerAttr.from_int_and_width(hash_id(cls.type().symbol().data), 64)
         class_name_attr = StringAttr(class_name)
@@ -5218,20 +6811,67 @@ class ClassDef(Statement):
             "data_size_fn":data_size_fn_name, "box_fn":StringAttr("_box_Default"),
             "unbox_fn":StringAttr("_unbox_Default"), "size_fn":StringAttr("_size_Default")
         }
+        if isinstance(self, PrimitiveDef):
+            attr_dict.update(box_fn=StringAttr("_box_" + class_name), unbox_fn=StringAttr("_unbox_" + class_name))
+            attr_dict["size_fn"] = data_size_fn_name
+        comparison = type_comparison(cls)
+        hook = IntegerAttr(0, 64)
+        if not isinstance(self, PrimitiveDef) and has_projector(self_scope, cls):
+            hook = SymbolRefAttr(projection(scope, cls))
+        trace = IntegerAttr(0, 64)
+        if not isinstance(self, PrimitiveDef):
+            layout = TraceLayout(cls).emit(class_name)
+            scope.region.last_block.add_op(layout)
+            scope.comp_unit.toplevel_ops.append(layout)
+            trace = SymbolRefAttr(layout.sym_name)
+        # Every host method takes the ordinary dispatch path. The zero index
+        # also provides aligned storage for its sole entry, a null pointer.
+        count = max(8, len(combined))
+        array = llvm.LLVMArrayType.from_size_and_type(count, IntegerType(8))
+        zeros = DenseIntOrFPElementsAttr.tensor_from_list([0] * count, IntegerType(8), [count])
+        index = llvm.GlobalOp(array, "_entries_" + class_name, "private", constant=True, value=zeros, alignment=8)
+        scope.region.last_block.add_op(index)
+        scope.comp_unit.toplevel_ops.append(index)
+        entries = SymbolRefAttr(index.sym_name)
+        attr_dict["project_fn"] = ArrayAttr([hook, trace, entries, entries])
+        attr_dict["match_fn"] = comparison.sym_name
+        scope.region.last_block.add_op(comparison)
+        scope.comp_unit.toplevel_ops.append(comparison)
         class_def = TypeDefOp.create(attributes=attr_dict)
         scope.region.last_block.add_op(class_def)
-
-        self_scope = cls.self_scope(scope)
 
         for field in cls.fields(): field.codegen(self_scope)
         #debug_print(f"{self.name} fields are {[field.declaration.scoped_name(self.type_env) for field in self.fields()]}")
         for elem in cls.vtable():
+            # A parent slot can still name a definition outside the active overloads.
+            if isinstance(elem, Method): elem.declare_external(self_scope, cls)
+            if isinstance(elem, SelfEntry): elem.codegen(self_scope)
             if isinstance(elem, VirtualRegion): elem.codegen(self_scope)
-            if isinstance(elem, Behavior): elem.codegen(self_scope)
+            if isinstance(elem, (Behavior, BehaviorView)): elem.codegen(self_scope)
         scope.merge_ops(self_scope)
         scope.comp_unit.codegenned.add(class_name)
 
-    def vtable_entry_symbol(self, thing):
+    def vtable_symbols(self, self_scope, *, shared_selectors=False):
+        entries = self.cls.vtable()
+        for entry in entries:
+            if isinstance(entry, BehaviorView): entry.prepare(self_scope)
+        return ArrayAttr([self.vtable_entry_symbol(entry, shared_selectors) for entry in entries])
+
+    def vtable_entry_symbol(self, thing, shared_selectors=False):
+        if thing is None: return IntegerAttr.from_int_and_width(0, 64)
+        behavior = thing.behavior if isinstance(thing, BehaviorView) else thing
+        instance = isinstance(behavior, Behavior) and not isinstance(behavior, ClassBehavior)
+        if instance and behavior.arity == 0 and len(behavior.methods) == 1:
+            method, = behavior.methods
+            if isinstance(method.definition, AbstractMethodDef): return IntegerAttr.from_int_and_width(0, 64)
+            adapter = thing.adapters.get(method) if isinstance(thing, BehaviorView) else None
+            return adapter.symbol() if adapter else method.symbol()
+        if shared_selectors and instance and len(behavior.methods) == 1:
+            if isinstance(thing, BehaviorView) and thing.adapters: return thing.symbol()
+            index = behavior.current_method_offset(behavior.methods[0]) + vtable_buffer_size()
+            return SymbolRefAttr(f"__pt_slot_{index}")
+        if isinstance(thing, SelfEntry) and not thing.available():
+            return IntegerAttr.from_int_and_width(0, 64)
         if isinstance(thing, Method) and isinstance(thing.definition, AbstractMethodDef):
             return IntegerAttr.from_int_and_width(0, 64)
         return thing.symbol()
@@ -5247,10 +6887,14 @@ class ClassDef(Statement):
         scope.comp_unit.codegenned.add(class_name)
 
     def typeflow(self, scope):
-        if not self.name[0].isupper():
-            raise Exception(f"{self.info}: Class names should be capitalized.")
         cls = self.cls
+        self.validate_declaration(cls)
+        cls.conditions()
+        for bound in cls.resolved_bounds(): cls.type_env.validated_type(self.info, bound.upper)
+        for typ in self.region_views.values(): cls.type_env.validated_type(self.info, typ)
+        for name in cls.all_regions(): cls.region_view(name, cls.type())
         self.validate_region_constraints(cls)
+        check_variance(cls)
         self_scope = cls.self_scope(scope)
         for field in cls.fields():
             field.declaration.typeflow(self_scope)
@@ -5262,6 +6906,10 @@ class ClassDef(Statement):
             raise Exception(f"{self.info}: Field {name} in class {self.name} has more than one declared type: ({type_set}).")
         for behavior in cls.behaviors:
             behavior.typeflow(self_scope)
+        scope.comp_unit.constructor_classes[cls] = None
+
+    def validate_declaration(self, cls):
+        if not self.name[0].isupper(): raise Exception(f"{self.info}: Class names should be capitalized.")
 
     def validate_region_constraints(self, cls):
         fields = {normalize_constraint_name(field.name).removeprefix("self.") for field in cls.all_field_declarations()}
@@ -5277,18 +6925,22 @@ class ClassDef(Statement):
 
     def register_type_env(self, type_env):
         self._type_env = TypeEnvironment(type_env)
-        self.type_parameters = [
-            self.validated_type_parameter(type_param)
-            for type_param in self.type_parameters
-        ]
         for t in self.type_parameters:
             self._type_env.add_alias(FatPtr.basic(t.label.data), t)
+        self._type_env.assume_bounds(self.bounds, self.info, self.type_parameters)
         if self._class: self._class._type_env = None
 
-    def validated_type_parameter(self, type_param):
-        bound = type_param.bound
-        if isinstance(bound, (FatPtr, QualifiedType)): bound = self._type_env.validated_type(self.info, bound)
-        return TypeParameter.make(type_param.label.data, self.name, bound, self.module_id)
+
+class PrimitiveDef(ClassDef):
+    native_type: TypeAttribute
+
+    def validate_declaration(self, cls):
+        if self.info.filepath.name != "builtins.mini":
+            raise Exception(f"{self.info}: Primitive declarations belong in builtins.mini.")
+        if any(not isinstance(field.declaration, TypeFieldDecl) or field.needs_storage() for field in cls.fields()) or cls.all_regions():
+            raise Exception(f"{self.info}: Primitive types cannot have instance fields or regions.")
+        if any(method.name == "init" for method in cls.all_method_definitions()):
+            raise Exception(f"{self.info}: Primitive types cannot have init methods.")
 
 
 def c3_merge(sequences):
@@ -5310,10 +6962,12 @@ class Class:
         self.variants = variants if variants is not None else Variants()
         self._type_env = None
         self._ancestors = None
+        self._conditions = None
         self._behaviors = None
         self._vtable = None
         self._my_ordering = None
         self._virtual_region_bindings = {}
+        self.stored_projection = None
         self._type_conformant = False
         self._ancestry_conformant = False
         self._regions_conformant = False
@@ -5355,11 +7009,30 @@ class Class:
 
     @property
     def region_constraints(self):
-        return self.definition.region_constraints
+        declared = self.definition.region_constraints
+        if self.definition.forwards: return declared.union(self.forwarding.regions)
+        return declared
 
     @property
     def method_definitions(self):
+        if self.definition.forwards: return self.forwarding.methods
         return self.definition.method_definitions
+
+    @cached_property
+    def forwarding(self):
+        return Forwarding(self)
+
+    @cached_property
+    def forwarding_owners(self):
+        return [cls for cls in (self, *self.my_ordering()) if cls.definition.forwards]
+
+    def field(self, index, declaration):
+        for cls in self.forwarding_owners:
+            route = cls.forwarding.fields.get(declaration.name)
+            if not route: continue
+            target, parent = route
+            return IndirectField(index, self, declaration, target.name, parent)
+        return Field(index, self, declaration)
 
     @property
     def type_env(self):
@@ -5367,11 +7040,16 @@ class Class:
         return self._type_env
 
     def initialize_type_env(self):
+        if self.definition._type_env is None and self.definition.declaration_env is not None:
+            self.definition.register_type_env(self.definition.declaration_env)
         self._type_env = TypeEnvironment(self.definition._type_env)
         self._type_env.classes = {name: classes.copy() for name, classes in self._type_env.classes.items()}
         self._type_env.classes[self.name][logical_module_path(self.info.filepath)] = self
         self._type_env.add_alias(FatPtr.basic("Self"), self.type())
         self.compute_aliases()
+
+    def resolved_bounds(self):
+        return [Bound(self.type_env.simplify(b.parameter), self.type_env.simplify(b.upper)) for b in self.definition.bounds]
 
     def self_scope(self, scope):
         self_scope = Scope(scope, cls=self)
@@ -5383,7 +7061,7 @@ class Class:
     def compute_aliases(self):
         if len(self.ancestors()) < 2: return
         ancestors = [anc for anc in self.ancestors()[1:] if anc != Any()]
-        generic_ancestors = [anc for anc in ancestors if anc.type_params != NoneAttr()]
+        generic_ancestors = [anc for anc in ancestors if isinstance(anc, FatPtr) and anc.type_params != NoneAttr()]
         for anc in generic_ancestors:
             matches = [other.type_params.data for other in generic_ancestors if other.cls == anc.cls and other.path == anc.path]
             anc_class = self._type_env.get_class(self.info, anc)
@@ -5399,6 +7077,18 @@ class Class:
 
     def virtual_region_entries(self):
         return [VirtualRegion(name, self) for name in self.all_regions()]
+
+    def region_view(self, name, typ, type_env=None):
+        type_env = type_env or self.type_env
+        views = []
+        for owner in (self, *self.my_ordering()):
+            view = owner.definition.region_views.get(name)
+            if view is None: continue
+            view = self.type_env.simplify(owner.type_env.simplify(view))
+            views.append(type_env.specialize([self.type()], [typ], view))
+        if len(set(views)) > 1:
+            raise Exception(f"{self.info}: Region {name} has conflicting view types: {views}.")
+        return views[0] if views else None
 
     def virtual_region(self, name):
         return next((elem for elem in self.vtable() if isinstance(elem, VirtualRegion) and elem.name == name), None)
@@ -5467,27 +7157,29 @@ class Class:
             return self.resolve_region_path(".".join([binding, *parts[i + 1:]]), resolving | {prefix})
         return path
 
-    def all_constraints(self, resolving=frozenset(), typ=None):
+    def all_constraints(self, resolving=frozenset(), typ=None, type_env=None):
+        type_env = type_env or self.type_env
         resolving = resolving | {self.symbol_name()}
         constraints = Constraints()
         full_ordering = [self, *self.my_ordering()]
         virtual_regions = self.all_regions()
         constraints = constraints.union(*(cls.region_constraints for cls in full_ordering))
+        constraints = constraints.typed(type_env, {"self":typ or self.type()})
         for region in virtual_regions: constraints.add(("self", "<", region))
         fields = [field for field in self.fields() if not isinstance(field.declaration, TypeFieldDecl)]
         for field in fields:
             field_type = field.type()
-            if typ: field_type = self._type_env.specialize([self.type()], [typ], field_type)
+            if typ: field_type = type_env.specialize([self.type()], [typ], field_type)
             if is_value_type(field_type): continue
-            constraints.add(("self", "<", field.declaration.name))
-            field_constraints = self._type_env.constraints_of(field_type, resolving).map({"self":field.declaration.name})
+            constraints.add(("self", "<", field.declaration.name), Condition.references(field_type))
+            field_constraints = type_env.constraints_of(field_type, resolving).map({"self":field.declaration.name})
             constraints = constraints.union(field_constraints)
         return constraints
 
     def all_type_parameters(self):
         ancestors = [anc for anc in self.ancestors() if anc != Any()]
         flat_list = []
-        generic_ancestors = [anc for anc in ancestors if anc.type_params != NoneAttr()]
+        generic_ancestors = [anc for anc in ancestors if isinstance(anc, FatPtr) and anc.type_params != NoneAttr()]
         for anc in generic_ancestors:
             matches = [other.type_params.data for other in generic_ancestors if other.cls == anc.cls and other.path == anc.path]
             merged = [self._type_env.simplify(Union.from_list([params[i] for params in matches])) for i in range(len(anc.type_params.data))]
@@ -5501,6 +7193,7 @@ class Class:
         return [make(info(self.info, f"type_param_{i}"), f"{self.name}_{i}", ReifiedType(), self, typ) for i, typ in types]
 
     def base_typ(self):
+        if isinstance(self.definition, PrimitiveDef): return self.type().base_typ()
         return llvm.LLVMStructType.from_type_list([typ.base_typ() for typ in self.fields_types()])
 
     def stored_data_fields(self):
@@ -5518,17 +7211,55 @@ class Class:
         ]
 
     def layout_type_attrs(self):
+        if isinstance(self.definition, PrimitiveDef): return [self.type().base_typ()]
         type_fields = [field.declaration.type_param for field in self.fields() if isinstance(field.declaration, TypeFieldDecl)]
         field_index = type_fields.index
         integer_attr = IntegerAttr.from_int_and_width
         return [typ.base_typ() if not isinstance(typ, TypeParameter) else integer_attr(field_index(typ), 64) for typ in self.fields_types()]
 
     def direct_supertypes(self):
+        return self.declared_parents() or [self.type_env.validated_type(self.info, FatPtr.basic("Object"))]
+
+    def declared_parents(self):
         type_env = self.type_env
         supertypes = [type_env.validated_type(self.info, typ) for typ in self.definition._direct_supertypes]
         offender = next((sup for sup in supertypes if sup != Any() and not isinstance(sup, FatPtr)), None)
         if offender: raise Exception(f"{self.info}: Cannot extend non-class type {offender}.")
         return supertypes
+
+    def conditions(self):
+        """Collect bounds in the child's type parameters, one conjunction per inheritance path."""
+        if self._conditions is not None: return self._conditions
+        paths = {}
+        env = self.type_env
+        for raw, parent in zip(self.definition._direct_supertypes, self.declared_parents()):
+            if not isinstance(parent, FatPtr): continue
+            self.inherit_conditions(paths, env.get_class(self.info, parent), self.definition.parent_bounds.get(raw, ()))
+        self._conditions = {symbol: routes for symbol, routes in paths.items() if all(routes)}
+        return self._conditions
+
+    def inherit_conditions(self, paths, base, bounds):
+        env = self.type_env
+        if bounds:
+            TypeEnvironment(env).assume_bounds(bounds, self.info, self.type_parameters)
+            state = base.stored_data_fields() or base.all_regions()
+            if state: raise Exception(f"{self.info}: A conditional parent cannot introduce fields.")
+        prefix = self.resolve_path(bounds)
+        inherited = base.conditions()
+        for ancestor in base.ancestors():
+            if not isinstance(ancestor, FatPtr) or ancestor.cls.data == "Object": continue
+            symbol = ancestor.symbol()
+            routes = inherited.get(symbol, [()])
+            paths.setdefault(symbol, []).extend(prefix + self.resolve_path(path) for path in routes)
+
+    def resolve_path(self, bounds):
+        resolve = self.type_env.simplify
+        return [Bound(resolve(b.parameter), resolve(b.upper)) for b in bounds]
+
+    def admits(self, env, source, symbol):
+        routes = self.conditions().get(symbol)
+        if not routes: return True
+        return any(env.bounds_hold(path, [self.type()], [source]) for path in routes)
 
     def vtable_size(self):
         return len(self.vtable())
@@ -5539,25 +7270,29 @@ class Class:
         return self._ancestors
 
     def type(self) -> TypeAttribute:
+        if isinstance(self.definition, PrimitiveDef): return self.definition.native_type
         typ = FatPtr.generic(self.name, self.type_parameters)
         return FatPtr.with_path(typ, logical_module_path(self.info.filepath), self.module_id)
 
     def symbol_name(self):
-        return type_symbol_name(self.module_id, self.name)
+        return self.type().symbol().data
 
     def data_size_symbol_name(self):
         return f"_data_size_{self.symbol_name()}"
 
     def c3_linearization(self, type_params) -> List[TypeAttribute]:
-        undeclared = next((sup for sup in self.direct_supertypes() if isinstance(sup, FatPtr) and sup.cls.data not in self._type_env.classes), None)
-        if undeclared:
-            print(self._type_env.classes)
-            raise Exception(f"{self.info}: Supertype {undeclared.cls.data} has not been declared.")
-        linearizations = [self._type_env.get_class(self.info, sup).c3_linearization(sup.type_params.data if sup.type_params != NoneAttr() else []) for sup in self.direct_supertypes() if isinstance(sup, FatPtr)]
-        linearizations.append(self.direct_supertypes())
+        parents = self.direct_supertypes()
+        linearizations = []
+        for parent in parents:
+            if not isinstance(parent, FatPtr): continue
+            cls = self._type_env.get_class(self.info, parent)
+            arguments = parent.type_params.data if parent.type_params != NoneAttr() else []
+            linearizations.append(cls.c3_linearization(arguments))
+        linearizations.append(parents)
         order = c3_merge(linearizations)
         if order is None: raise Exception(f"Inconsistent hierarchy for class {self.name}.")
         specialized_self = FatPtr.with_path(FatPtr.generic(self.name, type_params), logical_module_path(self.info.filepath), self.module_id)
+        if isinstance(self.definition, PrimitiveDef): specialized_self = self.type()
         return [self._type_env.specialize([self.type()], [specialized_self], typ) for typ in (specialized_self, *order)]
 
     def my_ordering(self):
@@ -5576,16 +7311,95 @@ class Class:
         unpruned = [*chain.from_iterable(cls.field_declarations for cls in full_ordering), *self.type_fields()]
         return list(reversed({declaration.scoped_name(self._type_env):declaration for declaration in reversed(unpruned)}.values()))
 
+    @cached_property
+    def method_owners(self):
+        bases = (anc for anc in self.ancestors()[1:] if isinstance(anc, FatPtr))
+        return [self, *(self.type_env.get_class(self.info, anc) for anc in bases)]
+
+    @cached_property
+    def initializer_owners(self):
+        owners = set()
+        for cls in self.method_owners:
+            owners.add(cls)
+            if cls.definition.forwards: break
+        return owners
+
+    def excludes_initializer(self, entry):
+        if isinstance(entry, Behavior): return entry.name == "init" and entry.cls not in self.initializer_owners
+        if isinstance(entry, Method): return entry.definition.name == "init" and entry.cls not in self.initializer_owners
+        return False
+
     def all_method_definitions(self):
-        ancestors = [self._type_env.get_class(self.info, anc) for anc in self.ancestors()[1:] if isinstance(anc, FatPtr)]
-        unpruned = [*self.method_definitions, *chain.from_iterable(cls.method_definitions for cls in ancestors)]
-        return list(reversed({(definition.name, *definition.param_types()):definition for definition in reversed(unpruned)}.values()))
+        unpruned = []
+        for cls in self.method_owners:
+            unpruned.extend(m for m in cls.method_definitions if m.name != "init" or cls in self.initializer_owners)
+        groups = {}
+        for definition in reversed(unpruned):
+            key = (definition.name, *definition.param_types())
+            group = groups.setdefault(key, [])
+            owner = definition.defining_class.cls
+            guarded = definition.bounds and not definition.type_params or owner.type().symbol() in self.conditions()
+            local = group and group[-1].defining_class is definition.defining_class
+            abstract = group and isinstance(group[-1], AbstractMethodDef)
+            if not local and (not guarded or abstract): group.clear()
+            group.append(definition)
+        return list(reversed(list(chain.from_iterable(groups.values()))))
 
     def parents_methods(self):
         return [*chain.from_iterable(cls.method_definitions for cls in self.my_ordering())]
 
+    def abstract_class_methods(self):
+        abstract = lambda behavior: any(isinstance(method.definition, AbstractClassMethodDef) for method in behavior.methods)
+        return {(behavior.name, behavior.arity) for behavior in self.behaviors if abstract(behavior)}
+
+    def abstract_method(self):
+        methods = (entry for entry in self.vtable() if isinstance(entry, Method))
+        return next((method for method in methods if isinstance(method.definition, AbstractMethodDef)), None)
+
+    def can_construct(self):
+        return any(behavior.name == "init" for behavior in self.behaviors) and self.abstract_method() is None
+
+    def check_constructions(self, scope):
+        methods = [method for behavior in self.behaviors for method in behavior.methods]
+        if not self.definition.forwards and not any(method.missing_init_fields for method in methods): return
+        for method in methods:
+            if method.definition.defining_class.cls is self or method.missing_init_fields: continue
+            for use in method.construction_calls(scope): use.check(method, scope)
+
+    def has_continuations(self):
+        methods = chain.from_iterable(behavior.methods for behavior in self.instance_behaviors())
+        tails = [method.param_types()[-1] for method in methods if method.definition.params]
+        members = chain.from_iterable(typ.types.data if isinstance(typ, Union) else (typ,) for typ in tails)
+        return any(isinstance(typ, Coro) for typ in members)
+
+    def continuation_constraints(self, type_env, typ, interfaces, handlers=()):
+        classes = (type_env.get_class(self.info, view) for view in interfaces)
+        signatures = {(b.name, b.arity) for cls in classes for b in cls.instance_behaviors()}
+        result = Constraints()
+        for behavior in self.instance_behaviors():
+            if (behavior.name, behavior.arity) not in signatures: continue
+            params = behavior.broad_param_types()
+            if not params: continue
+            tail = type_env.simplify(params[-1])
+            choices = tail.types if isinstance(tail, Union) else (tail,)
+            if not any(isinstance(choice, Coro) for choice in choices): continue
+            root = str(len(params) - 1)
+            types = {"self":typ, **{str(i):param for i, param in enumerate(params)}}
+            values = list(types)
+            uses = behavior.handler_types()
+            types.update({name:uses[name] for name in handlers if name in uses})
+            facts = expand_call_constraints(type_env, behavior.constraints(), types, values)
+            storage = PointsToGraph(facts, set())
+            storage.transform_until_stable()
+            roots = {"self", root, *handlers}
+            names = [name for name in storage.var_mapping if name.split(".")[0] in roots]
+            mapping = {name:name for name in handlers} | {"self":"self", root:"cont"}
+            result = result.union(storage.as_constraints(names).map(mapping))
+        return result
+
     def fields(self):
-        return [field for _, field in sorted({elem.offset:elem for elem in self.vtable() if isinstance(elem, Field)}.items())]
+        if not self._vtable: self.compute_vtable()
+        return list(self._vtable.fields)
 
     def stored_type_fields(self):
         return [field for field in self.fields() if isinstance(field.declaration, TypeFieldDecl) and field.needs_storage()]
@@ -5598,6 +7412,9 @@ class Class:
     def behaviors(self):
         if not isinstance(self._behaviors, list): self.initialize_behaviors()
         return self._behaviors
+
+    def instance_behaviors(self):
+        return (behavior for behavior in self.behaviors if not isinstance(behavior, ClassBehavior))
 
     def initialize_own_behaviors(self):
         all_method_definitions = self.all_method_definitions()
@@ -5621,7 +7438,7 @@ class Class:
     def marginal_vtable_size(self):
         member_count = len(self.all_field_declarations()) + len(self.all_regions()) + len(self.behaviors)
         method_count = sum(len(behavior.methods) for behavior in self.behaviors)
-        return member_count + method_count
+        return member_count + method_count + 2
 
     def offset_to(self, target_type):
         if not self._vtable: self.compute_vtable()
@@ -5689,15 +7506,18 @@ class Class:
 
     @staticmethod
     def type_contract(owner):
-        return tuple((param.label.data, owner.type_env.simplify(param.bound)) for param in owner.type_parameters)
+        parameters = tuple((param.label.data, variance) for param, variance in zip(owner.type_parameters, owner.definition.variances))
+        return ClassContract(parameters, tuple(owner.resolved_bounds()))
 
     @staticmethod
     def ancestry_contract(owner):
-        return tuple(owner.ancestors())
+        conditions = owner.conditions()
+        return [(ancestor, conditions.get(ancestor.symbol())) for ancestor in owner.ancestors()]
 
     @staticmethod
     def region_contract(owner):
-        regions = tuple((entry.name, entry.offset) for entry in owner.vtable() if isinstance(entry, VirtualRegion))
+        entries = (entry for entry in owner.vtable() if isinstance(entry, VirtualRegion))
+        regions = tuple((entry.name, entry.offset, owner.region_view(entry.name, owner.type())) for entry in entries)
         return regions, constraints_contract(owner.all_constraints())
 
     @staticmethod
@@ -5712,10 +7532,14 @@ class Class:
 
     @staticmethod
     def vtable_entry_contract(entry):
-        if isinstance(entry, Field): return "field", entry.declaration.name, entry.offset
-        if isinstance(entry, VirtualRegion): return "region", entry.name, entry.binding_path(), entry.offset
-        if isinstance(entry, Behavior): return "behavior", entry.name, entry.arity, entry.offset
-        if isinstance(entry, Method): return "method", entry.match_key(), entry.offset
+        if entry is None: return None
+        if isinstance(entry, SelfEntry): return type(entry)
+        if isinstance(entry, Field): return FieldSlot(entry.declaration.name, entry.offset)
+        if isinstance(entry, FieldView): return FieldSlot(entry.field.declaration.name, entry.field.offset, entry.typ.base_typ())
+        if isinstance(entry, VirtualRegion): return RegionSlot(entry.name, entry.binding_path(), entry.offset)
+        if isinstance(entry, Behavior): return BehaviorSlot(entry.name, entry.arity, entry.offset)
+        if isinstance(entry, BehaviorView): return BehaviorSlot(entry.behavior.name, entry.behavior.arity, entry.offset)
+        if isinstance(entry, Method): return MethodSlot(entry.match_key(), entry.offset)
         raise TypeError(f"Unknown vtable entry {entry}")
 
     def initialize_behaviors(self):
@@ -5738,10 +7562,9 @@ class Class:
 
 
 def constraints_contract(constraints):
-    return (
-        frozenset(constraints._set), constraints.all_alias, constraints.no_alias,
-        frozenset(frozenset(group) for group in constraints.alias_groups), tuple(constraints.region_merges)
-    )
+    groups = frozenset(frozenset(group) for group in constraints.alias_groups)
+    flags = constraints.all_alias, constraints.no_alias
+    return RegionFacts(frozenset(constraints._set), *flags, groups, tuple(constraints.region_merges), frozenset(constraints.guards.items()))
 
 
 class FunctionDecl:
@@ -5766,6 +7589,10 @@ class FunctionDecl:
     @property
     def params(self):
         return self.definition.params
+
+    @property
+    def uses(self):
+        return self.definition.uses
 
     @property
     def arity(self):
@@ -5811,7 +7638,8 @@ class FunctionDecl:
         mapping = {param.name:str(i) for i, param in enumerate(definition.params)} | {"ret":"ret"}
         constraints = definition.constraints.map(mapping)
         region_contract = constraints_contract(constraints)
-        return param_types, return_type, yield_type, region_contract, definition.provides_output_regions
+        uses = tuple((param.name, param.type(type_env)) for param in definition.uses)
+        return FunctionContract(param_types, return_type, yield_type, region_contract, definition.provides_output_regions, uses)
 
 @dataclass
 class ClassMock:
@@ -5848,6 +7676,8 @@ class VarDecl(Statement):
 
     def typeflow(self, scope):
         self.ensure_capitalization()
+        if self.name == "cont" and scope.cont_root == "cont":
+            raise Exception(f"{self.info}: cont is reserved for the continuation region in effectful functions.")
         self_type = self.type(scope.type_env)
         self_type = scope.type_env.validated_type(self.info, self_type)
         scope.type_table[self.name] = self_type
@@ -5870,6 +7700,9 @@ class FieldDecl(VarDecl):
 class TypeFieldDecl(FieldDecl):
     type_param: TypeAttribute
 
+    def is_generic(self, type_env):
+        return bool(get_nested_type_parameters(type_env.simplify(self.type_param)))
+
     def ensure_capitalization(self):
         return
 
@@ -5881,6 +7714,27 @@ class Field:
     offset: int
     cls: Class
     declaration: FieldDecl
+    views: dict[TypeAttribute, "FieldView"] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def nullable(self):
+        typ = self.type()
+        return typ == Nil() or isinstance(typ, Union) and Nil() in typ.types.data
+
+    def check_access(self, info):
+        pass
+
+    def check_write(self, scope, info):
+        self.check_access(info)
+        name = self.declaration.name
+        if not any(name in cls.forwarding.targets for cls in self.cls.forwarding_owners): return
+        if scope.method.definition.name != "init" or name in scope.type_table:
+            raise ValueError(f"{info}: Initialize forwarding target '{name}' once in init.")
+
+    def view(self, typ):
+        if isinstance(self.declaration, TypeFieldDecl) or typ.base_typ() == self.type().base_typ(): return self
+        abi = typ.base_typ()
+        if abi not in self.views: self.views[abi] = FieldView(self, typ)
+        return self.views[abi]
 
     def codegen(self, scope):
         accessor_name = StringAttr(self.accessor_name())
@@ -5893,9 +7747,7 @@ class Field:
             storage_offset = self.cls.field_storage_offset(self) if self.needs_storage() else self.offset
             offset = IntegerAttr.from_int_and_width(storage_offset, 32)
             attr_dict = {"offset":offset, "meth_name":accessor_name}
-            if not self.needs_storage():
-                attr_dict["id_hierarchy"] = id_hierarchy(self.declaration.type_param, [])
-                attr_dict["name_hierarchy"] = name_hierarchy(self.declaration.type_param)
+            if not self.needs_storage(): attr_dict.update(self.type_attributes(scope))
             accessor = TypeAccessorDefOp.create(attributes=attr_dict)
             scope.comp_unit.toplevel_ops.append(accessor)
             scope.region.last_block.add_op(accessor)
@@ -5907,16 +7759,28 @@ class Field:
         parameterization = StringAttr("_parameterization_" + name_hierarchy(self.type()).data[0].data) if not isinstance(self.type(), TypeParameter) else None
         getter = GetterDefOp.make(getter_name, fields_types, storage_offset, original_type, specialized, parameterization)
         setter = SetterDefOp.make(setter_name, fields_types, storage_offset, original_type, specialized, parameterization)
+        self.emit_accessors(scope, getter, setter)
 
-        attr_dict = {"meth_name":accessor_name, "getter_name":getter_name, "setter_name":setter_name}
-        accessor = AccessorDefOp.create(attributes=attr_dict)
-        
+    def emit_accessors(self, scope, getter, setter, suffix=""):
+        names = {
+            "meth_name": StringAttr(self.accessor_name() + suffix),
+            "getter_name": StringAttr(self.getter_name() + suffix),
+            "setter_name": StringAttr(self.setter_name() + suffix),
+        }
+        accessor = AccessorDefOp.create(attributes=names)
         scope.comp_unit.toplevel_ops.extend([getter, setter, accessor])
         scope.region.last_block.add_ops([getter, setter, accessor])
+        if suffix: return
+        for view in self.views.values(): view.codegen(scope)
+
+    def type_attributes(self, scope):
+        typ = self.declaration.type_param
+        counts = region_counts(scope.type_env, typ, ())
+        return {"id_hierarchy":id_hierarchy(typ, []), "name_hierarchy":name_hierarchy(typ), "region_counts":counts}
 
     def needs_storage(self):
         if not isinstance(self.declaration, TypeFieldDecl): return True
-        return "subtype" in self.declaration.scoped_name(self.cls.type_env)
+        return self.declaration.is_generic(self.cls.type_env)
 
     def type(self):
         result = self.declaration.type(self.cls.type_env)
@@ -5939,6 +7803,90 @@ class Field:
         return class_member_symbol_name(self.cls.module_id, self.cls.name, "setter", field_name)
 
 @dataclass
+class IndirectField(Field):
+    target: str
+    parent: Class
+
+    def needs_storage(self):
+        return False
+
+    def check_access(self, info):
+        raise ValueError(f"{info}: Forwarded field '{self.declaration.name}' is private to its owner.")
+
+    def receiver(self, block):
+        target = next(f for f in self.cls.fields() if f.declaration.name == self.target)
+        typ = target.type()
+        load = func.Call(target.getter_name(), [block.args[0]], [typ.base_typ()])
+        wrap = WrapOp.make(load.results[0], typ)
+        view = SetOffsetOp.create(operands=[wrap.result], attributes={"to_typ":self.parent.type().symbol()})
+        block.add_ops([load, wrap, view])
+        return wrap.result
+
+    def codegen(self, scope):
+        # Keep the parent's accessor slots but route both operations through the target.
+        ptr = llvm.LLVMPointerType.opaque()
+        typ = self.type()
+        original = next(f for f in self.parent.fields() if f.declaration.name == self.declaration.name)
+        native = original.type()
+        attrs = {"offset":IntegerAttr(original.offset, 64), "original_type":native.base_typ(),
+                 "vtable_bytes":IntegerAttr(self.parent.vtable_size() * 8, 32)}
+        get = Block(arg_types=[ptr])
+        load = GetFieldOp.create(operands=[self.receiver(get)], attributes=attrs, result_types=[native])
+        cast = scope.cast(load.result, native, typ)
+        result = UnwrapOp.create(operands=[cast.results[0]], result_types=[typ.base_typ()])
+        get.add_ops([load, cast, result, func.Return(result.result)])
+        getter = func.FuncOp(self.getter_name(), ([ptr], [typ.base_typ()]), region=Region(get))
+
+        store = Block(arg_types=[ptr, typ.base_typ()])
+        receiver = self.receiver(store)
+        value = WrapOp.make(store.args[1], typ)
+        cast = scope.cast(value.result, typ, native)
+        write = SetFieldOp.create(operands=[receiver, cast.results[0]], attributes=attrs)
+        store.add_ops([value, cast, write, func.Return()])
+        setter = func.FuncOp(self.setter_name(), ([ptr, typ.base_typ()], []), region=Region(store))
+        self.emit_accessors(scope, getter, setter)
+
+
+@dataclass
+class FieldView:
+    field: Field
+    typ: TypeAttribute
+
+    @property
+    def suffix(self):
+        return "_as_" + type_name(self.typ)
+
+    def symbol(self):
+        return SymbolRefAttr(self.field.accessor_name() + self.suffix)
+
+    def codegen(self, scope):
+        name = self.field.accessor_name() + self.suffix
+        if name in scope.comp_unit.codegenned: return
+        pointer = llvm.LLVMPointerType.opaque()
+        native = self.field.type()
+        getter_name = self.field.getter_name() + self.suffix
+        setter_name = self.field.setter_name() + self.suffix
+
+        get = Block(arg_types=[pointer])
+        call = func.Call(self.field.getter_name(), [get.args[0]], [native.base_typ()])
+        value = WrapOp.make(call.results[0])
+        cast = scope.cast(value.results[0], native, self.typ)
+        result = UnwrapOp.create(operands=[cast.results[0]], result_types=[self.typ.base_typ()])
+        get.add_ops([call, value, cast, result, func.Return(result.results[0])])
+        getter = func.FuncOp(getter_name, ([pointer], [self.typ.base_typ()]), region=Region(get))
+
+        set_block = Block(arg_types=[pointer, self.typ.base_typ()])
+        value = WrapOp.make(set_block.args[1])
+        cast = scope.cast(value.results[0], self.typ, native)
+        result = UnwrapOp.create(operands=[cast.results[0]], result_types=[native.base_typ()])
+        call = func.Call(self.field.setter_name(), [set_block.args[0], result.results[0]], [])
+        set_block.add_ops([value, cast, result, call, func.Return()])
+        setter = func.FuncOp(setter_name, ([pointer, self.typ.base_typ()], []), region=Region(set_block))
+
+        self.field.emit_accessors(scope, getter, setter, self.suffix)
+        scope.comp_unit.codegenned.add(name)
+
+@dataclass
 class Assignment(Statement):
     target: Identifier
     value: Expression
@@ -5948,15 +7896,20 @@ class Assignment(Statement):
         if self.desugared: return self.desugared.liveness(live_tbl, points_to_graph, insertion_points)
         target_ids = {self.target.info.id}
         if isinstance(self.target, TupleLiteral): target_ids.update(self.target.used_ids)
+        target_ids.update(self.value.temporary_ids)
         before_tbl = live_tbl | {id:False for id in target_ids} | {id:True for id in self.value.used_ids}
         stmt_insertion_points = points_to_graph.region_insertion_points(self, before_tbl, live_tbl)
         add_insertion_points(insertion_points, self, stmt_insertion_points)
         add_expression_region_points(points_to_graph, insertion_points, self, self.value, before_tbl, live_tbl)
         return before_tbl
 
-    def desugar(self, scope, typ):
+    def desugar(self, scope):
         if isinstance(self.target, Identifier) and "@" in self.target.name:
             return FieldAssignment(self.info, self.target, self.value)
+        if isinstance(self.target, Identifier) and isinstance(self.value, IntegerLiteral):
+            self.value.fit(scope.type_table.get(self.target.name))
+        typ = self.value.exprtype(scope)
+        self.ensure_value_type(typ)
         if isinstance(self.target, MethodCall):
             return CallAssignment(self.info, self.target, self.value)
         if isinstance(self.target, TupleLiteral):
@@ -5967,7 +7920,7 @@ class Assignment(Statement):
         should_reassign = in_symbol_table and scope.subtype(typ,scope.type_table[self.target.name])
         if should_reassign:
             return Reassignment(self.info, self.target, self.value)
-        if isinstance(self.value, Identifier) or isinstance(typ, FatPtr) or isinstance(typ, Buffer) or isinstance(typ, Coroutine):
+        if isinstance(self.value, Identifier) or isinstance(typ, (FatPtr, Buffer, Coroutine, Coro)):
             return Reference(self.info, self.target, self.value)
         return SimpleAssignment(self.info, self.target, self.value)
 
@@ -5979,21 +7932,33 @@ class Assignment(Statement):
         targets = type_region_param_names(scope, self.target.info.id, typ)
         values = type_region_param_names(scope, self.value.info.id, typ)
         for target, value in zip(targets, values):
-            scope.points_to_facts.add((target, "==", value))
+            scope.points_to_facts.add((target, "==", value), Condition.references(typ))
 
     def codegen(self, scope):
-        if self.desugared: return self.desugared.codegen(scope)
-        value_type = self.value.exprtype(scope)
-        self.ensure_value_type(value_type)
-        self.desugared = self.desugar(scope, value_type)
-        return self.desugared.codegen(scope)
+        if not self.desugared:
+            self.desugared = self.desugar(scope)
+        result = self.desugared.codegen(scope)
+        if isinstance(self.target, Identifier): scope.commit_local(self.target.name)
+        return result
 
     def basic_typeflow(self, scope):
         value_type = self.value.exprtype(scope)
         self.ensure_value_type(value_type)
+        if isinstance(self.target, Identifier):
+            self.target.info = NodeInfo(scope.local_root(self.target.name), self.target.info.filepath, self.target.info.line_number)
         if not is_value_type(value_type): self.add_reference_facts(scope, value_type)
         if(not isinstance(self.target, Identifier)):
             raise Exception(f"{self.info}: lhs in assignment is not an identifier!")
+        if self.target.name in scope.handlers:
+            raise NotImplementedError(f"{self.info}: Assignment to a handler channel is not implemented yet.")
+        if self.target.name == "cont" and scope.cont_root == "cont":
+            raise Exception(f"{self.info}: cont is reserved for the continuation region in effectful functions.")
+        for body in scope.handler_scopes():
+            handler = body.handler_scope
+            if handler is scope.shadow_scope(self.target.name): break
+            if self.target.name not in handler.outer_names: break
+            previous = handler.assignments.get(self.target.name, Nothing())
+            handler.assignments[self.target.name] = scope.simplify(Union.from_list([previous, value_type]))
         if self.target.name == "self":
             raise Exception(f"{self.info}: Cannot assign to self.")
         if self.target.name[0].isupper():
@@ -6002,9 +7967,7 @@ class Assignment(Statement):
 
     def typeflow(self, scope):
         if self.desugared: return self.desugared.typeflow(scope)
-        value_type = self.value.exprtype(scope)
-        self.ensure_value_type(value_type)
-        self.desugared = self.desugar(scope, value_type)
+        self.desugared = self.desugar(scope)
         return self.desugared.typeflow(scope)
 
 @dataclass
@@ -6016,6 +7979,7 @@ class SimpleAssignment(Assignment):
         new_val = self.value.codegen(scope)
         scope.symbol_table[self.target.name] = new_val
         scope.type_table[self.target.name] = typ
+        scope.define_source(self.target.name, self.target.info.id)
         scope.insert_region_removals(self)
 
     def typeflow(self, scope):
@@ -6076,6 +8040,7 @@ class Reference(Assignment):
         new_val = refer_op.results[0]
         scope.symbol_table[self.target.name] = new_val
         scope.type_table[self.target.name] = typ
+        scope.define_source(self.target.name, self.target.info.id)
         scope.insert_region_removals(self)
 
     def typeflow(self, scope):
@@ -6092,6 +8057,7 @@ class Reassignment(Assignment):
         cast = scope.cast(new_val, typ, old_typ)
         assign = AssignOp.make(scope.symbol_table[self.target.name], cast.results[0], old_typ)
         scope.region.last_block.add_ops([cast, assign])
+        scope.define_source(self.target.name, self.target.info.id)
         scope.insert_region_removals(self)
 
     def typeflow(self, scope):
@@ -6104,38 +8070,58 @@ class FieldAssignment(Assignment):
         scope.insert_region_creations(self)
         typ = self.value.exprtype(scope)
         new_val = self.value.codegen(scope)
-        target_type = self.target.exprtype(scope)
-        field = next(iter(field for field in scope.cls.fields() if field.declaration.name == self.target.name), None)
+        self.store(scope, self.info, self.target.name, new_val, typ)
+        field = next(field for field in scope.cls.fields() if field.declaration.name == self.target.name)
+        scope.type_table[self.target.name] = typ if scope.subtype(typ, field.type()) else field.type()
+        scope.insert_region_removals(self)
+
+    @staticmethod
+    def store(scope, info, name, new_val, typ):
+        field = next(field for field in scope.cls.fields() if field.declaration.name == name)
         field_type = field.type()
         original_type = field.declaration.type(scope.type_env)
         offset = IntegerAttr.from_int_and_width(field.offset, IntegerType(64))
         vtable_bytes = IntegerAttr.from_int_and_width(scope.cls.vtable_size() * 8, 32)
         attr_dict = {"offset":offset, "vtable_bytes":vtable_bytes, "original_type":original_type.base_typ()}
         members = field_type.types.data if isinstance(field_type, Union) else ()
-        fat_ptr_union = any(isinstance(member, (FatPtr, TypeParameter)) for member in members)
-        fat_ptr_union = fat_ptr_union and all(isinstance(member, (FatPtr, TypeParameter, Nil)) for member in members)
+        fat_ptr_union = any(isinstance(member, (FatPtr, TypeParameter, Coro)) for member in members)
+        fat_ptr_union = fat_ptr_union and all(isinstance(member, (FatPtr, TypeParameter, Coro, Nil)) for member in members)
         needs_nil_region = typ == Nil() and fat_ptr_union
-        region = scope.region_operand(normalize_constraint_name(self.target.name)) if needs_nil_region else None
-        if needs_nil_region and not region: raise Exception(f"{self.info}: Could not find region handle for {self.target.name}.")
+        needs_field_region = nullable_fatptr(field_type) and isinstance(typ, Union)
+        needs_region = needs_nil_region or needs_field_region
+        region = scope.region_operand(normalize_constraint_name(name)) if needs_region else None
+        if needs_region and not region: raise Exception(f"{info}: Could not find region handle for {name}.")
+        if not scope.subtype(typ, field_type):
+            converted = scope.cast(new_val, typ, field_type, region)
+            scope.region.last_block.add_op(converted)
+            new_val, typ = converted.results[0], field_type
         cast = scope.cast(new_val, typ, original_type, region)
-        operands = [scope.symbol_table["self"], cast.results[0]]
+        scope.region.last_block.add_op(cast)
+        value = cast.results[0]
+        if needs_field_region:
+            tagged = WithRegionOp.make(value, region)
+            scope.region.last_block.add_op(tagged)
+            value = tagged.results[0]
+        operands = [scope.symbol_table["self"], value]
         set_field = SetFieldOp.create(operands=operands, attributes=attr_dict)
-        scope.region.last_block.add_ops([cast, set_field])
-        scope.type_table[self.target.name] = typ
-        scope.insert_region_removals(self)
+        scope.region.last_block.add_op(set_field)
+        scope.define_source(name)
 
     def typeflow(self, scope):
-        typ = self.value.exprtype(scope)
         field = next(iter(field for field in scope.cls.fields() if field.declaration.name == self.target.name), None)
         if not field:
             raise Exception(f"{self.info}: field {self.target.name} not in class {scope.cls.name}!")
+        field.check_write(scope, self.info)
         declared_type = field.type()
-        if not scope.subtype(typ, declared_type):
+        self.value.bind_type(scope, declared_type)
+        typ = self.value.exprtype(scope)
+        self.ensure_value_type(typ)
+        if not scope.convertible(typ, declared_type):
             if typ != Integer(32) or declared_type not in [Float(), Integer(64)]:
                 raise Exception(f"{self.info}: cannot assign to field {self.target.name}: {typ} is not a subtype of {declared_type}")
         if not is_value_type(typ): self.add_reference_facts(scope, typ)
         self.target.typeflow(scope)
-        scope.type_table[self.target.name] = typ
+        scope.type_table[self.target.name] = typ if scope.subtype(typ, declared_type) else declared_type
 
 @dataclass
 class CallAssignment(Assignment):
@@ -6157,7 +8143,6 @@ class CallAssignment(Assignment):
 
 @dataclass
 class Branch(Statement):
-    condition: Expression
 
     def cast_mutated_vars(self, scope, exit):
         for key, old_var in scope.symbol_table.items():
@@ -6172,14 +8157,12 @@ class Branch(Statement):
             assign = AssignOp.make(old_var, cast.results[0], old_type)
             exit.insert_ops([cast, assign])
 
-    def narrow_true(self, scope):
-        self.condition.narrow_true(scope, codegen=True)
-
-    def narrow_false(self, scope):
-        self.condition.narrow_false(scope, codegen=True)
-
     def merge_scope_types(self, main_scope, branch_scopes):
-        for key, value in main_scope.type_table.items():
+        # Declared fields survive branch scopes; newly introduced local variables do not.
+        common = set.intersection(*(set(scope.type_table) for scope in branch_scopes))
+        fields = {name for name in common if name.startswith("@")}
+        names = (*main_scope.type_table, *sorted(fields - main_scope.type_table.keys()))
+        for key in names:
             all_types = [scope.type_table[key] for scope in branch_scopes]
             new_typ = main_scope.simplify(Union.from_list(all_types))
             #print(f"{self.info}: merged {key} from {all_types} to {new_typ}")
@@ -6199,15 +8182,34 @@ class Branch(Statement):
             main_scope.type_table[key] = new_typ
             main_scope.region.last_block.add_op(cast)
         self.merge_scope_pointsto(main_scope, branch_scopes)
+        removed = set.intersection(*(scope.removed_regions for scope in branch_scopes))
+        main_scope.created_regions.update(dict.fromkeys(removed))
+        main_scope.region_cells.update(dict.fromkeys(removed))
+        main_scope.removed_regions.update(removed)
+        main_scope.dead_sources = set.union(*(scope.dead_sources for scope in branch_scopes))
 
     def merge_scope_pointsto(self, main_scope, branch_scopes):
         main_scope.points_to_facts = main_scope.points_to_facts.union(*(scope.points_to_facts for scope in branch_scopes))
         main_scope.required_region_names = main_scope.required_region_names.union(*(scope.required_region_names for scope in branch_scopes))
 
 @dataclass
-class IfStatement(Branch):
+class ConditionalBranch(Branch):
+    condition: Expression
+
+    def narrow_true(self, scope):
+        self.condition.narrow_true(scope, codegen=True)
+
+    def narrow_false(self, scope):
+        self.condition.narrow_false(scope, codegen=True)
+
+@dataclass
+class IfStatement(ConditionalBranch):
     then_block: BlockNode
     else_block: Optional[BlockNode]
+
+    def flow(self) -> Flow:
+        alternative = self.else_block.flow() if self.else_block else Flow.NEXT
+        return self.then_block.flow() | alternative
 
     def liveness(self, live_tbl, points_to_graph, insertion_points):
         before_then = self.then_block.liveness(live_tbl, points_to_graph, insertion_points)
@@ -6223,6 +8225,12 @@ class IfStatement(Branch):
         before_regions = points_to_graph.region_liveness(before_tbl)
         after_regions = points_to_graph.region_liveness(live_tbl)
         dying_regions = {name for name, live in before_regions.items() if live and not after_regions.get(name, False)}
+        add_expression_region_points(points_to_graph, insertion_points, self, self.condition, before_tbl, live_tbl)
+        key = insertion_key(self)
+        expression_points = insertion_points.get(key, [])
+        # A returning branch must still release temporaries created by the condition.
+        dying_regions.update(point.reg_name for point in expression_points if point.op == RemoveRegionOp)
+        insertion_points[key] = [point for point in expression_points if point.op != RemoveRegionOp]
         implicit_else = BlockNode(NodeInfo.from_info(self.info, "implicit_else"), [])
         for block, branch_tbl in (
             (self.then_block, before_then),
@@ -6231,7 +8239,6 @@ class IfStatement(Branch):
             branch_regions = points_to_graph.region_liveness(branch_tbl)
             points = [InsertionPoint(block, RemoveRegionOp, name) for name in sorted(dying_regions) if not branch_regions.get(name, False)]
             add_insertion_points(insertion_points, block, points)
-        add_expression_region_points(points_to_graph, insertion_points, self, self.condition, before_tbl, live_tbl)
         return before_tbl 
 
     def codegen(self, scope):
@@ -6249,7 +8256,10 @@ class IfStatement(Branch):
         self.condition.narrow_true(branch_scopes[0])
         self.condition.narrow_false(alternate_scope)
 
-        for (b_block, b_scope) in zip(branch_blocks, branch_scopes): b_block.typeflow(b_scope)
+        # This preliminary pass must not add type-only exits to the generated loop.
+        for b_block, b_scope in zip(branch_blocks, branch_scopes):
+            b_scope.exits = []
+            b_block.typeflow(b_scope)
 
         # allocate and initialize variables whose types morph during the branching
         
@@ -6287,9 +8297,7 @@ class IfStatement(Branch):
         scope.insert_region_removals(self)
 
     def typeflow(self, scope):
-        condition_type = self.condition.exprtype(scope)
-        if condition_type != Bool():
-            raise Exception(f"{self.info}: condition of if-statement must be a Bool, not {condition_type}")
+        self.condition = boolean_operand(scope, self.condition, "condition of if-statement")
         branch_blocks = [self.then_block] if (not self.else_block) else [self.then_block, self.else_block]
         
         branch_scopes = [Scope(scope) for block in branch_blocks]
@@ -6313,9 +8321,553 @@ class IfStatement(Branch):
         self.merge_scope_types(scope, route_scopes)
 
 @dataclass
-class WhileStatement(Branch):
+class ResourceExit(ExpressionStatement):
+    record: SSAValue | None = field(default=None, init=False)
+
+    def codegen(self, scope):
+        scope.region.last_block.add_op(llvm.CallOp("ResourceLeave", self.record))
+        scope.insert_region_removals(self)
+
+
+@dataclass
+class WithScope(Statement):
+    name: str
+    typ: TypeAttribute | None
+    value: Expression
+    body: BlockNode
+    assignment: Assignment = field(init=False)
+    prefix: BlockNode = field(init=False)
+    release: ResourceExit = field(init=False)
+
+    def flow(self) -> Flow:
+        return self.body.flow()
+
+    @property
+    def resource(self):
+        return self.info.id + "_resource"
+
+    def typeflow(self, scope):
+        value_type = self.value.exprtype(scope)
+        typ = scope.type_env.validated_type(self.info, self.typ) if self.typ is not None else value_type
+        if not scope.subtype(value_type, typ):
+            raise Exception(f"{self.info}: Resource has type {value_type}; {typ} is required.")
+        value = As(NodeInfo.from_info(self.info, "cast"), self.value, typ) if self.typ is not None else self.value
+        saved = Scope(scope)
+        resource = Identifier(self.info, self.resource)
+        self.assignment = Assignment(NodeInfo.from_info(self.info, "resource"), resource, value)
+        self.assignment.typeflow(scope)
+        acquire = MethodCall(NodeInfo.from_info(self.info, "acquire"), resource, "acquire", [])
+        binding = Assignment(NodeInfo.from_info(self.info, "binding"), Identifier(self.info, self.name), resource)
+        self.prefix = BlockNode(self.info, [ExpressionStatement(acquire.info, acquire), binding])
+        scope.shadows[self.name] = ScopedName(self.info.id + "_binding_" + self.name, scope.handler_scope)
+        scope.type_table.pop(self.name, None)
+        scope.symbol_table.pop(self.name, None)
+        self.prefix.typeflow(scope)
+        release = MethodCall(NodeInfo.from_info(self.info, "release"), resource, "release", [])
+        self.release = ResourceExit(release.info, release)
+        self.release.result_type = release.exprtype(scope)
+        defaults = Scope(scope)
+        defaults.type_table = {}
+        defaults.receive_handlers(default_uses(self.info))
+        defaults.require_handlers(self.info, release.handler_types, " in the default handler contract for release")
+        scope.resources.add(self.resource)
+        self.body.typeflow(scope)
+        scope.resources.remove(self.resource)
+        self.restore(scope, saved)
+
+    def restore(self, scope, saved):
+        scope.restore_locals(saved.type_table, saved.symbol_table, (self.name,))
+        scope.shadows = saved.shadows
+
+    def liveness(self, live_tbl, graph, points):
+        before = self.release.liveness(live_tbl, graph, points)
+        before = self.body.liveness(before, graph, points)
+        before = self.prefix.liveness(before, graph, points)
+        return self.assignment.liveness(before, graph, points)
+
+    def make_record(self, scope):
+        scope.insert_region_creations(self.release)
+        typ = scope.type_table[self.resource]
+        # The record keeps the value, not a pointer to its original stack-local slot.
+        value = UnwrapOp.create(operands=[scope.symbol_table[self.resource]], result_types=[typ.base_typ()])
+        scope.region.last_block.add_op(value)
+        cleanup = Scope(scope)
+        # Cleanup outlives the creator's locals; retrieve regions from its captured resource.
+        cleanup.region_signature = None
+        cleanup.type_table = {self.resource:typ}
+        cleanup.symbol_table = {}
+        cleanup.region_values = {}
+        cleanup.receive_handlers(default_uses(self.info))
+        root = self.release.expr.cont_region
+        cleanup.handlers = {name:Handler(handler.typ, handler.root, root) for name, handler in cleanup.handlers.items()}
+        cleanup.cont_root = root
+        inputs = input_paths(scope.type_env, {"self":(self.resource, typ)})
+        outputs = tuple(dict.fromkeys((*self.release.expr.output_region_ids, *inputs)))
+        outputs = tuple(name for name in outputs if name != root) + ((root,) if root in outputs else ())
+        cleanup.receive_output_regions(outputs, root)
+        for name in outputs:
+            for alias in cleanup.region_aliases(name): cleanup.created_regions.pop(alias, None)
+        local = WrapOp.make(value.results[0], typ)
+        cleanup.region.last_block.add_op(local)
+        cleanup.symbol_table[self.resource] = local.results[0]
+        self.release.expr.codegen(cleanup)
+        absent = llvm.ZeroOp.create(result_types=[EffectLayout.pointer])
+        scope.region.last_block.add_op(absent)
+        unused = {name:absent.results[0] for name in DEFAULT_HANDLERS if name not in self.release.expr.handler_types}
+        frame = scope.make_handler_frame(DEFAULT_HANDLERS, unused)
+        count = len(outputs) - int(root in outputs)
+        attrs = {"func_name":StringAttr("_release_" + self.info.id), "outputs":IntegerAttr.from_int_and_width(count, 32)}
+        attrs["continuation"] = IntegerAttr.from_int_and_width(-1, 32)
+        types = [EffectLayout.pointer] * 2
+        operands = [frame, value.results[0]]
+        record = ResourceOp.create(operands=operands, attributes=attrs, regions=[cleanup.region], result_types=types)
+        scope.resource_slots[self.resource] = record.capture
+        regions = RegionCall(self.info.id, None, tuple(name for name in outputs if name != root), required=True)
+        output = scope.set_output_region_frame(self.info, outputs, continuation=root, call=regions)
+        scope.region.last_block.add_op(record)
+        scope.restore_output_region_frame(output)
+        return record.results[0]
+
+    def codegen(self, scope):
+        saved = Scope(scope)
+        self.assignment.codegen(scope)
+        scope.shadows[self.name] = ScopedName(self.info.id + "_binding_" + self.name, scope.handler_scope)
+        scope.type_table.pop(self.name, None)
+        scope.symbol_table.pop(self.name, None)
+        self.prefix.codegen(scope)
+        self.release.record = self.make_record(scope)
+        scope.resources.add(self.resource)
+        first_exit, first_return = len(scope.exits), len(scope.returns)
+        self.body.codegen(scope)
+        scope.resources.remove(self.resource)
+        del scope.resource_slots[self.resource]
+        previous = scope.region.last_block.last_op
+        self.release.codegen(scope)
+        operations = list(scope.region.last_block.ops)
+        cleanup_ops = operations[operations.index(previous) + 1:]
+        for exit in [*scope.exits[first_exit:], *scope.returns[first_return:]]:
+            exit.restore(self.name, saved)
+            mapping = {}
+            copies = [op.clone(mapping) for op in cleanup_ops]
+            if isinstance(exit.last_op, ReturnOp): exit.insert_ops(copies)
+            else: exit.cleanup.extend(copies)
+        self.restore(scope, saved)
+
+
+@dataclass
+class HandlerBinding(Node):
+    name: str
+    value: Expression
+    contexts: set[str] = field(default_factory=set, init=False)
+    bucket_only: bool = field(default=False, init=False)
+    escapes: bool = field(default=False, init=False)
+
+    def resolve(self, scope):
+        typ = self.value.exprtype(scope)
+        expected = scope.handlers.get(self.name)
+        if expected and not scope.subtype(typ, expected.typ):
+            self.value = Into(NodeInfo.from_info(self.value.info, "handler"), self.value, expected.typ)
+            typ = self.value.exprtype(scope)
+        return typ
+
+    def finish_typeflow(self, scope):
+        handler = scope.handlers[self.name]
+        self.bucket_only = not handler.captures and bool(scope.captures.roots)
+        if not self.bucket_only: return
+        # Other handlers can snapshot even a nonresuming root's mutable cleanup head.
+        handler.captures.add(handler.continuation)
+        scope.points_to_facts.add((handler.continuation, "==", handler.continuation))
+        for root in scope.captures.roots: scope.captures.inputs[root].add(handler.continuation)
+
+
+def scoped_continuations(scope, typ):
+    if not isinstance(typ, FatPtr): return False
+    for behavior in scope.get_class(None, typ).instance_behaviors():
+        params = behavior.broad_param_types()
+        if not params: continue
+        tail = scope.simplify(params[-1])
+        choices = tail.types if isinstance(tail, Union) else (tail,)
+        if not any(isinstance(value, Coro) for value in choices): continue
+        if behavior.constraints().relates(str(len(params) - 1)): return False
+    return True
+
+
+@dataclass
+class HandlerEntry:
+    definition: HandlerBinding
+    value: SSAValue
+    snapshot: SSAValue
+    typ: TypeAttribute
+    binding: SSAValue
+    links: SSAValue
+    bucket: SSAValue
+    cell: SSAValue
+
+    def enter(self, scope, parent, context, empty, rooted):
+        scratch, bucket = empty, self.bucket
+        resumable = self.definition.contexts and not self.definition.bucket_only
+        local = resumable and (rooted or scoped_continuations(scope, self.typ))
+        if local:
+            record = AllocateOp.make(CoroLayout.active)
+            scope.region.last_block.add_op(record)
+            scratch = record.results[0]
+        if local and not rooted:
+            head = llvm.CallOp("RegionBucket", empty, self.cell, return_type=EffectLayout.pointer)
+            scope.region.last_block.add_op(head)
+            bucket = head.results[0]
+        args = [self.binding, self.value, parent, context, scratch, bucket, self.cell, self.links]
+        name = "EffectEnterRoot" if rooted else "EffectEnter"
+        return llvm.CallOp(name, *args, return_type=EffectLayout.installation)
+
+    def prepare(self, scope, parent, context, previous):
+        args = [self.binding, self.value, parent, context, self.bucket, self.cell, self.links, previous]
+        scope.region.last_block.add_op(llvm.CallOp("EffectPrepareGroup", *args))
+
+
+@dataclass
+class HandleScope(Branch):
+    body: BlockNode
+    bindings: list[HandlerBinding]
+    outer_names: set[str] = field(default_factory=set, init=False)
+    assignments: dict[str, TypeAttribute] = field(default_factory=dict, init=False)
+    live_outer: set[str] = field(default_factory=set, init=False)
+    body_removals: set[str] = field(default_factory=set, init=False)
+    creates_regions: bool = field(default=False, init=False)
+    contexts: set[str] = field(default_factory=set, init=False)
+    terminal: bool = field(default=False, init=False)
+    rooted: bool = field(default=False, init=False)
+    handler_type: TypeAttribute | None = field(default=None, init=False)
+
+    def flow(self) -> Flow:
+        # An abort can return control just beyond the handler installation.
+        return Flow.NEXT | self.body.flow()
+
+    @property
+    def names(self):
+        return [binding.name for binding in self.bindings]
+
+    def body_scope(self, scope):
+        types = [binding.resolve(scope) for binding in self.bindings]
+        inner = Scope(scope)
+        inner.captures = Captures()
+        inner.handler_scope = self
+        for binding, value_type in zip(self.bindings, types):
+            typ = scope.simplify(self.handler_type) if self.handler_type is not None else value_type
+            root = binding.info.id + "_cont"
+            parent = scope.handlers.get(binding.name)
+            handler = LocalHandler(typ, binding.value.info.id, root, value_type=value_type, parent=parent, rooted=self.rooted)
+            inner.handlers[binding.name] = handler
+            related = parent and not is_value_type(typ) and not is_value_type(parent.typ)
+            if related: inner.points_to_facts.add((binding.value.info.id, "<", parent.root))
+            inner.handler_bindings.pop(binding.name, None)
+            inner.symbol_table.pop(binding.name, None)
+            inner.type_table[binding.name] = typ
+        if any(inner.handlers[name].can_capture(scope.type_env) for name in self.names):
+            # A resumed continuation cannot jump to a loop outside its delimiter.
+            inner.wile = None
+            inner.exits = []
+        return inner
+
+    def typeflow(self, scope):
+        self.outer_names = set(scope.type_table)
+        inner = self.typeflow_body(scope)
+        self.contexts = set()
+        for binding in self.bindings:
+            handler = inner.handlers[binding.name]
+            handler.bind_regions(inner, handler.views, handler.continuation, binding.name)
+            binding.contexts = handler.captures.copy()
+            self.contexts.update(binding.contexts)
+        scope.captures.update(inner.captures)
+        self.merge_scope_types(scope, [scope, inner])
+
+    def typeflow_body(self, scope):
+        inner = self.body_scope(scope)
+        first_exit = len(inner.exits)
+        self.body.typeflow(inner)
+        for binding in self.bindings:
+            binding.finish_typeflow(inner)
+            for exit in inner.exits[first_exit:]: exit.restore(binding.name, scope)
+        for name, typ in self.assignments.items():
+            inner.type_table[name] = scope.simplify(Union.from_list([scope.type_table[name], typ]))
+        return inner
+
+    def liveness(self, live_tbl, graph, points):
+        graph.context_handles.update(self.contexts)
+        values = {binding.value.info.id for binding in self.bindings}
+        self.live_outer = {name for name in self.outer_names if live_tbl.get(name, False) and name not in values}
+        live_inside = live_tbl | dict.fromkeys(values, True) | dict.fromkeys(self.contexts, True)
+        body_points = {}
+        before = self.body.liveness(live_inside, graph, body_points)
+        end_regions = graph.region_liveness(live_inside)
+        creations = {point.reg_name for additions in body_points.values() for point in additions if point.op == CreateRegionOp}
+        shared = {name for name in creations if end_regions.get(name, False)}
+        removals = (point for additions in body_points.values() for point in additions if point.op == RemoveRegionOp)
+        self.body_removals = {point.reg_name for point in removals}
+        used = set().union(*(binding.value.used_ids for binding in self.bindings))
+        before |= dict.fromkeys(values, False) | dict.fromkeys(used, True)
+        scope_points = graph.region_insertion_points(self, before, live_tbl)
+        exit_removals = {point.reg_name for point in scope_points if point.op == RemoveRegionOp}
+        shared |= creations & self.body_removals & exit_removals
+        after_regions = graph.region_liveness(live_tbl)
+        contexts = graph.region_names_for(self.contexts)
+        scoped = {name for name in shared if name not in contexts and not after_regions.get(name, False)}
+        shared -= scoped
+        # Destinations that die with this installation belong to its cleanup bucket.
+        scope_points = [point for point in scope_points if point.op != RemoveRegionOp or point.reg_name not in scoped]
+        self.creates_regions = bool(creations - shared)
+        for additions in body_points.values():
+            local = [point for point in additions if point.op != CreateRegionOp or point.reg_name not in shared]
+            if local: add_insertion_points(points, local[0].stmt, local)
+        # Only the cell moves out of the body; the allocating expression still materializes its region.
+        cells = [InsertionPoint(self, CreateRegionOp, name, deferred=True) for name in sorted(shared)]
+        add_insertion_points(points, self, cells)
+        add_insertion_points(points, self, scope_points)
+        held = live_tbl | dict.fromkeys(used, True)
+        retained = graph.region_liveness(held)
+        for binding in self.bindings:
+            roots = graph.region_names_for(binding.contexts)
+            binding.escapes = not binding.bucket_only and any(retained.get(root, False) for root in roots)
+        for root in graph.region_names_for(self.contexts):
+            if graph.has_live_source(root, held): continue
+            graph.created_region_names.add(root)
+            additions = created_region_points(self, root, retained.get(root, False), deferred=True)
+            add_insertion_points(points, self, additions)
+        before = {name:live for name, live in before.items() if name not in self.contexts or live_tbl.get(name, False)}
+        for binding in self.bindings: add_expression_region_points(graph, points, self, binding.value, before, live_tbl)
+        return before
+
+    def make_entry(self, scope, definition):
+        value = definition.value.codegen(scope)
+        typ = definition.value.exprtype(scope)
+        snapshot = UnwrapOp.create(operands=[value], result_types=[typ.base_typ()])
+        stored = AllocateOp.make(typ.base_typ())
+        size = llvm.ConstantOp(IntegerAttr.from_int_and_width(-1, 64), IntegerType(64))
+        start = llvm.CallIntrinsicOp("llvm.lifetime.start.p0", [[size.results[0], stored.results[0]]], [])
+        start.properties["operandSegmentSizes"] = DenseArrayBase.from_list(IntegerType(32), [2, 0])
+        start.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
+        copy = CopyHandlerOp.create(operands=[value, stored.results[0]], attributes={"typ":typ.base_typ()})
+        scope.region.last_block.add_ops([snapshot, stored, size, start, copy])
+        binding = AllocateOp.make(EffectLayout.binding)
+        links = AllocateOp.make(RegionStorage.boundary)
+        bucket = AllocateOp.make(EffectLayout.pointer)
+        storage = llvm.ZeroOp.create(result_types=[EffectLayout.pointer])
+        scope.region.last_block.add_op(storage)
+        cell = storage.results[0]
+        if definition.contexts:
+            regions = {scope.region_mapping.get(name, name) for name in definition.contexts}
+            message = "Handler scopes with distinct continuation regions are not integrated yet."
+            if len(regions) != 1: raise NotImplementedError(f"{definition.info}: {message}")
+            root = regions.pop()
+            scope.region_operand(root)
+            cell = scope.output_region_frame_operand(self.info, root)
+            if not self.rooted: bucket = llvm.ZeroOp.create(result_types=[EffectLayout.pointer])
+        if definition.bucket_only and not self.rooted:
+            bucket = llvm.CallOp("RegionBucket", storage.results[0], cell, return_type=EffectLayout.pointer)
+        if definition.bucket_only: cell = storage.results[0]
+        scope.region.last_block.add_ops([binding, links, bucket])
+        if isinstance(bucket, AllocateOp): scope.region.last_block.add_op(llvm.StoreOp(storage.results[0], bucket.results[0]))
+        slots = [op.results[0] for op in (binding, links, bucket)]
+        return HandlerEntry(definition, stored.results[0], snapshot.results[0], typ, *slots, cell)
+
+    def finish_group(self, scope, entries, initial):
+        target = llvm.CallOp("EffectGroupTarget", entries[-1].binding, initial, return_type=EffectLayout.pointer)
+        address = llvm.PtrToIntOp(target.results[0])
+        active = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 1), IntegerType(1))
+        scope.region.last_block.add_ops([target, address, active])
+        for entry in reversed(entries):
+            binding = llvm.PtrToIntOp(entry.binding)
+            selected = arith.Cmpi(binding.results[0], address.results[0], "eq")
+            active = llvm.OrOp(active.results[0], selected.results[0])
+            finish = llvm.CallOp("EffectFinishShared", entry.binding)
+            branch = IfOp.create(operands=[active.results[0]], regions=[Region(Block([finish]))])
+            scope.region.last_block.add_ops([binding, selected, active, branch])
+
+    def enter_handlers(self, scope, handlers, entries):
+        null = llvm.ZeroOp.create(result_types=[EffectLayout.pointer])
+        scope.region.last_block.add_op(null)
+        empty = null.results[0]
+        parents = [scope.handler_binding(name) if name in scope.handlers else empty for name in self.names]
+        context = empty
+        if not self.terminal:
+            point = AllocateOp.make(CoroLayout.context)
+            scope.region.last_block.add_op(point)
+            context = point.results[0]
+        if len(entries) == 1: return entries[0].enter(scope, parents[0], context, empty, self.rooted)
+        previous = empty
+        for entry, parent in zip(entries, parents):
+            entry.prepare(scope, parent, context, previous)
+            previous = entry.links
+        replacements = {entry.definition.name:entry.binding for entry in entries}
+        frame = scope.make_handler_frame(handlers, replacements)
+        return llvm.CallOp("EffectBegin", context, previous, frame, return_type=EffectLayout.installation)
+
+    def codegen(self, scope):
+        if self.terminal:
+            boundary = AllocateOp.make(RegionStorage.boundary)
+            head = AllocateOp.make(EffectLayout.pointer)
+            enter = llvm.CallOp("EnterRegionBoundary", boundary.results[0], head.results[0], return_type=EffectLayout.pointer)
+            scope.region.last_block.add_ops([boundary, head, enter])
+        scope.insert_region_creations(self)
+        removals = {point.reg_name for point in scope.region_points(self, RemoveRegionOp)}
+        shared = (removals & self.body_removals) - scope.removed_regions
+        # Body-side removal must be visible when a later transfer jumps straight to the scope exit.
+        for root in sorted(shared):
+            cell = scope.region_cell(root)
+            if cell and not cell.transient: continue
+            handle = scope.region_operand(root, False)
+            # Conservative edges can mention a region constructed later. Its removal is a no-op here too.
+            if not handle: shared.remove(root)
+            else: scope.create_region_cell(root, handle)
+        original_types = {name:scope.type_table[name] for name in self.assignments}
+        original_values = {name:scope.symbol_table[name] for name in self.assignments}
+        inner = self.typeflow_body(scope)
+        self.merge_scopes(scope, [scope, inner])
+        entries = [self.make_entry(scope, definition) for definition in self.bindings]
+        first = entries[0]
+        for name in scope.output_region_slots: scope.region_cell(name)
+        pending = (cell for name, cell in scope.region_cells.items() if not scope.created_regions.get(name))
+        cells = {cell for cell in pending if cell and not cell.transient}
+        cells.update(scope.region_cell(root) for root in shared)
+        entry = self.enter_handlers(scope, inner.handlers, entries)
+        indices = [DenseArrayBase.from_list(IntegerType(64), [i]) for i in range(4)]
+        parts = [llvm.ExtractValueOp(index, entry.results[0], typ) for index, typ in zip(indices, EffectLayout.installation.types)]
+        initial, *previous = parts
+        scope.region.last_block.add_ops([entry, *parts])
+        # Installation materializes these destinations; later calls need not expose their cleanup cells.
+        for installed in entries:
+            definition = installed.definition
+            if not definition.contexts or definition.bucket_only: continue
+            owner = llvm.CallOp("EffectOwner", installed.binding, return_type=EffectLayout.pointer)
+            scope.region.last_block.add_op(owner)
+            for root in definition.contexts: scope.bind_materialized(root, owner.results[0])
+        inner = self.body_scope(scope)
+        for installed in entries:
+            name = installed.definition.name
+            inner.handler_bindings[name] = installed.binding
+            inner.handler_data.pop(name, None)
+            value = WrapOp.make(installed.snapshot, installed.typ)
+            cast = inner.cast(value.results[0], installed.typ, inner.handlers[name].typ)
+            inner.region.last_block.add_ops([value, cast])
+            inner.symbol_table[name] = cast.results[0]
+            self.bound_types(inner, installed.binding)
+        if len(entries) == 1: inner.set_handler_frame(inner.handlers)
+        for name in self.assignments:
+            original_type = original_types[name]
+            attrs = {"typ":original_type.base_typ()}
+            copy = ReferOp.create(operands=[original_values[name]], attributes=attrs, result_types=[original_type])
+            inner.region.last_block.add_op(copy)
+            inner.symbol_table[name] = copy.results[0]
+            inner.type_table[name] = original_type
+        first_exit = len(inner.exits)
+        first_return = len(inner.returns)
+        self.body.codegen(inner)
+        for exit in inner.exits[first_exit:]:
+            for name in self.names: exit.restore(name, scope)
+        incoming = {scope.region_cell(name) for name in scope.output_region_slots}
+        exposed = {cell for cell in cells if any(inner.region.is_ancestor(use.operation) for use in cell.pointer.uses)}
+        cells &= incoming | exposed | {scope.region_cell(root) for root in shared}
+        if not self.terminal and len(entries) == 1:
+            inner.region.last_block.add_op(llvm.CallOp("EffectFinish", first.binding))
+        condition = IfOp.create(operands=[initial.results[0]], regions=[inner.region])
+        scope.region.last_block.add_op(condition)
+        if len(entries) > 1: self.finish_group(scope, entries, initial.results[0])
+        one = llvm.ConstantOp(IntegerAttr.from_int_and_width(1, 1), IntegerType(1))
+        aborted = llvm.XOrOp(initial.results[0], one.results[0])
+        scope.region.last_block.add_ops([one, aborted])
+        prior, output, environment = (part.results[0] for part in previous)
+        discards = []
+        first_leave = None
+        for installed in reversed(entries):
+            escapes = installed.definition.escapes
+            discard = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 1), IntegerType(1)) if escapes else aborted
+            if escapes: scope.region.last_block.add_op(discard)
+            discards.append((discard.results[0], not escapes))
+            self.repair_bucket(scope, installed, aborted.results[0])
+            if self.terminal: leave = llvm.CallOp("EffectLeaveRoot", installed.binding, boundary.results[0], prior, environment)
+            else: leave = llvm.CallOp("EffectLeave", installed.binding, discard.results[0], prior, output, environment)
+            scope.region.last_block.add_op(leave)
+            if first_leave is None: first_leave = leave
+        # Program roots exit instead of jumping back to this cleanup. Nested installations repair their own cells.
+        for installed in entries:
+            if not self.rooted: self.invalidate(scope, installed.value, installed.typ, cells)
+            size = llvm.ConstantOp(IntegerAttr.from_int_and_width(-1, 64), IntegerType(64))
+            end = llvm.CallIntrinsicOp("llvm.lifetime.end.p0", [[size.results[0], installed.value]], [])
+            end.properties["operandSegmentSizes"] = DenseArrayBase.from_list(IntegerType(32), [2, 0])
+            end.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
+            scope.region.last_block.add_ops([size, end])
+        for root in shared: scope.created_regions.update(dict.fromkeys(scope.region_aliases(root)))
+        scope.insert_region_removals(self)
+        if self.terminal: scope.region.last_block.add_op(llvm.CallOp("LeaveRegionBoundary", boundary.results[0]))
+        jumps = [exit for exit in inner.exits[first_exit:] if isinstance(exit.last_op, (BreakOp, ContinueOp))]
+        returns = inner.returns[first_return:]
+        if not jumps and not returns: return
+        operations = list(scope.region.last_block.ops)
+        cleanup = operations[operations.index(first_leave):]
+        # Loops defer cleanup until variable writeback; returns leave nested scopes inside out.
+        for exit in [*jumps, *returns]:
+            reaps = [llvm.ConstantOp(IntegerAttr.from_int_and_width(int(reap), 1), IntegerType(1)) for _, reap in discards]
+            mapping = {discard:reap.results[0] for (discard, _), reap in zip(discards, reaps)}
+            operations = [*reaps, *[op.clone(mapping) for op in cleanup]]
+            if isinstance(exit.last_op, ReturnOp): exit.insert_ops(operations)
+            else: exit.cleanup.extend(operations)
+
+    def repair_bucket(self, scope, installed, aborted):
+        definition = installed.definition
+        if not self.creates_regions or definition.escapes or self.terminal: return
+        if definition.contexts:
+            boundary = llvm.CallOp("EffectBoundary", installed.binding, return_type=EffectLayout.pointer)
+            head = llvm.CallOp("RegionBoundaryBucket", boundary.results[0], return_type=EffectLayout.pointer)
+            operations = [boundary, head, llvm.CallOp("RegionChanged", head.results[0])]
+        else:
+            # A non-resuming invocation reaps this boundary before returning here.
+            empty = llvm.ZeroOp.create(result_types=[EffectLayout.pointer])
+            operations = [empty, llvm.StoreOp(empty.results[0], installed.bucket)]
+        repair = IfOp.create(operands=[aborted], regions=[Region(Block(operations))])
+        scope.region.last_block.add_op(repair)
+
+    def bound_types(self, scope, binding):
+        if self.terminal or not isinstance(scope.method, Method): return
+        parameters = list(scope.method.param_types())
+        count = len(parameters) + len(scope.method.result_parameters())
+        parameters.extend(scope.method.result_parameters())
+        if isinstance(scope.method.definition, ClassMethodDef): parameters.extend(scope.cls.type_parameters)
+        if not any(get_nested_type_parameters(typ) for typ in parameters): return
+        self.bound_type_table(scope, binding, scope.symbol_table["local_parameterizations"], count)
+        if "class_context" not in scope.symbol_table: return
+        context = scope.symbol_table["class_context"]
+        self.bound_type_table(scope, binding, context, 3)
+        top = ContextPartOp.make(context, 2)
+        scope.region.last_block.add_op(top)
+        self.bound_type_table(scope, binding, top.results[0], 0)
+
+    def bound_type_table(self, scope, binding, table, size):
+        count = llvm.ConstantOp(IntegerAttr.from_int_and_width(size, 64), IntegerType(64))
+        bound = llvm.CallOp("EffectTypeBound", binding, table, count.results[0])
+        scope.region.last_block.add_ops([count, bound])
+
+    def invalidate(self, scope, value, typ, cells):
+        scope.region.last_block.add_op(scope.effect_fence(value, typ, True))
+        for name in self.assignments:
+            scope.region.last_block.add_op(scope.effect_fence(scope.symbol_table[name], None))
+        # An abandoned body may have changed objects still referenced by the enclosing scope.
+        for name in sorted(self.live_outer):
+            outer_type = scope.type_table[name]
+            if is_value_type(outer_type) or isinstance(outer_type, Coro): continue
+            # A handler's parent binding can be null; the marker does not need to dereference it.
+            handler = name in scope.handlers
+            operand = scope.handler_binding(name) if handler else scope.symbol_table[name]
+            scope.region.last_block.add_op(scope.effect_fence(operand, None if handler else outer_type))
+        addresses = (address for cell in cells for address in cell.addresses())
+        scope.region.last_block.add_ops([scope.effect_fence(address, None) for address in addresses])
+
+@dataclass
+class WhileStatement(ConditionalBranch):
     preheader: Statement
     body: BlockNode
+
+    def flow(self) -> Flow:
+        if not isinstance(self.condition, BoolLiteral) or not self.condition.value: return Flow.NEXT
+        return Flow.NEXT if Flow.BREAK in self.body.flow() else Flow.STOP
 
     def liveness(self, live_tbl, points_to_graph, insertion_points):
         created_regions = points_to_graph.created_region_names.copy()
@@ -6405,7 +8957,9 @@ class WhileStatement(Branch):
         route_scopes = [*exit_scopes, body_scope, skip_scope]
         main_exit = ScopeExit(body_scope, True)
 
-        for exit in [*body_scope.exits, main_exit]: self.cast_mutated_vars(condition_scope, exit)
+        for exit in [*body_scope.exits, main_exit]:
+            self.cast_mutated_vars(condition_scope, exit)
+            if exit.cleanup: exit.insert_ops(exit.cleanup)
 
         regions = [condition_scope.region, body_scope.region]
         while_op = WhileOp.create(regions=regions)
@@ -6417,9 +8971,7 @@ class WhileStatement(Branch):
     def typeflow(self, scope):
         condition_scope = Scope(scope)
         if self.preheader: self.preheader.typeflow(condition_scope)
-        condition_type = self.condition.exprtype(condition_scope)
-        if condition_type != Bool():
-            raise Exception(f"{self.info}: condition of while-statement must be a Bool, not {condition_type}")
+        self.condition = boolean_operand(condition_scope, self.condition, "condition of while-statement")
         body_scope = Scope(condition_scope, wile=condition_scope.region.last_block)
         skip_scope = Scope(condition_scope)
         self.condition.narrow_true(body_scope)
@@ -6471,7 +9023,7 @@ class For(Statement):
 
         becomes something like (pseudocode)
 
-        _iterator_xyz = iterable.iterator();
+        _iterator_xyz = iterable.iterator(); // or iterable itself if it has no iterator()
         while (x := _iterator_xyz.next()) is not Nil { ... }
         """
 
@@ -6489,17 +9041,20 @@ class For(Statement):
             iterable_type = self.iterable.exprtype(scope)
 
         if not isinstance(iterable_type, FatPtr):
-            raise Exception(f"{self.info}: For-loop iterable must be an object with a .iterator() method, not {iterable_type}")
-        iterator_type = self.iterator.exprtype(scope)
+            raise Exception(f"{self.info}: For-loop source must be an object with a .next() or .iterator() method, not {iterable_type}")
+        # The loop supplies neither arguments nor a target type for method type inference.
+        candidates = self.iterator.candidates(scope, iterable_type, "iterator", [])
+        has_iterator = any(not method.type_params for behavior in candidates for method in behavior.methods)
+        iterator = self.iterator if has_iterator else self.iterable
+        iterator_type = iterator.exprtype(scope)
         if not isinstance(iterator_type, FatPtr):
             raise Exception(f"{self.info}: For-loop iterator must be an object with a .next() method, not {iterator_type}")
-        assign0 = Assignment(NodeInfo.from_info(self.info, "assign_iterator"), self.iterator_ident, self.iterator)
+        assign0 = Assignment(NodeInfo.from_info(self.info, "assign_iterator"), self.iterator_ident, iterator)
         assign0.typeflow(scope)
 
         nxt_call = MethodCall(NodeInfo.from_info(self.info, "next_call"), self.iterator_ident, "next", [])
         nxt_type = nxt_call.exprtype(scope)
-        if not isinstance(nxt_type, Union):
-            debug_print(nxt_type)
+        if not isinstance(nxt_type, Union) or Nil() not in nxt_type.types.data:
             raise Exception(f"{self.info}: For-loop would never terminate.")
         continue_type = scope.simplify(Union.from_list([t for t in nxt_type.types.data if t != Nil()]))
         if continue_type == Nothing():
@@ -6513,10 +9068,23 @@ class For(Statement):
 
 @dataclass
 class Return(Statement):
+    contexts: set[str] = field(default_factory=set, init=False)
+
+    def flow(self) -> Flow:
+        return Flow.STOP
+
+    def live_after(self, before):
+        # Handler records and pending release receivers must survive exit cleanup.
+        return dict.fromkeys(before, False) | dict.fromkeys(self.contexts, True)
+
+    def check_handlers(self, scope):
+        scope.require_return(self.info)
+        contexts = (body.handlers[name] for body in scope.handler_scopes() for name in body.handler_scope.names)
+        self.contexts = {handler.continuation for handler in contexts} | scope.resources
 
     def liveness(self, live_tbl, points_to_graph, insertion_points):
         before_tbl = {k:v for k,v in live_tbl.items() if v}
-        after_tbl = {k:False for k,v in before_tbl.items()}
+        after_tbl = self.live_after(before_tbl)
         stmt_insertion_points = points_to_graph.region_insertion_points(self, before_tbl, after_tbl)
         add_insertion_points(insertion_points, self, stmt_insertion_points)
         return before_tbl
@@ -6524,8 +9092,15 @@ class Return(Statement):
     def codegen(self, scope):
         scope.insert_region_creations(self)
         scope.insert_region_removals(self)
-        ret_op = ReturnOp.create()
+        self.finish(scope, ReturnOp.create())
+
+    def finish(self, scope, ret_op):
         scope.region.last_block.add_op(ret_op)
+        if scope.region_inputs and scope.region_inputs.local_names: scope.region_inputs.returns.append(ret_op)
+        if scope.handler_scope or scope.resources:
+            exit = ScopeExit(scope, False)
+            exit.insert_before = True
+            scope.returns.append(exit)
         self.untype_variables(scope)
 
     def untype_variables(self, scope):
@@ -6542,6 +9117,7 @@ class Return(Statement):
     def typeflow(self, scope):
         if(not scope.method):
             raise Exception(f"{self.info}: can only have return statements in functions")
+        self.check_handlers(scope)
         if(scope.method.definition.return_type() and not isinstance(scope.method, FunctionLiteral)):
             raise Exception(f"{self.info}: function declares a return type ({scope.method.definition.return_type()}) but returns no values")
         scope.method.definition.hasreturn = True
@@ -6550,6 +9126,7 @@ class Return(Statement):
 @dataclass
 class ReturnValue(Return):
     value: Expression
+    result_type: TypeAttribute | None = field(default=None, init=False)
 
     @property
     def subexpressions(self):
@@ -6557,12 +9134,12 @@ class ReturnValue(Return):
 
     def liveness(self, live_tbl, points_to_graph, insertion_points):
         before_tbl = {k:v for k,v in live_tbl.items() if v}
-        before_tbl = before_tbl | {normalize_constraint_name(self.value.info.id): True}
         before_tbl = before_tbl | {id:True for id in self.value.used_ids}
-        after_tbl = {k:False for k,v in before_tbl.items()}
-        stmt_insertion_points = points_to_graph.region_insertion_points(self, before_tbl, after_tbl)
+        active_tbl = before_tbl | {normalize_constraint_name(self.value.info.id): True}
+        after_tbl = self.live_after(active_tbl)
+        stmt_insertion_points = points_to_graph.region_insertion_points(self, active_tbl, after_tbl)
         add_insertion_points(insertion_points, self, stmt_insertion_points)
-        creation_before_tbl = {k:v for k,v in before_tbl.items() if k not in self.value.created_ids}
+        creation_before_tbl = {k:v for k,v in active_tbl.items() if k not in self.value.created_ids}
         add_expression_region_points(points_to_graph, insertion_points, self, self.value, creation_before_tbl, live_tbl)
         return before_tbl
 
@@ -6571,27 +9148,151 @@ class ReturnValue(Return):
         retval_typ = scope.simplify(self.value.exprtype(scope))
         broad_return_type = scope.behavior.broad_return_type() if scope.behavior else scope.simplify(scope.method.definition.return_type())
         value = self.value.codegen(scope)
+        declared = scope.simplify(scope.method.return_type())
+        if not scope.subtype(retval_typ, declared):
+            converted = scope.cast(value, retval_typ, declared)
+            scope.region.last_block.add_op(converted)
+            value, retval_typ = converted.results[0], declared
         scope.insert_region_removals(self)
         cast = scope.cast(value, retval_typ, broad_return_type)
         ret_op = ReturnOp.create(operands=[cast.results[0]])
-        scope.region.last_block.add_ops([cast, ret_op])
-        self.untype_variables(scope)
+        scope.region.last_block.add_op(cast)
+        self.finish(scope, ret_op)
 
     def typeflow(self, scope):
         if not scope.method:
             raise Exception(f"{self.info}: can only have return statements in functions")
+        self.check_handlers(scope)
         if not scope.method.definition.return_type():
             raise Exception(f"{self.info}: function returns a value but does not declare a return type")
-        ret_typ = scope.simplify(self.value.exprtype(scope))
         meth_ret_type = scope.simplify(scope.method.return_type())
-        direct_subtype = scope.subtype(ret_typ, meth_ret_type)
+        if isinstance(scope.method.definition, MethodDef):
+            meth_ret_type = scope.simplify(scope.method.definition._return_type)
+        self.value.bind_type(scope, meth_ret_type)
+        ret_typ = scope.simplify(self.value.exprtype(scope))
+        self.result_type = ret_typ
+        direct_subtype = scope.convertible(ret_typ, meth_ret_type)
         matches = scope.matches(ret_typ, meth_ret_type)
         if not (direct_subtype or matches):
-            raise Exception(f"{self.info}: returned value of invalid type: {ret_typ}. Should be subtype of {scope.method.return_type()}.")
+            raise Exception(f"{self.info}: returned value of invalid type: {ret_typ}. Should be subtype of {meth_ret_type}.")
         if not is_value_type(ret_typ):
-            scope.points_to_facts.add(("ret", "==", self.value.info.id))
+            scope.points_to_facts.add(("ret", "==", self.value.info.id), Condition.references(ret_typ))
         scope.method.definition.hasreturn = True
         self.untype_variables(scope)
+
+@dataclass
+class CoroCreation(Expression):
+    args: List[Expression]
+    typ: Coro = field(default_factory=Coro)
+    handler_roots: tuple[str, ...] = field(default=(), init=False)
+
+    @property
+    def subexpressions(self):
+        return self.args
+
+    @property
+    def created_ids(self):
+        return {self.info.id} | super().created_ids
+
+    @property
+    def used_ids(self):
+        return super().used_ids | set(self.handler_roots)
+
+    def exprtype(self, scope):
+        if self.typ.input_type != Nothing(): raise Exception(f"{self.info}: Coro.new constructs a bare Coro, without an input type.")
+        if not self.args: raise Exception(f"{self.info}: Coro.new requires a function.")
+        typ = self.args[0].exprtype(scope)
+        if not isinstance(typ, Function): raise Exception(f"{self.info}: Coro.new requires a function, not {typ}.")
+        if typ.return_type != Nothing(): raise Exception(f"{self.info}: Coro.new requires a void-returning function.")
+        params = typ.param_types.data
+        arguments = self.args[1:]
+        if len(arguments) != len(params):
+            raise Exception(f"{self.info}: Coro.new argument count mismatch: expected {len(params)}, got {len(arguments)}.")
+        arg_types = [argument_type(scope, arg, param) for arg, param in zip(arguments, params)]
+        for i, (actual, expected) in enumerate(zip(arg_types, params), start=1):
+            if scope.convertible(actual, expected): continue
+            raise Exception(f"{self.info}: Coro.new argument {i} has type {actual}; expected {expected}.")
+        scope.require_handlers(self.info, typ.uses.data)
+        handlers = [*typ.uses.data.values(), *[scope.handlers[name].typ for name in typ.uses.data]]
+        if any(not isinstance(handler, FatPtr) for handler in handlers):
+            raise NotImplementedError(f"{self.info}: Coro.new currently captures object handlers only.")
+        mapping = {name:scope.handlers[name].root for name in typ.uses.data}
+        mapping.update({f"arg${i}":arg.info.id for i, arg in enumerate(arguments)})
+        mapping["cont"] = self.info.id
+        bound_types = {name:scope.handlers[name].binding_type() for name in typ.uses.data}
+        facts = scope.type_env.function_constraints(typ, bound_types).map(mapping)
+        roots = [scope.handlers[name].root for name in typ.uses.data]
+        # Runtime binding also copies the parent chain, which may retain a forwarded suspension.
+        parents = ((name, parent) for name in typ.uses.data for parent in scope.handlers[name].parents())
+        roots.extend(parent.root for _name, parent in parents)
+        self.handler_roots = tuple(dict.fromkeys(roots))
+        scope.points_to_facts = scope.points_to_facts.union(facts)
+        scope.points_to_facts.add((self.info.id, "==", self.info.id))
+        for root in self.handler_roots: scope.points_to_facts.add((self.info.id, "<", root))
+        for arg, arg_type in zip(arguments, arg_types):
+            if not is_value_type(arg_type): scope.points_to_facts.add((self.info.id, "<", arg.info.id))
+        for name, declared in typ.uses.data.items():
+            scope.handlers[name].bind_regions(scope, (declared,), self.info.id, name)
+        return Coro()
+
+    def codegen(self, scope):
+        typ = self.args[0].exprtype(scope)
+        function = self.args[0].codegen(scope)
+        region = scope.region_for_expr(self.info.id)
+        if region is None: raise Exception(f"{self.info}: Could not retrieve the coroutine region.")
+        name = StringAttr("_coro_start_" + self.info.id)
+        attrs = {"func_name":name, "count":IntegerAttr.from_int_and_width(len(typ.uses.data), 32)}
+        scoped = all(scoped_continuations(scope, effect) for effect in typ.uses.data.values())
+        if scoped: attrs["scoped"] = UnitAttr()
+        start = CoroStartOp.create(attributes=attrs)
+        scope.comp_unit.toplevel_ops.append(start)
+        address = AddrOfOp.from_stringattr(name)
+        scope.region.last_block.add_ops([start, address])
+        local = isinstance(region.owner, CreateRegionOp)
+        if isinstance(region.owner, llvm.CallOp):
+            local = region.owner.callee == SymbolRefAttr("CreateTrackedRegion")
+        factory = "EffectLocal" if scoped and local and region.owner.parent is scope.region.last_block else "EffectNew"
+        if self.args[1:]:
+            state = self.bind_arguments(scope, typ, region, function, address.results[0], factory)
+        else:
+            attrs = {"function_type":typ.base_typ(), "factory":SymbolRefAttr(factory)}
+            operands = [region, function, address.results[0]]
+            state = CoroNewOp.create(operands=operands, attributes=attrs, result_types=[EffectLayout.pointer])
+            scope.region.last_block.add_op(state)
+        for i, name in reversed(list(enumerate(typ.uses.data))):
+            binding = scope.handler_binding(name)
+            attrs = {"index":IntegerAttr(i, IntegerType(32))}
+            scope.region.last_block.add_op(CoroBindHandlerOp.create(operands=[state.results[0], binding], attributes=attrs))
+        value = CreateCoroOp.make(state.results[0], region, Coro(), [])
+        scope.region.last_block.add_op(value)
+        return value.results[0]
+
+    def bind_arguments(self, scope, typ, region, function, start, factory):
+        values = []
+        for arg, param in zip(self.args[1:], typ.param_types.data):
+            value = scope.evaluate(arg)
+            cast = scope.cast(value, arg.exprtype(scope), param, region)
+            raw = UnwrapOp.create(operands=[cast.results[0]], result_types=[param.base_typ()])
+            scope.region.last_block.add_ops([cast, raw])
+            values.append(raw.results[0])
+        name = StringAttr("_coro_entry_" + self.info.id)
+        types = ArrayAttr(param.base_typ() for param in typ.param_types.data)
+        roots = {f"arg${i}":(arg.info.id, param) for i, (arg, param) in enumerate(zip(self.args[1:], typ.param_types.data))}
+        paths = input_paths(scope.type_env, roots)
+        attrs = {"func_name":name, "arg_types":types}
+        if typ.uses.data: attrs["uses"] = UnitAttr()
+        if paths:
+            attrs["region_frame"] = UnitAttr()
+            emitter = RegionEmitter(scope)
+            values.append(emitter.freeze(self.info, roots, region))
+        entry = CoroEntryOp.create(attributes=attrs)
+        scope.comp_unit.toplevel_ops.append(entry)
+        attrs = {"entry":SymbolRefAttr(name), "schema":entry.schema, "function_type":typ.base_typ()}
+        attrs["factory"] = SymbolRefAttr(factory + "Bound")
+        operands = [region, start, function, *values]
+        state = CoroBindOp.create(operands=operands, attributes=attrs, result_types=[EffectLayout.pointer])
+        scope.region.last_block.add_ops([entry, state])
+        return state
 
 @dataclass
 class CoCreate(Expression):
@@ -6612,43 +9313,64 @@ class CoCreate(Expression):
         return {*self.output_region_ids} | super().deferred_region_ids
 
     def codegen(self, scope):
+        if any(contains_coro(arg.exprtype(scope)) for arg in self.args):
+            raise NotImplementedError(f"{self.info}: Passing Coro into a typed Coroutine is not implemented yet.")
         func_type = self.args[0].exprtype(scope)
         self_type = self.exprtype(scope)
         param_types = [*func_type.param_types.data]
-        state_type = scope.type_env.coroutine_layout(self_type, param_types).typ
-        self.generate_trampoline(scope, state_type, func_type)
-        args = [arg.codegen(scope) for arg in self.args]
+        state_type = scope.type_env.coroutine_layout(self_type, param_types, bool(func_type.uses.data)).typ
+        roots = {f"arg${i}":(arg.info.id, typ) for i, (arg, typ) in enumerate(zip(self.args[1:], param_types))}
+        captured = bool(input_paths(scope.type_env, roots))
+        args = [scope.evaluate(arg) for arg in self.args]
         casts = [scope.cast(arg, self.args[i + 1].exprtype(scope), param_types[i]) for i, arg in enumerate(args[1:])]
         unwrapped = [UnwrapOp.create(operands=[cast.results[0]], result_types=[param_types[i].base_typ()]) for i, cast in enumerate(casts)]
         region = scope.region_for_expr(self.info.id)
         if not region: raise Exception(f"{self.info}: Could not find coroutine region handle.")
         output_handle = None
+        output_cell = None
         if self.output_region_ids:
             name = scope.region_mapping.get(self.output_region_ids[0], self.output_region_ids[0])
             if name in scope.output_region_slots: output_handle = scope.region_operand(name)
             if not output_handle: output_handle = scope.region_from_source(name) or scope.equivalent_region_operand(name)
+            if not output_handle: output_cell = scope.region_cell(name)
         attrs = {
             "trampoline":SymbolRefAttr(self.name + "_trampoline"),
             "state_type":state_type,
         }
-        operands = [args[0], region, *[op.results[0] for op in unwrapped]]
+        scoped = scope.wile is None and isinstance(region.owner, CreateRegionOp)
+        if scoped: attrs["scoped"] = UnitAttr()
+        captures = scope.type_env.can_capture(func_type.uses.data.values())
+        contract = scope.type_env.function_constraints(func_type)
+        needs_cont = func_type.relations == NoneAttr() or captures or contract.relates("cont")
+        if func_type.uses.data and needs_cont:
+            attrs["continuation_slot"] = IntegerAttr.from_int_and_width(len(self.output_region_ids), 32)
+        self.generate_trampoline(scope, state_type, func_type, captured, scoped and "continuation_slot" in attrs)
+        emitter = RegionEmitter(scope)
+        inputs = emitter.freeze(self.info, roots, region) if captured else emitter.null()
+        operands = [args[0], region, inputs, *[op.results[0] for op in unwrapped]]
         create_op = CoroCreateOp.create(operands=operands, attributes=attrs, result_types=[self_type])
         output_slots = [CoroutineRegionSlotOp.make(create_op.results[0], i, state_type) for i in range(len(self.output_region_ids))]
         scope.region.last_block.add_ops([*casts, *unwrapped, create_op, *output_slots])
         if output_handle:
             scope.region.last_block.add_ops([llvm.StoreOp(output_handle, slot.results[0]) for slot in output_slots])
+        elif output_cell:
+            copies = [op for slot in output_slots for op in output_cell.copy_to(slot.results[0])]
+            scope.region.last_block.add_ops(copies)
         if self.output_region_ids:
             cell = output_slots[0].results[0] if not output_handle else None
             scope.bind_region(self.output_region_ids[0], output_handle, cell, transient=True)
         return create_op.results[0]
 
-    def generate_trampoline(self, scope, state_type, func_type):
+    def generate_trampoline(self, scope, state_type, func_type, captured, local_cell):
         ret_type = llvm.LLVMVoidType() if func_type.return_type == Nothing() else func_type.return_type.base_typ()
         attrs = {
             "func_name": StringAttr(self.name + "_trampoline"),
             "state_type": state_type,
             "ret_type": ret_type,
+            "return_regions": IntegerAttr.from_int_and_width(len(self.output_region_ids), 32),
         }
+        if captured: attrs["region_inputs"] = UnitAttr()
+        if local_cell: attrs["local_cell"] = UnitAttr()
         if func_type.return_type != Nothing():
             union_like = isinstance(func_type.return_type, (Union, FatPtr, TypeParameter))
             if not union_like: attrs["ret_flag"] = func_type.return_type.symbol()
@@ -6673,7 +9395,7 @@ class CoCreate(Expression):
             if not is_value_type(arg_type): scope.points_to_facts.add((self.info.id, "<", arg.info.id))
         roots = {arg.info.id:typ for arg, typ in zip(self.args[1:], arg_types[1:])}
         roots.update(dict.fromkeys(self.output_region_ids))
-        facts = expand_call_constraints(scope, Constraints(all_alias=True), roots, roots)
+        facts = expand_call_constraints(scope.type_env, Constraints(all_alias=True), roots, roots)
         scope.points_to_facts = scope.points_to_facts.union(facts)
         ret_type = arg_types[0].return_type if arg_types[0].return_type == Nothing() else scope.simplify(Union.from_list([Nil(), arg_types[0].return_type]))
         param_type = scope.simplify(Union.from_list([Nil(), arg_types[0].yield_type]))
@@ -6731,7 +9453,52 @@ class CoYield(Expression):
         return scope.simplify(Union.from_list([Nil(), self.arg.exprtype(scope)])) if self.arg else None
 
 @dataclass
+class Compact(Statement):
+    target: Identifier
+
+    def typeflow(self, scope):
+        if self.target.name not in scope.type_table:
+            raise Exception(f"{self.info}: Expected a local variable to compact.")
+        typ = self.target.exprtype(scope)
+        if not isinstance(typ, (FatPtr, Buffer)):
+            raise Exception(f"{self.info}: Compaction requires a local object or buffer.")
+        refs = (FatPtr, Buffer, hi.Tuple, hi.Union, hi.Any)
+        self.names = {}
+        for name, local in scope.type_table.items():
+            if name in scope.handlers or name.startswith("@"): continue
+            if isinstance(local, refs): self.names[name] = scope.local_root(name)
+
+    def liveness(self, live_tbl, graph, points):
+        active = live_tbl | {self.target.info.id: True}
+        graph.compactions[insertion_key(self)] = self
+        self.live = [name for name, root in self.names.items() if active.get(root)]
+        add_insertion_points(points, self, graph.region_insertion_points(self, active, live_tbl))
+        return active
+
+    def place(self, graph, creations):
+        root = self.target.info.id
+        node = graph.var_mapping.get(root)
+        if node is None or root in graph.param_names:
+            raise Exception(f"{self.info}: Compaction needs a local allocation.")
+        self.storage = graph.region_name(node)
+        if self.storage not in creations:
+            raise Exception(f"{self.info}: A reference can escape this routine.")
+        if graph.graph.ancestors(node):
+            raise Exception(f"{self.info}: Another allocation can retain a reference to this region.")
+        point = creations[self.storage]
+        point.deferred = False
+        point.movable = True
+
+    def codegen(self, scope):
+        handle = scope.region_operand(self.storage)
+        compact_region(scope, handle, self.live)
+        scope.insert_region_removals(self)
+
+@dataclass
 class Break(Statement):
+
+    def flow(self) -> Flow:
+        return Flow.BREAK
 
     def codegen(self, scope):
         br = BreakOp.create(successors=[scope.wile])
@@ -6742,7 +9509,7 @@ class Break(Statement):
         self.untype_variables(scope)
 
     def typeflow(self, scope):
-        if not scope.wile: raise Exception(f"{self.info}: Can't break when not in loop")
+        scope.require_loop(self.info, "break")
         exit = ScopeExit(scope, False)
         exit.insert_before = True
         scope.exits.append(exit)
@@ -6758,6 +9525,9 @@ class Break(Statement):
 @dataclass
 class Continue(Statement):
 
+    def flow(self) -> Flow:
+        return Flow.STOP
+
     def codegen(self, scope):
         cont = ContinueOp.create(successors=[scope.wile])
         scope.region.last_block.add_op(cont)
@@ -6767,7 +9537,7 @@ class Continue(Statement):
         self.untype_variables(scope)
 
     def typeflow(self, scope):
-        if not scope.wile: raise Exception(f"{self.info}: Can't continue when not in loop")
+        scope.require_loop(self.info, "continue")
         exit = ScopeExit(scope, True)
         exit.insert_before = True
         scope.exits.append(exit)
@@ -6815,25 +9585,57 @@ class CreateBuffer(Expression):
             raise Exception(f"{self.info}: Buffer creation can only take integers up to 64 bits wide, not {size_typ}.")
         buf_type = scope.simplify(self.buf)
         elem_type = scope.type_env.validated_type(self.info, buf_type.elem_type)
+        scope.type_env.visible_type(self.info, elem_type)
         scope.points_to_facts.add((self.info.id, "==", self.info.id))
         return Buffer([elem_type])
+
+@dataclass(frozen=True)
+class ImportSelection:
+    name: str
+    local: str
+
+    def bind(self, surface, info):
+        item = next(surface.select(info, self.name).values())
+        if self.name == self.local: return item
+        if isinstance(item, ResolvedClassExport):
+            cls = item.definition
+            typ = FatPtr.with_path(FatPtr.basic(cls.name), item.path, cls.module_id)
+            return ResolvedAliasExport(item.path, self.local, typ)
+        if isinstance(item, ResolvedAliasExport): return replace(item, alias_name=self.local)
+        return replace(item, binding=self.local)
 
 @dataclass
 class Import(Statement):
     qualified_name: QualifiedName
     target: ImportTarget
+    selections: tuple[ImportSelection, ...] = ()
+    rename: str | None = None
+    namespace: tuple[str, ...] = field(init=False, default=())
 
-    def name_resolution(self, scope):
-        program = scope.comp_unit.repository.current_program_context(scope.comp_unit, self.info)[0]
-        export_dependency = self.qualified_name.parts not in program.namespace.private_import_names()
+    def __post_init__(self):
+        if self.selections or not self.target.opens_namespace(): return
+        self.namespace = (self.rename,) if self.rename else self.qualified_name.parts
+
+    @property
+    def namespace_only(self):
+        return self.rename is not None and self.target.opens_namespace()
+
+    def surface(self, scope, export_dependency=True):
         surface = self.target.compute_surface(self, scope, export_dependency)
-        scope.add_surface(surface, program.namespace.local_names())
+        items = self.selections
+        if isinstance(self.target, EntityImportTarget) and self.rename:
+            items = (ImportSelection(self.target.entity_name, self.rename),)
+        if not items: return surface
+        selected = ExportSurface()
+        for item in items: selected.add(item.bind(surface, self.info))
+        return selected
 
     def codegen(self, scope):
-        if self.target in scope.comp_unit.processed_imports:
+        key = (self.target, self.selections, self.rename)
+        if key in scope.comp_unit.processed_imports:
             return
-        surface = self.target.compute_surface(self, scope, False)
-        scope.comp_unit.processed_imports.add(self.target)
+        surface = self.surface(scope, False)
+        scope.comp_unit.processed_imports.add(key)
         scope.comp_unit.repository.codegen_surface_interfaces(scope, surface)
 
     def interface_codegen(self, scope):

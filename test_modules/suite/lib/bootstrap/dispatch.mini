@@ -1,0 +1,51 @@
+import runner.cases;
+
+class ShiftedDispatch extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.setup(project);
+        first = project.invoke(self.module(project));
+        first.success("Checking shifted method slots");
+        self.edit_body(project);
+        second = project.invoke(self.module(project));
+        second.success("Checking a change inside an imported method");
+        test.equal(first.text(), second.text());
+        self.reexport(project);
+        project.expect(test, "14");
+        self.hide(project);
+        hidden = project.invoke(self.module(project));
+        project.diagnostics(hidden).expect("Unknown type 'Counter'");
+    }
+    def setup(project : Project) {
+        FileSystem.create_dirs(project.sources());
+        entry = project.source();
+        source = FileSystem.read_text(entry.dirname() / "counter.mini");
+        extra = "def decoy() -> i32 { return 99; }\n    def bump() { @next = @next + 1; }\n\n    ";
+        project.write("counter.mini", source.replace("def take()", "${extra}def take()"));
+        body = FileSystem.read_text(entry);
+        project.write("advance.mini", "${body}\ndef bump(value : Counter) { value.bump(); }\n");
+    } ~> all_alias
+    def module(project : Project) -> Command {
+        cmd = project.compiler().command().arg("probe.advance");
+        cmd.arg(project.sources() / "advance.mini");
+        cmd.arg("counter").arg("probe.counter").arg(project.sources() / "counter.mini");
+        return cmd.arg("builtins").arg("lib.builtins").arg("lib/builtins.mini");
+    }
+    def edit_body(project : Project) {
+        body = "while @next < 0 { @next = 0; }\n        old = @next;";
+        project.replace("counter.mini", "old = @next;", body);
+    } ~> all_alias
+    def reexport(project : Project) {
+        project.write("api.mini", "import counter;");
+        source = FileSystem.read_text(project.sources() / "advance.mini");
+        project.write("indirect.mini", source.replace("import counter;", "import api;"));
+        code = "import indirect, io; c = Counter{13}; bump(c); IO.print(advance(c));";
+        project.write("caller.mini", code);
+        project.source() = project.sources() / "caller.mini";
+    } ~> all_alias
+    def hide(project : Project) {
+        project.replace("counter.mini", "class Counter", "no_export Counter;\nclass Counter");
+    } ~> all_alias
+}

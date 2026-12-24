@@ -1,0 +1,60 @@
+import frames.results.frame, declarations.module, ir.casts;
+
+// A type parameter may carry a boxed union or one of its members directly.
+// Widen its integer members before sending the value to the overload selector.
+class ScalarUnionArgument extends Expr {
+    @value : Expr
+    @source : UnionType
+    @typ : UnionType
+    getter @typ
+
+    def init(@value : Expr, @source : UnionType, @typ : UnionType) {}
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        if @value.typ() is TypeParameter {
+            ptr = code.spill(raw, @value.typ().ir_type());
+            data = unpack_union(code, ptr, @source);
+            raw = code.load(data, @source.ir_type());
+        }
+        if @source == @typ { return raw; }
+        out = code.out();
+        tag = code.next_value();
+        left = code.next_value();
+        test = code.next_value();
+        result = code.next_value();
+        out << "%v${tag} = llvm.extractvalue %v${raw}[0] : ${@source.ir_type()}\n";
+        name = @source.left().symbol();
+        out << "%v${left} = llvm.mlir.addressof @${name} : !ptr\n";
+        out << "%v${test} = llvm.icmp \"eq\" %v${tag}, %v${left} : !ptr\n";
+        out << "%v${result} = scf.if %v${test} -> (${@typ.ir_type()}) {\n";
+        self.yield_member(code, raw, @source.left(), @typ.left());
+        out << "} else {\n";
+        self.yield_member(code, raw, @source.right(), @typ.right());
+        out << "}\n";
+        return result;
+    }
+    def yield_member(code : Emitter, raw : i32, from : ValueType, to : ValueType) {
+        bits = numeric_member(code, raw, @source, from);
+        value = Cast{Operand{from, bits}, to};
+        member = UnionValue{@typ, value}.emit(code);
+        code.out() << "scf.yield %v${member} : ${@typ.ir_type()}\n";
+    }
+}
+
+// A selector shared by unrelated object parameter types takes a tagged union.
+class UnionSlot extends MethodSlot {
+    @frame : ResultFrame
+    getter @frame
+
+    def init(@signature : Signature, @offset : i32, @size : i32, @frame : ResultFrame) {}
+
+    def argument_ir(index : i32) -> String { return "!llvm.struct<(ptr, i192)>"; }
+    def dispatch_payload(i : i32) -> String? { return "i192"; }
+
+    def pack(code : Emitter, index : i32, value : i32) -> i32 {
+        ptr = code.spill(value, receiver_type());
+        return code.load(ptr, self.argument_ir(index));
+    }
+}

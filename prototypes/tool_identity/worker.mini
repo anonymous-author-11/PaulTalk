@@ -1,0 +1,8 @@
+import digest.sha256;
+import program_args;
+import io;
+
+out = IO.stdout();
+for name in ProgramArgs{} {
+    taking file = File{name, "rb"} { out << SHA256.digest(file); }
+}

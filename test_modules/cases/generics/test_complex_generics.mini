@@ -1,0 +1,101 @@
+import io;
+import array;
+
+class Addable[T, U] {
+
+    abstract def +(other : T) -> U {}
+
+}
+
+class Float64 extends Addable[Float64, Float64], Addable[Int32, Float64] {
+    @value : f64
+
+    def init(@value : f64)
+
+    def value() -> f64 {
+        return @value;
+    } ~> { ret == @value }
+
+    def +(other : Int32) -> Float64 {
+        cast : f64 = other.value();
+        return Float64{@value + cast};
+    }
+    def +(other : Float64) -> Float64 {
+        return Float64{@value + other.value()};
+    }
+}
+
+class Int32 extends Addable[Int32, Int32], Addable[Float64, Float64] {
+    @value : i32
+
+    def init(@value : i32)
+
+    def value() -> i32 {
+        return @value;
+    } ~> { ret == @value }
+
+    def +(other : Int32) -> Int32 {
+        return Int32{@value + other.value()};
+    }
+    def +(other : Float64) -> Float64 {
+        cast : f64 = @value;
+        return Float64{cast + other.value()};
+    }
+}
+
+a = Int32{5};
+b = Int32{7};
+c = a + b;
+IO.print(add_five(c).value());
+
+def add_five(x : Addable[Float64, Float64]) -> Float64 {
+    return x + Float64{5.0};
+}
+
+class Holder[T] where T <: Addable[Float64, Float64] {
+    @held : T
+
+    def init(@held : T)
+
+    def value() -> Float64 {
+        return @held + Float64{45.0};
+    }
+    def value=(x : T) {
+        @held = x;
+    }
+}
+
+holder = Holder{Int32{6}};
+IO.print(holder.value().value());
+holder.value() = Int32{77};
+IO.print(holder.value().value());
+
+def hash_key(key : Hashable) -> i32 { return key.hash(); }
+
+class KeyBox[K] where K <: Hashable {
+    @key : K
+
+    def init(@key : K)
+    def hash() -> i32 { return @key.hash(); }
+
+}
+key = 42;
+IO.print(key.hash() == hash_key(key));
+IO.print(KeyBox{key}.hash() == key.hash());
+boxed = key as Hashable;
+IO.print(boxed.hash() == key.hash());
+if boxed is i32 { IO.print(boxed); }
+keys = [boxed] of Hashable;
+IO.print(keys.[0].hash() == key.hash());
+IO.print(sizeof(i32));
+
+def increment(x : Addable[Int32, Int32]) -> Int32 { return x + Int32{1}; }
+
+def identify(x : Object) {
+    if x is Addable[Int32, Int32] { print(10); }
+    if x is Addable[Float64, Float64] { print(20); }
+    if x is Addable[Int32, Float64] { print(30); }
+}
+print(increment(a).value());
+identify(a);
+identify(Float64{13.0});

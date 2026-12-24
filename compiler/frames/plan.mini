@@ -1,0 +1,138 @@
+import frames.access, frames.results.frame, spellings;
+
+// Keep small fixed projections visible to the optimizer. For wide layouts
+// we emit records instead of replicating each getter and handle lookup.
+def compact_projection(count : i32) -> bool {
+    return count >= 16;
+}
+
+// ProjectFields walks one path at a time. A negative operation loads the next
+// field using its declared getter ABI. A nonnegative operation binds a cell.
+// Depth selects the prefix shared with the preceding path.
+class ProjectionPlan extends IRDefinition {
+    @words : Array[i32]
+    @owners : Spellings
+    @prefix : Array[FieldAccess]
+    @packed : bool
+    @depth : i32
+    @id : i32
+
+    def init(size : i32) {
+        @words = Array{2 + 2 * size};
+        @packed = true;
+        @words.append(0).append(0);
+        @owners = Spellings{};
+        @prefix = [];
+        @depth = 0;
+        @id = 0;
+    }
+    def add(source : StoredRegion, slot : i32) -> bool {
+        steps = source.steps();
+        depth = self.shared(steps);
+        for i in depth..steps.size() {
+            if not self.field(i, steps.get_unchecked(i)) { return false; }
+        }
+        @depth = Math.max(@depth, steps.size());
+        @prefix = steps;
+        region = source.region();
+        if region is RegionGetter {
+            self.record(steps.size(), 3 + region.offset(), @owners.intern(region.owner()), slot);
+            return true;
+        }
+        op = 0;
+        if source.buffer() { op = 1; }
+        if source.buffer() and not steps.is_empty() and steps.[-1].tagged_buffer() { op = 2; }
+        self.record(steps.size(), op, 0, slot);
+        return true;
+    }
+    def shared(steps : Array[FieldAccess]) -> i32 {
+        count = Math.min(steps.size(), @prefix.size());
+        for i in 0..count {
+            if @prefix.get_unchecked(i) != steps.get_unchecked(i) { return i; }
+        }
+        return count;
+    }
+    def field(depth : i32, step : FieldAccess) -> bool {
+        owner = step.owner().symbol();
+        op = step.opcode();
+        if op == 0 { return false; }
+        self.record(depth, op, @owners.intern(owner), step.slot());
+        return true;
+    }
+    def record(depth : i32, op : i32, owner : i32, slot : i32) {
+        // One word for ordinary layouts. The four-word form accepts all
+        // field offsets, slot counts, owner counts and nesting depths.
+        small = depth < 32 and op >= -4 and op < 12 and owner < 128;
+        if @packed and small and slot >= 0 and slot < 65536 {
+            word = depth bit_or ((op + 4) << 5) bit_or (owner << 9) bit_or (slot << 16);
+            @words.append(word);
+            return;
+        }
+        if @packed { self.expand(); }
+        @words.append(depth).append(op).append(owner).append(slot);
+    }
+    def expand() {
+        wide = Array[i32]{2 + 4 * (@words.size() - 1)};
+        wide.append(0).append(0);
+        for i in 2..@words.size() {
+            bits = @words.[i];
+            depth = bits bit_and 0b11111;
+            op = ((bits >> 5) bit_and 0b1111) - 4;
+            owner = (bits >> 9) bit_and 0b1111111;
+            slot = (bits >> 16) bit_and 0xffff;
+            wide.append(depth).append(op).append(owner).append(slot);
+        }
+        @words = wide;
+        @packed = false;
+    }
+    def addresses(code : Emitter) -> i32 {
+        out = code.out();
+        @id = out.define(self);
+        id = code.next_value();
+        out << "%paths${id} = llvm.mlir.addressof @_paths_${@id} : !ptr\n";
+        out << "%owners${id} = llvm.mlir.addressof @_owners_${@id} : !ptr\n";
+        return id;
+    }
+    def apply(code : Emitter, object : i32, table : String) {
+        out = code.out();
+        out.use_projection();
+        id = self.addresses(code);
+        out << "llvm.call @ProjectFields(%v${object}, ${table}, %paths${id}, %owners${id})";
+        out << " : (!ptr, !ptr, !ptr, !ptr) -> ()\n";
+    }
+    def emit(out : IRWriter) {
+        // ProjectFields uses the sign of the count to select the record width.
+        if @packed { @words.[0] = 2 - @words.size(); }
+        else { @words.[0] = (@words.size() - 2) / 4; }
+        @words.[1] = @depth;
+        write_indices(out, "_paths_${@id}", @words);
+        typ = "!llvm.array<${@owners.size()} x ptr>";
+        out << "llvm.mlir.global private constant @_owners_${@id}() : ${typ} {\n";
+        out << "%a0 = llvm.mlir.zero : ${typ}\n";
+        for i in 0..@owners.size() {
+            name = @owners.name(i);
+            out.require_type(name);
+            out << "%t${i} = llvm.mlir.addressof @\"${name}\" : !ptr\n";
+            out << "%a${i + 1} = llvm.insertvalue %t${i}, %a${i}[${i}] : ${typ}\n";
+        }
+        out << "llvm.return %a${@owners.size()} : ${typ}\n}\n";
+    }
+}
+
+def projection_storage(code : Emitter, count : i32) -> i32 {
+    id = code.next_value();
+    typ = "!llvm.array<${count} x struct<(ptr, ptr)>>";
+    code.out() << "%v${id} = \"mid.alloc\"() {typ = ${typ}} : () -> !ptr\n";
+    return id;
+}
+
+def projection_table(code : Emitter, storage : i32, count : i32) -> i32 {
+    size = code.next_value();
+    out = code.out();
+    out << "%v${size} = arith.constant ${count} : i64\n";
+    table = region_table(code, size);
+    out << "%identity${table} = llvm.mlir.zero : !ptr\n";
+    out << "llvm.call @InitProjection(%v${table}, %v${storage}, %identity${table}, %v${size})";
+    out << " : (!ptr, !ptr, !ptr, i64) -> ()\n";
+    return table;
+}

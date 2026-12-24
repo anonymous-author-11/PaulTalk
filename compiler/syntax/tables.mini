@@ -1,0 +1,205 @@
+import iteration.buffer_writer, lr.paultalk, diagnostics.issue.default_error_limit, label;
+
+class Tables {
+    @parser : Parser
+    @stride : i32
+    @blocks : Buffer[i32]
+    @actions : Buffer[i32]
+    @lengths : Buffer[i32]
+    @left : Buffer[i32]
+    @omitted : Buffer[bool]
+    @labels : Buffer[Text]
+    getters @parser, @stride, @blocks, @actions, @lengths, @left, @omitted, @labels
+
+    def init(@parser : Parser) {
+        grammar = @parser.grammar();
+        @stride = (grammar.symbols().size() + 15) / 16;
+        table = @parser.table();
+        (blocks, values) = (table.blocks(), table.values());
+        @blocks = table_data(blocks);
+        @actions = table_data(values);
+        rules = grammar.rules();
+        @lengths = Buffer{rules.size()};
+        @left = Buffer{rules.size()};
+        @omitted = Buffer{rules.size()};
+        @labels = Buffer{rules.size()};
+        for (i, rule) in rules.enumerate() {
+            @labels.[i] = RuleLabel{rule.label()};
+            @lengths.[i] = rule.right().size();
+            @left.[i] = rule.left();
+            if @lengths.[i] != 1 { continue; }
+            symbol = grammar.symbols().[rule.left()];
+            @omitted.[i] = rule.label().ends_with("_operand") or transparent(symbol);
+        }
+    }
+    def allows(state : i32, symbol : i32) -> bool {
+        block = @blocks.[state * @stride + (symbol >> 4)];
+        return @actions.[block * 16 + (symbol bit_and 15)] != 0;
+    }
+}
+
+// A unary promotion affects precedence, but adds no syntax of its own.
+// Keep its child on the stack. The expression boundary is used for rewrites.
+def transparent(symbol : Text) -> bool {
+    return symbol == "ident" or symbol == "member_name" or symbol == "atom"
+        or symbol == "primary" or symbol == "postfix" or symbol == "type_head"
+        or symbol == "type" or symbol == "union_type" or symbol == "nullable_type"
+        or symbol == "count" or symbol == "parent";
+}
+
+def table_data(values : Indexed[i32]) -> Buffer[i32] {
+    size = values.size();
+    data = Buffer[i32]{size};
+    writer = BufferWriter{data, 0, size};
+    if writer.write_from(values) != size { err.raise("Incomplete parser table."); }
+    return data;
+} ~> no_alias
+
+// Zero is the root and also marks an absent edge. Terminal ids are stored plus one.
+class TokenTrie {
+    @edges : Buffer[i32]
+    @terminals : Buffer[i32]
+    @letters : Buffer[bool]
+    @space : Buffer[bool]
+    @single : Buffer[i32]
+    @used : i32
+    getters @edges, @terminals, @letters, @space, @single
+
+    def init(capacity : i32) {
+        @edges = Buffer{capacity * 128};
+        @terminals = Buffer{capacity};
+        @used = 1;
+        @letters = Buffer{256};
+        @space = Buffer{256};
+        @single = Buffer{256};
+        for i in 0..256 {
+            byte = i as u8;
+            @letters.[i] = ASCII.is_alnum(byte) or byte == 95;
+            @space.[i] = ASCII.is_whitespace(byte) and byte != 11;
+        }
+    }
+    def add(word : Text, symbol : i32) {
+        node = 0;
+        for byte in word.bytes() { node = self.branch(node, byte); }
+        @terminals.[node] = symbol + 1;
+        first = word.byte_at(0) as i32;
+        if word.byte_length() != 1 { @single.[first] = -1; }
+        else { if @single.[first] == 0 { @single.[first] = symbol + 1; } }
+    } ~> no_alias
+    def branch(node : i32, byte : u8) -> i32 {
+        if byte >= 128 { err.raise("Expected an ASCII grammar spelling."); }
+        edge = node * 128 + (byte as i32);
+        child = @edges.[edge];
+        if child != 0 { return child; }
+        @edges.[edge] = @used;
+        @used = @used + 1;
+        return @used - 1;
+    }
+}
+
+class Vocabulary extends Lexicon {
+
+    def symbol(word : Text) -> i32 { return @tokens.[word]; }
+    def is_identifier(token : Token) -> bool { return token.symbol() == @names.identifier(); }
+    def is_field(token : Token) -> bool { return token.symbol() == @names.field(); }
+    def is_type_name(token : Token) -> bool { return token.symbol() == @names.type_name(); }
+    def is_region(token : Token) -> bool { return token.symbol() == @names.region(); }
+    def is_character(token : Token) -> bool { return token.symbol() == @character; }
+
+    def is_qualified_type(token : Token) -> bool {
+        return token.symbol() == @names.qualified_type();
+    }
+    def is_name(token : Token) -> bool {
+        return self.is_identifier(token) or self.is_type_name(token);
+    }
+    def is_class_name(token : Token) -> bool {
+        return self.is_type_name(token) or self.is_qualified_type(token)
+            or token.symbol() == @names.self_type();
+    }
+    def is_boolean(token : Token) -> bool {
+        return token.symbol() == self.symbol("true") or token.symbol() == self.symbol("false");
+    }
+    def is_scalar_literal(token : Token) -> bool {
+        return self.integer_base(token) != 0 or token.symbol() == @float or self.is_boolean(token);
+    }
+    def integer_base(token : Token) -> i32 {
+        symbol = token.symbol();
+        if symbol == @integer { return 10; }
+        if symbol == @hex { return 16; }
+        if symbol == @binary { return 2; }
+        return 0;
+    }
+
+    def description(symbol : i32) -> String {
+        if symbol == 0 { return "the end of the file"; }
+        if symbol == @names.identifier() { return "a name"; }
+        if symbol == @names.type_name() { return "a type name"; }
+        if symbol == @names.qualified_type() { return "a qualified type name"; }
+        if symbol == @names.field() { return "a field name"; }
+        if symbol == @names.setter() { return "a setter name"; }
+        if symbol == @names.region() { return "a region name"; }
+        if symbol == @integer or symbol == @hex or symbol == @binary { return "an integer"; }
+        if symbol == @float { return "a floating-point number"; }
+        if symbol == @character { return "a character"; }
+        if symbol == @quote { return "a double quote"; }
+        if symbol == @text { return "string contents"; }
+        if symbol == @interpolation { return "an interpolation"; }
+        for (word, id) in @tokens { if id == symbol { return "'${word}'"; } }
+        return "a token";
+    }
+    def trie() -> TokenTrie {
+        capacity = 1;
+        for (word, symbol) in @tokens { capacity = capacity + word.byte_length(); }
+        result = TokenTrie{capacity};
+        for (word, symbol) in @tokens { result.add(word, symbol); }
+        return result;
+    } ~> no_alias
+}
+
+class Language {
+    @tables : Tables
+    @vocabulary : Vocabulary
+    @tokens : TokenTrie
+    @statements : TopLevel
+    @error_limit : i32
+    getters @tables, @vocabulary, @tokens, @statements, @error_limit
+    setter @error_limit
+
+    def init(parser : Parser) {
+        @tables = Tables{parser};
+        @vocabulary = Vocabulary{parser.grammar()};
+        @tokens = @vocabulary.trie();
+        @statements = TopLevel{parser.grammar()};
+        @error_limit = default_error_limit();
+    }
+}
+
+class TopLevel {
+    @list : i32
+    @more : i32
+    @imported : i32
+    @exported : i32
+    @hidden : i32
+    @module_token : i32
+    @import_token : i32
+    @semicolon : i32
+    getters @list, @more, @imported, @module_token, @import_token, @semicolon
+
+    def init(grammar : Grammar) {
+        (@module_token, @import_token) = (grammar.symbol("MODULE"), grammar.symbol("IMPORT"));
+        @semicolon = grammar.symbol("SEMI");
+        (@list, @more, @imported) = (-1, -1, -1);
+        (@exported, @hidden) = (-1, -1);
+        for (i, rule) in grammar.rules().enumerate() {
+            if rule.label() == "statements" { @list = i; }
+            if rule.label() == "more_statements" { @more = i; }
+            if rule.label() == "import" { @imported = i; }
+            if rule.label() == "export" { @exported = i; }
+            if rule.label() == "no_export" { @hidden = i; }
+        }
+        if @list < 0 or @more < 0 or @imported < 0 { err.raise("Missing statement rule."); }
+    }
+    def directive(rule : i32) -> bool {
+        return rule == @imported or rule == @exported or rule == @hidden;
+    }
+}

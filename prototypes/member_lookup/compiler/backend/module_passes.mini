@@ -1,0 +1,72 @@
+import backend.machine;
+
+class ModulePasses {
+
+    abstract def prepare(source : Path, output : Path)
+
+    def Self.pipeline() -> String { return "lto-pre-link<O3>,vector-combine"; }
+
+    def Self.flags() -> Array[String] {
+        return ["--attributor-enable=none", "--inline-threshold=-10000",
+            "--slp-max-reg-size=512", "--slp-revec"];
+    }
+}
+
+class LibraryPasses extends ModulePasses {
+    @target : Target
+    @wrappers : Path
+    @machine : TargetMachine
+
+    def init(@target : Target, @wrappers : Path, @machine : TargetMachine) {}
+
+    def prepare(source : Path, output : Path) {
+        taking ctx = LLVMContext{}, program = ctx.module("llvm-link"), input = ctx.open(source) {
+            input.run("reg2mem");
+            input.merge_into(program);
+            taking helpers = ctx.open(@wrappers) { helpers.merge_into(program); }
+            self.optimize(program);
+            program.save(output);
+        }
+    }
+    def optimize(program : LLVMModule) {
+        program.target(@target.triple(), @target.layout());
+        self.disable_tail_calls(program);
+        program.run(ModulePasses.pipeline(), @machine.handle());
+        ptalkHoistAllocas(program.handle());
+    }
+    def disable_tail_calls(program : LLVMModule) {
+        ctx = LLVMGetModuleContext(program.handle());
+        key = "disable-tail-calls";
+        truth = "true";
+        value = LLVMCreateStringAttribute(
+            ctx, key.c_string(), key.byte_length(), truth.c_string(), truth.byte_length());
+        function = LLVMGetFirstFunction(program.handle());
+        while function != 0 {
+            LLVMAddAttributeAtIndex(function, -1, value);
+            function = LLVMGetNextFunction(function);
+        }
+    }
+}
+
+// The command-line LLVM distribution also contains the cross-target backends.
+class ToolPasses extends ModulePasses {
+    @tools : Toolchain
+    @target : Target
+    @wrappers : Path
+
+    def init(@tools : Toolchain, @target : Target, @wrappers : Path) {}
+
+    def prepare(source : Path, output : Path) {
+        stage = output.dirname();
+        spills = stage / "spills.bc";
+        input = stage / "input.bc";
+        result = stage / "optimized.bc";
+        @tools.run("opt", ["-passes=reg2mem", source.to_string(), "-o", spills.to_string()]);
+        args = [spills.to_string(), @wrappers.to_string(), "-o", input.to_string()];
+        @tools.run("llvm-link", args);
+        flags = @target.ir_flags().append("--disable-tail-calls");
+        flags.append("-passes=${ModulePasses.pipeline()}").extend(ModulePasses.flags());
+        @tools.run("opt", flags.extend([input.to_string(), "-o", result.to_string()]));
+        @tools.hoist(result, output);
+    }
+}

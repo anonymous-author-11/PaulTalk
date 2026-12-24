@@ -1,0 +1,45 @@
+import io, name_fields, string_calls, named_width, record_base, append;
+import regions.{Choice, Node}, protocols.{Identity}, diagnostic;
+
+// The writer and the error handler are defined by the caller. Both callbacks
+// cross back into the caller from a separately compiled method.
+class Brackets extends StringTextWriter {
+
+    def init() { @output = String{}; }
+
+    def <<(source : Text) -> Self {
+        IO.print("[${source}]");
+        return self;
+    }
+}
+
+class Reporter extends ErrHandler {
+
+    def raise(e : Exception) {
+        if e is SourceError { IO.print(e.detail().to_string()); }
+    }
+
+}
+
+entry : Entry[String, i8] = Tagged[String, i8]{73, "key", 21 as i8};
+IO.print(entry.read_key());
+IO.print(entry.value());
+label = forwarded(64);
+edit_name(Names{label, label});
+IO.print(label);
+append(Brackets{}, Identity.text[String]("é"));
+
+words = Choice[String]{Buffer[u8]{1}};
+IO.print(words.get(words.keep("present"), "missing"));
+IO.print(words.get(words.empty(), "missing"));
+node = Node{1};
+node.extend();
+child = node.next();
+if child is Node { IO.print(child.id()); }
+
+parser = Diagnostic{Source{"sample", "abcde"}};
+begin {
+    parser.fail(Token{0, "bc", 1, 3}, "expected digit");
+    IO.print("unexpected return");
+} with err Reporter{};
+IO.print("continued");

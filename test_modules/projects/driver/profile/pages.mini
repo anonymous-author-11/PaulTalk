@@ -1,0 +1,6 @@
+import array;
+def retain() -> i32 {
+    pages = Array[Buffer[u8]]{4};
+    for i in 0..4 { pages.append(Buffer[u8]{65536}); }
+    return pages.size();
+}

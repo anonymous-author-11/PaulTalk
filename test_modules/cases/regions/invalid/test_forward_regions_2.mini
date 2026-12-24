@@ -1,0 +1,9 @@
+import array;
+class Batch {
+    @items : Array[String]
+    forwards @items
+
+    def init(@items : Array[String])
+    def keep(value : String) { self.append(value); } ~> no_alias
+
+}

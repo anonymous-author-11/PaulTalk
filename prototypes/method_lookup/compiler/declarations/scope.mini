@@ -1,0 +1,360 @@
+import declarations.reader;
+import syntax.imports;
+import declarations.imports;
+import declarations.imports.spellings;
+import slots;
+
+class Imports {
+    @ids : Map[String, Declarations]
+    @names : declarations.imports.spellings.Spellings
+    @space : Buffer[u8]
+    @owners : Map[String, String]
+    @bindings : Map[String, MultiMap[String, Declarations]]
+    @types : Map[String, SwissMap[String, NamedType]]
+    getter @ids
+
+    def init() {
+        @ids = SwissMap{};
+        @names = declarations.imports.spellings.Spellings{};
+        @space = Buffer.new(1);
+        @owners = SwissMap{};
+        @bindings = SwissMap{};
+        @types = SwissMap{};
+    }
+    def append(module : Declarations) {
+        @ids.get_or_insert(module.module(), module);
+    }
+    def declared(name : String, module : String) -> NamedType {
+        types = @types.get(module);
+        if types is Nil {
+            types = SwissMap[String, NamedType]{};
+            @types.[module] = types;
+        }
+        known = types.get(name);
+        if known is NamedType { return known; }
+        symbol = class_symbol(name, module);
+        ordinal = ClassOrdinal{@space, @names.intern(symbol)};
+        typ = NamedType{ClassName{name, BoundSpelling{symbol}, module, ordinal}};
+        types.[name] = typ;
+        return typ;
+    }
+    def number(typ : NamedType) -> i32 {
+        index = typ.qualified().number_in(@space);
+        if index >= 0 { return index; }
+        return typ.qualified().identity().number(@names);
+    }
+    def owner(typ : NamedType) -> Declarations {
+        module_id = typ.qualified().module();
+        if module_id is String { return @ids.[module_id]; }
+        symbol = typ.symbol();
+        if symbol == "Object" { return @ids.["lib.builtins"]; }
+        id = @owners.get(symbol);
+        if id is String { return @ids.[id]; }
+        prefix = "${typ.name()}$";
+        if not symbol.starts_with(prefix) {
+            err.raise("Missing declaration source for '${symbol}'.");
+        }
+        id = symbol.remove_prefix(prefix).to_string();
+        module = @ids.get(id);
+        if module is Nil { err.raise("Missing declaration source for '${symbol}'."); }
+        @owners.[symbol] = id;
+        return module;
+    }
+    def bind(owner : String, name : String, module : Declarations) {
+        if name.is_empty() { return; }
+        bindings = @bindings.get_or_insert_with(owner, (id : String) => {
+            MultiMap[String, Declarations]{};
+        });
+        bindings.add(name, module);
+    }
+
+    def bound(owner : String, name : String) -> Array[Declarations]? {
+        bindings = @bindings.get(owner);
+        if bindings is Nil { return nil; }
+        return bindings.get(name);
+    }
+
+}
+
+def imported(imports : Imports, id : String) -> Declarations {
+    module = imports.ids().get(id);
+    if module is Declarations { return module; }
+    err.raise("Missing declaration source for '${id}'.");
+}
+
+def class_source(imports : Imports, typ : NamedType) -> Declarations {
+    return imports.owner(typ);
+}
+
+class ModuleFiles {
+    @modules : Imports
+    @graph : ImportGraph
+    @grammar : Grammar
+    getters @modules, @graph, @grammar
+
+    def init(@graph : ImportGraph, @grammar : Grammar) {
+        @modules = Imports{};
+    }
+    def qualified(owner : String, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        dot = name.last_index_of(".");
+        if dot is Nil { err.raise("Expected a qualified type name."); }
+        prefix = name.slice_bytes(0, dot).to_string();
+        local = name.slice_bytes_from(dot + 1).to_string();
+        origin = @graph.qualified(owner, prefix, local);
+        if origin is Nil { err.raise("Module '${prefix}' does not export '${local}'."); }
+        return resolve_type(imported(@modules, origin), local, arity, trail);
+    }
+}
+
+class ClassDeclaration {
+    @node : Tree
+    @typ : NamedType
+    getters @node, @typ
+
+    def init(@node : Tree, @typ : NamedType) {}
+
+}
+
+class TypeNames {
+    @names : declarations.imports.spellings.Spellings
+    @classes : Slots[ClassDeclaration]
+    @aliases : Slots[Tree]
+    @peers : MultiMap[i32, NamedType]
+
+    def init() {
+        @names = declarations.imports.spellings.Spellings{};
+        @classes = Slots{8};
+        @aliases = Slots{0};
+        @peers = MultiMap{};
+    }
+    def declare(name : String, cls : ClassDeclaration) {
+        id = @names.intern(name);
+        if @classes.get(id) is Nil { @classes.[id] = cls; }
+    }
+
+    def define(name : String, node : Tree) { @aliases.[@names.intern(name)] = node; }
+    def link(typ : NamedType) { @peers.add(@names.intern(typ.name()), typ); }
+    def find(name : String) -> i32 { return @names.find(name); }
+    def declared(id : i32) -> ClassDeclaration? { return @classes.get(id); }
+    def definition(id : i32) -> Tree? { return @aliases.get(id); }
+
+    def link(name : String, symbol : String) {
+        id = @names.intern(name);
+        for typ in @peers.values(id) { if typ.symbol() == symbol { return; } }
+        @peers.add(id, NamedType{ClassName{name, symbol}});
+    }
+    def linked(id : i32, name : String) -> NamedType? {
+        entries = @peers.get(id);
+        if entries is Nil { return nil; }
+        if entries.size() > 1 { err.raise("Ambiguous signature type '${name}'."); }
+        return entries.[0];
+    }
+}
+
+class Declarations extends DeclarationReader {
+    @binding : String
+    @module : String
+    @functions : Map[String, Tree]
+    @names : TypeNames
+    @order : Array[NamedType]
+    @hidden : Set[String]
+    @files : ModuleFiles
+    @loaded : Bool
+    regions { @grammar == @files.grammar }
+    getters @binding, @module
+
+    def init(@source : Source, @binding : String, @module : String, @files : ModuleFiles) {
+        @grammar = @files.grammar();
+        @functions = SwissMap{};
+        @names = TypeNames{};
+        @order = [];
+        @hidden = SwissSet{};
+        @loaded = false;
+    }
+    def read(tree : Syntax) {
+        program = self.tree(tree, "program");
+        for node in self.statements(program.children().[1]) { self.declaration(node); }
+        @loaded = true;
+    }
+    def declaration(node : Syntax) {
+        if node is not Tree { return; }
+        self.read_type_decl(node);
+        if node.label() == "class_statement" and @module == "lib.builtins" {
+            self.check_root(node);
+        }
+        if node.label() == "function_statement" {
+            fn = self.tree(node.children().[0], "function");
+            @functions.get_or_insert(self.name(fn.children().[1]), fn);
+        }
+        if node.label() == "extern_statement" {
+            @functions.get_or_insert(self.name(node.children().[2]), node);
+        }
+        if node.label() == "no_export" { self.hide(node.children().[1]); }
+        if node.label() == "export" { self.fail(node, "Explicit export lists are unsupported."); }
+    }
+    def read_type_decl(node : Tree) {
+        if node.label() == "class_statement" {
+            cls = self.tree(node.children().[0], "class");
+            name = self.name(cls.children().[1]);
+            typ = @files.modules().declared(name, @module);
+            @names.declare(name, ClassDeclaration{cls, typ});
+            @order.append(typ);
+        }
+        if node.label() == "alias" { @names.define(self.spelling(node.children().[1]), node); }
+    }
+
+    def read_file(path : String) { err.raise("No declaration reader for '${path}'."); }
+
+    def check_root(node : Tree) {
+        cls = self.tree(node.children().[0], "class").children();
+        if self.name(cls.[1]) != "Object" { return; }
+        self.tree(cls.[2], "no_type_parameters");
+        self.tree(cls.[3], "no_parents");
+        self.tree(cls.[4], "no_bounds");
+        self.tree(cls.[6], "no_fields");
+        self.tree(cls.[7], "no_class_regions");
+        self.tree(cls.[8], "no_methods");
+    }
+    def hide(node : Syntax) {
+        for path in self.comma_list(node, "one_name", "more_names") {
+            item = self.inner(path);
+            // Only unqualified names can hide one of this file's declarations.
+            if item is Tree and item.label() == "qualified_member" { continue; }
+            @hidden.insert(self.name(path));
+        }
+    }
+    def find(name : String) -> Signature? {
+        if not @loaded { self.read_file(@source.name()); }
+        if @hidden.contains(name) { return nil; }
+        decl = @functions.get(name);
+        if decl is Nil { return nil; }
+        if decl.label() == "extern_statement" { return external_signature(self, decl); }
+        return self.function(@module, decl);
+    }
+
+    def modules() -> Imports { return @files.modules(); }
+
+    def declaring_module(typ : NamedType) -> Declarations {
+        return class_source(@files.modules(), typ);
+    }
+
+    def root() -> Tree? {
+        if @module != "lib.builtins" { return nil; }
+        return self.class_node("Object");
+    }
+    def exported_class(name : String) -> Tree? {
+        cls = self.class_node(name);
+        if @hidden.contains(name) { return nil; }
+        return cls;
+    }
+    def class_node(name : String) -> Tree? {
+        if not @loaded { self.read_file(@source.name()); }
+        cls = @names.declared(@names.find(name));
+        if cls is ClassDeclaration { return cls.node(); }
+        return nil;
+    }
+    def exported_type(name : String, arity : i32, active : Array[String]) -> ValueType? {
+        if not @loaded { self.read_file(@source.name()); }
+        if @hidden.contains(name) { return nil; }
+        id = @names.find(name);
+        decl = @names.definition(id);
+        if decl is Tree { return self.expand_alias(decl, arity, active); }
+        cls = @names.declared(id);
+        if cls is Nil { return nil; }
+        self.check_arity(cls.node(), arity);
+        return cls.typ();
+    }
+    def exported_types() -> Array[NamedType] {
+        types = Array[NamedType]{@order.size()};
+        for typ in @order {
+            if not @hidden.contains(typ.name()) { types.append(typ); }
+        }
+        return types;
+    }
+
+    def link(other : Declarations) {
+        for typ in other.exported_types() { @names.link(typ); }
+    }
+
+    def link_class(symbol : String) {
+        end = symbol.index_of("$");
+        if end is not i32 { err.raise("Expected a qualified class symbol."); }
+        name = symbol.slice_bytes(0, end).to_string();
+        @names.link(name, symbol);
+    }
+
+    def named_type(node : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        if node is Token and @grammar.symbols().[node.symbol()] == "QTYPE" and node.text() == name {
+            return @files.qualified(@module, name, arity, trail);
+        }
+        scalar = self.scalar_type(name);
+        if scalar is ValueType and arity == 0 { return scalar; }
+        if not @loaded { self.read_file(@source.name()); }
+        id = @names.find(name);
+        decl = @names.definition(id);
+        if decl is Tree { return self.expand_alias(decl, arity, trail); }
+        cls = @names.declared(id);
+        if cls is ClassDeclaration {
+            self.check_arity(cls.node(), arity);
+            return cls.typ();
+        }
+        peer = @names.linked(id, name);
+        if peer is NamedType {
+            owner = class_source(@files.modules(), peer);
+            return resolve_type(owner, name, arity, trail);
+        }
+        source = type_origin(@files, @module, name);
+        typ = resolve_type(source, name, arity, trail);
+        if typ is NamedType and typ.symbol() == "${name}$${source.module()}" {
+            @names.link(typ);
+        }
+        return typ;
+    }
+    def derives(typ : NamedType, base : NamedType) -> Bool {
+        return self.derives(typ, base, SwissSet[String]{});
+    }
+    def derives(typ : NamedType, base : NamedType, seen : Set[String]) -> Bool {
+        if typ.symbol() == base.symbol() { return true; }
+        if base.symbol() == "Object" {
+            return class_source(@files.modules(), base).root() is Tree;
+        }
+        if not seen.insert(typ.symbol()) { return false; }
+        owner = class_source(@files.modules(), typ);
+        cls = owner.class_node(typ.name());
+        if cls is Nil { err.raise("Missing class '${typ.symbol()}'."); }
+        for item in parent_types(owner, cls) {
+            parent = owner.class_type(item, parent_name(owner, item));
+            if self.derives(parent, base, seen) { return true; }
+        }
+        return false;
+    }
+    def class_type(node : Syntax, name : String) -> NamedType {
+        if not @loaded { self.read_file(@source.name()); }
+        id = @names.find(name);
+        cls = @names.declared(id);
+        if cls is ClassDeclaration { return cls.typ(); }
+        decl = @names.definition(id);
+        if decl is Tree { return nominal(self, node, self.expand_alias(decl, 0, [] of String)); }
+        peer = @names.linked(id, name);
+        if peer is NamedType { return peer; }
+        source = type_origin(@files, @module, name);
+        if source.exported_class(name) is Nil {
+            return nominal(self, node, resolve_type(source, name, 0, [] of String));
+        }
+        typ = @files.modules().declared(name, source.module());
+        @names.link(typ);
+        return typ;
+    }
+}
+
+def type_origin(files : ModuleFiles, owner : String, name : String) -> Declarations {
+    origin = files.graph().origin(owner, name);
+    if origin is String { return imported(files.modules(), origin); }
+    err.raise(ClassRequest{"${owner}\n${name}"});
+}
+
+def resolve_type(src : Declarations, name : String, n : i32, trail : Array[String]) -> ValueType {
+    typ = src.exported_type(name, n, trail);
+    if typ is ValueType { return typ; }
+    err.raise("Missing declaration of '${name}' in '${src.module()}'.");
+}

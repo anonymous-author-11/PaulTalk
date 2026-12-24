@@ -1,0 +1,77 @@
+import ir.statement;
+
+class Block extends Statement {
+    @body : Array[Statement]
+
+    def init(@body : Array[Statement]) {}
+    def needs_handlers() -> Bool { return block_needs_handlers(@body); }
+    def emit(code : Emitter) -> Bool { return emit_block(code, @body); }
+
+}
+
+def block_needs_handlers(body : Array[Statement]) -> Bool {
+    for statement in body { if statement.needs_handlers() { return true; } }
+    return false;
+}
+
+class Exit extends Statement {
+    @result : Expr?
+
+    def init(@result : Expr?) {}
+
+    def emit(code : Emitter) -> Bool {
+        result = @result;
+        if result is Expr {
+            value = result.emit(code);
+            boxed = code.next_value();
+            typ = result.typ().ir_type();
+            code.out() << "%v${boxed} = \"mid.wrap\"(%v${value}) : (${typ}) -> !ptr\n";
+            code.out() << "\"mid.return\"(%v${boxed}) : (!ptr) -> ()\n";
+        }
+        else { code.out() << "\"mid.return\"() : () -> ()\n"; }
+        return true;
+    }
+}
+
+class Assignment extends Store {
+    @slot : i32
+
+    def init(@slot : i32, @value : Expr) {}
+
+    def write(code : Emitter, id : i32) {
+        code.store_local(@slot, id, @value.typ().ir_type());
+    }
+}
+
+class Conditional extends Statement {
+    @condition : Expr
+    @body : Array[Statement]
+    @otherwise : Array[Statement]
+
+    def init(@condition : Expr, @body : Array[Statement], @otherwise : Array[Statement]) {}
+
+    def emit(code : Emitter) -> Bool {
+        id = @condition.emit(code);
+        block = code.next_value();
+        next = "next${block}";
+        other = next;
+        if not @otherwise.is_empty() { other = "else${block}"; }
+        out = code.out();
+        out << "cf.cond_br %v${id}, ^then${block}, ^${other}\n^then${block}:\n";
+        done = emit_block(code, @body);
+        if not done { out << "cf.br ^${next}\n"; }
+        if not @otherwise.is_empty() {
+            out << "^${other}:\n";
+            exits = emit_block(code, @otherwise);
+            if exits and done { return true; }
+            if not exits { out << "cf.br ^${next}\n"; }
+        }
+        out << "^${next}:\n";
+        return false;
+    }
+}
+
+def emit_block(code : Emitter, body : Array[Statement]) -> Bool {
+    for stmt in body { if stmt.emit(code) { return true; } }
+    return false;
+}

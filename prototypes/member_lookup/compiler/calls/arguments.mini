@@ -1,0 +1,109 @@
+import frames.cells;
+import declarations.signature;
+import classes.descriptor;
+
+class NativeType extends ValueType {
+    @name : String
+    @symbol : String
+    @ir_type : String
+    getters @name, @symbol, @ir_type
+
+    def init(@name : String, @symbol : String, @ir_type : String) { @width = 0; }
+    def is_void() -> Bool { return false; }
+    def same_shape(other : ValueType) -> Bool { return other is NativeType; }
+
+}
+
+// Lowered operations call LLVM functions directly, before func.func is converted.
+class NativeSignature extends Signature {
+    def header(out : TextWriter, external : Bool) {
+        if not external { err.raise("A native declaration has no body."); }
+        out << "llvm.func " << @symbol << "(";
+        self.write_inputs(out);
+        out << ")";
+        if not @result.is_void() { out << " -> " << @result.ir_type(); }
+    }
+}
+
+// Storage for a temporary argument lives through the entire method call.
+class Temporaries extends Destination {
+    @regions : Array[TrackedRegion]
+
+    def init() { @regions = []; }
+    def backing(code : Emitter, object : i32) -> i32 { return self.region(code); }
+
+    def region(code : Emitter) -> i32 {
+        storage = TrackedRegion{};
+        storage.enter(code, borrow_spec(code));
+        @regions.append(storage);
+        return storage.region(code);
+    }
+    def release(code : Emitter) {
+        for storage in @regions.reversed() { storage.release(code); }
+    }
+}
+
+class TemporaryArgument {
+    @value : Result
+    @descriptor : Descriptor
+    getter @descriptor
+
+    def init(@value : Result, @descriptor : Descriptor) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def emit(code : Emitter, dest : Destination) -> i32 { return @value.emit_at(code, dest); }
+
+}
+
+alias Argument = Expr | TemporaryArgument;
+alias CallArgs = Array[Argument];
+
+class TypedArgument extends Expr {
+    @value : Expr
+    @descriptor : Descriptor
+    getters @value, @descriptor
+
+    def init(@value : Expr, @descriptor : Descriptor) {}
+    def width() -> i32 { return @value.width(); }
+    def typ() -> ValueType { return @value.typ(); }
+    def region_path() -> String? { return @value.region_path(); }
+    def emit(code : Emitter) -> i32 { return @value.emit(code); }
+
+}
+
+alias TypedInputs = Array[TypedArgument];
+
+class InputCells {
+
+    abstract def emit(code : Emitter, value : i32) -> i32
+
+}
+
+class ProjectedArgument extends TypedArgument {
+    @cells : InputCells
+    getter @cells
+
+    def init(@value : Expr, @descriptor : Descriptor, @cells : InputCells) {}
+
+}
+
+def argument_type(arg : Argument) -> ValueType {
+    if arg is Expr { return arg.typ(); }
+    return arg.typ();
+}
+
+def runtime_function(name : String, params : Array[ValueType], result : ValueType) -> Signature {
+    args = Array[Variable]{params.size()};
+    for param in params { args.append(Variable{"", args.size(), param}); }
+    return Signature{"@${name}", name, args, result};
+}
+
+def temporary_api() -> Array[Signature] {
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    none = ValueType{0};
+    pair = [ptr, ptr] of ValueType;
+    spec = [ptr, ptr, ValueType{64}] of ValueType;
+    init = runtime_function("InitBorrowSpec", spec, none);
+    track = runtime_function("TrackRegionCell", pair, ptr);
+    create = runtime_function("CreateTrackedRegion", pair, ptr);
+    return [init, track, create, runtime_function("RemoveBorrowedRegion", pair, none)];
+}

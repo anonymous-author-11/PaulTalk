@@ -1,0 +1,229 @@
+import mlir;
+import span;
+import file_system;
+
+extern def LLVMContextCreate() -> i64
+extern def LLVMContextDispose(context : i64)
+extern def LLVMModuleCreateWithNameInContext(name : Buffer[u8], context : i64) -> i64
+extern def LLVMGetModuleContext(program : i64) -> i64
+extern def LLVMCreateStringAttribute(
+    context : i64, key : Buffer[u8], length : i32, value : Buffer[u8], size : i32
+) -> i64
+extern def mlirTranslateModuleToLLVMIR(operation : i64, context : i64) -> i64
+extern def LLVMWriteBitcodeToFile(program : i64, path : Buffer[u8]) -> i32
+extern def LLVMDisposeModule(program : i64)
+extern def LLVMGetNamedFunction(program : i64, name : Buffer[u8]) -> i64
+extern def LLVMGetModuleInlineAsm(module : i64, size : Buffer[i64]) -> i64
+extern def LLVMGetFirstFunction(program : i64) -> i64
+extern def LLVMGetNextFunction(function : i64) -> i64
+extern def LLVMGetLinkage(value : i64) -> i32
+extern def LLVMGetFirstUse(value : i64) -> i64
+extern def LLVMGetNextUse(use : i64) -> i64
+extern def LLVMGetValueName2(value : i64, length : Buffer[i64]) -> Buffer[u8]
+extern def LLVMGetEnumAttributeKindForName(name : Buffer[u8], length : i64) -> u32
+extern def LLVMCreateEnumAttribute(context : i64, kind : u32, value : i64) -> i64
+extern def LLVMAddAttributeAtIndex(function : i64, index : i32, attribute : i64)
+extern def LLVMCreateMemoryBufferWithContentsOfFile(
+    path : Buffer[u8], memory : Buffer[i64], message : Buffer[Buffer[u8]]
+) -> i32
+extern def LLVMParseIRInContext(
+    context : i64, memory : i64, program : Buffer[i64], message : Buffer[Buffer[u8]]
+) -> i32
+extern def LLVMDisposeMessage(message : Buffer[u8])
+extern def LLVMCloneModule(program : i64) -> i64
+extern def LLVMLinkModules2(program : i64, input : i64) -> i32
+extern def ptalkLinkNeeded(destination : i64, source : i64) -> Bool
+extern def LLVMSetLinkage(value : i64, linkage : i32)
+extern def LLVMSetVisibility(value : i64, visibility : i32)
+extern def LLVMIsDeclaration(value : i64) -> i32
+extern def LLVMRemoveEnumAttributeAtIndex(function : i64, index : i32, kind : u32)
+extern def LLVMGetEnumAttributeAtIndex(function : i64, index : i32, kind : u32) -> i64
+extern def LLVMGetFirstGlobal(program : i64) -> i64
+extern def LLVMGetNextGlobal(value : i64) -> i64
+extern def LLVMGetComdat(value : i64) -> i64
+extern def LLVMGetOrInsertComdat(program : i64, name : Buffer[u8]) -> i64
+extern def LLVMSetComdat(value : i64, group : i64)
+extern def LLVMSetTarget(program : i64, triple : Buffer[u8])
+extern def LLVMSetDataLayout(program : i64, layout : Buffer[u8])
+extern def LLVMCreatePassBuilderOptions() -> i64
+extern def LLVMDisposePassBuilderOptions(options : i64)
+extern def LLVMRunPasses(program : i64, passes : Buffer[u8], machine : i64, options : i64) -> i64
+extern def LLVMGetErrorMessage(error : i64) -> Buffer[u8]
+extern def LLVMDisposeErrorMessage(message : Buffer[u8])
+extern def LLVMGetUser(use : i64) -> i64
+extern def LLVMIsACallInst(value : i64) -> i64
+extern def LLVMIsAGlobalVariable(value : i64) -> i64
+extern def LLVMIsGlobalConstant(value : i64) -> i32
+extern def LLVMGetOperand(value : i64, index : u32) -> i64
+extern def LLVMInstructionEraseFromParent(instruction : i64)
+extern def LLVMGetInstructionParent(instruction : i64) -> i64
+extern def LLVMGetBasicBlockParent(block : i64) -> i64
+extern def ptalkHoistAllocas(program : i64)
+
+def take_message(message : Buffer[u8]) -> String {
+    text = String.from_c_string(message);
+    LLVMDisposeMessage(message);
+    return text;
+}
+
+def llvm_error(message : Buffer[u8]) {
+    err.raise("LLVM: ${take_message(message)}");
+}
+
+class LLVMContext extends Resource {
+    @handle : i64
+
+    def init() { @handle = LLVMContextCreate(); }
+    def release() { LLVMContextDispose(@handle); }
+
+    def module(name : String) -> LLVMModule {
+        return LLVMModule{LLVMModuleCreateWithNameInContext(name.c_string(), @handle)};
+    }
+
+    def open(path : Path) -> LLVMModule {
+        memory = Buffer[i64].new(1);
+        error = Buffer[Buffer[u8]].new(1);
+        file = path.to_string().c_string();
+        status = LLVMCreateMemoryBufferWithContentsOfFile(file, memory, error);
+        if status != 0 { llvm_error(error.[0]); }
+        program = Buffer[i64].new(1);
+        if LLVMParseIRInContext(@handle, memory.[0], program, error) != 0 { llvm_error(error.[0]); }
+        return LLVMModule{program.[0]};
+    }
+    def write(unit : MLIRModule, path : Path) {
+        program = mlirTranslateModuleToLLVMIR(unit.first(), @handle);
+        if program == 0 { err.raise("Could not translate the module to LLVM."); }
+        self.inline_single_calls(program);
+        status = LLVMWriteBitcodeToFile(program, path.to_string().c_string());
+        LLVMDisposeModule(program);
+        if status != 0 { err.raise("Could not write LLVM bitcode to ${path}."); }
+    }
+    def inline_single_calls(program : i64) {
+        if LLVMGetNamedFunction(program, "__pt_call".c_string()) == 0 { return; }
+        kind = LLVMGetEnumAttributeKindForName("alwaysinline".c_string(), 12);
+        attr = LLVMCreateEnumAttribute(@handle, kind, 0);
+        length = Buffer[i64].new(1);
+        fn = LLVMGetFirstFunction(program);
+        while fn != 0 {
+            value = fn;
+            fn = LLVMGetNextFunction(fn);
+            if LLVMGetLinkage(value) != 8 { continue; } // LLVMInternalLinkage
+            use = LLVMGetFirstUse(value);
+            if use == 0 or LLVMGetNextUse(use) != 0 { continue; }
+            name = LLVMGetValueName2(value, length);
+            if length.[0] < 9 { continue; }
+            if String.from_bytes(Span{name, 9}) != "__pt_call" { continue; }
+            LLVMAddAttributeAtIndex(value, -1, attr);
+        }
+    }
+}
+
+class LLVMModule extends Resource {
+    @handle : i64
+    getter @handle
+
+    def init(@handle : i64) {}
+    def release() { if @handle != 0 { LLVMDisposeModule(@handle); } }
+    def function(name : String) -> i64 { return LLVMGetNamedFunction(@handle, name.c_string()); }
+    ~> no_alias
+
+    def merge(other : LLVMModule) {
+        if LLVMLinkModules2(@handle, LLVMCloneModule(other.handle())) != 0 {
+            err.raise("Could not link LLVM modules.");
+        }
+    }
+    def merge_into(destination : LLVMModule) {
+        source = @handle;
+        @handle = 0;
+        if LLVMLinkModules2(destination.handle(), source) != 0 { err.raise("LLVM link failed."); }
+    }
+    // LLVM takes ownership of this module when it resolves the destination's references.
+    def resolve_into(destination : LLVMModule) {
+        source = @handle;
+        @handle = 0;
+        if not ptalkLinkNeeded(destination.handle(), source) { err.raise("LLVM link failed."); }
+    }
+    def target(triple : String, layout : String) {
+        LLVMSetTarget(@handle, triple.c_string());
+        LLVMSetDataLayout(@handle, layout.c_string());
+    }
+
+    def run(passes : String) { self.run(passes, 0); }
+
+    def run(passes : String, machine : i64) {
+        options = LLVMCreatePassBuilderOptions();
+        problem = LLVMRunPasses(@handle, passes.c_string(), machine, options);
+        LLVMDisposePassBuilderOptions(options);
+        if problem == 0 { return; }
+        message = LLVMGetErrorMessage(problem);
+        text = String.from_c_string(message);
+        LLVMDisposeErrorMessage(message);
+        err.raise("LLVM passes failed: ${text}");
+    }
+    def save(path : Path) {
+        if LLVMWriteBitcodeToFile(@handle, path.to_string().c_string()) != 0 {
+            err.raise("Could not write LLVM bitcode to ${path}.");
+        }
+    }
+    def has_assembly() -> Bool {
+        size = Buffer[i64].new(1);
+        LLVMGetModuleInlineAsm(@handle, size);
+        return size.[0] != 0;
+    }
+    def can_import() -> Bool {
+        if self.has_assembly() { return false; }
+        value = LLVMGetFirstGlobal(@handle);
+        while value != 0 {
+            appending = LLVMGetLinkage(value) == 7;
+            if appending and self.name(value) != "llvm.compiler.used" { return false; }
+            value = LLVMGetNextGlobal(value);
+        }
+        return true;
+    }
+    def name(value : i64) -> String {
+        length = Buffer[i64].new(1);
+        bytes = LLVMGetValueName2(value, length);
+        return String.from_bytes(Span{bytes, length.[0] as i32});
+    } ~> no_alias
+    def strip_constant_invariants() {
+        intrinsic = self.function("llvm.invariant.start.p0");
+        if intrinsic == 0 { return; }
+        use = LLVMGetFirstUse(intrinsic);
+        while use != 0 {
+            call = LLVMIsACallInst(LLVMGetUser(use));
+            use = LLVMGetNextUse(use);
+            if call == 0 or LLVMGetFirstUse(call) != 0 { continue; }
+            global = LLVMIsAGlobalVariable(LLVMGetOperand(call, 1));
+            if global == 0 or LLVMIsGlobalConstant(global) == 0 { continue; }
+            LLVMInstructionEraseFromParent(call);
+        }
+    }
+    def share(name : String) {
+        fn = self.function(name);
+        if fn == 0 or LLVMIsDeclaration(fn) != 0 { return; }
+        LLVMSetLinkage(fn, 3); // linkonce_odr
+        LLVMSetVisibility(fn, 1); // hidden
+        inline = LLVMGetEnumAttributeKindForName("alwaysinline".c_string(), 12);
+        LLVMRemoveEnumAttributeAtIndex(fn, -1, inline);
+    }
+    def coff_groups() {
+        value = LLVMGetFirstGlobal(@handle);
+        while value != 0 {
+            self.coff_group(value);
+            value = LLVMGetNextGlobal(value);
+        }
+        fn = LLVMGetFirstFunction(@handle);
+        while fn != 0 {
+            self.coff_group(fn);
+            fn = LLVMGetNextFunction(fn);
+        }
+    }
+    def coff_group(value : i64) {
+        linkage = LLVMGetLinkage(value);
+        if linkage != 3 and linkage != 6 { return; }
+        if LLVMIsDeclaration(value) != 0 or LLVMGetComdat(value) != 0 { return; }
+        length = Buffer[i64].new(1);
+        name = LLVMGetValueName2(value, length);
+        LLVMSetComdat(value, LLVMGetOrInsertComdat(@handle, name));
+    }
+}

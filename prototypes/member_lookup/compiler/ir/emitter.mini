@@ -1,0 +1,307 @@
+import ir.writer;
+import handlers.requirements;
+import swiss.swiss_map;
+
+class EntryOutput {
+
+    abstract def table(code : Emitter) -> i32
+
+}
+
+// A handler body has its own copies of the enclosing locals it assigns.
+class ScopedLocals {
+
+    abstract def address(slot : i32) -> String
+    abstract def write(code : Emitter, slot : i32, value : i32, typ : String)
+
+}
+
+class HandlerFrame {
+    @types : Handlers
+    @bindings : Array[i32]?
+    getters @types, @bindings
+
+    def init(@types : Handlers, @bindings : Array[i32]?) {}
+    def owner_frame(name : String) -> i32? { return nil; }
+    def borrowed(name : String, parent : Bool) -> Bool? { return nil; }
+    def at_boundary(name : String) -> Bool { return false; }
+
+}
+
+class ProgramFrame extends HandlerFrame {
+
+    def borrowed(name : String, parent : Bool) -> Bool? { return false; }
+
+}
+
+class InstalledFrame extends HandlerFrame {
+    @outer : HandlerFrame?
+    @names : Array[String]
+    @address : i32
+
+    def init(@types : Handlers, @bindings : Array[i32]?, @outer : HandlerFrame?, @address : i32) {
+        @names = [];
+    }
+
+    def bind(name : String) { @names.append(name); }
+    def at_boundary(name : String) -> Bool { return @names.size() == 1 and @names.[0] == name; }
+
+    def owner_frame(name : String) -> i32? {
+        if @names.contains(name) { return @address; }
+        outer = @outer;
+        if outer is HandlerFrame { return outer.owner_frame(name); }
+        return nil;
+    }
+    def borrowed(name : String, parent : Bool) -> Bool? {
+        installed = @names.contains(name);
+        if installed and not parent { return true; }
+        outer = @outer;
+        if outer is HandlerFrame { return outer.borrowed(name, parent and not installed); }
+        return nil;
+    }
+}
+
+class Emitter {
+    @out : IRWriter
+    @next : i32
+    @table_bytes : i32
+    @frame : HandlerFrame?
+    @slots : Array[i32]?
+    @locals : ScopedLocals?
+    @method_types : Map[i32, i32]?
+    @output : EntryOutput?
+    @requested : i32?
+    @output_reads : i32
+    getters @out, @table_bytes, @frame, @output_reads, @locals
+    setters @locals, @frame
+
+    def init(@out : IRWriter, @table_bytes : i32) {
+        @next = 0;
+        @output_reads = 0;
+    }
+
+    def init(@out : IRWriter, @table_bytes : i32, @next : i32) { @output_reads = 0; }
+    def read_output() { @output_reads = @output_reads + 1; }
+    def reads_output() -> Bool { return @output_reads != 0; }
+
+    def current_output() -> i32 {
+        self.read_output();
+        id = self.next_value();
+        @out << "%v${id} = \"mid.region_output\"() : () -> !ptr\n";
+        return id;
+    }
+
+    def handlers() -> Handlers? {
+        frame = @frame;
+        if frame is HandlerFrame { return frame.types(); }
+        return nil;
+    } ~> { ret == @frame.types }
+    def receive(handlers : Handlers?) {
+        @frame = nil;
+        if handlers is Handlers { @frame = HandlerFrame{handlers, nil}; }
+    }
+    def receive(handlers : Handlers, bindings : Array[i32]) {
+        @frame = HandlerFrame{handlers, bindings};
+    }
+    def receive_program(types : Handlers, bindings : Array[i32]) {
+        @frame = ProgramFrame{types, bindings};
+    }
+
+    def parameters(slots : Array[i32]?) { @slots = slots; }
+    def bind_output(output : EntryOutput) { @output = output; }
+    def receive_output(group : i32) { @requested = group; }
+
+    def method_type(slot : i32) -> i32? {
+        types = @method_types;
+        if types is Nil { return nil; }
+        return types.get(slot);
+    }
+    def save_type(slot : i32, value : i32) {
+        types = @method_types;
+        if types is Nil { types = SwissMap[i32, i32]{}; }
+        types.[slot] = value;
+        @method_types = types;
+    }
+
+    def bound_output() -> i32? {
+        if @output is EntryOutput and @requested is Nil { @requested = self.next_value(); }
+        return @requested;
+    }
+    def emit_output() {
+        plan = @output;
+        if plan is Nil { return; }
+        @out << "^result_storage:\n";
+        wanted = @requested;
+        if wanted is i32 {
+            actual = plan.table(self);
+            @out << "%v${wanted} = llvm.getelementptr %v${actual}[0]";
+            @out << " : (!ptr) -> !ptr, i8\n";
+        }
+        @out << "cf.br ^routine_body\n";
+    }
+
+    def local_address(slot : i32) -> String {
+        scope = @locals;
+        if scope is ScopedLocals { return scope.address(slot); }
+        return "%l${slot}";
+    }
+
+    def load_local(slot : i32, typ : String) -> i32 {
+        id = self.next_value();
+        scope = @locals;
+        if scope is Nil { @out << "%v${id} = llvm.load %l${slot} : !ptr -> ${typ}\n"; }
+        else {
+            @out << "%v${id} = llvm.load " << scope.address(slot) << " : !ptr -> ${typ}\n";
+        }
+        return id;
+    }
+
+    def store_local(slot : i32, value : i32, typ : String) {
+        scope = @locals;
+        if scope is ScopedLocals { scope.write(self, slot, value, typ); }
+        else { @out << "llvm.store %v${value}, %l${slot} : ${typ}, !ptr\n"; }
+    }
+
+
+    def next_value() -> i32 {
+        id = @next;
+        @next = id + 1;
+        return id;
+    }
+    def parameter(index : i32) -> i32 {
+        id = self.next_value();
+        self.read_parameter(index, id);
+        return id;
+    }
+    def read_parameter(index : i32, id : i32) {
+        slots = @slots;
+        if slots is Array[i32] { index = slots.[index]; }
+        @out << "%v${id} = \"mid.get_type_field\"(%self) {offset = ${index} : i64, ";
+        @out << "vtable_bytes = ${@table_bytes} : i32} : (!ptr) -> !ptr\n";
+    }
+    def input(index : i32) -> i32 {
+        id = self.next_value();
+        self.read_input(index, id);
+        return id;
+    }
+    def read_input(index : i32, id : i32) {
+        @out << "%v${id} = \"mid.region_input\"() {index = ${index} : i32} : () -> !ptr\n";
+    }
+}
+
+// The receiver's type arguments and the caller's input groups belong to the invocation.
+// Emit a single read for each one used in this method, before nested calls install frames.
+class MethodEmitter extends Emitter {
+    @types : Array[i32]
+    @inputs : Array[i32]
+
+    def init(@out : IRWriter, @table_bytes : i32) {
+        @next = 0;
+        @output_reads = 0;
+        @types = [];
+        @inputs = [];
+    }
+
+    def reserve(ids : Array[i32], index : i32) -> i32 {
+        while ids.size() <= index { ids.append(-1); }
+        known = ids.[index];
+        if known >= 0 { return known; }
+        id = self.next_value();
+        ids.[index] = id;
+        return id;
+    }
+
+    def parameter(index : i32) -> i32 { return self.reserve(@types, index); }
+    def input(index : i32) -> i32 { return self.reserve(@inputs, index); }
+    def begin_body() { @out << "cf.br ^method_inputs\n^method_body:\n"; }
+
+    def finish_body() {
+        @out << "^method_inputs:\n";
+        for (index, id) in @types.enumerate() { if id >= 0 { self.read_parameter(index, id); } }
+        for (index, id) in @inputs.enumerate() { if id >= 0 { self.read_input(index, id); } }
+        @out << "cf.br ^method_body\n";
+    }
+}
+
+class FrameReceiver {
+    @owner : String
+    @parameters : Array[i32]?
+    getter @owner
+
+    def init(@owner : String, @parameters : Array[i32]?) {}
+
+    def bind(code : Emitter, receiver : String) {
+        out = code.out();
+        out << "%self = \"mid.wrap\"(" << receiver << ") : (" << receiver_type();
+        out << ") -> !ptr\n";
+        out << "\"mid.set_offset\"(%self) {to_typ = \"" << @owner << "\"} : (!ptr) -> ()\n";
+        code.parameters(@parameters);
+    }
+}
+
+// Allocation and type matching start with the arguments of a type descriptor.
+class DescriptorEmitter extends Emitter {
+    def parameter(index : i32) -> i32 {
+        slot = self.next_value();
+        id = self.next_value();
+        @out << "%v${slot} = llvm.getelementptr %params[${index}] :";
+        @out << " (!ptr) -> !ptr, !ptr\n";
+        @out << "%v${id} = \"mid.type_load\"(%v${slot}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+class ClassEmitter extends Emitter {
+    def parameter(index : i32) -> i32 {
+        table = self.next_value();
+        slot = self.next_value();
+        id = self.next_value();
+        @out << "%v${table} = \"mid.context_part\"(%context) {index = 1 : i32}";
+        @out << " : (!ptr) -> !ptr\n";
+        @out << "%v${slot} = llvm.getelementptr %v${table}[${index}]";
+        @out << " : (!ptr) -> !ptr, !ptr\n";
+        @out << "%v${id} = \"mid.type_load\"(%v${slot}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+def emit_operand(id : i32, out : TextWriter) { (out << "%v").number(id); }
+
+def write_view(out : TextWriter, result : String, value : String, source : String, owner : String) {
+    out << "${result} = \"layout.view\"(${value}) {to_typ = \"${owner}\"} : ";
+    out << "(${source}) -> " << receiver_type() << "\n";
+} ~> no_alias
+
+def new_object(out : TextWriter, id : String, name : String, root : String, args : Array[String]) {
+    vt = "${id}_vtable";
+    out << "${vt} = llvm.mlir.addressof @\"${name}\" : !ptr\n";
+    out << "${id} = \"layout.new_object\"(${root}, ${vt}";
+    for arg in args { out << ", " << arg; }
+    out << ") : (!ptr, !ptr";
+    for i in 0..args.size() { out << ", !ptr"; }
+    out << ") -> " << receiver_type() << "\n";
+} ~> no_alias
+
+def call_ptr(e : Emitter, ptr : i32, args : Array[i32], ir : Array[String], ret : String) -> i32 {
+    id = e.next_value();
+    out = e.out();
+    if ret != "()" { out << "%v${id} = "; }
+    out << "llvm.call %v${ptr}(";
+    out.separated(args, ", ", emit_operand);
+    out << ") : !ptr, (";
+    out.separated(ir, ", ") << ") -> " << ret << "\n";
+    return id;
+}
+
+def nil_value(code : Emitter, object : i32) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out.use_nil();
+    out << "%tag${id} = llvm.load %v${object} : !ptr -> !ptr\n";
+    out << "%nil${id} = llvm.mlir.addressof @nil_typ : !ptr\n";
+    out << "%null${id} = llvm.mlir.zero : !ptr\n";
+    out << "%tagged${id} = llvm.icmp \"eq\" %tag${id}, %nil${id} : !ptr\n";
+    out << "%empty${id} = llvm.icmp \"eq\" %tag${id}, %null${id} : !ptr\n";
+    out << "%v${id} = arith.ori %tagged${id}, %empty${id} : i1\n";
+    return id;
+}

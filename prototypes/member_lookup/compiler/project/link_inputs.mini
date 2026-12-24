@@ -1,0 +1,26 @@
+import digest.sha256;
+
+// The linker consumes bitcode. Different sources can produce identical bitcode.
+class LinkInputs {
+    @files : Indexed[String]
+    @entry : Path
+    @digest : String?
+    getters @files, @entry, @digest
+
+    def init(@files : Indexed[String], @entry : Path, @digest : String?) {}
+
+    def checksum() -> String {
+        known = @digest;
+        if known is String { return known; }
+        hash = SHA256{};
+        entry = @entry.to_string();
+        for path in @files {
+            if path == entry { hash.write(1); }
+            else { hash.write(0); }
+            hash << SHA256.digest(Path{path});
+        }
+        key = hash.hex();
+        @digest = key;
+        return key;
+    }
+}

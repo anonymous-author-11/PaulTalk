@@ -1,0 +1,29 @@
+import iteration;
+
+// Counts elements accepted by successful writes. The count is unspecified after failure.
+class CountingWriter[T] extends Writer[T] {
+    @output : Writer[T]
+    @count : i32
+    regions { $dest == @output$dest }
+    getter @count
+
+    def init(@output : Writer[T]) { @count = 0; }
+    def prepare(count : i32) { @output.prepare(count); }
+
+    def write(value : T) {
+        @output.write(value);
+        @count = @count + 1;
+    }
+
+    def receive(source : Iterator[T], limit : i32) -> i32 {
+        count = @output.receive(source, limit);
+        @count = @count + count;
+        return count;
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        written = @output.transfer(source, start, count);
+        @count = @count + written;
+        return written;
+    }
+}

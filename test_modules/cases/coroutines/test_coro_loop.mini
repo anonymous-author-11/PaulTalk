@@ -1,0 +1,22 @@
+import io;
+
+def pause() { yield(); }
+
+def count(n : i32) -> i32 {
+    pause();
+    while n < 3 {
+        pause();
+        n = n + 1;
+    }
+    pause();
+    return n;
+}
+
+co = Coroutine.new(count, 0);
+co.call();
+co.call();
+co.call();
+co.call();
+co.call();
+co.call();
+IO.print(co.result());

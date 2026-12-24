@@ -1,0 +1,16 @@
+class Record {
+    @value : String?
+    getter @value
+
+    def init() {}
+    def store(value : String) { @value = value; }
+
+}
+
+class Task {
+    @record : Record
+
+    def init(@record : Record) {}
+    def run() { @record.store("hello"); }
+
+}

@@ -1,0 +1,20 @@
+import text.output, counter, name_checks;
+
+def numbers(out : TextWriter, seq : Counter) {
+    out << "λ%\0${seq.take()}${seq.take()}";
+}
+
+def suffix() -> String { return "!\0"; }
+
+def mixed(out : TextWriter, text : String, seq : Counter) {
+    out << "é${seq.take()}:${text}\0%${suffix()}${seq.take()}";
+}
+
+def spell(out : TextWriter, text : String) { out << "${text}${change(text)}"; }
+
+def markers(out : TextWriter) {
+    out << "%v";
+    out << "λ\u00e9\n";
+    out << "";
+    out << "A\0B";
+}

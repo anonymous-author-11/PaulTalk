@@ -1,0 +1,63 @@
+import types.value, array;
+
+class HandlerType extends Equatable[HandlerType] {
+    @name : String
+    @typ : ValueType
+    getters @name, @typ
+
+    def init(@name : String, @typ : ValueType) {}
+    def supplies(typ : ValueType) -> bool { return @typ == typ; }
+    def region_name() -> String { return @name; }
+    def continuation_path() -> String { return "cont"; }
+
+    def ==(other : HandlerType) -> bool {
+        return @name == other.name() and @typ == other.typ();
+    }
+    def slot(have : Handlers) -> i32? {
+        i = handler_index(have, @name);
+        if i is i32 and have.[i].supplies(@typ) { return i; }
+        return nil;
+    }
+    def problem(have : Handlers) -> String {
+        i = handler_index(have, @name);
+        if i is Nil { return "Required handler '${@name} : ${@typ.display()}' is unavailable."; }
+        actual = have.[i].typ().display();
+        return "Handler '${@name}' requires ${@typ.display()}, got ${actual}.";
+    }
+}
+
+alias Handlers = Array[HandlerType];
+
+def compare_channels(a : HandlerType, b : HandlerType) -> i32 {
+    return a.name().compare(b.name());
+} ~> no_alias
+
+def default_handlers() -> Handlers {
+    error = external_class("ErrHandler", "lib.exception");
+    scheduler = external_class("Scheduler", "lib.scheduler");
+    return [HandlerType{"err", error}, HandlerType{"sched", scheduler}];
+}
+
+def effective_handlers(declared : Handlers?) -> Handlers {
+    if declared is Handlers { return declared; }
+    return default_handlers();
+}
+
+def handler_index(handlers : Handlers, name : String) -> i32? {
+    return handlers.find_index(name, (h : HandlerType, key : String) => { h.name() == key; });
+} ~> no_alias
+
+def required_slot(have : Handlers, effect : HandlerType) -> i32 {
+    slot = effect.slot(have);
+    if slot is i32 { return slot; }
+    err.raise(effect.problem(have));
+}
+
+def same_handlers(left : Handlers?, right : Handlers?) -> bool {
+    if left is Nil {
+        if right is Nil { return true; }
+        return default_handlers() == right;
+    }
+    if right is Nil { return left == default_handlers(); }
+    return left == right;
+} ~> no_alias

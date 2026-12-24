@@ -1,0 +1,6 @@
+import a.box;
+import b.box;
+first : a.box.Box = a.box.Box{1};
+second : b.box.Box = b.box.Box{2};
+print(first.value());
+print(second.value());

@@ -1,0 +1,179 @@
+import classes.scope, classes.linearization;
+
+alias Bindings = Map[String, String];
+
+class ClassViews {
+    @seen : Map[String, Array[String]]
+    @orders : Map[String, Array[String]]
+    @parameters : Set[String]
+    @open : Set[String]
+    @closed : TypeArgs
+    @path : Array[ParentClause]
+    getter @parameters
+
+    def init() {
+        @seen = SwissMap[String, Array[String]]{};
+        @orders = SwissMap[String, Array[String]]{};
+        @parameters = SwissSet[String]{};
+        @open = SwissSet{};
+        @closed = [];
+        @path = [];
+    }
+
+    def visit(symbol : String, module : Declarations, cls : Tree) {}
+    def order(symbol : String) -> Array[String] { return @orders.[symbol]; }
+
+    def infer(formals : Array[String], expected : AppliedType) -> TypeArgs? {
+        pattern = @seen.get(expected.symbol());
+        if pattern is Nil { return nil; }
+        args = Array[ValueType]{formals.size()};
+        for formal in formals {
+            pos = pattern.index_of(formal);
+            if pos is Nil { return nil; }
+            args.append(expected.arguments().[pos]);
+        }
+        return args;
+    }
+    def read(imports : Imports, owner : NamedType, args : Array[String]) -> Array[String] {
+        if @seen.is_empty() { @open.insert(args); }
+        symbol = owner.symbol();
+        @seen.[symbol] = args;
+        module = class_source(imports, owner);
+        decl = module.class_declaration(owner.name());
+        if decl is Nil { err.raise("Missing declaration for '${owner.symbol()}'."); }
+        cls = decl.node();
+        self.visit(symbol, module, cls);
+        names = formal_names(module, cls);
+        if names.size() != args.size() { module.fail(cls, "Wrong number of type arguments."); }
+        bindings = SwissMap[String, String]{};
+        bindings.["Self"] = owner.symbol();
+        for (i, name) in names.enumerate() { bindings.[name] = args.[i]; }
+        for arg in args { @parameters.insert(arg); }
+        parents = decl.parents(module);
+        direct = Array[String]{parents.size()};
+        lists = Array[Array[String]]{parents.size() + 1};
+        for clause in parents {
+            @path.append(clause);
+            ancestors = self.lineage(clause, bindings);
+            @path.pop();
+            if direct.contains(ancestors.[0]) { continue; }
+            direct.append(ancestors.[0]);
+            lists.append(ancestors);
+        }
+        lists.append(direct);
+        order = linearize(symbol, lists);
+        if order is Nil {
+            at = module.location(cls.children().[3]);
+            title = "Inconsistent inheritance order for '${owner.name()}'.";
+            tip = Advice{"List shared parents in the same order in each superclass."};
+            err.raise(Diagnostic{at, title, tip});
+        }
+        @orders.[symbol] = order;
+        return order;
+    }
+    def lineage(clause : ParentClause, bindings : Bindings) -> Array[String] {
+        (module, item, parent) = (clause.module(), clause.site(), clause.parent());
+        key = parent.symbol();
+        args = self.arguments(module, item, bindings);
+        prior = @seen.get(key);
+        if prior is Nil { return self.read(module.modules(), parent, args); }
+        if not @orders.has_key(key) { self.cycle(key); }
+        if prior != args {
+            source = class_source(module.modules(), parent);
+            cls = source.class_node(parent.name());
+            if cls is Tree and protocol(cls) { return self.order(key); }
+            module.fail(item, "Inconsistent type arguments for inherited '${parent.name()}'.");
+        }
+        return self.order(key);
+    }
+    // Begin at the same class for every traversal of the cycle. A subclass
+    // leading into the cycle is not itself part of it.
+    def cycle(key : String) {
+        start = 0;
+        while @path.[start].owner().symbol() != key { start = start + 1; }
+        loop = @path.slice_from(start);
+        first = 0;
+        for (i, link) in loop.enumerate() {
+            if link.owner().symbol() < loop.[first].owner().symbol() { first = i; }
+        }
+        count = loop.size();
+        names = Array[String]{count + 1};
+        for i in 0...count { names.append(loop.[(first + i) % count].owner().name()); }
+        closing = loop.[(first + count - 1) % count];
+        title = "Inheritance cycle: ${" -> ".join(names)}.";
+        if count == 1 { closing.module().fail(closing.site(), title); }
+        note = Advice{"The cycle starts here.", loop.[first].location()};
+        closing.module().explain(closing.site(), title, note);
+    }
+    // Descriptors depending on a class parameter precede data fields. An
+    // inherited Pair[K,V] contributes one even when K and V already have slots.
+    def field_start() -> i32 {
+        count = 0;
+        for key in @parameters { if @open.contains(key) { count = count + 1; } }
+        return count;
+    }
+    def order_parameters(symbol : String, fields : Array[String]) {
+        for key in @seen.[symbol] {
+            if not @open.contains(key) { continue; }
+            prior = fields.index_of(key);
+            if prior is i32 { fields.remove_at(prior); }
+            fields.append(key);
+        }
+    }
+    def parameter_slot(owner : String, index : i32) -> i32 {
+        fields = Array[String]{@open.size()};
+        for symbol in self.order(owner) { self.order_parameters(symbol, fields); }
+        slot = fields.index_of(@seen.[owner].[index]);
+        if slot is i32 { return slot; }
+        err.raise("Missing class type parameter.");
+    }
+    def arguments(module : Declarations, item : Syntax, bindings : Bindings) -> Array[String] {
+        node = module.inner(item);
+        if node is Token { return [] of String; }
+        args = type_arguments(module, module.tree(node, "generic_type"));
+        result = Array[String]{args.size()};
+        for arg in args { result.append(self.key(module, arg, bindings)); }
+        return result;
+    }
+    def key(module : Declarations, arg : Syntax, bindings : Bindings) -> String {
+        root = module.inner(arg);
+        if root is Tree and root.label() == "function_type" {
+            return self.closed_key(module.value_type(root));
+        }
+        if root is Tree {
+            generic = module.tree(root, "generic_type");
+            base = module.name(generic.children().[0]);
+            keys = self.arguments(module, generic, bindings);
+            symbol = "buffer_typ";
+            if base == "Tuple" { symbol = "tuple_typ"; }
+            else { if base != "Buffer" { symbol = module.class_type(arg, base).symbol(); } }
+            key = "${symbol}[${",".join(keys)}]";
+            for part in keys { if @open.contains(part) { @open.insert(key); } }
+            return key;
+        }
+        name = module.spelling(arg);
+        value = bindings.get(name);
+        if value is String { return value; }
+        return self.closed_key(module.value_type(root));
+    }
+    def closed_key(typ : ValueType) -> String {
+        if typ is TupleType {
+            elements = Array[String]{typ.elements().size()};
+            for item in typ.elements() { elements.append(self.closed_key(item)); }
+            return "tuple_typ[${",".join(elements)}]";
+        }
+        if typ.width() > 0 { return "builtin:${typ.name()}"; }
+        if typ is BufferType { return "buffer_typ[${self.closed_key(typ.element())}]"; }
+        if typ is AppliedType {
+            parts = Array[String]{typ.arguments().size()};
+            for arg in typ.arguments() { parts.append(self.closed_key(arg)); }
+            return "${typ.symbol()}[${",".join(parts)}]";
+        }
+        if typ is NamedType { return typ.symbol(); }
+        i = @closed.index_of(typ);
+        if i is i32 { return "closed:${i}"; }
+        index = @closed.size();
+        @closed.append(typ);
+        return "closed:${index}";
+    }
+}

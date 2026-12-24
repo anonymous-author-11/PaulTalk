@@ -1,0 +1,6 @@
+class Bad[T] {
+
+    def id() -> i32 where T <: Hashable { return 1; }
+    def id() -> i32 where T <: Hashable { return 1; }
+
+}

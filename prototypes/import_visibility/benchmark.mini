@@ -1,0 +1,16 @@
+import fixture;
+import questions;
+import program_args;
+import file_system;
+
+args = ProgramArgs{} into Array;
+inputs = Path{args.[0]};
+catalog = FileSystem.read(inputs / "catalog");
+trace = FileSystem.read(inputs / "queries.tsv");
+for trial in 0..3 {
+    project = Project{};
+    graph = IndexedImports{project};
+    project.load(graph, Decoder{catalog});
+    Replay{graph}.run(trace);
+    Replay{graph}.run(trace);
+}

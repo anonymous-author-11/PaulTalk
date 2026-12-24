@@ -1,0 +1,51 @@
+import calls.site;
+import strings.value;
+
+class CopyCall {
+    @call : Expr
+    @buffer : OperandSlot
+    @offset : OperandSlot
+
+    def init(@call : Expr, @buffer : OperandSlot, @offset : OperandSlot) {}
+
+    def emit(code : Emitter, buffer : i32, offset : i32) {
+        @buffer.bind(buffer);
+        @offset.bind(offset);
+        @call.emit(code);
+    }
+}
+
+class TextCopy {
+
+    abstract def emit(code : Emitter, buffer : i32)
+
+}
+
+class StringCopy extends TextCopy {
+    @call : CopyCall
+    @offset : i32
+
+    def init(@call : CopyCall, @offset : i32) {}
+
+    def emit(code : Emitter, buffer : i32) { @call.emit(code, buffer, @offset); }
+
+}
+
+class ByteCopy extends TextCopy {
+    @source : i32
+    @size : i32
+    @offset : i32
+
+    def init(@source : i32, @size : i32, @offset : i32) {}
+
+    def emit(code : Emitter, buffer : i32) {
+        base = code.next_value();
+        dest = code.next_value();
+        out = code.out();
+        out << "%v${base} = llvm.extractvalue %v${buffer}[0] : !llvm.struct<(ptr)>\n";
+        out << "%v${dest} = llvm.getelementptr %v${base}[%v${@offset}] ";
+        out << ": (!ptr, i32) -> !ptr, i8\n";
+        out << "\"mid.buffer_copy\"(%v${@source}, %v${dest}, %v${@size}) ";
+        out << ": (!ptr, !ptr, i64) -> ()\n";
+    }
+}

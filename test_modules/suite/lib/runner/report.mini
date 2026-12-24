@@ -1,0 +1,105 @@
+import totals, evidence;
+
+class Report extends TestReport {
+    @directory : Path
+    @events : Path
+    @verbose : bool
+    @failed : i32
+    @compiled : i64
+    @executed : i64
+    @results : SwissMap[String, Result]
+    regions { all_alias(@directory, @events) }
+    getters @failed, @compiled, @executed, @results
+
+    def init(@directory : Path, @verbose : bool) {
+        @events = @directory / "events.jsonl";
+        @results = SwissMap{};
+        (@failed, @compiled, @executed) = (0, 0, 0);
+        FileSystem.create_dirs(@directory);
+    } ~> all_alias
+
+    def prepare(catalog : Catalog) {
+        plan = String{};
+        writer = TextWriter{plan};
+        for name in catalog.found() {
+            primary = catalog.aliases().get(name);
+            if primary is String { self.alias(writer, name, primary); }
+            else { self.plan(writer, name); }
+        }
+        FileSystem.append(@events, plan);
+        for example in catalog.examples() { @results.[example.name()].add(); }
+        for (name, result) in @results {
+            if result.count() != 0 { continue; }
+            events = String{};
+            result.finish(TextWriter{events}, quoted(test_id(name)));
+            FileSystem.append(@events, events);
+            IO.print("SKIP ${name} (mode excluded)");
+        }
+    }
+
+    def plan(writer : TextWriter, name : String) {
+        @results.[name] = Result{};
+        writer << "{\"event\":\"plan\",\"test\":${quoted(test_id(name))}}\n";
+    } ~> all_alias
+    def alias(writer : TextWriter, name : String, primary : String) {
+        writer << "{\"event\":\"alias\",\"test\":${quoted(test_id(name))},";
+        writer << "\"target\":${quoted(test_id(primary))}}\n";
+    } ~> all_alias
+
+    def finish(number : i32, result : Attempt) {
+        item = result.item();
+        if item is Trial {
+            self.report(item, result);
+            return;
+        }
+        // A batch reports each member individually. An error here means
+        // compilation itself failed before the runner could measure them.
+        error = result.error();
+        if error is Exception { err.raise(error); }
+    }
+    def report(trial : Trial, result : Attempt) {
+        example = trial.example();
+        (name, index) = (test_id(example.name()), example.index());
+        saved = Evidence{trial, @directory};
+        saved.save();
+        project = trial.project();
+        for build in project.builds() { @compiled = @compiled + build.elapsed(); }
+        for program in project.runs() { @executed = @executed + program.elapsed(); }
+        outcome = "passed";
+        if result.skipped() {
+            outcome = "skipped";
+            IO.print("SKIP ${name} (${result.message()})");
+        }
+        if result.failed() {
+            outcome = "failure";
+            if trial.setup_failed() { outcome = "error"; }
+            @failed = @failed + 1;
+            saved.failure(result.message());
+        }
+        self.log(trial, result);
+        saved.close();
+        elapsed = trial.duration(result);
+        if @verbose { IO.print("${name} [${index}] ${outcome} ${elapsed / 1000000} ms"); }
+    }
+    def log(trial : Trial, attempt : Attempt) {
+        example = trial.example();
+        label = quoted(test_id(example.name()));
+        tags = "\"test\":${label},\"index\":${example.index()}";
+        events = String{};
+        out = TextWriter{events};
+        for check in attempt.test().subtests() {
+            out << "{\"event\":\"subtest\",${tags},\"name\":${quoted(check.name())},";
+            out << "\"failures\":${check.failures()},\"skipped\":${check.skipped()}}\n";
+        }
+        if attempt.failed() {
+            out << "{\"event\":\"failure\",${tags},\"message\":${quoted(attempt.message())}}\n";
+        }
+        if attempt.skipped() {
+            out << "{\"event\":\"skip\",${tags},\"message\":${quoted(attempt.message())}}\n";
+        }
+        result = @results.[example.name()];
+        result.record(trial, attempt);
+        if result.completed() == result.count() { result.finish(out, label); }
+        FileSystem.append(@events, events);
+    }
+}

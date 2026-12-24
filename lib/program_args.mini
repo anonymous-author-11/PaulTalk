@@ -1,66 +1,23 @@
-import core;
-import io;
+import indexed, string;
 
 no_export argv, argc;
 
-extern def argv() -> Buffer[Buffer[i8]]
+extern def argv() -> Buffer[Buffer[u8]]
 extern def argc() -> i32
 
-class ProgramArgs extends Collection[String] {
-	@argv : Buffer[Buffer[i8]]
-	@argc : i32
+// Indexing decodes one argument on demand. Position zero skips the program name.
+class ProgramArgs extends Indexed[String] {
+    @argv : Buffer[Buffer[u8]]
+    @size : i32
+    getter @size
 
-	def init() {
-		@argv = argv();
-		@argc = argc();
-	}
+    def init() {
+        @argv = argv();
+        @size = Math.max(0, argc() - 1);
+    }
 
-	def program_name() -> String {
-		return String.from_c_string(@argv.[0]);
-	}
+    def program_name() -> String { return String.from_c_string(@argv.[0]); } ~> no_alias
 
-	def size() -> i32 {
-		if @argc <= 1 { return 0; }
-		return @argc - 1; // skip argv.[0]
-	}
+    def get_unchecked(index : i32) -> String { return String.from_c_string(@argv.[index + 1]); }
 
-	// Random access will decode the arg string on every call
-	// Valid tradeoff vs converting into Array then indexing
-	// E.g. args_ary = ProgramArgs{} into Array; arg = args_ary.[index];
-	// Converting to Array decodes every arg string eagerly
-
-	def [](index : i32) -> String {
-		if index < 0 or index >= self.size() {
-			yield(OutOfBounds{self.size(), index});
-		}
-		return String.from_c_string(@argv.[index + 1]);
-	}
-
-	def get(index : i32) -> String? {
-		if index < 0 or index >= self.size() { return nil; }
-		return String.from_c_string(@argv.[index + 1]);
-	}
-
-	def iterator() -> ProgramArgsIterator {
-		return ProgramArgsIterator{@argv, @argc};
-	} ~> { ret.argv == @argv }
-}
-
-class ProgramArgsIterator extends Iterator[String] {
-	@argv : Buffer[Buffer[i8]]
-	@argc : i32
-	@cursor : i32
-
-	regions { $elems == @argv, $nxt$elems holds $elems }
-
-	def init(@argv : Buffer[Buffer[i8]], @argc : i32) {
-		@cursor = 1; // skip argv.[0]
-	}
-
-	def next() -> String? {
-		if @cursor >= @argc { return nil; }
-		str = String.from_c_string(@argv.[@cursor]);
-		@cursor = @cursor + 1;
-		return str;
-	}
 }

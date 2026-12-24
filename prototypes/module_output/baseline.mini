@@ -1,0 +1,36 @@
+import sample;
+import program_args;
+
+def reference(input : FragmentStream) -> i64 {
+    start = Clock.nanoseconds();
+    bytes = Array[u8]{input.initial()};
+    input.play(bytes.writer());
+    size = bytes.size();
+    data = Buffer[u8].new(size + 1);
+    bytes.transfer_to(BufferWriter{data, 0, size}, 0, size);
+    data.[size] = 0;
+    elapsed = Clock.nanoseconds() - start;
+    input.check(data, size);
+    return elapsed;
+}
+
+def discard(input : FragmentStream) -> i64 {
+    out = Discard{};
+    start = Clock.nanoseconds();
+    input.play(out);
+    elapsed = Clock.nanoseconds() - start;
+    if out.size() != input.bytes() { err.raise("Wrong byte count."); }
+    return elapsed;
+}
+
+args = ProgramArgs{} into Array;
+inputs = read_streams(Path{args.[0]});
+for trial in 0..5 {
+    (old, empty, copy) = (0 as i64, 0 as i64, 0 as i64);
+    for input in inputs {
+        old = old + reference(input);
+        empty = empty + discard(input);
+        copy = copy + input.copy();
+    }
+    IO.print("${old} ${empty} ${copy}");
+}

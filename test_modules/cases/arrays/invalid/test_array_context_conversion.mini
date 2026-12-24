@@ -1,0 +1,4 @@
+import array;
+class Source { def init() {} }
+class Item { def init(input : Source) {} }
+bad : Array[Item] = [Source{}];

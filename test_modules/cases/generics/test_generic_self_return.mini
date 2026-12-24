@@ -1,0 +1,16 @@
+import std;
+
+class Box[T] {
+    @value : T
+
+    def init(@value : T) {}
+    def same() -> Self { return self; }
+    def value() -> T { return @value; }
+
+}
+
+def keep(box : Box[i32]) -> Box[i32] {
+    return box.same();
+}
+
+IO.print(keep(Box[i32]{7}).value());

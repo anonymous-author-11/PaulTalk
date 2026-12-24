@@ -1,0 +1,17 @@
+class Number {
+    @value : i32
+    @text : String
+    getter @value
+
+    def init(input : Text) {
+        @text = input.to_string();
+        parsed = @text.parse_int[i32]();
+        @value = 0;
+        if parsed is i32 { @value = parsed; }
+    } ~> { all_alias(self) }
+}
+
+def number(input : String) -> Number { return Number{input}; } ~> no_alias
+
+print(number("42").value());
+print(number("abc").value());

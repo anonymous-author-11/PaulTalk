@@ -1,0 +1,149 @@
+import declarations.module, calls.arguments, calls.site, frames.results.frame;
+import frames.results.stored.ViewFrame, frames.borrowed, literals.numbers;
+import swiss.swiss_map;
+
+class DirectCall extends Result {
+    @callee : Signature
+    @arguments : Array[Expr]
+    @view : BorrowedFrame?
+    @inputs : Map[i32, InputCells]?
+    @position : i32?
+    getters @callee, @arguments
+    setter @position
+
+    def init(@callee : Signature, @arguments : Array[Expr]) {}
+    def init(@callee : Signature, @arguments : Array[Expr], @view : BorrowedFrame) {}
+    def width() -> i32 { return @callee.result().width(); }
+    def typ() -> ValueType { return @callee.result(); }
+    def movable() -> bool { return @callee is AliasFreeFunction; }
+
+    // Unless an input can supply part of the result, the caller chooses
+    // storage for the entire object through the output frame.
+    def owns_storage() -> bool {
+        fn = @callee;
+        if fn.result() is not NamedType or fn is ExternalFunction { return false; }
+        if fn is EffectFunction { return fn.uniform_result(); }
+        return fn.independent_inputs() and fn.reference_inputs() == 0;
+    }
+    def trace(inputs : ValueSources) {
+        inputs.allocate();
+        for value in @arguments { inputs.include(value); }
+    }
+
+    def argument(name : String) -> Expr? {
+        for (i, p) in @callee.params().enumerate() {
+            if p.name() == name { return @arguments.[i]; }
+        }
+        return nil;
+    }
+
+    def supply(index : i32, table : InputCells) {
+        inputs = @inputs;
+        if inputs is Nil { inputs = SwissMap[i32, InputCells]{}; }
+        inputs.[index] = table;
+        @inputs = inputs;
+    }
+    def input_table(code : Emitter, args : Array[i32]) -> i32? {
+        inputs = @inputs;
+        if inputs is Nil { return nil; }
+        groups = input_groups(code, nil, @arguments.size());
+        for (index, table) in inputs { groups.[index + 1] = table.emit(code, args.[index]); }
+        return cell_table(code, groups);
+    }
+    def invoke(code : Emitter, args : Array[i32], inputs : i32?) -> i32 {
+        pos = @position;
+        if pos is Nil { return self.apply(code, args, inputs); }
+        old = code.out().locate(pos);
+        result = self.apply(code, args, inputs);
+        code.out().locate(old);
+        return result;
+    }
+    def apply(code : Emitter, args : Array[i32], inputs : i32?) -> i32 {
+        if inputs is Nil { return emit_direct(code, @callee, args); }
+        output = code.current_output();
+        frame = install_frame(code, output, inputs);
+        value = emit_direct(code, @callee, args);
+        restore_output(code, frame);
+        return value;
+    }
+
+    // Can this call run after this routine has released its private storage?
+    def outside_scope(locals : Locals) -> bool {
+        handlers = @callee.handlers();
+        if handlers is Nil or not handlers.is_empty() or @view is BorrowedFrame { return false; }
+        if not @callee.result().is_void() and @callee.result().width() == 0 { return false; }
+        for arg in @arguments {
+            if arg.width() == 0 { return false; }
+            if arg is IntegerLiteral or arg is ScalarConstant { continue; }
+            // A narrowed scalar may still be loaded indirectly from a boxed local.
+            if arg is not Variable or locals.[arg.slot()].typ().width() == 0 { return false; }
+        }
+        return true;
+    }
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        operands = emit_arguments(code, @arguments);
+        inputs = self.input_table(code, operands);
+        previous = 0;
+        view = @view;
+        installed = view is BorrowedFrame;
+        if view is BorrowedFrame { previous = view.install(code, operands, destination); }
+        else {
+            group = destination.group(code);
+            installed = group is i32;
+            if not installed and reference_result(@callee.result()) { code.read_output(); }
+            if group is i32 { previous = install_output(code, group); }
+        }
+        id = self.invoke(code, operands, inputs);
+        if installed { restore_output(code, previous); }
+        return id;
+    }
+}
+
+class InputCall extends DirectCall {
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        args = emit_arguments(code, @arguments);
+        return self.invoke(code, args, self.input_table(code, args));
+    }
+}
+
+class FieldCall extends DirectCall {
+    @input : i32
+    @frame : ViewFrame
+
+    def init(@callee : Signature, @arguments : Array[Expr], @input : i32, @frame : ViewFrame) {}
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        args = emit_arguments(code, @arguments);
+        inputs = self.input_table(code, args);
+        previous = @frame.install_at(code, args.[@input], destination);
+        id = self.invoke(code, args, inputs);
+        restore_output(code, previous);
+        return id;
+    }
+}
+
+def emit_arguments(code : Emitter, args : Array[Expr]) -> Array[i32] {
+    operands = Array[i32]{args.size()};
+    for arg in args { operands.append(arg.emit(code)); }
+    return operands;
+}
+
+def emit_direct(code : Emitter, callee : Signature, operands : Array[i32]) -> i32 {
+    previous = pass_handlers(code, callee.handlers());
+    id = code.next_value();
+    out = code.out();
+    if not callee.result().is_void() { out << "%v${id} = "; }
+    out << "func.call " << callee.symbol() << "(";
+    if callee.has_context() { out << "%context"; }
+    if callee.has_context() and not operands.is_empty() { out << ", "; }
+    out.operands(operands);
+    out << ") : (";
+    if callee.has_context() { out << "!ptr"; }
+    if callee.has_context() and not operands.is_empty() { out << ", "; }
+    callee.write_inputs(out);
+    out << ") -> " << callee.result().ir_type() << "\n";
+    restore_handlers(code, previous);
+    return id;
+}

@@ -1,0 +1,79 @@
+import std, io.loop;
+
+def copy(input : File, target : String) {
+    taking output = File{target, "w+b"} {
+        writer = output.writer();
+        IO.print(writer.write_from(input) == 8195);
+        IO.print(writer.cursor() == 8195 and output.byte_length() == 8195);
+        cr = output.read_at(8191);
+        lf = output.read_at(8192);
+        IO.print(cr is u8 and cr == ('\r' as u8));
+        IO.print(lf is u8 and lf == ('\n' as u8));
+        IO.print(output.read_at(8195) is Nil);
+        output.writer(8193).write('C' as u8);
+        changed = output.read_at(8193);
+        IO.print(changed is u8 and changed == ('C' as u8));
+        output.close();
+        begin output.byte_length() with err (e : Exception) => { IO.print(e is FSErr); };
+    }
+}
+
+def record(file : File, index : i32) {
+    data = Buffer[u8]{8};
+    data.[0] = (index + 1) as u8;
+    offset = (index * 8) as i64;
+    if file.write(offset, data, 8) != 8 { err.raise("Incomplete write."); }
+    data.[0] = 0;
+    if not file.read_exact(offset, data, 8) { err.raise("Incomplete read."); }
+    if data.[0] != (index + 1) as u8 { err.raise("Overlapping requests shared data."); }
+}
+
+def concurrent(path : String) {
+    taking file = File{path, "w+b"}, loop = EventLoop{} {
+        for i in 0..16 { begin record(file, i) with sched loop; }
+        record(file, 16);
+        loop.run();
+        if file.byte_length() != 136 { err.raise("Wrong file size."); }
+    }
+}
+
+args = ProgramArgs{};
+source = args.[0];
+target = args.[1];
+concurrent(target);
+taking input = File{source, "rb"} {
+    copy(input, target);
+    taking loop = EventLoop{} {
+        begin copy(input, target) with sched loop;
+        loop.run();
+        IO.print(loop.is_empty());
+    }
+    byte = input.read_at(0);
+    IO.print(byte is u8 and byte == ('A' as u8));
+}
+taking file = File{target, "a+b"} {
+    file.writer().write_from("tail".bytes());
+    IO.print(file.byte_length() == 8199);
+    file.mode() = "rb";
+    lines = file.lines().iterator();
+    first = lines.next();
+    second = lines.next();
+    third = lines.next();
+    IO.print(first is String and first.byte_length() == 8191);
+    IO.print(second is String and third is String and second == "C" and third == "tail");
+    begin file.writer().write(0) with err (e : Exception) => { IO.print(e is FSErr); };
+}
+taking loop = EventLoop{} {
+    begin {
+        taking file = File{source, "rb"} {
+            file.read_at(0);
+            sched.yield();
+            IO.print(false);
+        }
+    } with sched loop;
+    IO.print(not loop.is_empty());
+    loop.cancel();
+    IO.print(loop.is_empty());
+}
+begin File{source, "bad"} with err (e : Exception) => { IO.print(e is FSErr); };
+begin File{"${source}.missing", "rb"} with err (e : Exception) => { IO.print(e is FSErr); };

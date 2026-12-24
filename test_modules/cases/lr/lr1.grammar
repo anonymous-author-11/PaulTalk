@@ -1,0 +1,8 @@
+%start start
+%token a b c d e
+first : start -> a left d
+second : start -> b left e
+third : start -> a right e
+fourth : start -> b right d
+left : left -> c
+right : right -> c

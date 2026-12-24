@@ -1,0 +1,286 @@
+import classes.slots, digest.sha256, bytes, ir.writer, classes.descriptor;
+import classes.dispatch.patterns, types.conformance.available;
+
+def class_id(symbol : String) -> u64 { return read_u64_le(SHA256{symbol.bytes()}.digest(), 0); }
+
+class Ancestor {
+    @name : String
+    @offset : i32
+    @id : u64
+    @table : MethodTable?
+    @alternatives : Array[MethodTable]?
+    @conditions : Array[ClassScope]?
+    getters @name, @offset, @id, @table, @alternatives, @conditions
+
+    def init(@name : String, @offset : i32, @table : MethodTable?) {
+        @id = class_id(@name);
+    }
+    def bind(scopes : ClassScopes) {
+        scope = scopes.get(@name);
+        if scope is Nil { return; }
+        other = scopes.additional(@name);
+        if scope.paths() is Nil and other is Nil { return; }
+        choices = [scope];
+        if other is not Nil { choices.extend(other); }
+        for choice in choices {
+            // Specializing the class can discharge a parent's bounds.
+            // In that case retain the ordinary ancestor entry and matcher.
+            if available(choice, nil) { continue; }
+            @conditions = choices;
+            return;
+        }
+    }
+    def include(peer : MethodTable) {
+        table = @table;
+        if table is Nil { return; }
+        args = formal_fields(peer.fields());
+        if args.is_empty() { return; }
+        same = (a : TypeSlot, b : TypeSlot) => { return a.typ() == b.typ(); };
+        if args.corresponds(formal_fields(table.fields()), same) { return; }
+        other = @alternatives;
+        if other is Nil { other = [] of MethodTable; }
+        other.append(peer);
+        @alternatives = other;
+    }
+}
+
+alias Views = Array[Ancestor];
+
+class Ancestors {
+    @views : Views
+    @buckets : Array[i32]
+    @prime : u64
+    getters @views, @buckets, @prime
+
+    def init(@views : Views, @buckets : Array[i32], @prime : u64) {}
+
+    def Self.new(views : Views) -> Self {
+        size = 1;
+        while size < views.size() { size = size * 2; }
+        buckets = Array[i32].filled(size, -1);
+        // The ABI's multiplier sequence starts at the second SplitMix64 output.
+        stride = 0x9e37_79b9_7f4a_7c15 as u64;
+        state = views.[0].id() + stride;
+        for attempt in 0..1024 {
+            state = state + stride;
+            prime = Self.mix(state) bit_or 1;
+            if Self.place(views, buckets, prime) { return Self{views, buckets, prime}; }
+            if attempt == 50 { buckets = Array[i32].filled(2 * size, -1); }
+            else { buckets.fill(-1); }
+        }
+        err.raise("Could not place ancestors in vtable.");
+    }
+    def Self.mix(value : u64) -> u64 {
+        value = (value bit_xor (value >> 30)) * 0xbf58_476d_1ce4_e5b9;
+        value = (value bit_xor (value >> 27)) * 0x94d0_49bb_1331_11eb;
+        return value bit_xor (value >> 31);
+    }
+    def Self.place(views : Views, buckets : Array[i32], prime : u64) -> bool {
+        mask = (buckets.size() - 1) as u64;
+        for (rank, view) in views.enumerate() {
+            product = view.id() * prime;
+            slot = ((product bit_xor (product >> 32)) bit_and mask) as i32;
+            if buckets.[slot] != -1 { return false; }
+            buckets.[slot] = rank;
+        }
+        return true;
+    }
+    def conditions(scopes : ClassScopes) {
+        for view in @views { view.bind(scopes); }
+    }
+    def emit(out : IRWriter) {
+        symbols = Array[String]{@buckets.size()};
+        offsets = Array[String]{@buckets.size()};
+        for rank in @buckets {
+            symbol = "-1 : i64";
+            offset = 0;
+            if rank >= 0 { symbol = "@\"${escape_symbol(@views.[rank].name())}\""; }
+            if rank >= 0 and @views.[rank].conditions() is not Nil { symbol = self.marker(out); }
+            if rank >= 0 { offset = @views.[rank].offset(); }
+            symbols.append(symbol);
+            offsets.append("${offset} : i32");
+        }
+        out << "hash_tbl = [";
+        out.separated(symbols, ", ", emit_spelling);
+        out << "], offset_tbl = [";
+        out.separated(offsets, ", ", emit_spelling);
+        out << "], prime = ${@prime as i64} : i64, ";
+        out << "hash_id = ${@views.[0].id() as i64} : i64, ";
+    }
+    def marker(out : IRWriter) -> String {
+        out.require_type("conditional_parent");
+        return "@conditional_parent";
+    }
+    def emit_match(out : IRWriter) {
+        name = escape_symbol(@views.[0].name());
+        out << "func.func @\"_type_match_${name}\"(%source: !ptr, %target: !ptr, ";
+        out << "%exact: i1, %value: i1) -> i32 {\n";
+        out << "%tag = llvm.load %target : !ptr -> !ptr\n";
+        out << "%true = arith.constant true\n%inexact = arith.xori %exact, %true : i1\n";
+        out << "%rank0 = arith.constant -1 : i32\n";
+        owner = @views.[0].table();
+        if owner is Nil { err.raise("Missing receiver class table."); }
+        code = MatchEmitter{out, owner};
+        out << "%false = arith.constant false\n";
+        out << "%params = llvm.getelementptr %source[1] : (!ptr) -> !ptr, !ptr\n";
+        matcher = ArgumentMatcher{code, owner};
+        for (i, view) in @views.enumerate() {
+            symbol = escape_symbol(view.name());
+            out << "%ancestor${i} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+            out << "%eq${i} = llvm.icmp \"eq\" %tag, %ancestor${i} : !ptr\n";
+            eligible = "%true";
+            if i != 0 { eligible = "%inexact"; }
+            out << "%ok${i} = arith.andi %eq${i}, ${eligible} : i1\n";
+            out << "%n${i} = arith.constant ${i} : i32\n";
+            out << "%rank${i + 1} = arith.select %ok${i}, %n${i}, %rank${i} : i32\n";
+            matcher.emit(view, i);
+        }
+        out << "func.return %rank${@views.size()} : i32\n}\n";
+    }
+}
+
+def ordered_views(views : Views, order : Array[String]) -> Array[Ancestor] {
+    result = Array[Ancestor]{views.size()};
+    for symbol in order {
+        for view in views { if view.name() == symbol { result.append(view); } }
+    }
+    if result.size() != views.size() { err.raise("Incomplete ancestor order."); }
+    return result;
+}
+
+// During a value test, parameters live in the object's storage order.
+// During a descriptor comparison they occur in declaration order.
+class MatchEmitter extends DescriptorEmitter {
+    @owner : MethodTable
+
+    def init(@out : IRWriter, @owner : MethodTable) {
+        @next = 0;
+        @table_bytes = 0;
+        @output_reads = 0;
+    }
+    def parameter(index : i32) -> i32 {
+        arg = formal_fields(@owner.fields()).[index];
+        offset = stored_type_slot(@owner.fields(), arg.typ());
+        id = self.next_value();
+        gep = " : (!ptr) -> !ptr, !ptr\n";
+        @out << "%data${id} = llvm.load %params : !ptr -> !ptr\n";
+        @out << "%stored${id} = llvm.getelementptr %data${id}[${offset}]" << gep;
+        @out << "%formal${id} = llvm.getelementptr %params[${index}]" << gep;
+        @out << "%slot${id} = arith.select %value, %stored${id}, %formal${id} : !ptr\n";
+        @out << "%v${id} = llvm.load %slot${id} : !ptr -> !ptr\n";
+        return id;
+    }
+}
+
+class ArgumentMatcher extends BoundMatcher {
+    @owner : MethodTable
+
+    def init(@code : Emitter, @owner : MethodTable) {}
+
+    // A nominal overload accepts any arguments. An applied invariant view compares each descriptor.
+    def emit(view : Ancestor, rank : i32) {
+        table = view.table();
+        if table is Nil { return; }
+        args = formal_fields(table.fields());
+        out = @code.out();
+        choices = view.conditions();
+        if choices is Nil and args.is_empty() { return; }
+        out << "cf.cond_br %ok${rank}, ^view${rank}, ^next${rank}\n^view${rank}:\n";
+        matched = "%false";
+        if choices is not Nil { matched = self.conditional(choices); }
+        else { matched = self.ordinary(view, args, rank); }
+        out << "%result${rank} = arith.select ${matched}, %n${rank}, %rank0 : i32\n";
+        out << "func.return %result${rank} : i32\n^next${rank}:\n";
+    }
+    def ordinary(view : Ancestor, args : Array[TypeSlot], rank : i32) -> String {
+        out = @code.out();
+        out << "%ts${rank} = llvm.getelementptr %target[1] : (!ptr) -> !ptr, !ptr\n";
+        out << "%first${rank} = llvm.load %ts${rank} : !ptr -> !ptr\n";
+        out << "%null${rank} = llvm.mlir.zero : !ptr\n";
+        out << "%empty${rank} = llvm.icmp \"eq\" %first${rank}, %null${rank} : !ptr\n";
+        out << "cf.cond_br %empty${rank}, ^accept${rank}, ^args${rank}\n^accept${rank}:\n";
+        out << "func.return %n${rank} : i32\n^args${rank}:\n";
+        matched = self.match(args, "${rank}");
+        other = view.alternatives();
+        if other is Array[MethodTable] { matched = self.any(other, rank, matched); }
+        return matched;
+    }
+
+    def conditional(choices : Array[ClassScope]) -> String {
+        accepted = "%false";
+        for choice in choices {
+            matches = self.conditions(choice.paths());
+            matches = self.combine("andi", matches, self.arguments(choice));
+            accepted = self.combine("ori", accepted, matches);
+        }
+        return accepted;
+    }
+    def arguments(view : ClassScope) -> String {
+        typ = view.typ();
+        if typ is not AppliedType { return "%true"; }
+        signs = parameter_signs(view, view.node());
+        out = @code.out();
+        id = @code.next_value();
+        out << "%ts${id} = llvm.getelementptr %target[1] : (!ptr) -> !ptr, !ptr\n";
+        out << "%first${id} = llvm.load %ts${id} : !ptr -> !ptr\n";
+        out << "%null${id} = llvm.mlir.zero : !ptr\n";
+        out << "%empty${id} = llvm.icmp \"eq\" %first${id}, %null${id} : !ptr\n";
+        out << "cf.cond_br %empty${id}, ^done${id}(%true : i1), ^check${id}\n^check${id}:\n";
+        matched = "%true";
+        for (i, arg) in typ.arguments().enumerate() {
+            actual = match_type(@code, arg);
+            cmp = self.argument_test("${id}_${i}", i, "%v${actual}", signs.[i]);
+            matched = self.combine("andi", matched, cmp);
+        }
+        out << "cf.br ^done${id}(${matched} : i1)\n^done${id}(%v${id} : i1):\n";
+        return "%v${id}";
+    }
+    def argument_test(id : String, index : i32, actual : String, sign : i32) -> String {
+        out = @code.out();
+        out << "%want${id} = llvm.getelementptr %target[${index + 1}]";
+        out << " : (!ptr) -> !ptr, !ptr\n";
+        out << "%arg${id} = llvm.load %want${id} : !ptr -> !ptr\n";
+        if sign < 0 { return self.compare("%arg${id}", actual, "%exact"); }
+        if sign > 0 { return self.compare(actual, "%arg${id}", "%exact"); }
+        return self.compare(actual, "%arg${id}", "%true");
+    }
+
+    def any(peers : Array[MethodTable], rank : i32, matched : String) -> String {
+        for (i, peer) in peers.enumerate() {
+            extra = self.match(formal_fields(peer.fields()), "${rank}_${i}");
+            @code.out() << "%any${rank}_${i} = arith.ori ${matched}, ${extra} : i1\n";
+            matched = "%any${rank}_${i}";
+        }
+        return matched;
+    }
+    def match(args : Array[TypeSlot], key : String) -> String {
+        matched = "%true";
+        for (i, arg) in args.enumerate() {
+            id = "${key}_${i}";
+            actual = self.argument(id, arg);
+            test = self.argument_test(id, i, actual, arg.variance());
+            matched = self.combine("andi", matched, test);
+        }
+        return matched;
+    }
+
+    // A value supplies the descriptor stored in its data. A type used as an overload
+    // pattern supplies its direct type arguments, from which the ancestor argument is formed.
+    def argument(id : String, field : TypeSlot) -> String {
+        info = field.info();
+        if info is ConstantDescriptor { return "%v${info.emit(@code)}"; }
+        arg = field.typ();
+        if arg is ClassParameter { return "%v${@code.parameter(arg.index())}"; }
+        offset = stored_type_slot(@owner.fields(), arg);
+        out = @code.out();
+        gep = " : (!ptr) -> !ptr, !ptr\n";
+        out << "cf.cond_br %value, ^stored${id}, ^descriptor${id}\n^stored${id}:\n";
+        out << "%data${id} = llvm.load %params : !ptr -> !ptr\n";
+        out << "%stored${id} = llvm.getelementptr %data${id}[${offset}]" << gep;
+        out << "%read${id} = llvm.load %stored${id} : !ptr -> !ptr\n";
+        out << "cf.br ^match${id}(%read${id} : !ptr)\n^descriptor${id}:\n";
+        desc = info.emit(@code);
+        out << "cf.br ^match${id}(%v${desc} : !ptr)\n^match${id}(%actual${id} : !ptr):\n";
+        return "%actual${id}";
+    }
+}

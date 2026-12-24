@@ -1,0 +1,52 @@
+import classes.scope, classes.forwarding.targets;
+
+// Reading an inherited field via the wrapper or via its target reaches
+// the same location. Derive these equations from declarations in every module.
+class ForwardRegions {
+    @views : ClassScopes
+    @aliases : RegionRules
+
+    def init(@views : ClassScopes) { @aliases = []; }
+
+    def read() -> RegionRules {
+        for view in @views.values() {
+            for site in forwarding_sites(view, view.node()) { self.include(view, site); }
+        }
+        return @aliases;
+    }
+    def include(view : ClassScope, site : Tree) {
+        field = site.children().[-1];
+        name = view.field_token(field);
+        node = view.node().children().[6];
+        while node is Tree and node.label() != "no_fields" {
+            parts = node.children();
+            node = parts.[0];
+            if view.spelling(parts.[1]) != name { continue; }
+            typ = view.value_type(parts.[3]);
+            if typ is NamedType { self.include(view, name, typ); }
+            return;
+        }
+    }
+    def include(view : ClassScope, name : String, typ : NamedType) {
+        seen = SwissSet[String]{};
+        for parent in forwarded_parents(view, typ) {
+            self.visit(@views.[parent.symbol()], name, seen);
+        }
+    }
+    def visit(view : ClassScope, target : String, seen : Set[String]) {
+        if not seen.insert(view.typ().symbol()) { return; }
+        node = view.node().children().[6];
+        while node is Tree and node.label() != "no_fields" {
+            parts = node.children();
+            region = node.label() == "region";
+            node = parts.[0];
+            if not region and view.value_type(parts.[3]).is_value() { continue; }
+            name = view.spelling(parts.[1]);
+            @aliases.append(Equality{name, "${target}.${field_spelling(name)}"});
+        }
+        for parent in parent_types(view, view.node()) {
+            typ = nominal(view, parent, view.value_type(parent));
+            self.visit(@views.[typ.symbol()], target, seen);
+        }
+    }
+}

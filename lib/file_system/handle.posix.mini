@@ -1,0 +1,48 @@
+import scan, error, entry, path, info;
+
+no_export scan, error, entry, path, info;
+no_export closedir, ptalk_opendir, ptalk_clear_errno, ptalk_errno, ptalk_readdir;
+no_export PosixDirHandle;
+
+extern def closedir(directory : Buffer[u8]) -> i32
+extern def ptalk_opendir(path : Buffer[u8]) -> Buffer[u8] ~> no_alias
+extern def ptalk_clear_errno()
+extern def ptalk_errno() -> i32
+extern def ptalk_readdir(directory : Buffer[u8]) -> Buffer[u8]
+
+def open_directory(path : Path) -> DirHandle {
+    return PosixDirHandle{path};
+} ~> { all_alias(ret.path, path) }
+
+class PosixDirHandle extends DirHandle {
+
+    def init(@path : Path) {
+        @state = ptalk_opendir(@path.to_string().c_string());
+        if @state is Nil { err.raise(FSErr{"open directory", @path.to_string(), ptalk_errno()}); }
+        @closed = false;
+    } ~> { all_alias(@path) }
+
+    def close() {
+        if @closed { return; }
+        @closed = true;
+        if closedir(@state) != 0 {
+            path = @path.to_string();
+            err.raise(FSErr{"close directory", path, ptalk_errno()});
+        }
+    }
+
+    def read_entry() -> Buffer[u8]? {
+        if @closed { return nil; }
+        ptalk_clear_errno();
+        data = ptalk_readdir(@state);
+        if data is Buffer[u8] { return data; }
+        code = ptalk_errno();
+        if code == 0 {
+            self.close();
+            return nil;
+        }
+        @closed = true;
+        closedir(@state);
+        err.raise(FSErr{"read directory", @path.to_string(), code});
+    }
+}

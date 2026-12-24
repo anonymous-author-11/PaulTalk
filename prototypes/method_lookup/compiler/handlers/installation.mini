@@ -1,0 +1,255 @@
+import handlers.binding;
+import calls.lookup;
+import calls.construction;
+
+def installation_api() -> Array[Signature] {
+    api = abort_api();
+    ptr = NativeType{"pointer", "pointer", "!ptr"};
+    state = NativeType{"installation", "installation", installation_type()};
+    env = NativeType{"environment", "environment", "!llvm.struct<(ptr, ptr, ptr)>"};
+    inputs = Array[ValueType].filled(8, ptr);
+    void = ValueType{0};
+    flag = ValueType{1};
+    api.append(runtime_function("EffectEnter", inputs, state));
+    api.append(runtime_function("RegionBucket", [ptr, ptr] of ValueType, ptr));
+    api.append(runtime_function("EffectOwner", [ptr] of ValueType, ptr));
+    api.append(runtime_function("EffectEnterGroup", Array[ValueType].filled(9, ptr), state));
+    api.append(runtime_function("EffectPrepareGroup", inputs, void));
+    api.append(runtime_function("EffectJoin", [ptr, ptr] of ValueType, void));
+    api.append(runtime_function("EffectInitial", [ptr] of ValueType, flag));
+    api.append(runtime_function("EffectGroupTarget", [ptr, flag] of ValueType, ptr));
+    api.append(runtime_function("EffectFinishShared", [ptr] of ValueType, void));
+    api.append(runtime_function("EffectFinish", [ptr] of ValueType, void));
+    fence = runtime_function("EffectObjectMemory", [ptr, ptr, ptr] of ValueType, void);
+    api.append(NativeSignature{fence.symbol(), fence.name(), fence.params(), void});
+    api.append(runtime_function("EffectLeave", [ptr, flag, ptr, ptr, env] of ValueType, void));
+    return api;
+}
+
+alias BindingList = Array[HandlerBinding];
+
+class HandlerScope extends ControlScope {
+    @group : BindingList
+    @inside : Handlers
+    @entries : Array[InstalledBinding]
+    @state : i32
+    @active : i32
+    @channel : String?
+    @frame : HandlerFrame?
+    getters @active, @inside, @entries
+
+    def init(@outer : ControlScope?, @group : BindingList, @inside : Handlers, @channel : String?) {
+        @entries = Array{@group.size()};
+        @state = 0;
+        @active = 0;
+    }
+
+    def enter(e : Emitter) {
+        @entries.clear();
+        for binding in @group { @entries.append(binding.install(e, not @entries.is_empty())); }
+        group = self.prepare_group(e);
+        @state = @entries.[0].enter(e, group);
+        @active = e.next_value();
+        e.out() << "%v${@active} = llvm.extractvalue %v${@state}[0] : " << installation_type();
+        e.out() << "\n";
+    }
+    def evaluate(e : Emitter) {
+        for binding in @group { binding.evaluate(e); }
+    }
+    def prepare_group(e : Emitter) -> i32? {
+        if @entries.size() == 1 { return nil; }
+        previous = null_binding(e);
+        for entry in @entries {
+            entry.prepare(e, previous);
+            previous = entry.binding();
+        }
+        return self.frame(e);
+    }
+    def binding(e : Emitter, name : String) -> i32 {
+        for (i, item) in @group.enumerate() {
+            if item.effect().name() == name { return @entries.[i].binding(); }
+        }
+        return named_binding(e, name);
+    }
+    def frame(e : Emitter) -> i32 {
+        values = Array[i32]{@inside.size()};
+        for effect in @inside { values.append(self.binding(e, effect.name())); }
+        address = e.next_value();
+        e.out() << "%v${address} = llvm.call_intrinsic \"llvm.localaddress\"() : () -> !ptr\n";
+        frame = InstalledFrame{@inside, values, e.frame(), address};
+        for binding in @group { frame.bind(binding.effect().name()); }
+        @frame = frame;
+        return effect_frame(e, values);
+    }
+    def activate(e : Emitter) {
+        if @entries.size() == 1 { use_frame(e, self.frame(e)); }
+        first = @entries.[0].binding();
+        for i in 1..@entries.size() {
+            binding_call(e.out(), "EffectJoin", [@entries.[i].binding(), first], "()");
+        }
+        e.frame() = @frame;
+        name = @channel;
+        if name is String { self.bind_continuation(e, name); }
+    }
+    def bind_continuation(e : Emitter, name : String) {
+        out = e.out();
+        cell = region_cell(e, capture_region(e, name));
+        outputs = e.current_output();
+        inputs = e.next_value();
+        previous = e.next_value();
+        out << "%v${inputs} = \"mid.region_inputs\"() : () -> !ptr\n";
+        out << "%v${previous} = \"mid.region_install\"(%v${outputs}, %v${inputs}, %v${cell}) ";
+        out << ": (!ptr, !ptr, !ptr) -> !ptr\n";
+        // EffectLeave restores the frame saved on entry, including across a nonresuming exit.
+    }
+    def end_body(e : Emitter) {
+        if @entries.size() != 1 { return; }
+        binding_call(e.out(), "EffectFinish", [@entries.[0].binding()], "()");
+    }
+    def finish(e : Emitter) {
+        self.end_body(e);
+        self.leave(e);
+    }
+    def finish_group(e : Emitter) {
+        out = e.out();
+        last = @entries.[-1].binding();
+        target = e.next_value();
+        out << "%v${target} = func.call @EffectGroupTarget(%v${last}, %v${@active}) : ";
+        out << "(!ptr, i1) -> !ptr\n";
+        active = e.next_value();
+        out << "%v${active} = arith.constant false\n";
+        for entry in @entries.reversed() {
+            slot = entry.binding();
+            equal = e.next_value();
+            out << "%v${equal} = llvm.icmp \"eq\" %v${slot}, %v${target} : !ptr\n";
+            next = e.next_value();
+            out << "%v${next} = arith.ori %v${active}, %v${equal} : i1\nscf.if %v${next} {\n";
+            binding_call(out, "EffectFinishShared", [slot], "()");
+            out << "}\n";
+            active = next;
+        }
+    }
+    def leave(e : Emitter) {
+        if @entries.size() > 1 { self.finish_group(e); }
+        id = e.next_value();
+        out = e.out();
+        for i in 1..4 {
+            out << "%part${id}_${i} = llvm.extractvalue %v${@state}[${i}] : ";
+            out << installation_type() << "\n";
+        }
+        out << "%true${id} = arith.constant true\n";
+        out << "%keep${id} = arith.constant false\n";
+        out << "%discard${id} = arith.xori %v${@active}, %true${id} : i1\n";
+        for entry in @entries.reversed() {
+            discard = "%discard${id}";
+            if entry.retains() { discard = "%keep${id}"; }
+            out << "func.call @EffectLeave(%v${entry.binding()}, ${discard}, %part${id}_1, ";
+            out << "%part${id}_2, %part${id}_3) : (!ptr, i1, !ptr, !ptr, ";
+            out << "!llvm.struct<(ptr, ptr, ptr)>) -> ()\n";
+            entry.release(e);
+        }
+        for (i, source) in @group.enumerate() { source.reload(e, @entries.[i]); }
+    }
+}
+
+// Each invocation of a continuation gets private local bindings. An assignment
+// reaches the enclosing execution only while the original body is running.
+class HandlerLocals extends ScopedLocals {
+    @parent : ScopedLocals?
+    @copies : SwissMap[i32, String]
+    @entries : Array[InstalledBinding]
+
+    def init(@parent : ScopedLocals?, @entries : Array[InstalledBinding]) { @copies = SwissMap{}; }
+
+    def enter(e : Emitter, vars : Locals) {
+        for var in vars { self.copy(e, var); }
+        e.locals() = self;
+    }
+    def copy(e : Emitter, var : Variable) {
+        typ = var.typ().ir_type();
+        // An abort can jump past every ordinary read of the enclosing slot.
+        outer = e.local_address(var.slot());
+        e.out() << "llvm.call @EffectPublish(" << outer << ") : (!ptr) -> ()\n";
+        value = e.load_local(var.slot(), typ);
+        addr = stack_storage(e, typ);
+        e.out() << "llvm.store %v${value}, %v${addr} : ${typ}, !ptr\n";
+        @copies.[var.slot()] = "%v${addr}";
+    }
+    def address(slot : i32) -> String {
+        copy = @copies.get(slot);
+        if copy is String { return copy; }
+        return self.outer_address(slot);
+    }
+    def outer_address(slot : i32) -> String {
+        parent = @parent;
+        if parent is ScopedLocals { return parent.address(slot); }
+        return "%l${slot}";
+    }
+    def write(code : Emitter, slot : i32, value : i32, typ : String) {
+        copy = @copies.get(slot);
+        if copy is String {
+            code.out() << "llvm.store %v${value}, " << copy << " : ${typ}, !ptr\n";
+            self.guard(code);
+        }
+        parent = @parent;
+        if parent is ScopedLocals { parent.write(code, slot, value, typ); }
+        else { code.out() << "llvm.store %v${value}, %l${slot} : ${typ}, !ptr\n"; }
+        if copy is String { code.out() << "}\n"; }
+    }
+    def guard(code : Emitter) {
+        test = self.initial(code, @entries.[0]);
+        for i in 1..@entries.size() {
+            next = self.initial(code, @entries.[i]);
+            combined = code.next_value();
+            code.out() << "%v${combined} = arith.andi %v${test}, %v${next} : i1\n";
+            test = combined;
+        }
+        code.out() << "scf.if %v${test} {\n";
+    }
+
+    def initial(code : Emitter, entry : InstalledBinding) -> i32 {
+        id = code.next_value();
+        binding = entry.binding();
+        code.out() << "%v${id} = func.call @EffectInitial(%v${binding}) : (!ptr) -> i1\n";
+        return id;
+    }
+
+}
+
+class HandledBlock extends Statement {
+    @scope : HandlerScope
+    @body : Array[Statement]
+    @assigned : Locals
+
+    def init(@scope : HandlerScope, @body : Array[Statement], @assigned : Locals) {}
+
+    def emit(e : Emitter) -> Bool {
+        // Binding expressions are evaluated even when the body cannot observe the installation.
+        if not block_needs_handlers(@body) {
+            @scope.evaluate(e);
+            return emit_block(e, @body);
+        }
+        outside = e.frame();
+        @scope.enter(e);
+        id = e.next_value();
+        out = e.out();
+        out << "cf.cond_br %v${@scope.active()}, ^handled${id}, ^leave${id}\n^handled${id}:\n";
+        @scope.activate(e);
+        outer = e.locals();
+        if not @assigned.is_empty() { HandlerLocals{outer, @scope.entries()}.enter(e, @assigned); }
+        finished = emit_block(e, @body);
+        e.locals() = outer;
+        if not finished {
+            @scope.end_body(e);
+            out << "cf.br ^leave${id}\n";
+        }
+        out << "^leave${id}:\n";
+        @scope.leave(e);
+        for var in @assigned {
+            address = e.local_address(var.slot());
+            out << "llvm.call @EffectMemory(" << address << ") : (!ptr) -> ()\n";
+        }
+        e.frame() = outside;
+        return false;
+    }
+}

@@ -1,0 +1,29 @@
+import pack_index;
+import inspection;
+import scalar_tables;
+import program_args;
+import time;
+
+args = ProgramArgs{} into Array;
+paths = FileSystem.read(args.[0]).lines() into Array;
+index = PackIndex{paths.size()};
+table = Tables{make_parser()};
+elapsed = 0 as i64;
+taking file = File{args.[1], "rb"} {
+    index.load(file);
+    for j in 0..paths.size() {
+        i = j;
+        if args.size() > 2 { i = paths.size() - 1 - j; }
+        name = paths.[i].to_string();
+        text = FileSystem.read(name);
+        offset = index.offset(i, text);
+        start = Clock.nanoseconds();
+        pack = TreePack{file, offset};
+        tree = pack.get();
+        check = TreeInspection{tree};
+        check.validate(table, text.byte_length());
+        elapsed = elapsed + Clock.nanoseconds() - start;
+        IO.print(check.checksum(table) as i64);
+    }
+}
+IO.print("unpacked ${elapsed}");

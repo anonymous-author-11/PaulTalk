@@ -1,0 +1,25 @@
+class Values {
+    @left : i32
+    @right : i32
+    getters @left, @right
+
+    def init(a : i32, b : i32) { (@left, @right) = (a, b); }
+    def swap() { (@left, @right) = (@right, @left); }
+
+    def advance() -> Tuple[i32, i32] {
+        @left = @left + 1;
+        return (@left, @right);
+    }
+    def take() -> i32 {
+        (@right, saved) = self.advance();
+        return saved;
+    }
+}
+
+values = Values{2, 7};
+values.swap();
+print(values.left());
+print(values.right());
+print(values.take());
+print(values.left());
+print(values.right());

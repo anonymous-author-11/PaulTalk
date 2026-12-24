@@ -1,0 +1,152 @@
+import backend.bitcode;
+import backend.tools;
+import project.cache;
+import project.batches;
+import project.link_inputs;
+import resources;
+import frontend;
+
+class BuildPlan {
+    @inputs : LinkInputs
+    @pending : ModuleBatch
+    getters @inputs, @pending
+
+    def init(@inputs : LinkInputs, @pending : ModuleBatch) {}
+
+    def Self.new(project : SourceProject, cache : BitcodeCache, entry : Path) -> Self {
+        entry_id = escape_symbol(project.name(entry));
+        main_file = cache.entry(entry_id, project.source(entry_id), true);
+        files = Array[String]{project.paths().size()};
+        pending = ModuleBatch{};
+        for path in project.paths() {
+            id = escape_symbol(project.name(path));
+            source = project.source(id);
+            main = path == entry;
+            file = main_file;
+            if not main { file = cache.entry(id, source, false); }
+            files.append(file.to_string());
+            if FileSystem.exists(file) { continue; }
+            pending.add(ModuleJob{source, id, main, file});
+        }
+        return Self{LinkInputs{files, main_file, nil}, pending};
+    }
+}
+
+class ModuleJob {
+    @source : Source
+    @id : String
+    @main : Bool
+    @output : Path
+    getter @id
+
+    def init(@source : Source, @id : String, @main : Bool, @output : Path) {}
+    def size() -> i32 { return @source.text().byte_length(); }
+
+    def record() -> Array[String] {
+        mode = "module";
+        if @main { mode = "--main"; }
+        return [@id, @source.name(), mode, @output.to_string()];
+    }
+    def run(frontend : Frontend, backend : Backend) {
+        if FileSystem.exists(@output) { return; }
+        text = ModuleText{self.size()};
+        calls = frontend.compile(@source, @id, @main, text);
+        taking temp = TempDir{@output.dirname()} {
+            file = temp.path() / "module.bc";
+            backend.write(text, calls, file);
+            FileSystem.publish_if_absent(file, @output);
+        }
+    }
+}
+
+class ModuleBatch {
+    @jobs : Array[ModuleJob]
+    getter @jobs
+
+    def init() { @jobs = []; }
+    def add(job : ModuleJob) { @jobs.append(job); }
+
+    def write(path : Path) {
+        words = Array[String]{@jobs.size() * 4};
+        for job in @jobs { words.extend(job.record()); }
+        FileSystem.write(path, "\0".join(words));
+    }
+    def run(frontend : Frontend, data : Path, debug : Bool) {
+        mlirRegisterAllPasses();
+        ptalkRegisterPasses();
+        taking ctx = MLIRContext{}, lower = Lowering{ctx, data, debug} {
+            backend = Backend{lower};
+            for job in @jobs { job.run(frontend, backend); }
+        }
+    }
+    def split(project : SourceProject, count : i32) -> Array[ModuleBatch] {
+        batches = Array[ModuleBatch]{count};
+        weights = Array[i64]{@jobs.size()};
+        for job in @jobs { weights.append(project.interface(job.id()).tokens() as i64); }
+        for indices in split_work(weights, count) {
+            batch = ModuleBatch{};
+            for i in indices { batch.add(@jobs.[i]); }
+            batches.append(batch);
+        }
+        return batches;
+    }
+}
+
+class Workers {
+    @image : Path
+    @data : Path
+    @headers : DeclarationCache
+    @debug : Bool
+
+    def init(@image : Path, @data : Path, @headers : DeclarationCache, @debug : Bool) {}
+
+    def run(project : SourceProject, batches : Array[ModuleBatch], work : Path) {
+        catalog = work / "imports";
+        FileSystem.write(catalog, "\0".join(project.catalog()));
+        checks = Array[String]{1 + 2 * project.paths().size()};
+        checks.append(@headers.version());
+        for path in project.paths() {
+            source = project.source(escape_symbol(project.name(path)));
+            checks.append(source.name()).append(source.checksum());
+        }
+        FileSystem.write(work / "sources", "\0".join(checks));
+        self.launch(batches, work);
+    }
+    def launch(batches : Array[ModuleBatch], work : Path) {
+        commands = Array[Command]{batches.size()};
+        mode = "release";
+        if @debug { mode = "debug"; }
+        for (i, batch) in batches.enumerate() {
+            manifest = work / "modules-${i}";
+            batch.write(manifest);
+            command = Command{@image.to_string()}.args(["--worker", mode]);
+            commands.append(command.args([@data, @headers.directory(), work, manifest]));
+        }
+        run_commands(commands);
+    }
+}
+
+def run_worker(parser : Parser, args : Array[String]) {
+    if args.size() != 6 { err.raise("Incomplete compiler worker request."); }
+    directory = Path{args.[4]};
+    sources = packet((directory / "sources").to_string());
+    if sources.size() % 2 != 1 { err.raise("Incomplete source checksum."); }
+    reader = FileParser{parser, DeclarationCache{Path{args.[3]}, sources.[0]}};
+    frontend = Frontend{reader};
+    i = 1;
+    while i < sources.size() {
+        reader.expect(sources.[i], sources.[i + 1]);
+        i = i + 2;
+    }
+    frontend.open_project(packet((directory / "imports").to_string()));
+    batch = ModuleBatch{};
+    words = packet(args.[5]);
+    if words.size() % 4 != 0 { err.raise("Incomplete module request."); }
+    i = 0;
+    while i < words.size() {
+        source = frontend.source(words.[i + 1]);
+        batch.add(ModuleJob{source, words.[i], words.[i + 2] == "--main", Path{words.[i + 3]}});
+        i = i + 4;
+    }
+    batch.run(frontend, Path{args.[2]}, args.[1] == "debug");
+}

@@ -1,0 +1,60 @@
+import scheduler, resource;
+
+class Ready extends Waitable {
+
+    def init() {}
+    def wait() {}
+
+}
+
+class Direct extends BlockingScheduler {
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        next.call();
+    }
+}
+
+class Wrapper extends Direct {
+    def wait(condition : Waitable, next : Coro) {
+        Direct{}.wait(condition, next);
+        print(99);
+    }
+}
+
+class Handle extends Resource {
+
+    def init() {}
+    def release() { print(77); }
+
+}
+
+class Guarded extends Direct {
+    def wait(condition : Waitable, next : Coro) {
+        taking handle = Handle{} { next.call(); }
+    }
+}
+
+begin {
+    for i in 0..10000 {
+        sched.wait(Ready{});
+        sched.yield();
+    }
+    print(42);
+} with sched Direct{};
+print(17);
+begin {
+    sched.wait(Ready{});
+    print(43);
+} with sched Wrapper{};
+taking handle = Handle{} {
+    begin {
+        sched.wait(Ready{});
+        print(44);
+    } with sched Direct{};
+    print(18);
+}
+begin {
+    sched.wait(Ready{});
+    print(45);
+} with sched Guarded{};
+print(19);

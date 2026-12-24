@@ -1,0 +1,2 @@
+import inner.answer;
+value = inner.answer();

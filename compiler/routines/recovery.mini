@@ -1,0 +1,91 @@
+import routines.entry, diagnostics.issue;
+
+// A failed statement can leave half-built bindings, moves or region constraints.
+// Only on error, try the remaining statements with fresh bindings. No recovered
+// routine reaches code generation. Some argument conversions run only
+// after the complete list of calls is available.
+class StatementRecovery {
+    @errors : Diagnostics
+    @decl : Tree
+    @reader : RoutineReader
+    @module : ModuleReader
+    @omitted : SwissSet[i32]
+
+    def init(@errors : Diagnostics, @decl : Tree, @reader : RoutineReader) {
+        @module = @reader.module();
+        @omitted = SwissSet{};
+    } ~> { @module == @reader.module }
+
+    def routine() {
+        if @reader.signature().has_context() {
+            node = MethodDecl{@decl}.body();
+            if node is Tree and node.label() == "no_body" { return; }
+        }
+        source = RoutineSource{@module, @decl, @reader.signature()};
+        self.check(source.statements());
+    } ~> all_alias
+    def check(nodes : Nodes) {
+        (calls, coro_entries) = (@module.calls().size(), @module.coro_entries().size());
+        issues = @errors.issues();
+        if nodes.is_empty() { return; }
+        // One extra diagnosis lets the reporter distinguish truncation from
+        // exactly reaching the limit. Bound retries per body so worker order
+        // cannot affect which files contribute diagnostics.
+        for i in 0..@errors.limit() {
+            size = issues.size();
+            issue = issues.[-1].primary().site();
+            if issue is Nil or issue.path() != @module.source().name() { return; }
+            count = @omitted.size();
+            self.skip(nodes, issue.offset(), SwissSet[String]{});
+            if @omitted.size() == count { return; }
+            begin self.read(nodes) with err @errors;
+            @module.discard_calls(calls, coro_entries);
+            if size == issues.size() { return; }
+        }
+    }
+    def read(nodes : Nodes) {
+        reader = RoutineReader{@module, @reader.signature(), @reader.enclosing_class()};
+        program = @decl.label() == "program";
+        if program { reader.start_program(); }
+        body = BodyReader{reader, @omitted};
+        if program { body.resolve_program(@decl, nodes).check_calls(); }
+        else { body.resolve(@decl).check_calls(); }
+    }
+    // Omit the innermost failing statement. Its writes can also invalidate
+    // later reads outside that block, but sibling branches are independent.
+    def skip(nodes : Nodes, offset : i32, missing : Set[String]) {
+        for node in nodes {
+            if node.end() <= offset or @omitted.contains(node.start()) { continue; }
+            if offset < node.start() and missing.is_empty() { return; }
+            self.consider(node, offset, missing);
+        }
+    }
+    def consider(node : Syntax, offset : i32, missing : Set[String]) {
+        nested = self.block(node, offset);
+        if nested is Tree {
+            self.skip(@module.statements(nested), offset, missing);
+            return;
+        }
+        uses = References{@module, node};
+        if offset < node.start() and not self.depends(uses, missing) { return; }
+        @omitted.insert(node.start());
+        if node is Tree and node.label() == "declaration" {
+            missing.insert(@module.name(node.children().[0]));
+        }
+        missing.insert(uses.changes());
+    }
+    def block(node : Syntax, offset : i32) -> Tree? {
+        if node is not Tree or offset < node.start() { return nil; }
+        if node.label() == "function_literal" { return nil; }
+        if node.label() == "block" { return node; }
+        for child in node.children() {
+            if child.start() > offset or child.end() <= offset { continue; }
+            return self.block(child, offset);
+        }
+        return nil;
+    }
+    def depends(uses : References, missing : Set[String]) -> bool {
+        for name in missing { if uses.mentions(name, uses.body()) { return true; } }
+        return false;
+    }
+}

@@ -8,7 +8,7 @@ from pathlib import Path
 
 NON_NAME_CHARS = re.compile(r"[^0-9A-Za-z_]+")
 OS_VARIANTS = ("windows", "posix", "linux", "darwin")
-SYMBOL_NAMING_VERSION = b"module-id-text-v1"
+SYMBOL_NAMING_VERSION = b"module-first-v2"
 
 
 def safe_name_part(text: str) -> str:
@@ -31,7 +31,7 @@ def path_hash(path: Path) -> int:
 @cache
 def module_variant(path: Path) -> str | None:
     stem = path.resolve().stem
-    suffix = stem.rsplit(".", 1)[-1]
+    suffix = Path(stem).suffix.removeprefix(".")
     return suffix if suffix in OS_VARIANTS else None
 
 
@@ -58,11 +58,11 @@ def main_symbol_name(module_id) -> str:
 @cache
 def type_symbol_name(module_id, name: str) -> str:
     if str(module_id).split(".")[-1] == "builtins" and name == "Object": return name
-    return f"{safe_name_part(name)}${module_id}"
+    return f"{module_id}.{safe_name_part(name)}"
 
 
 @cache
 def class_member_symbol_name(module_id, class_name: str, *parts: str) -> str:
     class_symbol = type_symbol_name(module_id, class_name)
     suffix = "_".join(safe_name_part(part) for part in parts)
-    return f"{class_symbol}_{suffix}"
+    return f"{class_symbol}.{suffix}"

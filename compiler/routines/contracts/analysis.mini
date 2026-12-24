@@ -1,0 +1,949 @@
+import routines.contracts.origins;
+
+// Apply the method's contract to assignments and scope exits. Both arms
+// of a conditional start with the same origins and join on fallthrough.
+class RegionAnalysis extends FlowAnalysis {
+    @scope : ModuleReader
+    @rules : BindingRules
+    @reader : RoutineContext
+    @sites : CallSites
+    @values : ValueOrigins
+    @loop : LocalOrigins?
+    @placed : Set[String]
+
+    def init(@values : ValueOrigins) {
+        (@scope, @reader) = (@values.scope(), @values.reader());
+        (@rules, @sites) = (@values.rules(), @values.sites());
+        @placed = SwissSet{};
+    }
+    ~> { @scope == @values.scope, @reader == @values.reader, @rules == @values.rules,
+        @sites == @values.sites }
+
+    // A scalar function has no result regions. A call that can retain its
+    // arguments must still keep every new reference local to the function.
+    def Self.check_function(reader : RoutineContext, sites : CallSites, body : ResolvedBlock) {
+        rules = BindingRules{[] of RegionRelation, [] of RegionRelation, [] of RegionRelation};
+        rules.require_proof();
+        values = ValueOrigins{reader, sites, rules};
+        values.seed(nil);
+        body.check(RegionAnalysis{values}, false);
+        sites.finish(reader.module());
+    }
+    def body(decl : MethodDecl, resolved : ResolvedBlock, plan : ReturnSources?) {
+        sig = @reader.signature();
+        init = sig.name() == "init";
+        if not init and @sites.needs_proof() { @rules.require_proof(); }
+        // Calls on a fully shared boundary cannot merge distinct public
+        // groups. Deferred effects and class invariants still require proof.
+        if not @sites.needs_proof() and not @rules.deferred() and @rules.invariants().is_empty() {
+            if decl.regions(@scope).all_alias() { return; }
+        }
+        if not init and not @values.checking() and @rules.invariants().is_empty() { return; }
+        @values.seed(plan);
+        if init and sig.has_receiver() { @placed.insert("self"); }
+        if not init and not @values.checking() {
+            resolved.mutations(self);
+            return;
+        }
+        resolved.check(self, init);
+        // Method annotations bound the relationships a body may establish.
+        // The stores and calls above check those effects at their point of use.
+        if not init { return; }
+        for rule in @rules.invariants() { self.check(decl.node(), rule); }
+    }
+    def watch(name : String) -> bool {
+        for rule in @rules.invariants() { if rule.involves(name) { return true; } }
+        return false;
+    }
+
+    def assign(write : LocalWrite) {
+        self.store(write.site(), write.local().name(), write.input(), @values.origins());
+    }
+    def assign_field(write : FieldWrite) {
+        self.store_field(write.target(), write.field().name(), write.input(), @values.origins());
+    }
+    def store_field(target : Syntax, name : String, value : ValueSite, out : LocalOrigins) {
+        self.store(target, name, value, out);
+        verified = @values.checking() or self.watch(name) and out.has_key(name);
+        if verified { @sites.checked(target, name); }
+    }
+    def assign_index(write : IndexedWrite) {
+        if not @values.checking() { return; }
+        origin = @values.value(write.receiver());
+        if origin is BindingOrigin {
+            call = RegionCall{write.site(), origin, write.use()};
+            if @values.method_call(call, "", false) { return; }
+        }
+        @scope.fail(write.site(), "Unverified indexed assignment.");
+    }
+    def assign_buffer(write : BufferWrite) {
+        if not @values.checking() or self.buffer_store(write) { return; }
+        @scope.fail(write.site(), "Unverified buffer assignment.");
+    }
+    def setter(write : SetterWrite) {
+        if not @values.checking() or self.setter_store(write) { return; }
+        @scope.fail(write.site(), "Unverified setter assignment.");
+    }
+
+    def store(site : Syntax, name : String, input : ValueSite, out : LocalOrigins) {
+        value = input.site();
+        init = @reader.signature().name() == "init";
+        dest = @values.origins().get(name);
+        node = @scope.inner(value);
+        returns_coro = name == "ret" and @reader.signature().result() is CoroType;
+        if returns_coro and constructs_coro(@scope, node) {
+            // The routine reader checks the actual function's captured handlers and arguments.
+            return;
+        }
+        field = init and name.starts_with("@");
+        placed = self.replaces_field(name, node);
+        placed = placed or (field and not @values.checking() and self.fresh_field(node));
+        if not placed and field and dest is BindingOrigin {
+            typ = dest.typ();
+            placed = typ is NamedType and empty_replacement(@scope, typ, node);
+        }
+        if placed {
+            @placed.insert(name);
+            return;
+        }
+        if init and node is Tree and node.label() == "construct" and self.watch(name) {
+            if self.stored_arguments(name, node, out) { return; }
+        }
+        origin = @values.value(input);
+
+        if origin is ProducedValue and @reader.buffer_path(name) == "ret" {
+            typ = origin.typ();
+            if typ is ValueType { origin = ProducedValue{"ret", typ, origin.links()}; }
+        }
+        if origin is ProducedValue and origin.links().is_empty() {
+            path = @reader.buffer_path(name);
+            origin = self.result_origin(site, path, origin);
+        }
+        check_field = field and not @values.checking();
+        if check_field and origin is BindingOrigin { self.check_copy(site, name, origin); }
+        if check_field and origin is ProducedValue {
+            @values.check_result(site, name, origin);
+            @sites.checked(site, name);
+        }
+        @placed.remove(name);
+        if node is Token and node.text() == "nil" {
+            if name == "ret" and @reader.signature().result() is NullableType { return; }
+            if dest is BindingOrigin and dest.typ() is NullableType { return; }
+        }
+        if not init and name.starts_with("@") and self.watch(name) {
+            if origin is Nil { @scope.fail(site, "Unknown replacement for class-bound field."); }
+            if origin is BindingOrigin { self.check_replacement(site, name, origin); }
+        }
+        output = name.starts_with("@") or name == "ret";
+        if not output and node is Tree and node.label() == "function_literal" {
+            out.[name] = @values.literal_origin(node);
+            return;
+        }
+        if not output and @values.checking() and node is Tree and constructs_object(node) {
+            if self.local_object(node, name, out) { return; }
+        }
+        if not output and @values.checking() and node is Tree and origin is Nil {
+            if self.bind_buffer(node, name, out) { return; }
+        }
+        if not output and origin is Nil and self.scalar_input(input) {
+            out.[name] = BindingOrigin{"", nil};
+            return;
+        }
+        if @values.checking() and not output and origin is Nil {
+            valid = @values.invoke(input, "", false);
+            if not valid { @scope.fail(site, "Unverified call in local assignment."); }
+        }
+        if @values.checking() and output {
+            scalar = dest is BindingOrigin and dest.scalar();
+            if name == "ret" { scalar = scalar_result(@reader.signature().result()); }
+            verified = scalar and @values.is_scalar(input);
+            if not verified { self.check_store(site, name, input, origin); }
+        }
+        returned = @reader.returns().local();
+        if origin is ProducedValue and returned is String and name == returned {
+            if origin.typ() is NamedType { origin = self.publish_at(site, origin); }
+        }
+        if origin is BindingOrigin {
+            if name.starts_with("@") and origin is ProducedValue { origin = origin.at(name); }
+            out.[name] = origin;
+            if not output and origin is ProducedValue { @values.track(origin); }
+            return;
+        }
+        if self.watch(name) { @scope.fail(site, "Cannot establish the binding for '${name}'."); }
+        old = out.remove(name);
+        if old is BindingOrigin {
+            out.[name] = BindingOrigin{origin_key(site), old.typ()};
+        }
+    }
+    def scalar_input(input : ValueSite) -> bool {
+        // A checked contract also needs proof of the call's effects. When
+        // tracking field origins alone, the local's resolved type suffices.
+        if @values.checking() { return @values.is_scalar(input); }
+        return input.value().typ().is_value();
+    }
+    def publish_at(site : Syntax, origin : ProducedValue) -> BindingOrigin {
+        @values.check_result(site, "ret", origin);
+        return origin.at("ret");
+    }
+    def check_copy(site : Syntax, name : String, origin : BindingOrigin) {
+        (source, typ) = (origin.path(), origin.typ());
+        if typ is Nil or scalar_result(typ) or source.starts_with("#") { return; }
+        proof = CallRelations{"self", @rules.allowed()};
+        if proof.permits(name, source, true) { return; }
+        if origin is BranchOrigin {
+            title = "Cannot prove that every value of '${origin.name()}' outlives '${name}'.";
+            note = "This condition selects between values with different origins.";
+            @scope.explain(site, title, Advice{note, @scope.location(origin.test())});
+        }
+        title = "Missing constructor region equality: ${name} == ${source}.";
+        advice = Advice{"The field now refers to storage supplied by '${source}'.", nil};
+        @reader.bindings().contract_note(advice, "The initializer must account for this alias.");
+        @scope.explain(site, title, advice);
+    }
+    def result_origin(site : Syntax, path : String, value : ProducedValue) -> ProducedValue {
+        if not path.starts_with("ret.") { return value; }
+        @values.check_result(site, path, value);
+        return value.at(path);
+    }
+    def check_replacement(site : Syntax, name : String, origin : BindingOrigin) {
+        proof = CallRelations{"self", @rules.allowed()};
+        path = origin.path();
+        if not path.is_empty() and proof.permits(name, path, true) { return; }
+        if path.starts_with("#") and proof.permits(name, path, false) {
+            view = ContractView{@scope};
+            view.hide(@rules.locals());
+            copy = Equality{name, path};
+            proven = view.produces(@rules.allowed(), [copy] of RegionRelation);
+            if proven { @rules.allowed().append(copy); }
+            if proven { return; }
+        }
+        @scope.fail(site, "Replacement for '${name}' must preserve its declared storage.");
+    }
+    def check_store(site : Syntax, name : String, input : ValueSite, origin : BindingOrigin?) {
+        if name == "ret" and origin is BranchOrigin {
+            for source in origin.inputs() { self.check_store(site, name, input, source); }
+            return;
+        }
+        value = input.site();
+        if name == "ret" and @reader.signature().result() is BufferType {
+            count = self.buffer_count(@scope.inner(value));
+            if count is Syntax and @values.scalar(count) { return; }
+        }
+        if origin is ProducedValue {
+            @values.check_result(site, name, origin);
+            return;
+        }
+        for rule in @rules.method() {
+            if rule is not Equality or origin is Nil { continue; }
+            if rule.left() == name and origin.path() == @values.path(rule.right()) { return; }
+            if rule.right() == name and origin.path() == @values.path(rule.left()) { return; }
+        }
+        proof = CallRelations{"self", @rules.allowed()};
+        if origin is BindingOrigin and proof.permits(name, origin.path(), true) { return; }
+        // Empty arrays and literal text are fresh. Neither retains an input object.
+        node = @scope.inner(value);
+        if node is Tree and node.label() == "array" {
+            @scope.tree(node.children().[1], "no_expressions");
+            return;
+        }
+        if node is Tree and node.label() == "string" and @values.text_inputs(node) { return; }
+        if node is Tree and constructs_object(node) and self.construction(node, name) { return; }
+        if @values.invoke(input, name, false) { return; }
+        @scope.fail(site, "Reference store is outside the declared field bindings.");
+    }
+
+    def stored_arguments(name : String, node : Tree, out : LocalOrigins) -> bool {
+        head = @scope.inner(node.children().[0]);
+        if head is not Token or head.text() == "Self" { return false; }
+        result = @values.origins().get(name);
+        if result is Nil { return false; }
+        typ = result.typ();
+        if typ is not NamedType or typ.name() != head.text() { return false; }
+        items = node.children().[2];
+        if items is not Tree or items.label() != "expressions" { return false; }
+        args = @values.arguments(items);
+        group = @values.initializers(items, typ);
+        if group is Nil or group.size() != 1 { return false; }
+        member = group.[0];
+        decl = MethodDecl{@scope.tree(member.source(), "method")};
+        term = decl.term(@scope);
+        if term is not Tree or term.label() != "no_contract" { return false; }
+        fields = SwissMap[String, BindingOrigin]{};
+        for (i, p) in member.params().enumerate() {
+            if p.typ().is_value() { continue; }
+            source = @values.read(args.[i]);
+            if source is Nil or not p.name().starts_with("@") { return false; }
+            fields.["${name}.${field_spelling(p.name())}"] = source;
+        }
+        out.insert(fields);
+        @placed.insert(name);
+        return true;
+    }
+    def construction(node : Tree, name : String) -> bool {
+        dest = @values.origins().get(name);
+        if dest is Nil { return false; }
+        value = dest.typ();
+        if value is Nil { return false; }
+        target = result_object(value);
+        if target is Nil { return false; }
+        list = node.children().[2];
+        actual = @values.constructor_type(node);
+        if actual is Nil { return false; }
+        group = @values.initializers(list, actual);
+        if group is Nil { return false; }
+        args = @values.arguments(list);
+        visible = @scope.specialization(target).shape().parts();
+        rules = object_equations(@scope, actual, name);
+        allowed = @rules.allowed().copy();
+        if actual == target { allowed.extend(rules); }
+        else { allowed.extend(object_equations(@scope, target, name)); }
+        declared = CallRelations{name, rules};
+        proof = ConstructorBindings{visible, declared, CallRelations{name, allowed}};
+        for member in group { if not self.initializer(member, args, proof) { return false; } }
+        @values.checked_fields(args);
+        return true;
+    }
+    def initializer(fn : MemberSignature, args : Nodes, proof : ConstructorBindings) -> bool {
+        source = @scope.tree(fn.source(), "method");
+        decl = MethodDecl{source};
+        term = decl.term(@scope);
+        plain = term is Tree and term.label() == "no_contract";
+        if not plain and not is_independent(term) { return false; }
+        for (i, p) in fn.params().enumerate() {
+            if p.typ().is_value() and @values.scalar(args.[i]) { continue; }
+            origin = @values.read(args.[i]);
+            literal = @scope.inner(args.[i]);
+            text = literal is Tree and literal.label() == "string";
+            if text { text = p.typ() == @scope.literal_class(literal, "String"); }
+            if text and literal is Tree and @values.text_inputs(literal) { continue; }
+            fresh = origin is Nil and literal is Tree and constructs_object(literal);
+            if fresh and literal is Tree and @values.fresh_type(literal) is NamedType { continue; }
+            if origin is Nil { return false; }
+            field = p.name();
+            if not field.starts_with("@") { continue; }
+            if origin is LiteralOrigin and self.literal_field(literal, field) { continue; }
+            if origin is ProducedValue and not proof.stores(field, origin) { return false; }
+            if origin is ProducedValue { continue; }
+            if not proof.stores(field, origin.path()) { return false; }
+        }
+        return true;
+    }
+    def literal_field(node : Syntax, field : String) -> bool {
+        if node is not Token { return false; }
+        return @reader.buffer_path(node.text().to_string()) == "ret.${field_spelling(field)}";
+    }
+    def local_object(node : Tree, name : String, out : LocalOrigins) -> bool {
+        target = @values.fresh_type(node);
+        if target is Nil { return false; }
+        origin = origin_key(node);
+        fields = @reader.returns().members();
+        if fields is ReturnedLocals {
+            param = fields.fields().get(name);
+            if param is Variable { origin = "ret.${field_spelling(param.name())}"; }
+        }
+        returned = @reader.returns().local();
+        if returned is String and returned == name { origin = "ret"; }
+        if origin.starts_with("#") { @rules.locals().insert(origin); }
+        out.[name] = BindingOrigin{origin, target};
+        args = @values.arguments(node.children().[2]);
+        if origin.starts_with("#") and self.scalar_inputs(args) {
+            out.[name] = ProducedValue{origin, target, [] of RegionRelation};
+        }
+        return true;
+    }
+    def scalar_inputs(args : Nodes) -> bool {
+        for arg in args { if not @values.scalar(arg) { return false; } }
+        return true;
+    }
+
+    def bind_buffer(call : Tree, name : String, out : LocalOrigins) -> bool {
+        origin = self.buffer_origin(call);
+        if origin is Nil { return false; }
+        placed = @reader.buffer_path(name);
+        storage = @reader.placement(call);
+        if storage is String { placed = storage; }
+        if placed != name { origin = BindingOrigin{placed, origin.typ()}; }
+        out.[name] = origin;
+        if origin is ProducedValue {
+            @rules.locals().insert(origin.path());
+            @rules.allowed().extend(origin.placed(origin.path()));
+        }
+        return true;
+    }
+    def buffer_origin(call : Tree) -> BindingOrigin? {
+        if call.label() != "call" and not constructs_buffer(call) { return nil; }
+        head = @scope.inner(call.children().[0]);
+        if constructs_buffer(call) {
+            if head is not Tree or not self.fresh_field(call) { return nil; }
+            return ProducedValue{origin_key(call), @reader.value_type(head), [] of RegionRelation};
+        }
+        if head is not Token or not @scope.words().is_identifier(head) { return nil; }
+        name = head.text().to_string();
+        if @values.origins().has_key(name) { return nil; }
+        fn = @sites.at(call).callee();
+        if fn is not ExternalFunction or fn.result() is not BufferType { return nil; }
+        index = fn.borrowed_input();
+        if index is i32 {
+            args = @values.arguments(call.children().[2]);
+            if args.size() != fn.params().size() { return nil; }
+            source = @values.read(args.[index]);
+            if source is Nil { return nil; }
+            return BindingOrigin{source.path(), fn.result()};
+        }
+        if not @values.call(call, "", false) { return nil; }
+        return ProducedValue{origin_key(call), fn.result(), [] of RegionRelation};
+    }
+
+    def invalidate(site : Syntax, name : String) {
+        if self.watch(name) { @scope.fail(site, "Conditional field binding is unsupported."); }
+        @values.origins().remove(name);
+    }
+    def mutate(write : FieldWrite) {
+        value = @scope.inner(write.input().site());
+        self.check_mutation(write.target(), write.field().name(), value);
+    }
+    def mutate_tuple(binding : TupleBinding) {
+        for (i, target) in binding.targets().enumerate() {
+            self.check_mutation(target, @scope.target_name(target), binding.input(i));
+        }
+    }
+    def check_mutation(site : Syntax, name : String, value : Syntax?) {
+        if self.preserves_field(site, name) { return; }
+        if value is Syntax and self.replaces_field(name, value) { return; }
+        self.invalidate(site, name);
+    }
+    def preserves_field(site : Syntax, field : String) -> bool {
+        source = @sites.at(site).stored();
+        if source is Nil { return false; }
+        return CallRelations{"self", @rules.allowed()}.permits(field, source, true);
+    }
+
+    def unpack(write : TupleWrite) {
+        binding = write.binding();
+        items = binding.items();
+        if items is Nil {
+            self.unpack_value(binding);
+            return;
+        }
+        // Resolve every right-hand side against the incoming origins before publishing any writes.
+        out = @values.origins().copy();
+        for (i, target) in binding.targets().enumerate() {
+            name = @scope.target_name(target);
+            if name.starts_with("@") { self.store_field(target, name, write.input(i), out); }
+            else { self.store(target, name, write.input(i), out); }
+        }
+        @values.origins() = out;
+    }
+    def unpack_value(binding : TupleBinding) {
+        source = binding.source();
+        origin = @values.read(source);
+        typ : ValueType? = nil;
+        if origin is BindingOrigin { typ = origin.typ(); }
+        if origin is BindingOrigin and typ is AppliedType and typ.symbol() == "lib.pair.Pair" {
+            self.unpack_pair(binding, typ, origin.path());
+            return;
+        }
+        scalar = @values.scalar(source);
+        if not scalar and @values.checking() { @scope.fail(source, "Unknown tuple source."); }
+        for target in binding.targets() {
+            name = @scope.target_name(target);
+            if not scalar and name.starts_with("@") { @scope.fail(target, "Unknown field value."); }
+            if scalar { @values.origins().[name] = BindingOrigin{"", nil}; }
+            else { self.invalidate(target, name); }
+            @placed.remove(name);
+        }
+    }
+    def unpack_pair(binding : TupleBinding, typ : AppliedType, path : String) {
+        proof = CallRelations{path, @rules.allowed()};
+        for (i, target) in binding.targets().enumerate() {
+            name = @scope.target_name(target);
+            component = "first";
+            if i == 1 { component = "second"; }
+            field = typ.arguments().[i];
+            source = proof.member(component);
+            if field.is_value() { source = ""; }
+            stored = name.starts_with("@") and not field.is_value();
+            missing = stored and not proof.permits(name, source, true);
+            if missing { @scope.fail(target, "Unproven Pair component binding."); }
+            @values.origins().[name] = BindingOrigin{source, field};
+            @placed.remove(name);
+        }
+    }
+
+    def buffer_store(write : BufferWrite) -> bool {
+        region = @values.value(write.receiver());
+        if region is Nil { return false; }
+        for arg in write.args() { if not @values.is_scalar(arg) { return false; } }
+        buffer = region.typ();
+        if buffer is not BufferType { return false; }
+        if buffer.element().is_value() { return @values.is_scalar(write.input()); }
+        stored = @values.value(write.input());
+        if stored is Nil { return false; }
+        local = @scope.inner(write.receiver().site());
+        if local is Token {
+            if @reader.buffer_elements(local.text().to_string()) is BufferContents { return true; }
+        }
+        return CallRelations{"self", @rules.allowed()}.permits(region.path(), stored.path(), false);
+    }
+    def setter_store(write : SetterWrite) -> bool {
+        receiver = @values.value(write.receiver());
+        if receiver is Nil { return false; }
+        use = write.use();
+        (name, selected, key, site) = (write.field(), use.call(), use.name(), use.site());
+        value = use.inputs().nodes().[0];
+        input = ValueSite{value, selected.arguments().[0]};
+        param = selected.member().slot().signature().params().[0];
+        if empty_reference(input.value()) { return true; }
+        if param.typ().is_value() { return @values.is_scalar(input); }
+        root = @scope.inner(value);
+        if root is Tree and root.label() == "string" { return @values.text_inputs(root); }
+        arg = @values.value(input);
+        if arg is Nil { return false; }
+        proof = CallRelations{receiver.path(), @rules.allowed()};
+        if arg is ProducedValue and selected.placement(0) is String {
+            @values.check_links(value, proof, proof.member(name), arg.links());
+            @sites.checked(site, key);
+            return true;
+        }
+        valid = proof.permits(proof.member(name), arg.path(), true);
+        if valid { @sites.checked(site, key); }
+        return valid;
+    }
+
+    def returned(site : Tree, value : ValueSite) {
+        if @values.checking() { self.store(site, "ret", value, @values.origins()); }
+    }
+    def evaluate(site : Tree, expr : Syntax, value : Expr?) {
+        // An initializer can have a pending argument check without an explicit clause.
+        if @rules.method().is_empty() and not @sites.unresolved_in(site) { return; }
+        if value is Expr {
+            if @values.invoke(ValueSite{expr, value}, "", false) { return; }
+        }
+        else { if @values.call(expr, "", false) { return; } }
+        pending = @sites.pending_in(site);
+        if pending is Obligation { @sites.report(@scope, pending); }
+        @scope.fail(site, "Unverified expression effects.");
+    }
+    def jump(site : Tree) {
+        if not @values.checking() { return; }
+        before = @loop;
+        if before is Nil { err.raise("Missing loop entry."); }
+        self.check_backedge(site, before);
+    }
+
+    def conditional(branch : BranchSite, init : bool) {
+        test = branch.test();
+        if @values.checking() and not self.condition(branch.condition()) {
+            @scope.fail(test, "Unknown effects in condition.");
+        }
+        before = @values.origins();
+        @values.origins() = before.copy();
+        @values.refine(test, true);
+        branch.yes().check(self, init);
+        yes = @values.origins();
+        @values.origins() = before.copy();
+        @placed.clear();
+        @values.refine(test, false);
+        branch.no().check(self, init);
+        if branch.yes().exits() { return; }
+        if branch.no().exits() {
+            @values.origins() = yes;
+            return;
+        }
+        self.join_origins(before, yes, test);
+    }
+    def condition(input : ValueSite) -> bool {
+        return @values.checked_expression(input.site()) or @values.is_scalar(input);
+    }
+    def join_origins(before : LocalOrigins, yes : LocalOrigins, test : Syntax) {
+        merged = @values.origins().copy();
+        for key in @values.origins().keys() {
+            other = yes.get(key);
+            here = @values.origins().[key];
+            same = other is BindingOrigin and other.path() == here.path();
+            old = before.get(key);
+            if same and old is BindingOrigin and old.path() == here.path() { merged.[key] = old; }
+            if same { continue; }
+            keep = self.preserves(old, here, other);
+            if keep and old is BindingOrigin { merged.[key] = old; }
+            if keep { continue; }
+            merged.remove(key);
+            if other is Nil { continue; }
+            joined = here.join(other, test, key);
+            if joined is BindingOrigin { merged.[key] = joined; }
+        }
+        @values.origins() = merged;
+        @placed.clear();
+    }
+    def preserves(old : BindingOrigin?, yes : BindingOrigin, no : BindingOrigin?) -> bool {
+        if old is Nil or no is Nil { return false; }
+        (a, b, typ) = (yes.typ(), no.typ(), old.typ());
+        if typ is Nil or a is Nil or b is Nil or old.path().is_empty() { return false; }
+        if yes.path().is_empty() or no.path().is_empty() { return false; }
+        proof = CallRelations{"self", @rules.allowed()};
+        if not proof.permits(old.path(), yes.path(), true) { return false; }
+        if not proof.permits(old.path(), no.path(), true) { return false; }
+        return accepts_value(@scope.imports(), a, typ) and accepts_value(@scope.imports(), b, typ);
+    }
+
+    def loop(loop : LoopSite, init : bool) {
+        if init and not @values.checking() {
+            before = @values.origins();
+            @values.origins() = before.copy();
+            loop.prepare(self, true);
+            self.initializer_block(loop.body(), before);
+            return;
+        }
+        before = self.loop_origins(loop.site(), @values.origins());
+        outer = @loop;
+        @loop = before;
+        @values.origins() = before.copy();
+        loop.prepare(self, false);
+        loop.body().check(self, init);
+        if not loop.body().exits() { self.check_backedge(loop.site(), before); }
+        loop.finish(self);
+        @loop = outer;
+        @values.origins() = before;
+        @placed.clear();
+    }
+    def test(condition : ValueSite) {
+        if self.condition(condition) { return; }
+        @scope.fail(condition.site(), "Unknown loop condition effects.");
+    }
+    def iterate(loop : ForSite, init : bool) {
+        parts = loop.site().children();
+        (pattern, input) = (parts.[1], parts.[3]);
+        items = loop.items();
+        if items is LocalPlacement {
+            stored = items.chosen();
+            if stored is ArrayElements { self.retain_elements(pattern, stored); }
+        }
+        elements = loop.elements();
+        if elements is LocalPlacement {
+            path = elements.owner();
+            if path is String { @sites.at(@scope.inner(pattern)).place(path); }
+        }
+        if init and not @sites.unresolved_in(loop.site()) {
+            self.hide_pattern(@scope.inner(pattern));
+            return;
+        }
+        source = @scope.inner(input);
+        if source is Tree and source.label() == "range" { self.range_variable(pattern, source); }
+        else { self.iterator_variable(pattern, source); }
+    }
+    def loop_result(test : Syntax, body : Syntax) {
+        prior = @loop;
+        if prior is Nil { err.raise("Missing loop entry."); }
+        node = @scope.inner(test);
+        while node is Tree and node.label() == "and" { node = @scope.inner(node.children().[0]); }
+        if node is not Tree or node.label() != "is" { return; }
+        subject = @scope.inner(node.children().[0]);
+        if subject is not Token or @scope.spelling(node.children().[-1]) != "Nil" { return; }
+        if mentions(body, "break") or mentions(body, "continue") { return; }
+        name = subject.text().to_string();
+        before = prior.get(name);
+        value = @values.origins().get(name);
+        if before is Nil or before.typ() is not NilType or value is Nil { return; }
+        joined = value.nullable();
+        if joined is BindingOrigin { prior.[name] = joined; }
+    }
+    def retain_elements(pattern : Syntax, items : ArrayElements) {
+        path = items.owner();
+        if path is String { @sites.at(pattern).retain(path); }
+    }
+    def check_backedge(stmt : Tree, before : LocalOrigins) {
+        for key in before.keys() {
+            prior = before.[key];
+            if prior.scalar() { continue; }
+            next = @values.origins().get(key);
+            changed = next is Nil or next.path() != prior.path();
+            if not changed { continue; }
+            if prior is LoopOrigin and next is BindingOrigin and prior.accepts(next) { continue; }
+            if next is BindingOrigin and self.same_origin(prior, next) { continue; }
+            @scope.fail(stmt, "Loop changes the origin of '${key}'.");
+        }
+    }
+    def same_origin(left : BindingOrigin, right : BindingOrigin) -> bool {
+        if left.path().is_empty() or right.path().is_empty() { return false; }
+        return CallRelations{"self", @rules.allowed()}.permits(left.path(), right.path(), true);
+    }
+    def loop_origins(stmt : Tree, inputs : LocalOrigins) -> LocalOrigins {
+        before = inputs.copy();
+        body = stmt.children().[-1];
+        changed = @reader.references(body).changes(body);
+        for name in changed {
+            value = inputs.get(name);
+            if value is not ProducedValue or not value.path().starts_with("#") { continue; }
+            typ = value.typ();
+            if typ is Nil { continue; }
+            entry = LoopOrigin{"${origin_key(stmt)}:${name}", typ, value.links()};
+            @values.track(entry);
+            before.[name] = entry;
+        }
+        return before;
+    }
+    def iterator_variable(pattern : Syntax, source : Syntax) {
+        origin = @values.read(source);
+        if origin is Nil {
+            @scope.fail(source, "Cannot establish the iterator's source region.");
+            return;
+        }
+        facts = @sites.at(pattern);
+        loop = facts.iteration();
+        if loop is Nil { err.raise("Missing checked iteration."); }
+        (element, region) = (loop.item(), loop.source());
+        path = origin_key(source);
+        if region is String { path = projected_path(origin.path(), ".${region}"); }
+        if region is Nil and not element.is_value() {
+            owner = facts.retaining();
+            if owner is String { @rules.allowed().append(Retention{owner, path}); }
+        }
+        self.bind_element(pattern, element, path);
+    }
+    def bind_element(pattern : Syntax, typ : ValueType, path : String) {
+        pattern = @scope.inner(pattern);
+        if pattern is Token {
+            placed = self.element_placement(pattern);
+            if placed is String { path = placed; }
+            if typ.is_value() { path = ""; }
+            @values.origins().[@scope.name(pattern)] = BindingOrigin{path, typ};
+            return;
+        }
+        targets = @scope.tuple_items(pattern);
+        if typ is TupleType {
+            types = typ.elements();
+            for (i, target) in targets.enumerate() { self.bind_element(target, types.[i], path); }
+            return;
+        }
+        if typ is AppliedType {
+            self.bind_element(targets.[0], typ.arguments().[0], "${path}.first");
+            self.bind_element(targets.[1], typ.arguments().[1], "${path}.second");
+            return;
+        }
+        @scope.fail(pattern, "Expected a tuple or Pair.");
+    }
+    def element_placement(pattern : Token) -> String? {
+        return @reader.placement(pattern);
+    }
+    def range_variable(pattern : Syntax, range : Tree) {
+        if not @values.scalar(range.children().[0]) or not @values.scalar(range.children().[2]) {
+            @scope.fail(range, "Unknown range endpoint effects.");
+        }
+        name = @scope.name(pattern);
+        @values.origins().[name] = BindingOrigin{"", ValueType{32}};
+    }
+
+    def resource(resource : ResourceSite, init : bool) {
+        (stmt, name) = (resource.site(), resource.local().name());
+        local = resource.local();
+        if local is ResourceLocal {
+            holder = local.allocation().owner();
+            if holder is String { @sites.at(stmt).retain(holder); }
+        }
+        if init and not @values.checking() {
+            before = @values.origins();
+            @values.origins() = before.copy();
+            self.store(stmt, name, resource.input(), @values.origins());
+            self.initializer_block(resource.body(), before);
+            return;
+        }
+        owner = @values.value(resource.input());
+        if owner is Nil {
+            @scope.fail(resource.source(), "Cannot establish the resource's storage.");
+        }
+        if owner is BindingOrigin { self.resource_body(resource, owner, init); }
+    }
+    def resource_body(resource : ResourceSite, owner : BindingOrigin, init : bool) {
+        (stmt, name) = (resource.site(), resource.local().name());
+        typ = owner.typ();
+        target = resource.local().typ();
+        if typ is ValueType and typ != target { owner = owner.narrowed(target); }
+        if owner is ProducedValue {
+            @values.track(owner);
+            self.resource_owner(stmt, owner);
+        }
+        methods = resource.scope().methods();
+        enter = RegionCall{stmt, owner, methods.acquire()};
+        leave = RegionCall{stmt, owner, methods.release()};
+        if not @values.method_call(enter, "", false) or not @values.method_call(leave, "", false) {
+            @scope.fail(stmt, "Unverified resource contract.");
+        }
+        previous = @values.origins().get(name);
+        @values.origins().[name] = owner;
+        resource.body().check(self, init);
+        if previous is BindingOrigin { @values.origins().[name] = previous; }
+        else { @values.origins().remove(name); }
+    }
+    def resource_owner(site : Syntax, value : ProducedValue) {
+        holder = @sites.at(site).retaining();
+        if holder is Nil { return; }
+        @values.check_owner(site, value, ReceiverPlacement{holder, false});
+    }
+
+    def handled(handler : HandlerSite, init : bool) {
+        if init and not @values.checking() {
+            handler.body().check(self, true);
+            return;
+        }
+        inside = @values.origins().copy();
+        for binding in handler.scope().group() {
+            name = binding.effect().name();
+            inside.[name] = self.installed(binding, handler.handled());
+        }
+        outer = @values.origins();
+        @values.origins() = inside;
+        self.bind_continuation(handler.scope().channel());
+        handler.body().check(self, init);
+        @values.origins() = outer;
+        @placed.clear();
+        handler.body().mutations(self);
+    }
+    def bind_continuation(name : String?) {
+        if name is Nil { return; }
+        effect = @values.origins().get(name);
+        if effect is not HandlerOrigin { return; }
+        @values.origins().["cont"] = BindingOrigin{effect.continuation(), nil};
+    }
+    def local_handler(value : Tree) -> BindingOrigin? {
+        if not constructs_object(value) { return nil; }
+        typ = @values.fresh_type(value);
+        if typ is Nil { return nil; }
+        return BindingOrigin{origin_key(value), typ};
+    }
+    def handler_origin(input : ValueSite) -> BindingOrigin {
+        site = input.site();
+        value = @scope.inner(site);
+        origin = @values.value(input);
+        if origin is Nil and value is Tree { origin = self.local_handler(value); }
+        if origin is BindingOrigin { return origin; }
+        err.raise(@scope.error(site, "Cannot establish the handler's region."));
+    }
+    def installed(binding : HandlerBinding, body : Syntax) -> HandlerOrigin {
+        effect = binding.effect();
+        site = binding.input().site();
+        origin = self.handler_origin(binding.input());
+        path = effect.continuation_at(origin.path());
+        // An abort handler can be captured by a different, resumable handler.
+        // Check its references even when its final storage is still undecided.
+        local = not effect.retains() and @rules.locals().contains(origin.path());
+        if origin is ProducedValue and (local or effect.private_storage()) {
+            @values.check_owner(site, origin, ReceiverPlacement{path, false});
+        }
+        parent = @values.origins().get(effect.name());
+        if effect.forwarded() and parent is HandlerOrigin { path = parent.continuation(); }
+        if effect.private_storage() and effect.retains() and not effect.forwarded() {
+            self.private_handler(path, origin.path(), body);
+        }
+        return HandlerOrigin{origin.path(), effect.typ(), path};
+    }
+    def private_handler(queue : String, handler : String, body : Syntax) {
+        @rules.allowed().append(Retention{queue, handler});
+        for (name, origin) in @values.origins() {
+            if origin.scalar() or not mentions(body, name) { continue; }
+            @rules.allowed().append(Retention{queue, origin.path()});
+        }
+        for effect in effective_handlers(@reader.signature().handlers()) {
+            @rules.allowed().append(Retention{queue, effect.region_name()});
+        }
+    }
+
+    def initializer_block(body : ResolvedBlock, before : LocalOrigins) {
+        body.check(self, true);
+        @values.origins() = before;
+        body.mutations(self);
+    }
+    def hide_pattern(node : Syntax) {
+        if node is Token { @values.origins().remove(node.text().to_string()); }
+        if node is Tree { for item in node.children() { self.hide_pattern(item); } }
+    }
+
+    def check(site : Syntax, rule : RegionRelation) {
+        if rule is Retention { return; }
+        if @values.path(rule.left()) == @values.path(rule.right()) { return; }
+        if self.produced_equality(rule) { return; }
+        if FieldParameters{@reader.signature().params()}.connects(rule) {
+            left = @values.path(rule.left()) == rule.left();
+            if left and @values.path(rule.right()) == rule.right() { return; }
+        }
+        if self.placed(rule.left()) and self.placed(rule.right()) { return; }
+        if self.initialized_from(rule.left(), rule.right()) { return; }
+        if self.initialized_from(rule.right(), rule.left()) { return; }
+        @scope.fail(site, "Cannot establish ${rule.left()} == ${rule.right()}.");
+    }
+    def produced_equality(rule : RegionRelation) -> bool {
+        // Only evidence from evaluated expressions can prove an initializer's
+        // invariant. The class declaration itself is the obligation here.
+        (left, right) = (@values.path(rule.left()), @values.path(rule.right()));
+        if left.is_empty() or right.is_empty() { return false; }
+        actual = [] of RegionRelation;
+        for value in @values.origins().values() {
+            if value is not ProducedValue { continue; }
+            for edge in value.placed(value.path()) { if edge is Equality { actual.append(edge); } }
+        }
+        if actual.is_empty() { return false; }
+        for edge in @rules.allowed() {
+            if edge is Equality and edge.left().starts_with("#") { actual.append(edge); }
+        }
+        proof = CallRelations{"self", actual};
+        return proof.permits(left, right, true);
+    }
+    def placed(path : String) -> bool {
+        dot = path.index_of(".");
+        if dot is i32 { path = path.slice_bytes(0, dot).to_string(); }
+        return @placed.contains(path);
+    }
+    def initialized_from(fresh : String, field : String) -> bool {
+        if fresh != "self" and not self.placed(fresh) { return false; }
+        source = @values.path(field);
+        inputs = FieldParameters{@reader.signature().params()};
+        formal = inputs.index(field);
+        params = @reader.signature().params();
+        if source == field and formal is i32 and params.[formal].typ() is NamedType {
+            return true;
+        }
+        for p in @reader.signature().params() {
+            if p.name().starts_with("@") or not contains_path(p.name(), source) { continue; }
+            return CallRelations{"self", @rules.allowed()}.permits(fresh, source, true);
+        }
+        return false;
+    }
+    def fresh_field(node : Syntax) -> bool {
+        if node is not Tree { return false; }
+        if constructs_buffer(node) {
+            count = self.buffer_count(node);
+            return count is Syntax and @values.scalar(count);
+        }
+        if node.label() == "array" {
+            items = node.children().[1];
+            return items is Tree and items.label() == "no_expressions";
+        }
+        if node.label() != "construct" { return false; }
+        args = node.children().[2];
+        if args is Tree and args.label() == "no_expressions" { return true; }
+        if args is not Tree or args.label() != "expressions" { return false; }
+        for arg in @scope.comma_list(args.children().[0], "one_expression", "more_expressions") {
+            if not @values.scalar(arg) { return false; }
+        }
+        return true;
+    }
+    def replaces_field(name : String, node : Syntax) -> bool {
+        if not name.starts_with("@") { return false; }
+        dest = @values.origins().get(name);
+        if dest is Nil { return false; }
+        typ = dest.typ();
+        value = @scope.inner(node);
+        if typ is NullableType and value is Token and value.text() == "nil" { return true; }
+        if typ is NamedType and @reader.signature().name() != "init" {
+            return empty_replacement(@scope, typ, @scope.inner(node));
+        }
+        if typ is not BufferType { return false; }
+        count = self.buffer_count(@scope.inner(node));
+        return count is Syntax and (not @values.checking() or @values.scalar(count));
+    }
+    def buffer_count(node : Syntax) -> Syntax? {
+        if node is not Tree or not constructs_buffer(node) { return nil; }
+        args = @values.arguments(node.children().[2]);
+        if args.size() == 1 { return args.first(); }
+        return nil;
+    }
+}

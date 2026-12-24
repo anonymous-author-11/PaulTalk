@@ -1,0 +1,199 @@
+import backend.llvm, backend.tools, backend.release_passes, graph.Digraph, digest.sha256;
+
+extern def ptalkSplitModule(module : i64, count : i32, parts : Buffer[i64])
+extern def LLVMIsAFunction(value : i64) -> i64
+
+// LLVM normally keeps all users of a private helper in one object. Give
+// shared helpers an identity unique to the defining translation unit.
+// The first strong definition already has to be unique across the link.
+class PartitionNames {
+    @module : LLVMModule
+
+    def init(@module : LLVMModule) {}
+
+    def prepare() -> bool {
+        fn = LLVMGetFirstFunction(@module.handle());
+        while fn != 0 {
+            if LLVMGetLinkage(fn) == 0 and LLVMIsDeclaration(fn) == 0 { break; }
+            fn = LLVMGetNextFunction(fn);
+        }
+        if fn == 0 { return false; }
+        prefix = SHA256{@module.name(fn).bytes()}.hex();
+        fn = LLVMGetFirstFunction(@module.handle());
+        while fn != 0 {
+            if LLVMGetLinkage(fn) == 8 { self.share(fn, prefix); }
+            fn = LLVMGetNextFunction(fn);
+        }
+        return true;
+    }
+    def share(fn : i64, prefix : String) {
+        if LLVMGetComdat(fn) != 0 { return; }
+        use = LLVMGetFirstUse(fn);
+        if use == 0 or LLVMGetNextUse(use) == 0 { return; }
+        name = "_part_${prefix}_${@module.name(fn)}";
+        LLVMSetValueName2(fn, name.c_string(), name.byte_length() as i64);
+        LLVMSetLinkage(fn, 0);
+        LLVMSetVisibility(fn, 1);
+    } ~> no_alias
+}
+
+// LLVM requires localrecover and the function owning the recovered stack slot
+// to be defined in the same module. Its splitter already keeps COMDATs together.
+// Use that constraint during partitioning, then restore the original definitions.
+class PartitionPlan {
+    @members : Array[String]
+
+    def init() { @members = []; }
+
+    def prepare(module : LLVMModule) -> bool {
+        if not self.group_frames(module) { return false; }
+        if PartitionNames{module}.prepare() { return true; }
+        self.restore(module);
+        return false;
+    }
+    def group_frames(module : LLVMModule) -> bool {
+        if module.has_assembly() { return false; } // Assembly can define a symbol local to its object.
+        recover = module.function("llvm.localrecover");
+        return recover == 0 or self.group(module, recover);
+    }
+    def group(module : LLVMModule, recover : i64) -> bool {
+        edges = Digraph[i64]{};
+        use = LLVMGetFirstUse(recover);
+        while use != 0 {
+            call = LLVMIsACallInst(LLVMGetUser(use));
+            if call == 0 or not Self.connect(edges, call) { return false; }
+            use = LLVMGetNextUse(use);
+        }
+        for group in edges.dependency_order() { self.bind(module, group); }
+        return true;
+    }
+    def Self.connect(edges : Digraph[i64], call : i64) -> bool {
+        owner = LLVMIsAFunction(LLVMGetOperand(call, 0));
+        if owner == 0 { return false; }
+        user = LLVMGetBasicBlockParent(LLVMGetInstructionParent(call));
+        if user == owner { return true; }
+        (a, b) = (LLVMGetComdat(owner), LLVMGetComdat(user));
+        if a != 0 or b != 0 { return a == b; }
+        edges.add_edge(owner, user);
+        edges.add_edge(user, owner);
+        return true;
+    }
+    def bind(module : LLVMModule, group : Array[i64]) {
+        length = Buffer[i64]{1};
+        key = LLVMGetValueName2(group.[0], length);
+        tag = LLVMGetOrInsertComdat(module.handle(), key);
+        for member in group {
+            @members.append(module.name(member));
+            LLVMSetComdat(member, tag);
+        }
+    }
+    def restore(module : LLVMModule) {
+        for name in @members {
+            fn = module.function(name);
+            if fn != 0 and LLVMIsDeclaration(fn) == 0 { LLVMSetComdat(fn, 0); }
+        }
+    }
+}
+
+class Partitions extends Resource {
+    @count : i32
+    @parts : Buffer[i64]
+
+    def init(module : LLVMModule, @count : i32) {
+        @parts = Buffer{@count};
+        ptalkSplitModule(module.handle(), @count, @parts);
+    }
+
+    def part(i : i32) -> LLVMModule { return LLVMModule{@parts.[i]}; }
+
+    def write(work : Path, plan : PartitionPlan) {
+        for i in 0..@count {
+            module = self.part(i);
+            plan.restore(module);
+            module.preserve_frames();
+            module.save(work / "${i}.bc");
+        }
+    }
+    def release() {
+        for i in 0..@count { LLVMDisposeModule(@parts.[i]); }
+    }
+}
+
+class ParallelCodegen {
+    @tools : Toolchain
+    @jobs : i32
+    @work : Path
+    @passes : ReleasePasses
+    getter @passes
+
+    def init(@tools : Toolchain, @jobs : i32, @work : Path, @passes : ReleasePasses) {}
+
+    // Partition by the size of the reachable program, independently of -j.
+    def Self.partitions(input : Path) -> i32 {
+        chunks = FileSystem.info(input).byte_length() / (256 * 1024);
+        if chunks >= 8 { return 8; }
+        if chunks >= 4 { return 4; }
+        if chunks >= 2 { return 2; }
+        return 1;
+    }
+    def split(module : LLVMModule) -> bool {
+        if @passes.count() < 2 { return false; }
+        module.run("globaldce");
+        plan = PartitionPlan{};
+        if not plan.prepare(module) { return false; }
+        taking parts = Partitions{module, @passes.count()} { parts.write(@work, plan); }
+        return true;
+    }
+    def optimize(flags : Array[String]) -> Array[String] {
+        outputs = Array[String]{@passes.count()};
+        commands = Array[Command]{@passes.count()};
+        for i in 0..@passes.count() {
+            target = (@work / "${i}.opt.bc").to_string();
+            command = @tools.command("opt").args(flags).arg(@work / "${i}.bc");
+            commands.append(command.arg("-o").arg(target));
+            outputs.append(target);
+        }
+        run_batches(commands, @jobs);
+        return outputs;
+    }
+    def archive(inputs : Array[String], destination : Path, flags : Array[String]) {
+        parts = ObjectParts{@tools, @jobs, @work}.compile(inputs, flags);
+        file = @work / "program.a";
+        args = Array[String]{parts.size() + 2};
+        args.append("rcsD").append(file.to_string());
+        for part in parts { args.append(part.to_string()); }
+        @tools.run("llvm-ar", args);
+        FileSystem.publish_if_absent(file, destination);
+    }
+}
+
+class ObjectParts {
+    @tools : Toolchain
+    @jobs : i32
+    @work : Path
+
+    def init(@tools : Toolchain, @jobs : i32, @work : Path)
+
+    def compile(inputs : Array[String], flags : Array[String]) -> Array[Path] {
+        outputs = Array[Path]{inputs.size()};
+        commands = Array[Command]{inputs.size()};
+        for (i, source) in inputs.enumerate() {
+            target = @work / "${i}.o";
+            command = @tools.command("llc").args(flags).arg(source);
+            commands.append(command.arg("-o").arg(target));
+            outputs.append(target);
+        }
+        run_batches(commands, @jobs);
+        return outputs;
+    }
+}
+
+def run_batches(commands : Array[Command], count : i32) {
+    pending = Array[Command]{Math.min(count, commands.size())};
+    for (i, command) in commands.enumerate() {
+        pending.append(command);
+        if pending.size() < count and i + 1 < commands.size() { continue; }
+        run_commands(pending);
+        pending.clear();
+    }
+}

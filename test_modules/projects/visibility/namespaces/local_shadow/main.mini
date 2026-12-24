@@ -1,0 +1,7 @@
+import util;
+class Box {
+
+    def init()
+
+}
+value : Box = Box{};

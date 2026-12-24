@@ -1,0 +1,14 @@
+class Resource {
+
+    def init() uses () {}
+    def acquire() uses () { print(1); }
+    def release() uses () { print(3); }
+
+}
+
+taking r = Resource{} { print(2); }
+
+def unused() uses () { print(999); }
+
+job = Coro{unused};
+job.cancel();

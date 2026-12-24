@@ -1,0 +1,53 @@
+import file_system, io;
+
+def show(pattern : String) {
+    taking entries = FileSystem.glob("tree", pattern) {
+        for entry in entries { IO.print("${pattern}|${entry.path()}"); }
+    }
+}
+
+for pattern in ["*", "**", "*.mini", "**/*.mini", "src/**/*.mini", "src/*.mini",
+    "src/?oot.mini", "[a-c]*.mini", "[!a]*.mini", "\\[x\\].mini",
+    "\u00e9?.mini", "?.mini", "**/", "**/**/leaf.*", "absent/**"] {
+    show(pattern);
+}
+
+def count(entries : Iterator[Entry]) -> i32 {
+    total = 0;
+    for entry in entries { total = total + 1; }
+    return total;
+}
+
+query = FileSystem.glob(Path{"tree"}, "**/*.mini");
+first = query.iterator();
+second = query.iterator();
+taking entries = query {
+    IO.print(first.next() is Entry);
+    IO.print(count(second));
+    IO.print(count(first));
+    for entry in entries { break; }
+}
+query.release();
+IO.print(first.next() is Nil and second.next() is Nil);
+begin query.iterator() with err (e : Exception) => { IO.print(e is FSErr); };
+
+query = FileSystem.glob("tree", "**");
+iterator = query.iterator();
+begin {
+    taking entries = query {
+        iterator.next();
+        err.raise("stop");
+    }
+} with err (e : Exception) => { IO.print("aborted"); };
+IO.print(iterator.next() is Nil);
+
+for pattern in ["", "/x", "../*", "[", "[z-a]", "\\"] {
+    begin FileSystem.glob("tree", pattern) with err (e : Exception) => { IO.print(e is FSErr); };
+}
+for root in ["missing", "tree/a.mini", "tree/linked"] {
+    begin {
+        taking entries = FileSystem.glob(root, "**") { entries.iterator(); }
+    } with err (e : Exception) => { IO.print(e is FSErr); };
+}
+FileSystem.remove_tree("tree");
+IO.print(FileSystem.read("outside/keep"));

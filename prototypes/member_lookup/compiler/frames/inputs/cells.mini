@@ -1,0 +1,69 @@
+import frames.access;
+import frames.results.frame;
+import swiss.swiss_map;
+
+class FrameCell {
+
+    abstract def emit(code : Emitter, values : Array[i32], dest : Destination) -> i32
+
+}
+
+// Operands have already been evaluated and packed for the native entry.
+class ArgumentCell extends FrameCell {
+    @index : i32
+    @source : StoredRegion
+    @type : String
+    getter @index
+
+    def init(@index : i32, @source : StoredRegion, @type : String) {}
+
+    def emit(code : Emitter, values : Array[i32], dest : Destination) -> i32 {
+        object = wrap_operand(code, values.[@index], @type);
+        return @source.emit(code, object);
+    }
+}
+
+class ErasedBufferCell extends ArgumentCell {
+    def emit(code : Emitter, values : Array[i32], dest : Destination) -> i32 {
+        value = wrap_operand(code, values.[@index], @type);
+        payload = code.next_value();
+        out = code.out();
+        out << "%v${payload} = llvm.getelementptr %v${value}[1] ";
+        out << ": (!ptr) -> !ptr, !ptr\n";
+        return @source.emit(code, payload);
+    }
+}
+
+class ArgumentCells {
+    @slots : Array[i32]
+    @arguments : Map[i32, FrameCell]
+
+    def init(@slots : Array[i32], @arguments : Map[i32, FrameCell]) {}
+
+    def group(code : Emitter, dest : Destination, values : Array[i32]) -> i32 {
+        table = output_group(code, dest);
+        cells = RegionTable{code, @slots.size()};
+        for (i, slot) in @slots.enumerate() {
+            arg = @arguments.get(i);
+            if arg is FrameCell { cells.append(arg.emit(code, values, dest)); }
+            else { cells.copy(table, slot); }
+        }
+        return cells.finish();
+    }
+}
+
+// An absent field has no existing object whose region can be queried.
+class NullableArgumentCell extends ArgumentCell {
+    def emit(code : Emitter, values : Array[i32], dest : Destination) -> i32 {
+        object = wrap_operand(code, values.[@index], @type);
+        empty = nil_value(code, object);
+        cell = code.next_value();
+        out = code.out();
+        out << "%v${cell} = scf.if %v${empty} -> (!ptr) {\n";
+        fallback = region_cell(code, dest.region(code));
+        out << "scf.yield %v${fallback} : !ptr\n} else {\n";
+        present = @source.emit(code, object);
+        out << "scf.yield %v${present} : !ptr\n}\n";
+        return cell;
+    }
+}

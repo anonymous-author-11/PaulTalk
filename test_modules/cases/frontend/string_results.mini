@@ -1,0 +1,21 @@
+import string;
+
+def receiver_type() -> String { return "!llvm.struct<(ptr, ptr, i64, i32, i32)>"; }
+def width_name(n : i32) -> String { return "i${n}"; }
+
+class Width {
+    @width : i32
+    getter @width
+
+    def init(@width : i32) {}
+    def widen() { @width = @width + 1; }
+
+    def ir_type() -> String {
+        if @width == 0 { return "()"; }
+        return "i${@width}";
+    }
+    def name() -> String {
+        if @width == 1 { return "bool"; }
+        return self.ir_type();
+    }
+}

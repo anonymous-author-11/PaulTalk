@@ -1,0 +1,12 @@
+import std;
+import paultalk_parser;
+
+src = "x = @;";
+result = parse_paultalk_resilient(src);
+formatted = result.formatted_errors(src);
+
+IO.print(result.errors().size() > 0);
+IO.print(formatted.contains("Parse error at line 1, column 5:"));
+IO.print(formatted.contains("Expected identifier after '@'."));
+IO.print(formatted.contains("1 | x = @;"));
+IO.print(formatted.contains("^"));

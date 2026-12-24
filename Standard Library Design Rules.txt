@@ -12,7 +12,9 @@ Lots of design decisions in other languages are driven by their own unique const
 
 3. Short suggestive names are better than verbose names
 
-Example: "Sequence" is a better name than "OrderedCollection". (This isn't to pass judgment on whether Sequence is even a good abstraction.) This is not a language where everything needs to be explicit in the name. Additionally, names can be good even if the names haven't been used in a programming context before. I would even encourage some charming colloquial names if they fit the abstraction. 
+Example: "Sequence" is a better name than "OrderedCollection". (This isn't to pass judgment on whether Sequence is even a good abstraction.) This is not a language where everything needs to be explicit in the name. Additionally, names can be good even if the names haven't been used in a programming context before. I would even encourage some charming colloquial names if they fit the abstraction.
+
+Class names should be nouns, not verbs.
 
 4. Place methods at the appropriate abstraction level
 

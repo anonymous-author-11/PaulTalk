@@ -1,0 +1,81 @@
+import sensors;
+
+no_export GetSystemTimes, K32GetPerformanceInfo;
+
+extern def GetSystemTimes(idle : Buffer[i64], kernel : Buffer[i64], user : Buffer[i64]) -> i32
+extern def K32GetPerformanceInfo(info : Buffer[u32], size : u32) -> i32
+
+class Processor extends Sensor {
+
+    def init() {}
+
+    def times() -> Tuple[i64, i64] {
+        idle = Buffer[i64]{1};
+        kernel = Buffer[i64]{1};
+        user = Buffer[i64]{1};
+        if GetSystemTimes(idle, kernel, user) == 0 { err.raise("CPU counters unavailable."); }
+        return (idle.[0], kernel.[0] + user.[0]);
+    }
+    def run() -> f64 {
+        (start_idle, start) = self.times();
+        Clock.sleep(1000);
+        (end_idle, end) = self.times();
+        total = end - start;
+        if total <= 0 { return 0.0; }
+        return ((total - (end_idle - start_idle)) as f64) * 100.0 / (total as f64);
+    }
+}
+
+// PERFORMANCE_INFORMATION on Win64 begins with a padded DWORD, then
+// ten SIZE_T values, followed by handle, process and thread counts.
+class SystemCounter extends Sensor {
+
+    def init() {}
+
+    abstract def value(info : Buffer[u32]) -> f64
+
+    def run() -> f64 {
+        Clock.sleep(1000);
+        info = Buffer[u32]{26};
+        if K32GetPerformanceInfo(info, 104) == 0 { err.raise("System counters unavailable."); }
+        return self.value(info);
+    }
+}
+
+class Memory extends SystemCounter {
+
+    def init() {}
+
+    def pages(info : Buffer[u32], index : i32) -> i64 {
+        return (info.[index] as i64) + ((info.[index + 1] as i64) << 32);
+    }
+    def value(info : Buffer[u32]) -> f64 {
+        total = self.pages(info, 8);
+        free = self.pages(info, 10);
+        return (total - free) as f64 * 100.0 / (total as f64);
+    }
+}
+
+class Processes extends SystemCounter {
+
+    def init() {}
+    def value(info : Buffer[u32]) -> f64 { return info.[23] as f64; }
+
+}
+
+class Threads extends SystemCounter {
+
+    def init() {}
+    def value(info : Buffer[u32]) -> f64 { return info.[24] as f64; }
+
+}
+
+def machine(extra : Array[String], tls : Encryption) -> Array[Feed] {
+    feeds = Array[Feed]{4 + extra.size()};
+    feeds.append(Feed{"cpu", "CPU usage", "percent", Processor{}});
+    feeds.append(Feed{"memory", "Memory", "percent", Memory{}});
+    feeds.append(Feed{"processes", "Processes", "count", Processes{}});
+    feeds.append(Feed{"threads", "Threads", "count", Threads{}});
+    for spec in extra { feeds.append(Feed.remote(spec, tls)); }
+    return feeds;
+}

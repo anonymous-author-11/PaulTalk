@@ -1,0 +1,24 @@
+import backend.tools, io;
+
+def stat_calls(tools : Toolchain, triple : String) {
+    target = tools.target(triple);
+    for name in target.runtime("region") {
+        text = FileSystem.read_text(tools.runtime() / "${name}.ll");
+        if not text.contains("@ptalk_lstat(") { continue; }
+        calls(text);
+    }
+}
+
+def calls(text : String) {
+    for line in text.lines() {
+        if line.contains("call i32 @lstat(") { IO.print("lstat"); }
+        if line.contains("call i32 @\"lstat$INODE64\"(") { IO.print("lstat$INODE64"); }
+    }
+}
+
+root = Environment.get("PTALK_HOME");
+if root is Nil { err.raise("Missing compiler tools."); }
+home = Path{root};
+tools = Toolchain.new(home, home / "data_files");
+stat_calls(tools, "x86_64-apple-darwin");
+stat_calls(tools, "aarch64-apple-darwin");

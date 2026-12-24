@@ -1,0 +1,112 @@
+import declarations.signature, types.tuples;
+
+class Cast extends Expr {
+    @value : Expr
+    @typ : ValueType
+    getters @value, @typ
+
+    def init(@value : Expr, @typ : ValueType) {}
+    def needs_handlers() -> bool { return @value.needs_handlers(); }
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        arg = @value.emit(code);
+        from = @value.typ();
+        op = numeric_cast(lane_type(from), lane_type(@typ));
+        if op.is_empty() { return arg; }
+        id = code.next_value();
+        code.out() << "%v${id} = ${op} %v${arg} : ${from.ir_type()} to ${@typ.ir_type()}\n";
+        return id;
+    }
+}
+
+def numeric_cast(from : ValueType, to : ValueType) -> String {
+    if from is FloatType and to is not FloatType {
+        if to is UnsignedInteger { return "arith.fptoui"; }
+        return "arith.fptosi";
+    }
+    if from is not FloatType and to is FloatType {
+        if from is UnsignedInteger { return "arith.uitofp"; }
+        return "arith.sitofp";
+    }
+    if from.width() == to.width() { return ""; }
+    if from.width() < to.width() { return extension(from); }
+    if to is FloatType { return "arith.truncf"; }
+    return "arith.trunci";
+}
+
+class NumericUnionCast extends Expr {
+    @value : Expr
+    @from : UnionType
+    @typ : ValueType
+    getter @typ
+
+    def init(@value : Expr, @from : UnionType, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        left = @from.left();
+        a = self.member(code, raw, left);
+        b = self.member(code, raw, @from.right());
+        id = code.next_value();
+        out = code.out();
+        out << "%tag${id} = llvm.extractvalue %v${raw}[0] : ${@from.ir_type()}\n";
+        out << "%left${id} = llvm.mlir.addressof @\"${left.symbol()}\" : !ptr\n";
+        out << "%test${id} = llvm.icmp \"eq\" %tag${id}, %left${id} : !ptr\n";
+        out << "%v${id} = arith.select %test${id}, %v${a}, %v${b} : ${@typ.ir_type()}\n";
+        return id;
+    }
+    def member(code : Emitter, raw : i32, typ : ValueType) -> i32 {
+        value = numeric_member(code, raw, @from, typ);
+        return Cast{Operand{typ, value}, @typ}.emit(code);
+    }
+}
+
+// Conversion of individual components must evaluate the source expression only once.
+class ConvertedValue extends Expr {
+    @source : SavedOperand
+    @converted : Expr
+
+    def init(@source : SavedOperand, @converted : Expr) {}
+    def typ() -> ValueType { return @converted.typ(); }
+    def width() -> i32 { return @converted.width(); }
+    def trace(inputs : ValueSources) { inputs.include(@converted); }
+    def tuple_sources() -> Array[Expr]? { return @converted.tuple_sources(); }
+
+    def emit(code : Emitter) -> i32 {
+        @source.evaluate(code);
+        typ = self.typ();
+        if typ is not NullableType { return @converted.emit(code); }
+        raw = @source.emit(code);
+        ptr = code.next_value();
+        out = code.out();
+        out << "%v${ptr} = \"mid.wrap\"(%v${raw}) : (${@source.typ().ir_type()}) -> !ptr\n";
+        test = nil_value(code, ptr);
+        id = code.next_value();
+        shape = typ.ir_type();
+        out << "%v${id} = scf.if %v${test} -> (${shape}) {\n";
+        empty = NullableValue{typ, nil}.emit(code);
+        out << "scf.yield %v${empty} : ${shape}\n} else {\n";
+        packed = @converted.emit(code);
+        out << "scf.yield %v${packed} : ${shape}\n}\n";
+        return id;
+    }
+}
+
+class PresentValue extends Expr {
+    @source : SavedOperand
+    @storage : NullableType
+
+    def init(@source : SavedOperand, @storage : NullableType) {}
+    def typ() -> ValueType { return @storage.element(); } ~> { ret == @storage.element }
+    def width() -> i32 { return self.typ().width(); }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @source.emit(code);
+        if self.width() > 0 { return numeric_member(code, raw, @storage, self.typ()); }
+        ptr = code.next_value();
+        code.out() << "%v${ptr} = \"mid.wrap\"(%v${raw}) : (${@storage.ir_type()}) -> !ptr\n";
+        return reference_payload(code, ptr, @storage, self.typ());
+    }
+}

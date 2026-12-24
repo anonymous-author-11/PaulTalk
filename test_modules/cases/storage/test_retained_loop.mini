@@ -1,0 +1,30 @@
+import array;
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+    def Self.make(value : i32) -> Self { return Self{value}; } ~> no_alias
+
+}
+
+class Row {
+    @item : Item
+    getter @item
+
+    def init(@item : Item) {}
+
+}
+
+def collect() {
+    rows = Array[Row]{3};
+    for i in 1..4 {
+        item = Item.make(i);
+        row = Row{item};
+        rows.append(row);
+    }
+    for row in rows { print(row.item().value()); }
+} ~> no_alias
+
+collect();

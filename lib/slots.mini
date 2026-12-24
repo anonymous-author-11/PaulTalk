@@ -1,0 +1,42 @@
+import range, exception;
+
+// Slots are addressed by number. A vacancy leaves the later numbers intact.
+// The extent is one past the last assigned index, including cleared slots.
+class Slots[T] {
+    $elems : Region[T]
+    @items : Buffer[T?]
+    @extent : i32
+    @capacity : i32
+    regions { $elems == @items }
+    getter @extent
+
+    def init(@capacity : i32) {
+        if @capacity < 0 { err.raise("Negative slot capacity."); }
+        @extent = 0;
+        @items = Buffer{@capacity};
+    }
+
+    def indices() -> Range { return 0..@extent; } ~> no_alias
+
+    def get(index : i32) -> T? {
+        if index < 0 or index >= @extent { return nil; }
+        return @items.[index];
+    } ~> { ret holds $elems }
+
+    def []=(index : i32, value : T?) {
+        if index < 0 or index == i32.max() { err.raise("Invalid slot number."); }
+        if index >= @capacity { self.grow(index + 1); }
+        if index >= @extent { @extent = index + 1; }
+        @items.[index] = value;
+    } ~> { $elems holds value }
+
+    def append(value : T?) { self.[@extent] = value; } ~> { $elems holds value }
+
+    def grow(count : i32) {
+        if @capacity <= i32.max() / 2 and count < @capacity * 2 { count = @capacity * 2; }
+        old = @items;
+        @items = Buffer{count};
+        @items.copy_from(old, 0, 0, @extent);
+        @capacity = count;
+    }
+}

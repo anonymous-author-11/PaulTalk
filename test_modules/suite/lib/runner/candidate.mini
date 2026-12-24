@@ -1,0 +1,134 @@
+import runner.compiler;
+
+// Both the development candidate and the self-reproduction check build
+// compiler/main.mini with tables generated from the checked-out grammar.
+class CompilerBuild {
+    @compiler : Path
+    @grammar : Path
+    @messages : Path
+    @tables : Path
+    @debug : bool
+    @backend : String
+
+    def init(@tables : Path, @debug : bool, @backend : String) {
+        @compiler = FileSystem.current_dir() / "compiler";
+        inputs = FileSystem.current_dir() / "lib/lr";
+        (@grammar, @messages) = (inputs / "paultalk.grammar", inputs / "paultalk.messages");
+    } ~> all_alias
+
+    def generate(cmd : Command) -> Command {
+        FileSystem.create_dirs(@tables);
+        return cmd.arg(@grammar).arg(@messages).arg(@tables / "scalar_tables.mini");
+    }
+    // The bootstrap test deliberately generates fresh tables. For ordinary
+    // test runs the exact generator binary and both inputs form a cache key.
+    def table(parser : Path, cache : String) -> Path {
+        generator = Hex.encode(SHA256.digest(parser));
+        grammar = Hex.encode(SHA256.digest(@grammar));
+        messages = Hex.encode(SHA256.digest(@messages));
+        key = Hex.encode(SHA256.digest("${generator}${grammar}${messages}"));
+        return Path{cache} / "test_tables" / key / "scalar_tables.mini";
+    }
+    def use(table : Path, cache : String) {
+        if not FileSystem.exists(table) {
+            text = FileSystem.read_text(@tables / "scalar_tables.mini");
+            publish_source(table, text);
+        }
+        // Compiler module names include the source path. Keep the same path
+        // when a rebuilt generator produces an identical table.
+        code = FileSystem.read_text(table);
+        @tables = generated_source(cache, table.basename().to_string(), code).dirname();
+    }
+    def build(compiler : String, cache : String, output : Path) -> Command {
+        cmd = Command{compiler}.arg("compile").arg(@compiler / "main.mini");
+        return self.link(cmd, cache, output);
+    }
+    def link(command : Command, cache : String, output : Path) -> Command {
+        command.arg("--build-dir").arg(cache).arg("-o").arg(output);
+        if @debug { command.arg("--debug"); }
+        command.arg("--backend").arg(@backend);
+        command.arg("--");
+        if host_system() == "windows" {
+            command.arg("executables/ptalk_mlir.lib").arg("bcrypt.lib");
+            command.arg("/Brepro").arg("/debug:none,symtab");
+        }
+        else { command.arg("executables/libptalk_mlir.so"); }
+        return self.environment(command);
+    }
+    def environment(cmd : Command) -> Command {
+        cmd.env("COMPILER_SRC", @compiler.to_string()).env("FRONTEND_TABLES", @tables.to_string());
+        return cmd.env("PTALK_PATH", "COMPILER_SRC${Path.list_separator()}FRONTEND_TABLES");
+    }
+}
+
+// Reuse the build cache across invocations. Never replace the installed
+// compiler or share the output executable between concurrent test runs.
+class Candidate {
+    @directory : Path
+    @driver : Compiler
+    @build : CompilerBuild
+    @events : Path
+
+    def init(@directory : Path, @driver : Compiler, @events : Path) {
+        @build = CompilerBuild{@directory / "tables", true, "region"};
+    } ~> all_alias
+
+    def compile() -> Path {
+        seed = @driver.executable();
+        sha = Hex.encode(SHA256.digest(Path{seed}));
+        info = "{\"event\":\"seed\",\"compiler\":${quoted(seed)},\"sha256\":${quoted(sha)}}\n";
+        FileSystem.write(@events, info);
+        source = Path{"lib/exhibits/parser_gen.mini"};
+        parser = @directory / "generator.exe";
+        command = @driver.compile(source, parser, true);
+        if host_system() == "windows" { command.args(["--", "/Brepro", "/debug:none,symtab"]); }
+        self.run(command, "Building the parser generator");
+        self.tables(parser);
+        image = @directory / "paultalk.exe";
+        cmd = @build.build(@driver.executable(), @driver.cache(), image);
+        self.run(cmd, "Compiling the current compiler sources");
+        return image;
+    }
+    def tables(parser : Path) {
+        file = @build.table(parser, @driver.cache());
+        if FileSystem.exists(file) {
+            line = "{\"event\":\"reuse\",\"table\":${quoted(file.to_string())}}\n";
+            FileSystem.append(@events, line);
+        }
+        else { self.run(@build.generate(Command{parser.to_string()}), "Generating parser tables"); }
+        @build.use(file, @driver.cache());
+    }
+    def companion(source : String, name : String) {
+        output = @directory / name;
+        if FileSystem.exists(output) { return; }
+        cmd = @driver.command().arg("compile").arg(source);
+        self.run(@build.link(cmd, @driver.cache(), output), "Building ${name}");
+    }
+    def rebuild(cache : String, output : Path, label : String) -> i64 {
+        duration = self.run(@build.build(@driver.executable(), cache, output), label);
+        if not FileSystem.exists(output) { err.raise("Missing output from ${label}."); }
+        return duration;
+    }
+    def run(command : Command, step : String) -> i64 {
+        args = json_strings(command.words());
+        name = quoted(step);
+        start = Clock.nanoseconds();
+        line = "{\"event\":\"build\",\"step\":${name},\"command\":${args},\"time_ns\":${start}}\n";
+        FileSystem.append(@events, line);
+        status = self.execute(command);
+        duration = Clock.nanoseconds() - start;
+        elapsed = seconds(duration);
+        end = "{\"event\":\"built\",\"step\":${name},\"status\":${status},";
+        end.extend("\"seconds\":${elapsed}}\n");
+        FileSystem.append(@events, end);
+        if status != 0 { err.raise("${step} failed with status ${status}."); }
+        return duration;
+    }
+    def execute(command : Command) -> i32 {
+        limit = @driver.compile_timeout();
+        taking child = command.spawn() {
+            if limit > 0 { return child.wait(limit).code(); }
+            return child.wait().code();
+        }
+    }
+}

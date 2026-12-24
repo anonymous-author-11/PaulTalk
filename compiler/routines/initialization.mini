@@ -1,0 +1,77 @@
+import declarations.module;
+
+// A field is safe to read when every path reaching the read has assigned it.
+// A nullable field starts out initialized, as do the runtime's hidden slots.
+class Initialization {
+    @owner : ClassDef?
+    @assigned : Array[bool]?
+
+    def init(sig : Signature, @owner : ClassDef?) {
+        if not sig.has_receiver() or sig.name() != "init" { return; }
+        owner = @owner;
+        if owner is Nil { err.raise("Missing initializer class."); }
+        fields = owner.fields();
+        assigned = Array[bool]{fields.size()};
+        for field in fields {
+            implicit = field is TypeSlot or field is RegionField;
+            assigned.append(implicit or field is IndirectField or field.typ() is NullableType);
+        }
+        @assigned = assigned;
+    }
+
+    def active() -> bool { return @assigned is not Nil; }
+
+    def can_initialize(field : Field) -> bool {
+        assigned = @assigned;
+        return assigned is Array[bool] and not assigned.[field.slot()];
+    }
+    def assign(field : Field) {
+        assigned = @assigned;
+        if assigned is Array[bool] { assigned.[field.slot()] = true; }
+    }
+    def read(module : ModuleReader, at : Syntax, field : Field) {
+        assigned = @assigned;
+        if assigned is Nil or assigned.[field.slot()] { return; }
+        hint = Advice{"Assign a value on every path that reaches this read."};
+        module.explain(at, "Read of an uninitialized field '${field.name()}'.", hint);
+    }
+    def require_all(module : ModuleReader, site : Syntax) {
+        (owner, assigned) = (@owner, @assigned);
+        if owner is Nil or assigned is Nil { return; }
+        names : Array[String]? = nil;
+        for field in owner.fields() {
+            if assigned.[field.slot()] { continue; }
+            if names is Nil { names = [] of String; }
+            names.append(field.name());
+        }
+        if names is Nil { return; }
+        if site is Tree and site.label() == "method" { site = site.children().[3]; }
+        title = "Uninitialized field '${names.[0]}'.";
+        tip = "Assign each field on every path out of the constructor.";
+        if names.size() > 1 {
+            title = "Uninitialized fields: ${", ".join(names)}.";
+            module.explain(site, title, Advice{tip});
+        }
+        decl = module.field_declaration(owner.node().children().[6], names.[0]);
+        if decl is Syntax {
+            note = Advice{tip};
+            note.add("Field declared here.", module.location(decl));
+            module.explain(site, title, note);
+        }
+        module.explain(site, title, Advice{tip});
+    }
+
+    def save() -> Array[bool]? {
+        assigned = @assigned;
+        if assigned is Nil { return nil; }
+        return assigned.copy();
+    }
+
+    def restore(before : Array[bool]?) { @assigned = before; }
+
+    def intersect(other : Array[bool]?) {
+        assigned = @assigned;
+        if assigned is Nil or other is Nil { return; }
+        for i in 0..assigned.size() { assigned.[i] = assigned.[i] and other.[i]; }
+    }
+}

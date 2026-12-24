@@ -1,0 +1,28 @@
+import io;
+
+class Stopper {
+    @total : i32
+    getter @total
+
+    def init() { @total = 0; }
+
+    def stop(value : i32) { @total = @total + value; }
+}
+
+def work(value : i32) uses also (stop : Stopper) {
+    ordinary = stop;
+    ordinary.stop(2);
+    stop.stop(value);
+    IO.print(999);
+} ~> no_alias
+
+stopper = Stopper{};
+stopper.stop(3);
+IO.print(stopper.total());
+
+begin {
+    work(7);
+    IO.print(998);
+} with stop stopper;
+
+IO.print(stopper.total());

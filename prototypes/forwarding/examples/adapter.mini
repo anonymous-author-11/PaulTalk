@@ -1,0 +1,24 @@
+class Named {
+
+    abstract def name() -> i32
+
+}
+
+class Other {
+
+    def init()
+    def name() -> i32 { return 7; }
+
+}
+
+class Child extends Named {
+    @other : Other
+    forwards @other
+
+    def init(@other : Other)
+
+}
+
+def read(item : Named) -> i32 { return item.name(); }
+
+print(read(Child{Other{}}));

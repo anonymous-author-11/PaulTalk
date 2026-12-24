@@ -1,0 +1,92 @@
+import handlers.program;
+import routines.reader;
+import routines.storage.lifetimes;
+
+def entry_point(scope : ModuleReader, tree : Syntax, symbol : String?) -> ProgramEntry? {
+    stmts = scope.statements(scope.tree(tree, "program").children().[1]);
+    body = Array[Syntax]{stmts.size()};
+    for stmt in stmts {
+        if stmt is Tree and module_declaration(stmt.label()) { continue; }
+        if symbol is Nil { scope.fail(stmt, "Executable statement outside the main module."); }
+        body.append(stmt);
+    }
+    if symbol is Nil { return nil; }
+    sig = Signature{"@\"program_body\"", "program_body", [] of Variable, ValueType{0}};
+    return EntryReader{scope, sig, nil}.program(symbol, body);
+}
+
+def module_declaration(label : Text) -> Bool {
+    return label == "import" or label == "no_export" or label == "alias"
+        or label == "class_statement" or label == "extern_statement"
+        or label == "function_statement";
+}
+
+class EntryReader extends RoutineReader {
+    @block : BlockStorage?
+
+    def is_entry() -> Bool { return true; }
+    def record_return(node : Tree) { self.fail(node, "Return outside a routine."); }
+
+    def default_destination(node : Syntax) -> Destination? {
+        return self.entry_storage();
+    }
+    def enclosing_storage() -> Destination? {
+        if @temporary is Destination { return @temporary; }
+        if @block is BlockStorage { return @block; }
+        return ResultRoot{};
+    }
+    def capture_source(typ : NamedType, capture : CaptureOwner) -> RegionSource {
+        return EnclosingRegion{self.entry_storage()};
+    }
+    def entry_storage() -> Destination {
+        local = @block;
+        if local is BlockStorage { return local.select(); }
+        return ResultRoot{};
+    }
+
+    def program(name : String, nodes : Array[Syntax]) -> ProgramEntry {
+        handlers = self.defaults();
+        body = Array[Statement]{nodes.size()};
+        self.sequence(nodes, nil, body);
+        routine = Routine{@signature, @locals, body};
+        return ProgramEntry{name, handlers, routine};
+    }
+    def sequence(nodes : Nodes, outer : ControlScope?, body : Array[Statement]) {
+        if @block is BlockStorage or @temporary is Destination or @bindings.handlers() is Handlers {
+            for node in nodes { body.append(self.statement(node, outer)); }
+            return;
+        }
+        uses = LastUses{self, nodes};
+        i = 0;
+        while i < nodes.size() {
+            node = nodes.[i];
+            end = uses.end(i, @bindings.variables());
+            loop = node is Tree and (node.label() == "while" or node.label() == "for");
+            private = end is i32 and (not loop or end != i);
+            if private and end is i32 { body.append(self.group(nodes, i, end, outer)); }
+            else { body.append(self.statement(node, outer)); }
+            if private and end is i32 { i = end; }
+            i = i + 1;
+        }
+    }
+    def group(nodes : Nodes, first : i32, last : i32, outer : ControlScope?) -> Statement {
+        region = BlockStorage{nodes.[first].start()};
+        @block = region;
+        body = Array[Statement]{last - first + 1};
+        for i in first...last { body.append(self.statement(nodes.[i], outer)); }
+        @block = nil;
+        if not region.used() { return Block{body}; }
+        for fn in abort_api() { @module.declare_external(fn); }
+        return LocalBlock{region, body};
+    }
+    def defaults() -> Array[DefaultHandler] {
+        error = external_class("ErrHandler", "lib.exception");
+        blocking = external_class("BlockingScheduler", "lib.scheduler");
+        return [self.default_handler(error), self.default_handler(blocking)];
+    }
+    def default_handler(typ : NamedType) -> DefaultHandler {
+        value = self.allocate(typ, self.init_slot(typ, 0), [] of Argument);
+        terminal = not CaptureOwner{}.resumable(@module, typ);
+        return DefaultHandler{value, terminal};
+    }
+}

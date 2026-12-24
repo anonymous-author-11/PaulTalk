@@ -79,6 +79,8 @@ def _parse_llvm_type(parser: AttrParser):
         return LLVMPointerType(LLVMPointerType.parse_parameters(parser))
     if parser.parse_optional_characters("array"):
         return LLVMArrayType(LLVMArrayType.parse_parameters(parser))
+    if parser.parse_optional_characters("struct"):
+        return LLVMStructType(LLVMStructType.parse_parameters(parser))
 
 
 def parse_llvm_type(parser: AttrParser):
@@ -798,10 +800,11 @@ class LoadOp(IRDLOperation):
     ptr: Operand = operand_def(LLVMPointerType)
 
     ordering = opt_prop_def(IntegerAttr[IntegerType])
+    alignment = opt_prop_def(IntegerAttr[IntegerType])
 
     dereferenced_value: OpResult = result_def()
 
-    def __init__(self, ptr: SSAValue | Operation, result_type: Attribute | None = None):
+    def __init__(self, ptr: SSAValue | Operation, result_type: Attribute | None = None, alignment: int | None = None):
         if result_type is None:
             ptr = SSAValue.get(ptr)
             assert isinstance(ptr.type, LLVMPointerType)
@@ -812,7 +815,8 @@ class LoadOp(IRDLOperation):
                 )
             result_type = ptr.type.type
 
-        super().__init__(operands=[ptr], result_types=[result_type])
+        props = {} if alignment is None else {"alignment":IntegerAttr(alignment, i64)}
+        super().__init__(operands=[ptr], properties=props, result_types=[result_type])
 
 
 @irdl_op_definition

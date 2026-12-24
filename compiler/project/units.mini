@@ -1,0 +1,120 @@
+import syntax.source_file, declarations.ranges, file_system, text.codec;
+
+// The record belongs to the checked source and its imports. Two different
+// records can point at the same code when their lowering inputs agree.
+class CompiledModule {
+    @directory : Path
+    @name : String
+    @code : Path?
+    @references : Text?
+    @calls : Text?
+    getters @directory, @name
+
+    def init(@directory : Path, @name : String) {}
+
+    def init(@directory : Path, @name : String, @code : Path, record : Decoder) {
+        @references = record.text();
+        @calls = record.text();
+    }
+
+    def record() -> Path { return @directory / @name; }
+
+    def ready() -> bool {
+        if @code is Path { return true; }
+        if not FileSystem.exists(self.record()) { return false; }
+        if FileSystem.exists(self.path()) { return true; }
+        @code = nil;
+        @references = nil;
+        @calls = nil;
+        return false;
+    } ~> all_alias
+    def read() -> Text {
+        input = Decoder{FileSystem.read_text(self.record())};
+        @code = @directory / input.text().to_string();
+        references = input.text();
+        @references = references;
+        @calls = input.text();
+        return references;
+    }
+    def publish(stage : Path, code : Path, names : Array[String], calls : String) {
+        // A concurrent reader must see the code before it can see this check.
+        file = stage / "imports";
+        record = Encoder{};
+        record.text(code.basename());
+        record.text("\0".join(names.sort()));
+        record.text(calls);
+        FileSystem.write(file, record.data());
+        FileSystem.publish_if_absent(file, self.record());
+    }
+    def path() -> Path {
+        if @code is Nil { self.read(); }
+        code = @code;
+        if code is Path { return code; }
+        err.raise("Missing compiled file for '${@name}'.");
+    }
+    def references() -> Text {
+        names = @references;
+        if names is Text { return names; }
+        return self.read();
+    }
+    def calls() -> Text {
+        if @code is Nil { self.read(); }
+        calls = @calls;
+        if calls is Text { return calls; }
+        err.raise("Missing dispatch information for '${@name}'.");
+    }
+}
+
+// A module part owns either a complete module, its shared declarations,
+// or a consecutive group of bodies. All three use the same module identity.
+class ModulePart {
+    @source : SourceFile
+    @id : String
+    @main : bool
+    @bodies : RoutineRange
+    @profile : bool
+    getters @source, @id, @main, @bodies, @profile
+    setter @profile
+
+    def init(@source : SourceFile, @id : String, @main : bool, @bodies : RoutineRange) {
+        @profile = false;
+    }
+
+    def Self.split(debug : bool, source : SourceFile) -> bool {
+        return debug and source.text().byte_length() >= 16384;
+    }
+    def weight() -> i64 {
+        if @bodies.complete() { return @source.text().byte_length() as i64; }
+        if @bodies.declarations() { return (@source.text().byte_length() / 4) as i64; }
+        return (@bodies.limit() - @bodies.first()) as i64;
+    }
+    def fingerprint(out : TextWriter, index : i32) {
+        out << @id << "\0" << @source.name() << "\0";
+        if @profile { out << "profile\0"; }
+        if @main { out << "main"; }
+        // The declaration part owns the top-level statements and generated
+        // accessors. Their locations can depend on any preceding body.
+        if @bodies.complete() or @bodies.declarations() {
+            out << @source.checksum();
+            return;
+        }
+        // An edit above an otherwise identical fragment can move its source lines.
+        (line, column) = @source.byte_position(@bodies.first());
+        out << "part ${index} ${line} ${column}\0";
+        out << @source.text().slice_bytes(@bodies.first(), @bodies.limit());
+    }
+}
+
+class ProjectInputs {
+    @imports : String
+    @sources : Indexed[SourceFile]
+    getters @imports, @sources
+
+    def init(@imports : String, @sources : Indexed[SourceFile]) {}
+
+    def catalog() -> Array[String] {
+        files = [] of String;
+        for word in @imports.split("\0") { files.append(word.to_string()); }
+        return files;
+    }
+}

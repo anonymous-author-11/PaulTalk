@@ -1,0 +1,251 @@
+import std, process, io.pipe, io.loop, net;
+
+extern def atoi(text : Buffer[u8]) -> i32
+
+class Reader extends Resource {
+    @source : ClosableIterator[u8]
+    @count : i32
+    @sum : i64
+    @done : bool
+    @closed : bool
+
+    getters @count, @sum, @done, @closed
+
+    def init(@source : ClosableIterator[u8]) {
+        @count = 0;
+        @sum = 0 as i64;
+        @done = false;
+        @closed = false;
+    }
+
+    def run() {
+        while true {
+            byte = @source.next();
+            if byte is Nil { break; }
+            @count = @count + 1;
+            @sum = @sum + byte as i64;
+        }
+        @done = true;
+    }
+
+    def release() {
+        @source.close();
+        @closed = true;
+    }
+}
+
+def drain(reader : Reader) { taking source = reader { source.run(); } }
+
+class Waiter {
+    @child : Process
+    @done : bool
+    getter @done
+
+    def init(@child : Process) { @done = false; }
+    def run() { @done = @child.wait().success(); }
+
+}
+
+def wait_for(waiter : Waiter) { waiter.run(); }
+
+class Feed extends Iterator[u8] {
+    @output : Output
+    @index : i32
+    getter @index
+
+    def init(@output : Output) { @index = 0; }
+
+    def next() -> u8? {
+        if @index == 1 {
+            @output.write(127);
+            sched.yield();
+        }
+        @index = @index + 1;
+        return 'I' as u8;
+    }
+}
+
+class Sender extends Resource {
+    @output : Output
+    @done : bool
+    @closed : bool
+    getters @done, @closed
+    def init(@output : Output) {
+        @done = false;
+        @closed = false;
+    }
+    def run() {
+        source = Feed{@output};
+        count = @output.write_from(source, 262144);
+        if count != 262144 or source.index() != count { err.raise("Wrong stdin write count."); }
+        @done = true;
+    }
+    def release() {
+        @output.close();
+        @closed = true;
+    }
+}
+
+def send_input(sender : Sender) { taking output = sender { output.run(); } }
+
+class Client {
+    @stream : Stream
+    @done : bool
+    getter @done
+    def init(port : i32) {
+        @stream = TcpSocket{"127.0.0.1", port} into Stream;
+        @done = false;
+    }
+    def run() {
+        data = Buffer[u8]{4096};
+        for i in 0..4096 { data.[i] = 42; }
+        @stream.write_from(Span{data, 4096});
+        for i in 0..4096 {
+            value = @stream.next();
+            if value is not u8 { err.raise("Early socket EOF."); }
+            if value != 42 { err.raise("Wrong socket response."); }
+        }
+        @stream.close();
+        @done = true;
+    }
+}
+
+def exchange(client : Client) { client.run(); }
+
+def write_blocks(output : Writer[u8], value : u8, blocks : i32) {
+    data = Buffer[u8]{4096};
+    for i in 0..4096 { data.[i] = value; }
+    for i in 0..blocks { output.write_from(Span{data, 4096}); }
+}
+
+def capture(program : String, port : i32) {
+    command = Command{program}.arg("child").capture_stdout().capture_stderr();
+    command.pipe_stdin();
+    child = command.spawn();
+    input = child.stdin();
+    output = child.stdout();
+    errors = child.stderr();
+    stdout = Reader{output};
+    stderr = Reader{errors};
+    first = Waiter{child};
+    second = Waiter{child};
+    sender = Sender{input};
+    client = Client{port};
+    queue = EventLoop{};
+    begin {
+        // Waiting first must not block the jobs which drain the child's full pipes.
+        queue.add(Coro{wait_for, first});
+        queue.add(Coro{wait_for, second});
+        queue.add(Coro{send_input, sender});
+        queue.add(Coro{drain, stdout});
+        queue.add(Coro{drain, stderr});
+        queue.add(Coro{exchange, client});
+    } with sched queue;
+    queue.run();
+    queue.close();
+    IO.print(stdout.count() == 262144);
+    IO.print(stdout.sum() == (262144 as i64) * 79);
+    IO.print(stderr.count() == 524288);
+    IO.print(stderr.sum() == (524288 as i64) * 69);
+    IO.print(stdout.done() and stderr.done());
+    IO.print(child.wait().code());
+    IO.print(first.done() and second.done());
+    IO.print(sender.done());
+    IO.print(client.done());
+} ~> { cont holds err }
+
+def cancelled() {
+    pipe = Pipe{};
+    reader = Reader{pipe.input()};
+    queue = EventLoop{};
+    begin {
+        queue.add(Coro{drain, reader});
+    } with sched queue;
+    queue.run(1);
+    pipe.input().close();
+    queue.run();
+    queue.close();
+    pipe.output().close();
+    IO.print(reader.done() and reader.count() == 0);
+} ~> { cont holds err }
+
+def dropped() {
+    pipe = Pipe{};
+    reader = Reader{pipe.input()};
+    taking queue = EventLoop{} {
+        begin queue.add(Coro{drain, reader}) with sched queue;
+        queue.run(1);
+    }
+    pipe.close();
+    IO.print(not reader.done() and reader.closed());
+} ~> { cont holds err }
+
+def dropped_write(rounds : i32) {
+    pipe = Pipe{};
+    sender = Sender{pipe.output()};
+    taking queue = EventLoop{} {
+        begin queue.add(Coro{send_input, sender}) with sched queue;
+        // The first round yields from Feed; the second fills the pipe and suspends its write.
+        for i in 0..rounds { queue.run(1); }
+    }
+    pipe.close();
+    IO.print(not sender.done() and sender.closed());
+} ~> { cont holds err }
+
+def pipe_transfer() {
+    taking pipe = Pipe{} {
+        reader = Reader{pipe.input()};
+        sender = Sender{pipe.output()};
+        taking loop = EventLoop{} {
+            begin send_input(sender) with sched loop;
+            begin drain(reader) with sched loop;
+            loop.run();
+            IO.print(sender.done() and reader.done() and reader.count() == 262145);
+            IO.print(reader.sum() == 127 + (262144 as i64) * 73);
+        }
+    }
+} ~> { cont holds err }
+
+def read_input() {
+    source = IO.stdin();
+    marker = source.next();
+    if marker is not u8 { err.raise("Missing nested stdin write."); }
+    if marker != 127 { err.raise("Wrong nested stdin write."); }
+    count = 0;
+    while true {
+        next = source.next();
+        if next is Nil { break; }
+        if next != 'I' as u8 { err.raise("Stdin buffer was overwritten."); }
+        count = count + 1;
+    }
+    if count != 262144 { err.raise("Wrong stdin byte count."); }
+}
+
+def check_stdin() {
+    source = IO.stdin();
+    count = 0;
+    while source.next() is not Nil { count = count + 1; }
+    IO.print(count);
+    // EOF closes this reader, not the process's original standard handle.
+    again = IO.stdin();
+    IO.print(again.next() is Nil);
+}
+
+args = ProgramArgs{};
+if args.size() > 0 and args.[0] == "child" {
+    (stdout, stderr) = (IO.stdout(), IO.stderr());
+    write_blocks(stderr, 'E' as u8, 128);
+    write_blocks(stdout, 'O' as u8, 64);
+    read_input();
+} else {
+    if args.size() > 0 and args.[0] == "stdin" {
+        check_stdin();
+    } else {
+        capture(args.program_name(), atoi(args.[0].c_string()));
+        cancelled();
+        dropped();
+        dropped_write(1);
+        dropped_write(2);
+        pipe_transfer();
+    }
+}

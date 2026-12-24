@@ -1,0 +1,178 @@
+import types.conformance, types.bounds;
+
+class MemberSignature {
+    @params : Locals
+    @result : ValueType
+    @erased : Array[bool]
+    @erased_result : bool
+    @boxed_member : TupleType?
+    @source : Syntax
+    @handlers : Handlers?
+    @domain : Locals?
+    @declaration : ClassScope?
+    @inherited : Signatures?
+    getters @params, @result, @erased, @erased_result, @boxed_member
+    getters @source, @handlers, @declaration, @inherited
+
+    def init(@source : Syntax, @params : Locals, @result : ValueType, @erased : Array[bool]) {
+        @erased_result = false;
+    }
+
+    def erase_result() { @erased_result = true; }
+
+    // Only T? can deliver a separately boxed tuple. T instantiated with a
+    // nullable tuple already carries the union as a single value.
+    def erase_member(typ : ValueType) {
+        if typ is TupleType and typ.boxed_indirectly() { @boxed_member = typ; }
+    }
+
+    def require(handlers : Handlers?) { @handlers = handlers; }
+    def declared_in(view : ClassScope) { @declaration = view; }
+
+    def declared_in(view : ClassScope, domain : Locals) {
+        @declaration = view;
+        @domain = domain;
+    }
+
+    def same_erasure(other : MemberSignature) -> bool {
+        if @erased_result != other.erased_result() or @erased.size() != other.erased().size() {
+            return false;
+        }
+        for (i, flag) in @erased.enumerate() { if flag != other.erased().[i] { return false; } }
+        return true;
+    }
+    def initializer() -> InitSignature {
+        sig = InitSignature{MethodSymbols{"init"}, @params, @result};
+        sig.require(@handlers);
+        return sig;
+    }
+    def initializer(r : SyntaxReader, group : Signatures) -> InitSignature {
+        sig = self.initializer();
+        for method in group {
+            if not method.params().corresponds(@params, same_type) { continue; }
+            decl = MethodDecl{r.tree(method.source(), "method")};
+            sig.include(decl.term(r));
+        }
+        return sig;
+    }
+    def region_rules(r : SyntaxReader) -> RegionRules? {
+        site = @source;
+        if site is not Tree or site.label() != "method" { return nil; }
+        return MethodDecl{site}.regions(r).rules();
+    }
+    def only_retains(r : SyntaxReader, i : i32) -> bool {
+        rules = self.region_rules(r);
+        if rules is Nil { return false; }
+        name = @params.[i].name();
+        for rule in rules {
+            if not rule.involves(name) { continue; }
+            if rule is not Retention or rule.right() != name { return false; }
+        }
+        return true;
+    }
+    def inherit(parent : MemberSignature) {
+        arms = @inherited;
+        if arms is Nil { arms = [] of MemberSignature; }
+        owner = parent.declaration();
+        for arm in arms {
+            if arm.source().start() != parent.source().start() { continue; }
+            view = arm.declaration();
+            if view is ClassScope and owner is ClassScope and view.typ() == owner.typ() { return; }
+        }
+        arms.append(parent);
+        @inherited = arms;
+    }
+
+    def domain() -> Locals {
+        params = @domain;
+        if params is Locals { return params; }
+        view = @declaration;
+        source = @source;
+        if view is Nil or source is not Tree { return @params; }
+        owner = view.typ();
+        if owner is not AppliedType { return @params; }
+        open = generic_class(view, view.node(), owner);
+        raw = ClassScope{view.module(), view.node(), open};
+        method = MethodDecl{source};
+        if method.generic() { return @params; }
+        domain = raw.parameters(method.params(), true);
+        @domain = domain;
+        return domain;
+    }
+
+    // An accessor's contract is supplied by the compiler, with no annotation to read.
+    def supplies_contract(r : SyntaxReader) -> bool {
+        return @source is Token or self.has_contract(r);
+    }
+    def has_contract(r : SyntaxReader) -> bool {
+        site = @source;
+        if site is not Tree { return false; }
+        term = MethodDecl{site}.term(r);
+        return term is Tree and term.label() == "contract";
+    }
+    def contract_site() -> Location? {
+        (view, source) = (@declaration, @source);
+        if view is Nil or source is not Tree or not self.has_contract(view) { return nil; }
+        return view.location(MethodDecl{source}.term(view));
+    }
+    def report_contract(reader : SyntaxReader, site : Syntax, title : String) {
+        clause = self.contract_site();
+        if clause is Location {
+            reader.explain(site, title, Advice{"Region contract declared here.", clause});
+        }
+        reader.fail(site, title);
+    }
+    def inherits_from(view : ClassScope, parent : ClassScope) -> bool {
+        files = view.module().modules();
+        if conforms(files, view.typ(), parent.typ()) { return true; }
+        site = @source;
+        if site is not Tree or site.label() != "method" or MethodDecl{site}.generic() {
+            return false;
+        }
+        facts = TypeBounds{};
+        facts.read(view, site.children().[11]);
+        return inherits(files, view.typ(), parent.typ(), facts);
+    }
+    def intercepts(imports : Imports, other : MemberSignature) -> bool {
+        owner = @declaration;
+        parent = other.declaration();
+        if owner is Nil or parent is Nil { return false; }
+        if owner.typ().symbol() == parent.typ().symbol() { return false; }
+        if not self.inherits_from(owner, parent) { return false; }
+        inherited = other.params();
+        if separate_domains(imports, @params, inherited) { return false; }
+        narrower = true;
+        covers = true;
+        for (i, p) in @params.enumerate() {
+            narrower = narrower and satisfies(imports, p.typ(), inherited.[i].typ());
+            covers = covers and satisfies(imports, inherited.[i].typ(), p.typ());
+        }
+        return narrower or not covers;
+    }
+    def matches(imports : Imports, other : MemberSignature) -> bool {
+        result = @result;
+        base = other.result();
+        if result != base {
+            if result is not NamedType or base is not NamedType { return false; }
+            if not conforms(imports, result, base) { return false; }
+            if @erased_result != other.erased_result() { return false; }
+        }
+        return callback_parameters_match(@params, other.params());
+    }
+}
+
+alias Signatures = Array[MemberSignature];
+
+def common_parameter(group : Signatures, index : i32) -> ValueType? {
+    first = group.[0].params().[index].typ();
+    for member in group {
+        if first != member.params().[index].typ() { return nil; }
+    }
+    return first;
+}
+
+def same_signature(methods : Signatures, imports : Imports) -> bool {
+    first = methods.[0];
+    for i in 1..methods.size() { if not first.matches(imports, methods.[i]) { return false; } }
+    return true;
+}

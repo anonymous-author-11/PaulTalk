@@ -1,0 +1,10 @@
+import file_system;
+
+// Compiler data has a known byte length and a UTF-8 encoding.
+def read_utf8(path : Path) -> String {
+    taking file = File{path, "rb"} {
+        text = file.read_text(0 as i64, file.size());
+        if text is String { return text; }
+    }
+    err.raise("Incomplete compiler data in ${path}.");
+}

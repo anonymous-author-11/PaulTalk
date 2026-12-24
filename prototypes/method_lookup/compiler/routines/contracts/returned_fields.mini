@@ -1,0 +1,458 @@
+import calls.members;
+import calls.inference;
+import frames.constructor;
+import routines.contracts.retention;
+
+// A fresh receiver may supply the backing of a returned view. Allocate the
+// corresponding parts of the receiver in the destinations promised to the caller.
+class ReceiverFields {
+    @object : FieldRegions
+    @result : FieldRegions
+    @slots : Map[i32, i32]
+    @exposed : Set[String]
+
+    def init(@object : FieldRegions, @result : FieldRegions) {
+        @slots = SwissMap{};
+        @exposed = SwissSet{};
+    }
+
+    def links(rules : RegionRules) -> Bool {
+        for edge in rules {
+            borrowed = edge.left() == "ret" and receiver_path(edge.right());
+            if edge is Retention and borrowed { @exposed.insert(region_name(edge.right())); }
+            if edge is Retention and borrowed { continue; }
+            if edge is not Equality { return false; }
+            if self.link(edge.left(), edge.right()) { continue; }
+            if not self.link(edge.right(), edge.left()) { return false; }
+        }
+        return true;
+    }
+    def link(left : String, right : String) -> Bool {
+        if not receiver_path(right) { return false; }
+        if left != "ret" and not left.starts_with("ret.") { return false; }
+        source = region_name(right).remove_prefix("self").to_string();
+        @exposed.insert("self${source}");
+        target = left.remove_prefix("ret").to_string();
+        if @object.paths().index_of(source) is Nil or @result.paths().index_of(target) is Nil {
+            return false;
+        }
+        for (i, path) in @object.paths().enumerate() {
+            if path != source and not path.starts_with("${source}.") { continue; }
+            j = @result.paths().index_of("${target}${path.remove_prefix(source)}");
+            if j is Nil { continue; }
+            root = @object.root(i);
+            old = @slots.get(root);
+            if old is i32 and @result.root(old) != @result.root(j) { return false; }
+            @slots.[root] = j;
+        }
+        return true;
+    }
+    // Only fields reachable from the returned view can expose a constructor input.
+    def private_inputs(m : ModuleReader, source : NamedType, record : Construction) -> Bool {
+        params = record.slot().signature().params();
+        if not default_fields(m, source, record.slot().signature()) { return false; }
+        rules = ContractView{m}.class_rules(source, "self");
+        proof = CallRelations{"self", rules};
+        for param in params {
+            if param.typ().is_value() { continue; }
+            if not param.name().starts_with("@") { return false; }
+            path = ".${field_spelling(param.name())}";
+            if self.exposes(path, proof) { return false; }
+        }
+        return true;
+    }
+    def permitted(view : ContractView, record : Construction, allowed : Permissions) -> Bool {
+        typ = record.typ();
+        if typ is not NamedType or not view.private_object("#receiver", typ) { return false; }
+        params = record.slot().signature().params();
+        links = [] of RegionRelation;
+        for (i, p) in params.enumerate() {
+            if p.typ().is_value() { continue; }
+            arg = record.args().[i];
+            if not p.name().starts_with("@") or arg is not TypedArgument { return false; }
+            input = arg.value().retained_path();
+            if input is Nil or not allowed.stable(input) { return false; }
+            view.given(input, p.typ());
+            links.append(Equality{"#receiver.${field_spelling(p.name())}", input});
+        }
+        for name in @exposed {
+            path = name.remove_prefix("self").to_string();
+            i = @object.paths().index_of(path);
+            if i is Nil or not @slots.has_key(@object.root(i)) { return false; }
+        }
+        for (i, path) in @object.paths().enumerate() {
+            slot = @slots.get(@object.root(i));
+            if slot is Nil { continue; }
+            links.append(Equality{"ret${@result.paths().[slot]}", "#receiver${path}"});
+        }
+        return view.produces(allowed.rules(), links);
+    }
+    def exposes(field : String, proof : CallRelations) -> Bool {
+        for path in @object.paths() {
+            if path != field and not path.starts_with("${field}.") { continue; }
+            if self.reaches(proof, "self${path}") { return true; }
+        }
+        return false;
+    }
+    def reaches(proof : CallRelations, path : String) -> Bool {
+        for name in @exposed { if proof.permits(name, path, false) { return true; } }
+        return false;
+    }
+    def frame() -> Destination {
+        slots = Array[i32]{@object.paths().size()};
+        for i in 0..@object.paths().size() { slots.append(@slots.get_or(@object.root(i), 0)); }
+        return SubclassFrame{CallerResult{}, slots};
+    }
+}
+
+// The producer of this local record can put its returned field in the caller's cells.
+class ReturnedGetter {
+    @local : String
+    @field : String
+    @target : String?
+    @placed : Bool
+    @statements : Nodes
+    getters @local, @field, @target, @placed
+
+    def init(@local : String, @field : String, @target : String?, @statements : Nodes) {
+        @placed = false;
+    }
+
+    def place() { @placed = true; }
+
+    def reads(r : SyntaxReader, node : Tree) -> Bool {
+        if node.label() != "call" { return false; }
+        parts = node.children();
+        head = r.inner(parts.[0]);
+        list = parts.[2];
+        if head is not Tree or head.label() != "member" { return false; }
+        if list is not Tree or list.label() != "no_expressions" { return false; }
+        return self.named(r.inner(head.children().[0])) and r.name(head.children().[2]) == @field;
+    }
+
+    def named(node : Syntax) -> Bool { return node is Token and node.text() == @local; }
+
+    def map(m : ModuleReader, obj : NamedType, part : NamedType, to : Destination) -> Destination? {
+        if self.separate(m, obj) { return ReturnedFieldFrame{m, obj, @field, to}; }
+        outer = m.specialization(obj).shape();
+        inner = m.specialization(part).shape();
+        if not outer.fixed() or not inner.fixed() { return nil; }
+        if outer.ambiguous() or inner.ambiguous() { return nil; }
+        whole = FieldRegions{m, obj};
+        inner_regions = FieldRegions{m, part};
+        positions = SwissMap[i32, i32]{};
+        for (i, suffix) in inner_regions.paths().enumerate() {
+            index = whole.paths().index_of(".${@field}${suffix}");
+            if index is Nil { return nil; }
+            group = whole.root(index);
+            prior = positions.get(group);
+            if prior is i32 and inner_regions.root(prior) != inner_regions.root(i) { return nil; }
+            positions.[group] = i;
+        }
+        slots = Array[i32]{whole.paths().size()};
+        for i in 0..whole.paths().size() { slots.append(positions.get_or(whole.root(i), -1)); }
+        return SharedFieldFrame{to, slots};
+    }
+
+    def returns(name : String) -> Bool {
+        target = @target;
+        return @placed and target is String and target == name;
+    }
+
+    def observed_only(m : ModuleReader, record : NamedType) -> Bool {
+        for stmt in @statements { if not self.observed(m, record, stmt) { return false; } }
+        return true;
+    }
+    def separate(m : ModuleReader, record : NamedType) -> Bool {
+        shape = m.specialization(record).shape();
+        if shape.ambiguous() { return false; }
+        paths = shape.paths();
+        groups = stored_groups(m, record, paths);
+        inside = SwissSet[i32]{};
+        outside = SwissSet[i32]{};
+        root = ".${@field}";
+        for (i, path) in paths.enumerate() {
+            group = groups.root(i);
+            if path == root or path.starts_with("${root}.") { inside.insert(group); }
+            else { outside.insert(group); }
+        }
+        for group in inside { if outside.contains(group) { return false; } }
+        if not inside.is_empty() { return true; }
+        if not shape.expands(root) { return false; }
+        for view in m.specialization(record).views().values() {
+            clause = view.node().children().[7];
+            if clause is Tree and clause.label() == "class_regions" { return false; }
+        }
+        return true;
+    }
+    def observed(m : ModuleReader, record : NamedType, node : Syntax) -> Bool {
+        if node is not Tree { return not self.named(node); }
+        parts = node.children();
+        assignment = node.label() == "assignment";
+        if assignment and self.named(m.inner(parts.[0])) {
+            return self.observed(m, record, parts.[2]);
+        }
+        if assignment and @target is String and self.named(m.inner(parts.[2])) {
+            left = m.inner(parts.[0]);
+            return left is Tree and left.label() == "tuple_literal";
+        }
+        if node.label() == "is" or node.label() == "is_not" {
+            if self.named(m.inner(parts.[0])) { return true; }
+        }
+        if node.label() == "call" {
+            head = m.inner(parts.[0]);
+            args = parts.[2];
+            if self.observes_input(m, head, args) { return true; }
+            checked = self.getter(m, record, head, args);
+            if checked is Bool { return checked; }
+        }
+        for part in parts { if not self.observed(m, record, part) { return false; } }
+        return true;
+    }
+    def observes_input(m : ModuleReader, head : Syntax, args : Syntax) -> Bool {
+        if head is not Token or not mentions(args, @local) { return false; }
+        fn = m.find_function(head, head.text().to_string());
+        return fn is Signature and fn.independent_inputs() and fn.result().is_void();
+    }
+    def getter(m : ModuleReader, record : NamedType, head : Syntax, args : Syntax) -> Bool? {
+        if head is not Tree or head.label() != "member" { return nil; }
+        if not self.named(m.inner(head.children().[0])) { return nil; }
+        name = m.name(head.children().[2]);
+        n = 0;
+        if args is Tree and args.label() == "expressions" {
+            n = m.comma_list(args.children().[0], "one_expression", "more_expressions").size();
+        }
+        if mentions(args, @local) { return false; }
+        lookup = MemberLookup{m, record};
+        for fn in contracts(m, lookup.group(m.selectors(record), name, n)) {
+            node = fn.source();
+            if node is Token { continue; }
+            if node is not Tree or not fn.result().is_void() { return false; }
+            rules = MethodDecl{node}.regions(m);
+            if rules.independent() { continue; }
+            if not rules.omitted() { return false; }
+            for p in fn.params() { if not p.typ().is_value() { return false; } }
+        }
+        return true;
+    }
+    def Self.find(r : SyntaxReader, decl : Tree, stmts : Nodes) -> ReturnedGetter? {
+        if stmts.size() < 2 { return nil; }
+        last = stmts.[-1];
+        if last is not Tree or last.label() != "return" { return nil; }
+        output = r.inner(last.children().[1]);
+        if output is Tree and output.label() == "call" {
+            head = r.inner(output.children().[0]);
+            args = output.children().[2];
+            if head is not Tree or head.label() != "member" { return nil; }
+            if args is not Tree or args.label() != "no_expressions" { return nil; }
+            local = r.inner(head.children().[0]);
+            if local is not Token { return nil; }
+            name = local.text().to_string();
+            if writes_to(r, decl, name) != 1 { return nil; }
+            return ReturnedGetter{name, r.name(head.children().[2]), nil, stmts};
+        }
+        unpack = stmts.[-2];
+        if output is not Token or unpack is not Tree { return nil; }
+        if unpack.label() != "assignment" { return nil; }
+        left = r.inner(unpack.children().[0]);
+        if left is not Tree or left.label() != "tuple_literal" { return nil; }
+        pair = r.tuple_binding(unpack);
+        local = r.inner(pair.source());
+        if local is not Token or pair.targets().size() != 2 { return nil; }
+        (name, target) = (local.text().to_string(), output.text().to_string());
+        if writes_to(r, decl, name) != 1 or writes_to(r, decl, target) != 1 { return nil; }
+        for (i, part) in pair.targets().enumerate() {
+            if r.target_name(part) != target { continue; }
+            if i == 0 { return ReturnedGetter{name, "first", target, stmts}; }
+            return ReturnedGetter{name, "second", target, stmts};
+        }
+        return nil;
+    }
+}
+
+// A local passed to a returned record's field parameter can be constructed
+// in that field's result cells. Keep the local's own static type.
+class ReturnedLocals {
+    @owner : NamedType
+    @concrete : NamedType?
+    @fields : Map[String, Variable]
+    getters @owner, @fields, @concrete
+
+    def init(@owner : NamedType) { @fields = SwissMap{}; }
+    def init(@owner : NamedType, @concrete : NamedType) { @fields = SwissMap{}; }
+
+    def has_buffer(name : String, path : String) -> Bool {
+        field = @fields.get(name);
+        return field is Variable and field.typ() is BufferType and field.name() == path;
+    }
+    def buffer_region(scope : ModuleReader, path : String) -> Destination {
+        concrete = @concrete;
+        if concrete is Nil { return field_region(scope, @owner, path, 0); }
+        layout = ConstructorLayout{scope, concrete, @owner};
+        return layout.field_destination(path);
+    }
+}
+
+class ReturnedRecord {
+    @module : ModuleReader
+    @fn : Signature
+    @body : Syntax
+    @result : ReturnedLocals
+
+    def init(@module : ModuleReader, @fn : Signature, @body : Syntax, @result : ReturnedLocals) {}
+
+    def collect(ctor : Tree, typ : NamedType, prefix : String) -> Bool {
+        head = @module.inner(ctor.children().[0]);
+        if head is Tree and head.label() == "generic_type" { head = head.children().[0]; }
+        named = ctor.label() != "construct_self";
+        if named and @module.spelling(head) != typ.name() { return true; }
+        list = ctor.children().[2];
+        if list is not Tree or list.label() != "expressions" { return true; }
+        args = @module.comma_list(list.children().[0], "one_expression", "more_expressions");
+        if not direct_initializer(@module, typ, args.size(), @fn) { return true; }
+        lookup = MemberLookup{@module, typ};
+        group = lookup.group(@module.selectors(typ), "init", args.size());
+        if group.size() != 1 { return true; }
+        for (i, p) in group.[0].params().enumerate() {
+            if not p.name().starts_with("@") or p.typ().is_value() { continue; }
+            name = p.name();
+            if not prefix.is_empty() { name = "${prefix}.${field_spelling(name)}"; }
+            if prefix.starts_with("$") { name = prefix; }
+            if not self.field(@module.inner(args.[i]), name, p.typ()) { return false; }
+        }
+        return true;
+    }
+    def elements(node : Syntax, name : String, collection : NamedType) -> Bool {
+        if node is not Tree or node.label() == "function_literal" { return true; }
+        if node.label() == "call" and not self.insertion(node, name, collection) { return false; }
+        for child in node.children() {
+            if not self.elements(child, name, collection) { return false; }
+        }
+        return true;
+    }
+    def insertion(node : Tree, name : String, collection : NamedType) -> Bool {
+        head = @module.inner(node.children().[0]);
+        if head is not Tree or head.label() != "member" { return true; }
+        object = @module.inner(head.children().[0]);
+        if object is not Token or object.text() != name { return true; }
+        list = node.children().[2];
+        if list is not Tree or list.label() != "expressions" { return true; }
+        row = list.children().[0];
+        if row is not Tree or row.label() != "one_expression" { return true; }
+        arg = @module.inner(row);
+        if arg is not Tree or arg.label() != "construct" { return true; }
+        key = @module.name(head.children().[2]);
+        lookup = MemberLookup{@module, collection};
+        layout = @module.selectors(collection);
+        if not layout.has(key, 1) { return true; }
+        group = lookup.group(layout, key, 1);
+        arms = contracts(@module, group);
+        if arms.is_empty() { return true; }
+        region = argument_backing(@module, collection, arms, 0);
+        element = arms.[0].params().[0].typ();
+        if region is Nil or element is not NamedType { return true; }
+        for arm in arms { if arm.params().[0].typ() != element { return true; } }
+        return self.collect(arg, element, region);
+    }
+    def field(value : Syntax, path : String, typ : ValueType) -> Bool {
+        if value is Tree and value.label() == "construct" and typ is NamedType {
+            return self.collect(value, typ, path);
+        }
+        if value is not Token { return true; }
+        if @module.grammar().symbols().[value.symbol()] != "ID" { return true; }
+        if path.starts_with("$") and typ is not BufferType { return true; }
+        if typ is not NamedType and typ is not BufferType { return true; }
+        if @result.concrete() is NamedType and typ is not BufferType { return true; }
+        name = value.text().to_string();
+        if name == "self" or writes_to(@module, @body, name) != 1 { return true; }
+        for input in @fn.params() { if input.name() == name { return true; } }
+        fields = @result.fields();
+        if fields.has_key(name) { return false; }
+        fields.[name] = Variable{path, 0, typ};
+        return true;
+    }
+}
+
+// A search loop can return nil on exhaustion and forward a single local
+// when a lookup succeeds. Its allocating call needs the caller's root cell.
+def returned_binding(r : SyntaxReader, body : Syntax) -> String? {
+    results = [] of Syntax;
+    collect_returns(r, body, results);
+    if results.size() != 1 { return nil; }
+    token = results.[0];
+    if token is not Token or r.grammar().symbols().[token.symbol()] != "ID" { return nil; }
+    name = token.text().to_string();
+    if writes_to(r, body, name) != 1 { return nil; }
+    return name;
+}
+
+def lookup_result(r : ModuleReader, body : Syntax, typ : ValueType) -> String? {
+    name = returned_binding(r, body);
+    if name is Nil or not field_lookup(r, body, name, typ) { return nil; }
+    return name;
+}
+
+def field_lookup(r : ModuleReader, node : Syntax, name : String, typ : ValueType) -> Bool {
+    if node is not Tree or node.label() == "function_literal" { return false; }
+    if node.label() != "assignment" {
+        for child in node.children() { if field_lookup(r, child, name, typ) { return true; } }
+        return false;
+    }
+    parts = node.children();
+    dest = r.inner(parts.[0]);
+    call = r.inner(parts.[2]);
+    if dest is not Token or dest.text() != name or call is not Tree { return false; }
+    if call.label() != "call" { return false; }
+    head = r.inner(call.children().[0]);
+    if head is not Token or r.grammar().symbols().[head.symbol()] != "ID" { return false; }
+    fn = r.find_function(head, head.text().to_string());
+    return fn is FieldFunction and fn.result() == typ;
+}
+
+def field_locals(m : ModuleReader, fn : Signature, body : Syntax, seq : Nodes) -> ReturnedLocals? {
+    result = fn.result().region_type();
+    if result is ReceiverType { result = result.bound(); }
+    if result is not NamedType or seq.is_empty() { return nil; }
+    last = seq.[-1];
+    ctor : Syntax = last;
+    if last is Tree and last.label() == "return" { ctor = m.inner(last.children().[1]); }
+    fields = ReturnedLocals{result};
+    if ctor is Token {
+        record = ReturnedRecord{m, fn, body, fields};
+        name = returned_local(m, body, seq, false);
+        if name is String and not record.elements(body, name, result) { return nil; }
+        if not fields.fields().is_empty() { return fields; }
+    }
+    if ctor is Token and fn.is_self_factory() {
+        name = ctor.text().to_string();
+        if writes_to(m, body, name) == 1 { ctor = local_constructor(m, seq, ctor); }
+    }
+    if ctor is not Tree or not constructs_object(ctor) {
+        if not mentions(body, result.name()) { return nil; }
+        records = [] of Syntax;
+        collect_returns(m, body, records);
+        if records.size() != 1 { return nil; }
+        ctor = records.[0];
+    }
+    if ctor is not Tree or not constructs_object(ctor) { return nil; }
+    head = m.inner(ctor.children().[0]);
+    owner = result;
+    if head is Token and head.text() != result.name() and head.text() != "Self" {
+        actual = m.class_head(head);
+        if unapplied(m, actual) or not conforms(m.imports(), actual, result) { return nil; }
+        fields = ReturnedLocals{result, actual};
+        owner = actual;
+    }
+    if not ReturnedRecord{m, fn, body, fields}.collect(ctor, owner, "") { return nil; }
+    if fields.fields().is_empty() { return nil; }
+    return fields;
+}
+
+def local_constructor(m : ModuleReader, statements : Nodes, local : Token) -> Syntax {
+    for stmt in statements {
+        if stmt is not Tree or stmt.label() != "assignment" { continue; }
+        lhs = m.inner(stmt.children().[0]);
+        if lhs is Token and lhs.text() == local.text() { return m.inner(stmt.children().[2]); }
+    }
+    return local;
+}

@@ -17,10 +17,18 @@ statement: function_def
          | return_statement ";"
          | break_statement ";"
          | continue_statement ";"
+         | compact_statement ";"
          | expression_statement
+         | handle_statement
+         | resource_statement
          | block -> new_scope
 
-import_statement: "import" qualified_ident
+import_statement: "import" import_item ("," import_item)*
+import_item: import_path [import_options]
+import_path: ident | import_path "." ident
+?import_options: "as" ident                              -> namespace_alias
+               | "." "{" selection ("," selection)* "}" -> import_group
+selection: ident ["as" ident]
 export_statement: "export" qualified_ident ("," qualified_ident)*
 no_export_statement: "no_export" qualified_ident ("," qualified_ident)*
 alias: ALIAS (ident | SELF_TYPE) "=" typ
@@ -28,9 +36,15 @@ qualified_ident: ident ("." ident)*
 
 expression_statement: expression ";"
 
-class_def: CLASS (basic_type | parameterized_type) ["extends" type_list] ["where" type_bound_list] "{" field_decls [class_region_constraints] method_defs "}"
+class_def: CLASS basic_type ["[" type_parameters "]"] ["extends" parent_list] ["where" type_bound_list] "{" field_decls [class_region_constraints] method_defs "}"
+parent_list: parent ("," parent)*
+parent: typ | "(" typ "where" type_bound_list ")"
+type_parameters: type_parameter ("," type_parameter)*
+type_parameter: [variance] ident
+variance: PLUS | MINUS
 field_decls: (field_decl | region_decl)*
-method_defs: (method_def | operator_def | getter | getters | setter | setters | class_method_def)*
+method_defs: (method_def | operator_def | getter | getters | setter | setters | class_method_def | forwarding)*
+forwarding: "forwards" FIELD ("," FIELD)*
 type_bound_list: type_bound ("," type_bound)*
 type_bound: ident "<:" typ
 
@@ -42,12 +56,18 @@ setter: "setter" FIELD
 getters: "getters" FIELD ("," FIELD)*
 setters: "setters" FIELD ("," FIELD)*
 
-extern_def: "extern" DEF ident "(" param_list ["," ELIPSIS] ")" ["->" typ] ["yields" typ] ["~>" constraint_list]
-function_def: DEF ident "(" param_list ")" ["->" typ] ["yields" typ] block ["~>" constraint_list]
+extern_def: "extern" DEF ident "(" param_list ["," ELIPSIS] ")" ["->" typ] ["yields" typ] [callable_contract]
+function_def: DEF ident "(" param_list ")" ["->" typ] ["yields" typ] [uses_clause] block [callable_contract]
+uses_clause: "uses" [uses_addition] "(" param_list ")"
+uses_addition: "also"
+handle_statement: "begin" (block | expression) "with" handler_binding ("," handler_binding)* ";"
+handler_binding: ident expression
+?resource_statement: "taking" resource_binding
+resource_binding: ident [":" typ] "=" expression (block | "," resource_binding)
 abstract: "abstract"
-method_def: [abstract] DEF method_name ["[" ident_list "]"] "(" method_param_list ")" ["->" typ] ["yields" typ] [block] ["~>" constraint_list]
-operator_def: [abstract] DEF operator ["[" ident_list "]"] "(" method_param_list ")" ["->" typ] ["yields" typ] [block] ["~>" constraint_list]
-class_method_def: [abstract] DEF SELF_TYPE "." ident ["[" ident_list "]"] "(" method_param_list ")" ["->" typ] ["yields" typ] [block] ["~>" constraint_list]
+method_def: [abstract] DEF method_name ["[" ident_list "]"] "(" method_param_list ")" ["->" typ] ["yields" typ] [uses_clause] ["where" type_bound_list] [block] [method_contract]
+operator_def: [abstract] DEF operator ["[" ident_list "]"] "(" method_param_list ")" ["->" typ] ["yields" typ] [uses_clause] ["where" type_bound_list] [block] [method_contract]
+class_method_def: [abstract] DEF SELF_TYPE "." ident ["[" ident_list "]"] "(" method_param_list ")" ["->" typ] ["yields" typ] [uses_clause] ["where" type_bound_list] [block] [method_contract]
 
 method_name: (ident | SETTER)
 
@@ -55,6 +75,10 @@ param_list: (param ("," param)*)?
 method_param_list: (method_param ("," method_param)*)? -> param_list
 
 class_region_constraints: "regions" constraint_list
+
+callable_contract: CONTRACT constraint_list
+method_contract: callable_contract -> complete_contract
+               | CONTRACT "+" "{" (constraint ("," constraint)*)? "}" -> additive_contract
 
 constraint_list: "{" (constraint ("," constraint)*)? "}"
                | NO_ALIAS -> no_alias
@@ -88,6 +112,7 @@ assignment: postfix_target "=" expression
 postfix_target: primary_atom postfix_part*
 
 postfix_part: "(" expression_list ")" -> call_suffix
+            | "." ident "[" type_list "]" "(" expression_list ")" -> typed_call_suffix
             | "." ident -> attr_suffix
             | "." "[" expression_list "]" -> index_suffix
 
@@ -97,6 +122,7 @@ for_statement: "for" (ident | tuple_literal) "in" expression block
 return_statement: RETURN [expression]
 break_statement: BREAK
 continue_statement: CONTINUE
+compact_statement: COMPACT LOWERCASE_IDENT
 
 typ: basic_type
    | union_type
@@ -105,11 +131,11 @@ typ: basic_type
    | nilable_type
 
 type_list: (typ ("," typ)*)?
-type_count: INT "x" typ
+type_count: (INT | HEX_COUNT | BIN) "x" typ
 basic_type: ident | SELF_TYPE | QUALIFIED_TYPE
 union_type: typ "|" typ
 parameterized_type: (ident | QUALIFIED_TYPE) "[" (type_list | type_count) "]"
-function_type: "(" type_list ")" ["->" typ] ["yields" typ]
+function_type: "(" type_list ")" ["->" typ] ["yields" typ] [uses_clause] [callable_contract]
 nilable_type: typ "?"
 
 block: "{" statement* "}"
@@ -155,6 +181,7 @@ cast: factor -> cast_single
     | cast INTO typ -> into_op
 
 factor: primary -> factor_single
+      | primary POWER factor -> arithmetic
       | MINUS factor -> neg_op
       | NOT factor -> not_op
 
@@ -165,7 +192,8 @@ primary: postfix_expr
 postfix_expr: primary_atom postfix_part*
 primary_atom: "(" expression ")" -> paren_expr
            | INT -> int_literal
-           | HEX -> hex_literal
+           | HEX -> unsigned_literal
+           | BIN -> unsigned_literal
            | FLOAT -> float_literal
            | TRUE -> bool_literal
            | FALSE -> bool_literal
@@ -194,16 +222,17 @@ expression_list: (expression ("," expression)*)?
 
 kv_pair: expression ":" expression
 
-function_literal: "(" param_list ")" ["yields" typ] ARROW block
+function_literal: "(" param_list ")" ["yields" typ] [uses_clause] ARROW block
 array_literal: LBRACKET expression_list "]" ["of" typ]
 tuple_literal: "(" expression "," expression ("," expression)* ")"
 dictionary_literal: LBRACE kv_pair ("," kv_pair)* "}"
 sizeof_call: "sizeof" "(" typ ")"
 yield_call: YIELD "(" [expression] ")"
 object_creation: (CAPITAL_IDENT | SELF_TYPE | QUALIFIED_TYPE | parameterized_type) LBRACE (expression ("," expression)*)? "}"
-ident: CAPITAL_IDENT | LOWERCASE_IDENT
+ident: CAPITAL_IDENT | LOWERCASE_IDENT | FROM
 
-operator: PLUS | MINUS | TIMES | DIVIDE
+operator: PLUS | MINUS | TIMES | DIVIDE | POWER
+        | LSHIFT | RSHIFT
         | NEQ | EQ | LE | GE | LT | GT
         | BRACKETS | BRACKETS_SETTER
 
@@ -211,6 +240,7 @@ ARROW: "=>"
 PLUS: "+"
 MINUS: "-"
 TIMES: "*"
+POWER: "^"
 DIVIDE: "/"
 MODULO: "%"
 LSHIFT: "<<"
@@ -226,6 +256,7 @@ LT: "<"
 GT: ">"
 HOLDS: "holds"
 NO_ALIAS: "no_alias"
+CONTRACT: "~>"
 ALL_ALIAS: "all_alias"
 AS: "as"
 IS: "is"
@@ -247,6 +278,7 @@ FALSE: "false"
 NIL: "nil"
 BREAK: "break"
 CONTINUE: "continue"
+COMPACT.2: /compact(?=(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+(?!is\b|as\b|into\b|and\b|or\b|bit_and\b|bit_or\b|bit_xor\b)[a-z_])/
 RETURN: "return"
 YIELD: "yield"
 DEF: "def"
@@ -261,9 +293,11 @@ QUALIFIED_TYPE.2: /[a-z_][a-zA-Z0-9_]*(?:\.[a-z_][a-zA-Z0-9_]*)*\.[A-Z][a-zA-Z0-
 LOWERCASE_IDENT: /[a-z_][a-zA-Z0-9_]*/
 INT:   /[0-9]+(_[0-9]+)*/
 HEX:   /0x[0-9a-fA-F]+(_[0-9a-fA-F]+)*/
+HEX_COUNT: /0x[0-9a-fA-F]+(_[0-9a-fA-F]+)*(?=(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*x)/
+BIN:   /0b[01]+(_[01]+)*/
 FLOAT: /[0-9]+(_[0-9]+)*\.[0-9]+(_[0-9]+)*/
 QUOTE: "\""
-STRING_TEXT: /(?:[^"\\$\n]|\\(?!\$\{).|\\$(?!\{))+/
+STRING_TEXT: /(?:[^"\\$\n]|\\(?!\$\{).|\$(?!\{))+/
 ESCAPED_INTERP_OPEN: /\\\$\{/
 INTERP_OPEN: "${"
 CHAR: /'(?:[^'\\]|\\.)'/

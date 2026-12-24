@@ -1,0 +1,82 @@
+import calls.construction, routines.contracts.field_parameters, frames.results.sources;
+
+// A construction is also a call. Its result can move while checking an
+// enclosing store, a return through a local, or an enclosing constructor.
+class ConstructorUse extends BodyCall {
+    @value : Construction
+    @owner : CalledClass
+
+    def init(@value : Construction, @owner : CalledClass) {}
+    def record(sites : CallSites) {}
+
+    def lower(module : ModuleReader) {
+        (typ, slot) = (@value.typ(), @value.slot());
+        if typ is not NamedType { err.raise("Expected the allocated class."); }
+        fields = FieldParameters{slot.signature().params()};
+        layout = fields.layout(module, typ, slot);
+        if layout is Nil and self.direct(module, typ) {
+            @value.allocation() = DirectAllocation{@owner, nil};
+            return;
+        }
+        cls = module.local_class(typ.name());
+        if cls is ClassDef and cls.typ() == typ and @owner is NamedClass {
+            @value.allocation() = LocalClassAllocation{@owner, layout, cls};
+            return;
+        }
+        @value.allocation() = ObjectAllocation{@owner, layout};
+    }
+    def direct(module : ModuleReader, typ : NamedType) -> bool {
+        if typ is ReceiverType { return false; }
+        layout = module.selectors(typ);
+        if not layout.parameters().is_empty() { return false; }
+        if not layout.scalar_fields(module.specialization(typ).views()) { return false; }
+        return module.output_paths(typ).size() == 1;
+    }
+}
+
+// An exact constructor in this module can report its own use of the output
+// table even when the caller and initializer are compiled in separate parts.
+class LocalClassAllocation extends ObjectAllocation {
+    @cls : ClassDef
+
+    def init(@owner : CalledClass, @layout : InitializerLayout?, @cls : ClassDef) {}
+
+    def initializer_flag(code : Emitter, arity : i32) -> i32? {
+        plan = code.output();
+        if plan is not ReturnSources or not plan.caller_root() { return nil; }
+        shape = @cls.shape();
+        if not shape.fixed() or shape.paths() != plan.paths() { return nil; }
+        if self.allocator_reads(plan) { return nil; }
+        direct = @cls.direct_initializer(arity);
+        if direct is Nil { return nil; }
+        init = direct.initializer();
+        if init.owner_symbol() != @cls.typ().symbol() { return nil; }
+        return code.out().initializers().index(init.demand_symbol());
+    }
+    def allocator_reads(plan : ReturnSources) -> bool {
+        for field in @cls.fields() {
+            hidden = field is RegionField and field.hidden();
+            if not hidden and not nullable_reference(field.typ()) { continue; }
+            path = ".${field_spelling(field.name())}";
+            slot = @cls.shape().positions().get(path);
+            if slot is Nil or plan.get(slot) is ReturnSource { return true; }
+        }
+        return false;
+    }
+}
+
+// A base view exposes only a subset of the allocated class's fields.
+// Map the final destination after alias and lifetime propagation.
+class ConstructorView extends BodyCall {
+    @value : PlacedResult
+    @layout : ConstructorLayout
+    @slot : MethodSlot
+
+    def init(@value : PlacedResult, @layout : ConstructorLayout, @slot : MethodSlot) {}
+    def record(sites : CallSites) {}
+
+    def lower(module : ModuleReader) {
+        @layout.register(@slot);
+        @value.place(@layout.frame(@value.destination()));
+    }
+}

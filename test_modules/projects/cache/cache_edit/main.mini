@@ -1,0 +1,3 @@
+import client, sibling;
+
+print(read() + bonus());

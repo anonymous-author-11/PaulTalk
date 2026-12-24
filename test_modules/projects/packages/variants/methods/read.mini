@@ -1,0 +1,3 @@
+import types;
+
+def read(box : Box) -> i32 { return box.get(); }

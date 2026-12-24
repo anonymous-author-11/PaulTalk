@@ -1,0 +1,23 @@
+class Item {}
+class Box[T] {
+    @value : T
+
+    def init(@value : T) {}
+
+}
+class Contents {
+    @entry : Item
+
+    def init(@entry : Item) {}
+
+}
+class Factory[T] {
+
+    abstract def wrap(a : Item, b : Item) -> Box[T] ~> { ret holds a }
+
+}
+class Child extends Factory[Contents] {
+    def wrap(a : Item, b : Item) -> Box[Contents] {
+        return Box{Contents{b}};
+    } ~> { ret.value.entry holds b }
+}

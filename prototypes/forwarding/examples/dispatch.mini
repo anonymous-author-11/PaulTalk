@@ -1,0 +1,32 @@
+class Parent {
+
+    def name() -> i32 { return self.id(); }
+    def id() -> i32 { return 3; }
+
+}
+
+class ConcreteParent extends Parent {
+
+    def init()
+    def id() -> i32 { return 4; }
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+    def id() -> i32 { return 5; }
+
+}
+
+def call(parent : Parent) {
+    print(parent.name());
+    print(parent.id());
+}
+
+child = Child{ConcreteParent{}};
+print(child.name());
+print(child.id());
+call(child);

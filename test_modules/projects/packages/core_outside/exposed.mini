@@ -1,0 +1,1 @@
+def from_core() -> i32 { return 42; }

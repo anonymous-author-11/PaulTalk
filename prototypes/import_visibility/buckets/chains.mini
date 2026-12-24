@@ -1,0 +1,60 @@
+import array;
+import exception;
+
+// A single append-only pool for all rows. Row bounds are indices into the pool.
+class BucketChains[V] {
+    @ends : Array[Tuple[i32, i32]]
+    @items : Array[V]
+    @links : Array[i32]
+
+    def init() {
+        @ends = [];
+        @items = [];
+        @links = [];
+    }
+    def add(id : i32, value : V) {
+        if id < 0 { err.raise("Negative bucket ID."); }
+        while @ends.size() <= id { @ends.append((-1, -1)); }
+        (first, last) = @ends.get_unchecked(id);
+        slot = @items.size();
+        @items.append(value);
+        @links.append(-1);
+        if last < 0 { first = slot; }
+        else { @links.put_unchecked(last, slot); }
+        @ends.put_unchecked(id, (first, slot));
+    }
+    def values(id : i32) -> Iterable[V] {
+        first = -1;
+        if id >= 0 and id < @ends.size() { (first, last) = @ends.get_unchecked(id); }
+        return BucketChain[V]{@items, @links, first};
+    }
+}
+
+class BucketChain[V] extends Iterable[V] {
+    @items : Array[V]
+    @links : Array[i32]
+    @first : i32
+    regions { $elems == @items$elems }
+
+    def init(@items : Array[V], @links : Array[i32], @first : i32) {}
+
+    def iterator() -> Iterator[V] {
+        return ChainIterator[V]{@items, @links, @first};
+    } ~> { ret$elems == $elems, ret holds self }
+}
+
+class ChainIterator[V] extends Iterator[V] {
+    @items : Array[V]
+    @links : Array[i32]
+    @index : i32
+    regions { $elems == @items$elems }
+
+    def init(@items : Array[V], @links : Array[i32], @index : i32) {}
+
+    def next() -> V? {
+        index = @index;
+        if index < 0 { return nil; }
+        @index = @links.get_unchecked(index);
+        return @items.get_unchecked(index);
+    }
+}

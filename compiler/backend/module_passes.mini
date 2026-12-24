@@ -1,0 +1,66 @@
+import backend.machine;
+
+class ModulePasses {
+
+    abstract def prepare(source : Path, output : Path)
+
+    // Simplify the operands before expanding the ABI helpers, then forward
+    // stores through them. Loop and vector passes run after library selection.
+    def Self.pipeline() -> String {
+        combine = "instcombine<max-iterations=1;no-verify-fixpoint>";
+        local = "sroa,early-cse,simplifycfg,${combine}";
+        expand = "inferattrs,function(${local}),always-inline";
+        return "${expand},function(${local},gvn<no-pre>,dse,adce),globaldce,constmerge";
+    }
+}
+
+class LibraryPasses extends ModulePasses {
+    @target : Target
+    @wrappers : Path
+    @machine : TargetMachine
+
+    def init(@target : Target, @wrappers : Path, @machine : TargetMachine) {}
+
+    def prepare(source : Path, output : Path) {
+        taking ctx = LLVMContext{}, program = ctx.module("llvm-link"), input = ctx.open(source) {
+            input.run("reg2mem");
+            input.merge_into(program);
+            taking helpers = ctx.open(@wrappers) { helpers.merge_into(program); }
+            self.optimize(program);
+            program.save(output);
+        }
+    }
+    def optimize(program : LLVMModule) {
+        program.target(@target.triple(), @target.layout());
+        program.disable_tail_calls();
+        program.run(ModulePasses.pipeline(), @machine.handle());
+        ptalkHoistAllocas(program.handle());
+    }
+}
+
+// The command-line LLVM distribution also contains the cross-target backends.
+class ToolPasses extends ModulePasses {
+    @tools : Toolchain
+    @target : Target
+    @wrappers : Path
+
+    def init(@tools : Toolchain, @target : Target, @wrappers : Path) {}
+
+    def prepare(source : Path, output : Path) {
+        stage = output.dirname();
+        spills = stage / "spills.bc";
+        input = stage / "input.bc";
+        result = stage / "optimized.bc";
+        // With a target triple in the debug metadata, opt otherwise fills in
+        // the platform layout before linking the PaulTalk layout helpers.
+        flags = @target.ir_flags();
+        spills_args = ["-passes=reg2mem", source.to_string(), "-o", spills.to_string()];
+        @tools.run("opt", flags.copy().extend(spills_args));
+        args = [spills.to_string(), @wrappers.to_string(), "-o", input.to_string()];
+        @tools.run("llvm-link", args);
+        flags.append("--disable-tail-calls");
+        flags.append("-passes=${ModulePasses.pipeline()}");
+        @tools.run("opt", flags.extend([input.to_string(), "-o", result.to_string()]));
+        @tools.hoist(result, output);
+    }
+}

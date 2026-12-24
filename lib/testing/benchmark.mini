@@ -1,0 +1,41 @@
+import time, array;
+
+// One series records one workload. Warmups still run the checks, but
+// only the following observations contribute to the mean.
+class Benchmark {
+    @warmups : i32
+    @runs : i32
+    @samples : Array[i64]
+    getters @warmups, @runs, @samples
+
+    def init(@warmups : i32, @runs : i32) {
+        if @warmups < 0 or @runs < 1 { err.raise("Invalid benchmark sample counts."); }
+        @samples = Array[i64]{@runs};
+    }
+    def measure(action : ()) {
+        for i in 0..@warmups { action.call(); }
+        for i in 0..@runs {
+            start = Clock.nanoseconds();
+            action.call();
+            self.record(Clock.nanoseconds() - start);
+        }
+    }
+    def record(ns : i64) {
+        if @samples.size() >= @runs { err.raise("Too many benchmark samples."); }
+        if ns < 0 { err.raise("Negative benchmark duration."); }
+        @samples.append(ns);
+    }
+    def median_ns() -> f64 {
+        if @samples.size() != @runs { err.raise("Incomplete benchmark series."); }
+        ordered = @samples.copy().sort();
+        middle = @runs / 2;
+        if @runs % 2 == 1 { return ordered.[middle] as f64; }
+        return ((ordered.[middle - 1] as f64) + (ordered.[middle] as f64)) / 2.0;
+    }
+    def mean_ns() -> f64 {
+        if @samples.size() != @runs { err.raise("Incomplete benchmark series."); }
+        total = 0 as i64;
+        for duration in @samples { total = total + duration; }
+        return (total as f64) / (@runs as f64);
+    }
+}

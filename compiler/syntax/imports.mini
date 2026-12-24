@@ -1,0 +1,147 @@
+import reader, swiss.swiss_set;
+
+// The last component of a dotted path can be a module or a declaration.
+// Braces make that distinction explicit before filesystem resolution.
+class ImportSpec extends Equatable[ImportSpec] {
+    @path : String
+    @member : String?
+    @rename : String?
+    getters @path, @member, @rename
+
+    def init(@path : String, @member : String?, @rename : String?) {}
+
+    def ==(other : ImportSpec) -> bool {
+        return @path == other.path() and same_name(@member, other.member())
+            and same_name(@rename, other.rename());
+    }
+}
+
+def same_name(left : String?, right : String?) -> bool {
+    if left is Nil { return right is Nil; }
+    return right is String and left == right;
+} ~> no_alias
+
+class Header {
+    @locals : Set[String]
+    @types : Set[String]
+    @aliases : Set[String]
+    @hidden : Set[String]
+    @exports : Set[String]
+    @module : String?
+    getters @locals, @types, @aliases, @hidden, @exports, @module
+
+    def init(@module : String?) {
+        @locals = SwissSet{};
+        @types = SwissSet{};
+        @aliases = SwissSet{};
+        @hidden = SwissSet{};
+        @exports = SwissSet{};
+    }
+    def Self.from_tree(syntax : SyntaxReader, tree : Syntax) -> Header {
+        program = syntax.tree(tree, "program");
+        declaration = program.children().[0];
+        name : String? = nil;
+        if declaration is Tree and declaration.label() == "module" {
+            name = qualified_name(syntax, declaration.children().[1]);
+        }
+        header = Header{name};
+        for stmt in syntax.statements(program.children().[1]) {
+            if stmt is Tree { header.statement(syntax, stmt); }
+        }
+        return header;
+    }
+    def statement(syntax : SyntaxReader, stmt : Tree) {
+        parts = stmt.children();
+        if stmt.label() == "class_statement" or stmt.label() == "function_statement" {
+            decl = parts.[0];
+            is_class = stmt.label() == "class_statement";
+            if decl is Tree { self.define(syntax.name(decl.children().[1]), is_class); }
+            return;
+        }
+        if stmt.label() == "extern_statement" { @locals.insert(syntax.name(parts.[2])); }
+        if stmt.label() == "alias" {
+            name = syntax.spelling(parts.[1]);
+            @aliases.insert(name);
+            self.define(name, true);
+        }
+        if stmt.label() != "no_export" and stmt.label() != "export" { return; }
+        for name in syntax.comma_list(parts.[1], "one_name", "more_names") {
+            path = qualified_name(syntax, name);
+            if stmt.label() == "export" { self.expose(path); }
+            else { self.hide(path); }
+        }
+    }
+    def define(name : String, is_type : bool) {
+        @locals.insert(name);
+        if is_type { @types.insert(name); }
+    }
+    def expose(name : String) {
+        @exports.insert(name);
+        @hidden.remove(name);
+    }
+    def hide(name : String) {
+        if not @exports.contains(name) { @hidden.insert(name); }
+    }
+}
+
+class HeaderReader {
+
+    abstract def header(path : String) -> Header
+    abstract def source(path : String) -> Source
+    abstract def declarations(path : String) -> Syntax
+    abstract def imports(path : String) -> Array[ImportSpec]
+
+}
+
+def qualified_name(reader : SyntaxReader, node : Syntax) -> String {
+    part = reader.inner(node);
+    if part is Token { return part.text().to_string(); }
+    if part is Tree and (part.label() == "import_group" or part.label() == "import_alias") {
+        return qualified_name(reader, part.children().[0]);
+    }
+    pair = reader.tree(part, "qualified_member").children();
+    return "${qualified_name(reader, pair.[0])}.${reader.name(pair.[2])}";
+}
+
+// Import edges travel between compiler workers without source offsets. Walk
+// the original directives only when a diagnostic needs the written spelling.
+class ImportLocations {
+    @reader : SyntaxReader
+    @statements : Nodes
+
+    def init(@reader : SyntaxReader, @statements : Nodes) {}
+
+    def find(path : String, member : String?) -> Location {
+        for stmt in @statements {
+            if stmt is not Tree or stmt.label() != "import" { continue; }
+            names = @reader.comma_list(stmt.children().[1], "one_import", "more_imports");
+            site = self.find(names, path, member);
+            if site is Syntax { return @reader.location(site); }
+        }
+        return @reader.source().location(0);
+    }
+    def find(names : Nodes, path : String, member : String?) -> Syntax? {
+        for name in names {
+            if qualified_name(@reader, name) != path { continue; }
+            part = @reader.inner(name);
+            if part is not Tree { return part; }
+            grouped = part.label() == "import_group";
+            if member is Nil and grouped { return part.children().[0]; }
+            if part.label() == "import_alias" { return part.children().[0]; }
+            if member is Nil { return part; }
+            if not grouped { return part.children().[2]; }
+            selected = self.selected(part, member);
+            if selected is Syntax { return selected; }
+        }
+        return nil;
+    }
+    def selected(group : Tree, name : String) -> Syntax? {
+        list = group.children().[3];
+        for item in @reader.comma_list(list, "one_selection", "more_selections") {
+            if item is not Tree { continue; }
+            written = item.children().[0];
+            if @reader.name(written) == name { return written; }
+        }
+        return nil;
+    }
+}

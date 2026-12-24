@@ -1,0 +1,69 @@
+import reference;
+import directory;
+import frontend;
+import scalar_tables;
+import program_args;
+import digest.sha256;
+import io;
+
+class Recording extends ModuleEnvironment {
+    @trace : Trace?
+    @delegate : ModuleEnvironment?
+
+    def trace() -> Trace {
+        trace = @trace;
+        if trace is Trace { return trace; }
+        trace = Trace{};
+        @trace = trace;
+        return trace;
+    }
+    def environment() -> ModuleEnvironment {
+        env = @delegate;
+        if env is ModuleEnvironment { return env; }
+        env = ModuleEnvironment{self.files()};
+        @delegate = env;
+        return env;
+    }
+    def refresh(typ : NamedType) {
+        id = self.imports().number(typ);
+        self.trace().refresh(typ, id);
+        self.environment().refresh(typ);
+    }
+
+    def selectors(typ : NamedType) -> Selectors { return self.environment().selectors(typ); }
+
+    def get(typ : NamedType) -> Specialization {
+        self.trace().add(typ, self.imports().number(typ));
+        return self.environment().get(typ);
+    }
+}
+
+class Sample extends Frontend {
+    def collect(catalog : Array[String], jobs : Array[String]) -> Recording {
+        env = Recording{project_imports(@parser, catalog)};
+        @project = env;
+        i = 0;
+        while i < jobs.size() {
+            target = SHA256{};
+            self.compile(self.source(jobs.[i + 1]), jobs.[i], jobs.[i + 2] == "--main", target);
+            IO.print("module ${jobs.[i]} ${target.hex()}");
+            i = i + 4;
+        }
+        return env;
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+source = packet((stage / "sources").to_string());
+reader = FileParser{make_parser(), DeclarationCache{Path{args.[1]}, source.[0]}};
+env = Sample{reader}.collect(packet((stage / "imports").to_string()), packet(args.[2]));
+(trace, imports) = (env.trace(), env.imports());
+if args.size() == 4 { trace.compare_archive(packet(args.[3])); }
+trace.check(Reference{imports});
+trace.check(ClassDirectory{imports});
+for trial in 0..5 {
+    trace.calibrate(imports);
+    IO.print("reference ${trace.measure(Reference{imports})}");
+    IO.print("directory ${trace.measure(ClassDirectory{imports})}");
+}

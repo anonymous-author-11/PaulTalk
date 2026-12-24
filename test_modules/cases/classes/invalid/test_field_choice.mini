@@ -1,0 +1,11 @@
+class Item { def init() {} }
+
+class Record {
+    @item : Item
+
+    def init(replace : bool, other : Item) {
+        item = Item{};
+        if replace { item = other; }
+        @item = item;
+    }
+}

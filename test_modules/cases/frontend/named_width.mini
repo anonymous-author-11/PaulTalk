@@ -1,0 +1,16 @@
+import string_results, string;
+
+class NamedWidth extends Width {
+    @name : String
+    @symbol : String
+    getters @name, @symbol
+
+    def init(@name : String, @symbol : String) { @width = 8; }
+    def ir_type() -> String { return receiver_type(); }
+
+}
+
+def grow(value : NamedWidth) -> i32 {
+    value.widen();
+    return value.width();
+}

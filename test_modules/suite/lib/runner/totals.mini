@@ -1,0 +1,86 @@
+import trial, text.output;
+
+// A named test can have multiple inputs or build modes. They may finish
+// out of order, but the suite reports one outcome for the whole test.
+class Result {
+    @count : i32
+    @completed : i32
+    @skipped : i32
+    @compiles : i32
+    @runs : i32
+    @elapsed : i64
+    @failed : bool
+    @error : bool
+    getters @count, @completed, @elapsed, @failed
+
+    def init() {
+        (@count, @completed, @runs) = (0, 0, 0);
+        (@compiles, @skipped) = (0, 0);
+        (@elapsed, @failed, @error) = (0, false, false);
+    }
+
+    def add() { @count = @count + 1; }
+
+    def record(trial : Trial, result : Attempt) {
+        project = trial.project();
+        @completed = @completed + 1;
+        @elapsed = @elapsed + trial.duration(result);
+        @compiles = @compiles + project.builds().size();
+        @runs = @runs + project.runs().size();
+        if result.skipped() { @skipped = @skipped + 1; }
+        if result.failed() { @failed = true; }
+        if trial.setup_failed() { @error = true; }
+    }
+
+    def skipped() -> bool { return @count == @skipped; }
+
+    def finish(out : TextWriter, label : String) {
+        outcome = "passed";
+        if @failed { outcome = "failure"; }
+        if @error { outcome = "error"; }
+        if self.skipped() { outcome = "skipped"; }
+        out << "{\"event\":\"finish\",\"test\":${label},\"outcome\":\"${outcome}\",";
+        out << "\"seconds\":${seconds(@elapsed)},\"compiles\":${@compiles},\"runs\":${@runs}}\n";
+    }
+}
+
+class Totals {
+    @occupied : i64
+    @capacity : i64
+    @checks : i32
+    @failures : i32
+    @skips : i32
+    @timings : Array[Pair[String, Result]]
+    getters @occupied, @capacity, @checks, @failures, @skips
+
+    def init() {
+        (@checks, @failures, @skips) = (0, 0, 0);
+        @timings = [];
+        (@occupied, @capacity) = (0, 0);
+    }
+    def record(busy : i64, capacity : i64) {
+        @occupied = @occupied + busy;
+        @capacity = @capacity + capacity;
+    }
+    def include(results : Map[String, Result]) {
+        for (name, result) in results {
+            @checks = @checks + result.count();
+            if result.failed() { @failures = @failures + 1; }
+            if result.skipped() { @skips = @skips + 1; }
+            else { @timings.append(Pair{name, result}); }
+        }
+    }
+    def slowest(limit : i32) {
+        if limit == 0 or @timings.is_empty() { return; }
+        @timings.sort(longer_first);
+        IO.print("Slowest tests by cumulative time across their checks");
+        for i in 0..Math.min(@timings.size(), limit) {
+            (name, result) = @timings.[i];
+            IO.print("  ${seconds(result.elapsed())} s  ${test_id(name)}");
+        }
+    }
+}
+
+def longer_first(a : Pair[String, Result], b : Pair[String, Result]) -> i32 {
+    return b.second().elapsed().compare(a.second().elapsed());
+} ~> no_alias

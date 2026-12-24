@@ -1,0 +1,5 @@
+import item;
+
+alias Result = Item;
+
+def make() -> Result { return Item{}; }

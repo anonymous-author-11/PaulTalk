@@ -1,0 +1,2 @@
+import base.Base;
+class Parent extends Base { def init() {} }

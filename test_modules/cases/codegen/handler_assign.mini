@@ -1,0 +1,22 @@
+import io;
+
+class Prompt {
+
+    def init()
+
+    def step(c : Coro) {
+        c.call();
+        IO.print(99);
+    } ~> no_alias
+}
+
+prompt = Prompt{};
+value = 0;
+begin {
+    value = 7;
+    p.step();
+    IO.print(value);
+    value = 8;
+    IO.print(value);
+} with p prompt;
+IO.print(value);

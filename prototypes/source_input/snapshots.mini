@@ -1,0 +1,36 @@
+import declarations.files;
+import scalar_tables;
+import program_args;
+import time;
+
+class SourceBatch {
+    @reader : FileParser
+    @names : Array[String]
+
+    def init(@reader : FileParser, @names : Array[String]) {}
+
+    def load() {
+        for name in @names { @reader.source(name); }
+    }
+    def check() {
+        out = TextWriter{IO.stdout()};
+        for name in @names {
+            source = @reader.source(name);
+            out << source.checksum() << " ";
+            out.number(source.text().char_length() as i64) << "\n";
+        }
+    }
+}
+
+args = ProgramArgs{} into Array;
+grammar = make_parser();
+reader = FileParser{grammar, nil};
+lines = FileSystem.read(args.[0]).lines() into Array;
+names = Array[String]{lines.size()};
+for line in lines { names.append(line.to_string()); }
+batch = SourceBatch{reader, names};
+start = Clock.nanoseconds();
+batch.load();
+elapsed = Clock.nanoseconds() - start;
+batch.check();
+IO.print(elapsed);

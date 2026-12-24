@@ -1,0 +1,19 @@
+import core;
+import io;
+import file_system;
+
+file_name = "files_é_日.txt";
+FileSystem.write(file_name, "ok");
+IO.print(FileSystem.entry(Path{file_name}) is FileEntry);
+IO.print(FileSystem.entry(Path{"."}) is DirEntry);
+IO.print(FileSystem.get_entry(Path{"files_missing_日.txt"}) is Nil);
+found = false;
+for entry in FileSystem.entries(Path{"."}) {
+    if entry.path().basename() == file_name { found = entry is FileEntry; }
+}
+IO.print(found);
+entries = FileSystem.entries(Path{"."}).iterator();
+taking opened = entries { IO.print(opened.next() is Entry); }
+IO.print(entries.next() is Nil);
+IO.print(FileSystem.read(file_name));
+FileSystem.remove(file_name);

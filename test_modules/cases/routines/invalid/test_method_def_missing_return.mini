@@ -1,0 +1,5 @@
+class Test {
+    def method() -> i32 {
+        x = 5;
+    }
+}

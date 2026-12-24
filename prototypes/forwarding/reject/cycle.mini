@@ -1,0 +1,15 @@
+class Left {
+    @right : Right
+    forwards @right
+
+    def init(@right : Right)
+
+}
+
+class Right {
+    @left : Left
+    forwards @left
+
+    def init(@left : Left)
+
+}

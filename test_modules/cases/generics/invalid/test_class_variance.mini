@@ -1,0 +1,6 @@
+class Source[+A] { def Self.echo(value : A) -> A { return value; } }
+class Caller[T] where T <: Source[Object] {
+
+    def call(value : Object) -> Object { return T.echo(value); }
+
+}

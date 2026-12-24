@@ -1,0 +1,21 @@
+import sample;
+import module_text;
+import program_args;
+
+def measure(input : FragmentStream) -> i64 {
+    start = Clock.nanoseconds();
+    out = ModuleText{input.initial()};
+    input.play(out);
+    (data, size) = (out.terminated(), out.size());
+    elapsed = Clock.nanoseconds() - start;
+    input.check(data, size);
+    return elapsed;
+}
+
+args = ProgramArgs{} into Array;
+inputs = read_streams(Path{args.[0]});
+for trial in 0..7 {
+    total = 0 as i64;
+    for input in inputs { total = total + measure(input); }
+    IO.print(total);
+}

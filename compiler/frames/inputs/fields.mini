@@ -1,0 +1,152 @@
+import frames.results.stored, calls.construction, frames.inputs.receiver;
+import classes.layout.frame_mapping.{input_backing, FrameMapping};
+
+// Project a field from the receiver's input table, or a new object from
+// its construction destinations. Fall back to the object's stored handles.
+class MappedInputs extends InputCells {
+    @view : ReceiverInputs
+    @destination : Destination?
+
+    def init(@view : ReceiverInputs, @destination : Destination?) {}
+
+    def emit(code : Emitter, value : i32) -> i32 {
+        object = wrapped_value(code, value);
+        dest = @destination;
+        zero = null_binding(code);
+        if dest is Nil { return @view.table(code, object, input_group(code, 0), zero); }
+        return @view.table(code, object, output_group(code, dest), zero);
+    }
+}
+
+def field_inputs(m : ModuleReader, owner : NamedType, field : Field) -> InputCells? {
+    typ = field.typ();
+    if typ is not AppliedType { return nil; }
+    shape = m.specialization(typ).shape();
+    if not shape.fixed() or not shape.typed_inputs() { return nil; }
+    parent = m.specialization(owner).shape();
+    if not parent.fixed() { return nil; }
+    count = shape.input_end();
+    if count == 0 { return nil; }
+    slots = Array[i32]{count};
+    cells = Slots[InputBacking]{count};
+    for i in 0..count {
+        path = shape.paths().[i];
+        index = parent.paths().index_of(".${field_spelling(field.name())}${path}");
+        if index is i32 and index < parent.input_end() { slots.append(index); }
+        else { slots.append(-1); }
+        cells.append(input_backing(m.types(), typ, path));
+    }
+    return MappedInputs{FixedInputs{slots, cells, [] of i32}, nil};
+}
+
+// Project a freshly constructed argument's destinations into its formal view.
+// A path backed by a field follows the stored object. A future result with
+// no physical backing keeps the cell supplied when the object was constructed.
+class ObjectInputs extends InputCells {
+    @destination : Destination
+    @slots : Array[i32]
+    @fields : Map[i32, StoredRegion]
+
+    def init(@destination : Destination, @slots : Array[i32], @fields : Map[i32, StoredRegion]) {}
+
+    def emit(code : Emitter, value : i32) -> i32 {
+        object = wrapped_value(code, value);
+        group = output_group(code, @destination);
+        zero = code.next_value();
+        code.out() << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        cells = Array[i32]{@slots.size()};
+        known = SwissMap[i32, i32]{};
+        for (i, slot) in @slots.enumerate() {
+            cell = zero;
+            if slot >= 0 { cell = self.cell(code, object, group, i, known); }
+            cells.append(cell);
+        }
+        return cell_table(code, cells);
+    }
+    def cell(code : Emitter, object : i32, group : i32, i : i32, known : Map[i32, i32]) -> i32 {
+        slot = @slots.[i];
+        prior = known.get(slot);
+        if prior is i32 { return prior; }
+        field = @fields.get(slot);
+        cell = 0;
+        if field is StoredRegion { cell = field.emit(code, object); }
+        else { cell = output_cell(code, group, slot); }
+        known.[slot] = cell;
+        return cell;
+    }
+}
+
+def argument_cells(scope : ModuleReader, arg : PlacedResult, target : NamedType) -> InputCells? {
+    if arg.value() is not Construction { return nil; }
+    actual = arg.typ();
+    if actual is not NamedType or actual is ReceiverType { return nil; }
+    shape = scope.specialization(target).shape();
+    if not shape.typed_inputs() { return nil; }
+    source = scope.specialization(actual).shape();
+    if not shape.fixed() or not source.fixed() {
+        view = FrameMapping{scope.types(), source, shape}.inputs(target, [] of i32);
+        if view is Nil { err.raise("Incompatible argument region layouts."); }
+        return MappedInputs{view, arg.destination()};
+    }
+    exposed = scope.output_paths(target);
+    last = 0;
+    for (i, part) in exposed.enumerate() { if part.contains(".$") { last = i + 1; } }
+    if last == 0 { return nil; }
+    paths = scope.output_paths(actual);
+    groups = stored_groups(scope, actual, paths);
+    physical = input_backings(paths, groups);
+    slots = Array[i32]{last};
+    fields = SwissMap[i32, StoredRegion]{};
+    for i in 0..last {
+        path = exposed.[i];
+        slot = -1;
+        if path.contains(".$") {
+            index = paths.index_of(path);
+            if index is Nil { err.raise("Missing input region '${path}'."); }
+            slot = groups.root(index);
+            name = physical.get(slot);
+            if name is String { fields.[slot] = stored_region(scope, actual, name); }
+        }
+        slots.append(slot);
+    }
+    return ObjectInputs{arg.destination(), slots, fields};
+}
+
+def input_backings(paths : Indexed[String], groups : RegionGroups) -> Map[i32, String] {
+    sources = SwissMap[i32, String]{};
+    for (i, path) in paths.enumerate() {
+        end = path.last_index_of(".");
+        if end is i32 and path.slice_bytes(0, end).contains(".$") { continue; }
+        key = groups.root(i);
+        // Prefer an accessor for a declared region over inspecting its buffer.
+        if not sources.has_key(key) or path.contains(".$") { sources.[key] = path; }
+    }
+    return sources;
+}
+
+// Read the caller's cells for a named region of an input object. An omitted
+// cell uses the backing handle provided by the object's region accessor.
+class InputProjection extends Destination {
+    @object : Expr
+    @slot : i32
+    @first : i32
+    @count : i32
+    @region : RegionGetter
+
+    def init(@object : Expr, @slot : i32, @first : i32, @count : i32, @region : RegionGetter) {}
+
+    def region(code : Emitter) -> i32 {
+        return @region.load(code, wrapped_value(code, @object.emit(code)));
+    }
+    def group(code : Emitter) -> i32? {
+        supplied = input_group(code, @slot);
+        backup = region_cell(code, self.region(code));
+        cells = Array[i32]{@count};
+        for i in 0..@count {
+            offset = code.next_value();
+            code.out() << "%v${offset} = arith.constant ${@first + i} : i64\n";
+            cells.append(input_cell(code, supplied, offset, backup));
+        }
+        return cell_table(code, cells);
+    }
+}

@@ -1,0 +1,11 @@
+import iteration.buffer_writer, digest.sha256, path, text.output;
+
+// Cache keys consist of a sequence of byte ranges hashed together.
+class KeyWriter extends GrowingWriter[u8] {
+
+    def Self.new() -> Self { return Self{256}; }
+    def hex() -> String { return Hex.encode(SHA256.digest(@buffer, @size)); } ~> no_alias
+    def Self.text(value : Text) -> String { return Hex.encode(SHA256.digest(value)); } ~> no_alias
+    def Self.file(path : Path) -> String { return Hex.encode(SHA256.digest(path)); } ~> no_alias
+
+}

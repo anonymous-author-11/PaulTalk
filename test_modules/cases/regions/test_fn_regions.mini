@@ -1,0 +1,27 @@
+import io;
+
+class Box {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+def invoke(f : (Box) -> Box, value : Box) -> Box {
+    return f.call(value);
+}
+def fresh(f : (Box) -> Box ~> no_alias, value : Box) -> Box {
+    return f.call(value);
+}
+
+def number(f : () -> i32 uses()) -> i32 { return f.call(); }
+
+value = Box{42};
+empty = () uses () => {};
+empty.call();
+ignore = (x : Box) => {};
+ignore.call(value);
+IO.print(invoke((x : Box) => { x; }, value).value());
+IO.print(fresh((x : Box) => { Box{x.value() + 1}; }, value).value());
+IO.print(number(() uses() => { 17; }));

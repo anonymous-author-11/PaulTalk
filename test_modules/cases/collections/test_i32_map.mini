@@ -1,0 +1,5 @@
+import std;
+
+map = {5:77, 8:34, 15:99};
+val = map.[8];
+IO.print(val);

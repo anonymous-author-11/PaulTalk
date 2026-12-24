@@ -1,0 +1,2 @@
+import util.{secret as answer};
+print(1);

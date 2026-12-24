@@ -1,0 +1,104 @@
+import declarations.fingerprint;
+
+// A method body occupies one interval before its block in parse order.
+// Write the declarations between those intervals and a marker for each body.
+class InterfaceEncoder {
+    @tree : SyntaxBuffer
+    @rules : InterfaceRules
+    @sizes : Buffer[i32]
+
+    def init(@tree : SyntaxBuffer, @rules : InterfaceRules, @sizes : Buffer[i32]) {}
+
+    def encode() -> String {
+        blocks = [] of i32;
+        nodes = @tree.nodes();
+        block = @rules.block();
+        count = @tree.count();
+        id = count;
+        while id > 0 {
+            id = id - 1;
+            if nodes.[4 * id] != block { continue; }
+            blocks.append(id);
+            open = @tree.child(id, 0);
+            count = count - (id - open) + 3;
+            id = open;
+        }
+        out = OutlineWriter{count};
+        out.number(count);
+        start = 0;
+        for item in blocks.reversed() {
+            self.range(out, start, @tree.child(item, 0));
+            self.write_node(item, out);
+            start = item + 1;
+        }
+        self.range(out, start, @tree.count());
+        return out.text();
+    }
+    def range(out : OutlineWriter, start : i32, end : i32) {
+        while start < end {
+            self.write_node(start, out);
+            start = start + 1;
+        }
+    }
+    def write_node(id : i32, out : OutlineWriter) {
+        data = @tree.nodes();
+        pos = id * 4;
+        kind = data.[pos];
+        if kind == @rules.block() { self.block(id, out); }
+        out.number(kind);
+        if kind >= 0 and @sizes.[kind] != 0 { return; }
+        out.number(data.[pos + 1]);
+        if kind < 0 { out.number(data.[pos + 2] - data.[pos + 1]); }
+    }
+    def block(id : i32, out : OutlineWriter) {
+        (open, body, close) = (@tree.child(id, 0), @tree.child(id, 1), @tree.child(id, 2));
+        data = @tree.nodes();
+        self.write_node(open, out);
+        if data.[body * 4] == @rules.empty() { out.number(@rules.empty()); }
+        else {
+            out.number(i32.min());
+            out.number(data.[open * 4 + 2]);
+        }
+        out.number(data.[close * 4 + 1]);
+        self.write_node(close, out);
+    }
+}
+
+// The wire format contains only ASCII digits. Reserve room for one maximum
+// length integer before touching the current buffer.
+class OutlineWriter {
+    @bytes : Buffer[u8]
+    @size : i32
+    @capacity : i32
+
+    def init(count : i32) {
+        @capacity = Math.max(16, count);
+        @size = 0;
+        @bytes = Buffer.new(@capacity);
+    }
+    def number(value : i32) {
+        if @capacity - @size < 7 { self.grow(); }
+        bytes = @bytes;
+        pos = @size;
+        bits = (value as u32 << 1) bit_xor ((value >> 31) as u32);
+        while bits >= 32 {
+            bytes.[pos] = (((bits bit_and 31) bit_or 32) + 63) as u8;
+            pos = pos + 1;
+            bits = bits >> 5;
+        }
+        bytes.[pos] = (bits + 63) as u8;
+        @size = pos + 1;
+    }
+    def grow() {
+        if @size > i32.max() - 7 { err.raise("Declaration outline is too large."); }
+        capacity = i32.max();
+        if @capacity <= i32.max() / 2 { capacity = @capacity * 2; }
+        bytes = Buffer[u8].new(capacity);
+        bytes.copy_from(@bytes, 0, 0, @size);
+        @bytes = bytes;
+        @capacity = capacity;
+    }
+    def text() -> String {
+        return String{@bytes, @size, @size, @capacity};
+    } ~> { ret.bytes == @bytes }
+}

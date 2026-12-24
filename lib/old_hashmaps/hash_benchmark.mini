@@ -72,7 +72,7 @@ def benchmark_insert_random(n: i32) {
     rng = PRNG.new(123);
     keys_to_insert = Array[i32].new(n);
     
-    temp_map_for_size_check = Map[i32, Bool].new(i32_hasher, i32_eq);
+    temp_map_for_size_check = Map[i32, bool].new(i32_hasher, i32_eq);
     i = 0;
     while i < n {
         key = rng.next();
@@ -181,7 +181,7 @@ def benchmark_get_miss(n: i32) {
     rng_setup = PRNG.new(789);
     rng_miss = PRNG.new(987);
     
-    temp_map_for_setup = Map[i32, Bool].new(i32_hasher, i32_eq);
+    temp_map_for_setup = Map[i32, bool].new(i32_hasher, i32_eq);
     keys_added_count = 0;
     attempts = 0;
     max_attempts_setup = n * 10;
@@ -249,7 +249,7 @@ def benchmark_remove_random(n: i32) {
     rng = PRNG.new(101112);
     keys_to_remove = Array[i32].new(n);
     
-    temp_map_keys = Map[i32, Bool].new(i32_hasher, i32_eq);
+    temp_map_keys = Map[i32, bool].new(i32_hasher, i32_eq);
     keys_added_count = 0;
     attempts = 0;
     max_attempts = n * 10;

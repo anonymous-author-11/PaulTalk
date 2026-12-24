@@ -1,0 +1,56 @@
+import text.codec;
+
+// A complete module owns the declarations and all bodies. In a partitioned
+// build the declarations, synthesized accessors and entry point stay together.
+// The other ranges each cover consecutive, independently checked bodies.
+class RoutineRange {
+    @first : i32
+    @limit : i32
+    getters @first, @limit
+
+    def init() {
+        @first = 0;
+        @limit = i32.max();
+    }
+
+    def init(@first : i32, @limit : i32) {}
+    def complete() -> bool { return @limit == i32.max(); }
+    def declarations() -> bool { return @limit == 0 or self.complete(); }
+    def includes(pos : i32) -> bool { return @first <= pos and pos < @limit; }
+
+}
+
+// A debug fragment includes the signature of its first routine because its
+// source location belongs to the declaration. Use the preceding group's end
+// as the start, even when the opening brace itself stayed on the same line.
+class RoutineGroups {
+    @count : i32
+    @limits : Encoder
+
+    def init() {
+        @count = 0;
+        @limits = Encoder{};
+    }
+    // The parser visits bodies in reverse source order.
+    def body(limit : i32) {
+        if @count % 16 == 0 { @limits.number(limit); }
+        @count = @count + 1;
+    }
+    def encode() -> String {
+        if @count <= 16 { return ""; }
+        return @limits.data();
+    }
+    def Self.decode(data : String) -> Array[RoutineRange] {
+        if data.is_empty() { return [RoutineRange{}]; }
+        input = Decoder{data};
+        result = [RoutineRange{0, 0}];
+        limit = input.count();
+        while not input.done() {
+            first = input.count();
+            result.append(RoutineRange{first, limit});
+            limit = first;
+        }
+        result.append(RoutineRange{0, limit});
+        return result;
+    }
+}

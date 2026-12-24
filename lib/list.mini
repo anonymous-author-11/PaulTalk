@@ -1,57 +1,40 @@
-import collection;
-import iteration;
-import writer;
+import collection, iteration;
 
-class List[T] extends Collection[T] {
+// An appendable sequence. Each step of iteration takes constant time.
+class List[T] extends Sequence[T] {
 
-    // must be able to create an empty List with no arguments
     abstract def Self.empty() -> Self ~> no_alias
-
-    // Create a List from any iterable, even of unknown size
-    // 'my_iterable into List' can desugar to this method
     abstract def Self.from_iterable(iterable : Iterable[T]) -> Self
 
     // append always increases .size() by 1
     abstract def append(x : T) -> Self {
     } ~> { $elems holds x, ret == self }
 
-    // iterator.next() should be O(1) wrt size of list
-    abstract def iterator() -> Iterator[T]
+    def length() -> i32 { return self.size(); }
 
-    // we do not provide List.set(index, value)
-    // mutating the middle of the list maybe be impossible for some subtypes
-
-    def length() -> i32 { return self.size(); } ~> no_alias
-
-    // O(1) time complexity
-    def first() -> T? {
-    	if self.is_empty() { return nil; }
-    	for elem in self { return elem; }
-    }
-
-    // O(size) time complexity
-    def last() -> T? {
-    	return self.at(self.size() - 1);
-    }
-
-    // .at(index) has O(index) time complexity
-    // .index_of has O(index) time complexity
-
-    // No time complexity guarantees
     def extend(other : Iterator[T]) -> Self {
-        nxt = other.next();
-        while nxt is T {
-            self.append(nxt);
-            nxt = other.next();
-        }
+        self.writer().drain(other);
         return self;
     } ~> { $elems holds other$nxt, ret == self }
 
-    // No time complexity guarantees
     def extend(other : Iterable[T]) -> Self {
-        for x in other { self.append(x); }
+        self.writer().drain(other.iterator());
         return self;
     } ~> { $elems holds other$elems, ret == self }
+
+    def extend(other : Collection[T]) -> Self {
+        self.writer().write_from(other.iterator(), other.size());
+        return self;
+    } ~> { $elems holds other$elems, ret == self }
+
+    def extend(other : Buffer[T], start : i32, count : i32) -> Self {
+        end = start + count;
+        while start < end {
+            self.append(other.[start]);
+            start = start + 1;
+        }
+        return self;
+    } ~> { $elems holds other, ret == self }
 
     def writer() -> Writer[T] {
         return ListWriter{self};
@@ -68,5 +51,10 @@ class ListWriter[T] extends Writer[T] {
     }
     def write(value : T) {
         @list.append(value);
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        @list.extend(source, start, count);
+        return count;
     }
 }

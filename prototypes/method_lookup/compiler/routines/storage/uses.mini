@@ -1,0 +1,231 @@
+import routines.contracts.retention;
+
+// Check whether the named object can escape its lexical scope.
+class LocalUses {
+    @module : ModuleReader
+    @type : NamedType
+    @name : String
+    @borrows : Bool
+    @calls : ResolvedCalls?
+    getter @borrows
+
+
+    def init(@module : ModuleReader, @type : NamedType, @name : String) { @borrows = false; }
+
+    def init(@module : ModuleReader, @type : NamedType, @name : String, @calls : ResolvedCalls?) {
+        @borrows = false;
+    }
+
+    def reads(node : Syntax) -> Bool {
+        if node is Token { return node.text() == @name; }
+        if node is not Tree { return false; }
+        if node.label() == "member" { return self.reads(node.children().[0]); }
+        for child in node.children() { if self.reads(child) { return true; } }
+        return false;
+    }
+    def confined(node : Syntax, handler : Bool) -> Bool {
+        if node is Token { return node.text() != @name; }
+        if node is not Tree { return true; }
+        if node.label() == "member" { return self.confined(node.children().[0], handler); }
+        if node.label() == "function_literal" { return not self.reads(node); }
+        if node.label() == "call" and self.local_call(node, true, true) { return true; }
+        if node.label() == "assignment" {
+            parts = node.children();
+            lhs = @module.inner(parts.[0]);
+            if lhs is Token and lhs.text() == @name { return not self.reads(parts.[2]); }
+        }
+        if handler and node.label() == "handler_statement" { return self.installation(node); }
+        if node.label() == "expression_statement" {
+            call = @module.inner(node.children().[0]);
+            method = call is Tree and call.label() == "call";
+            if method and call is Tree and self.local_call(call, false, true) { return true; }
+        }
+        for child in node.children() { if not self.confined(child, handler) { return false; } }
+        return true;
+    }
+    def installation(node : Tree) -> Bool {
+        for clause in @module.handler_clauses(node.children().[3]) {
+            value = @module.inner(clause.children().[-1]);
+            if value is Token and value.text() == @name { continue; }
+            if self.reads(value) { return false; }
+        }
+        return self.confined(node.children().[1], true);
+    }
+    def captured(node : Syntax, use : Syntax, owner : String) -> Bool {
+        if node is Token { return node.text() != @name; }
+        if node is not Tree { return true; }
+        if node.label() == "member" { return self.captured(node.children().[0], use, owner); }
+        parts = node.children();
+        label = node.label();
+        if label == "assignment" or label == "is" or label == "is_not" {
+            lhs = @module.inner(parts.[0]);
+            if lhs is Token and lhs.text() == @name { return not self.reads(parts.[2]); }
+        }
+        if label == "handler_statement" and self.installs(parts.[3], owner) { return false; }
+        if label == "call" and self.local_call(node, true, true) { return true; }
+        if label == "call" and parts.[2].start() == use.start() and parts.[2].end() == use.end() {
+            return self.record_inputs(@module.inner(parts.[0]));
+        }
+        for part in parts { if not self.captured(part, use, owner) { return false; } }
+        return true;
+    }
+    def installs(clauses : Syntax, owner : String) -> Bool {
+        for clause in @module.handler_clauses(clauses) {
+            if @module.name(clause.children().[-2]) == owner { return true; }
+        }
+        return false;
+    }
+    def record_inputs(member : Syntax) -> Bool {
+        if member is not Tree or member.label() != "member" { return false; }
+        record = @module.inner(member.children().[0]);
+        if record is not Tree or not constructs_object(record) { return false; }
+        for input in @module.argument_nodes(record.children().[2]) {
+            arg = @module.inner(input);
+            if arg is Token and arg.text() == @name { continue; }
+            if self.reads(input) { return false; }
+        }
+        return true;
+    }
+    def published(node : Syntax, site : Syntax) -> Bool {
+        if node.start() == site.start() and node.end() == site.end() { return true; }
+        if node is Token { return node.text() != @name; }
+        if node is not Tree { return true; }
+        if node.label() == "member" { return self.published(node.children().[0], site); }
+        if node.label() == "call" and self.borrowed_arguments(node) { return true; }
+        if node.label() == "call" and self.local_call(node, true, false) { return true; }
+        if node.label() == "function_literal" { return not self.reads(node); }
+        parts = node.children();
+        if node.label() == "assignment" {
+            local = @module.inner(parts.[0]);
+            if local is Token and local.text() == @name { return not self.reads(parts.[2]); }
+        }
+        if node.label() == "expression_statement" {
+            call = @module.inner(parts.[0]);
+            if call is Tree and call.label() == "call" and self.mutates_only(call) { return true; }
+        }
+        for part in parts { if not self.published(part, site) { return false; } }
+        return true;
+    }
+    def borrowed_arguments(call : Tree) -> Bool {
+        calls = @calls;
+        if calls is Nil { return false; }
+        head = @module.inner(call.children().[0]);
+        args = call.children().[2];
+        if self.reads(head) { return false; }
+        direct = head is Token and calls.borrows(call);
+        selected : ResolvedCall? = nil;
+        if head is Tree and head.label() == "member" {
+            selected = calls.get(args, @module.name(head.children().[2]));
+        }
+        if not direct and selected is Nil { return false; }
+        for (i, node) in @module.argument_nodes(args).enumerate() {
+            if not self.reads(node) { continue; }
+            arg = @module.inner(node);
+            if arg is not Token or arg.text() != @name { return false; }
+            if selected is ResolvedCall and not self.borrows_input(selected, i) { return false; }
+        }
+        return true;
+    }
+    def borrows_input(call : ResolvedCall, i : i32) -> Bool {
+        for fn in contracts(@module, call.methods()) {
+            node = fn.source();
+            if node is not Tree { return false; }
+            clause = MethodDecl{node}.regions(@module);
+            if clause.independent() { continue; }
+            rules = clause.rules();
+            if rules is Nil { return false; }
+            name = fn.params().[i].name();
+            for rule in rules { if rule.involves(name) { return false; } }
+        }
+        return true;
+    }
+    def just_assigned(node : Syntax, site : Syntax) -> Bool {
+        if node is not Tree { return false; }
+        if site.start() < node.start() or site.end() > node.end() { return false; }
+        if node.label() == "block" { return self.block_assignment(node, site); }
+        for child in node.children() { if self.just_assigned(child, site) { return true; } }
+        return false;
+    }
+    def block_assignment(block : Tree, site : Syntax) -> Bool {
+        previous : Syntax? = nil;
+        for stmt in @module.statements(block) {
+            inside = stmt.start() <= site.start() and site.end() <= stmt.end();
+            if inside and self.follows(previous, stmt, site) { return true; }
+            if inside { return self.just_assigned(stmt, site); }
+            previous = stmt;
+        }
+        return false;
+    }
+    def follows(previous : Syntax?, stmt : Syntax, arg : Syntax) -> Bool {
+        if previous is not Tree or previous.label() != "assignment" { return false; }
+        if stmt is not Tree { return false; }
+        if stmt.label() != "expression_statement" and stmt.label() != "assignment" { return false; }
+        lhs = @module.inner(previous.children().[0]);
+        return lhs is Token and lhs.text() == @name and self.published(stmt, arg);
+    }
+    def mutates_only(call : Tree) -> Bool {
+        head = @module.inner(call.children().[0]);
+        if head is not Tree or head.label() != "member" { return false; }
+        rec = @module.inner(head.children().[0]);
+        if rec is not Token or rec.text() != @name { return false; }
+        if self.reads(call.children().[2]) { return false; }
+        n = @module.argument_nodes(call.children().[2]).size();
+        layout = @module.selectors(@type);
+        key = @module.name(head.children().[2]);
+        if not layout.has(key, n) { return false; }
+        group = MemberLookup{@module, @type}.group(layout, key, n);
+        for fn in contracts(@module, group) {
+            if not self.returns_receiver(fn) { return false; }
+        }
+        return true;
+    }
+    def returns_receiver(fn : MemberSignature) -> Bool {
+        source = fn.source();
+        if source is not Tree { return false; }
+        rules = MethodDecl{source}.regions(@module).rules();
+        if rules is Nil { return false; }
+        use = RegionUse{@module, @type, fn.params(), fn.result()};
+        tied = false;
+        for rule in rules {
+            if not use.active(rule) { continue; }
+            if rule is not Equality { return false; }
+            root = rule.other("ret");
+            if root is not String or root != "self" { return false; }
+            tied = true;
+        }
+        return tied;
+    }
+    def local_call(call : Tree, scalar : Bool, may_store : Bool) -> Bool {
+        head = @module.inner(call.children().[0]);
+        if head is not Tree or head.label() != "member" { return false; }
+        receiver = @module.inner(head.children().[0]);
+        if receiver is not Token or receiver.text() != @name { return false; }
+        args = call.children().[2];
+        if self.reads(args) { return false; }
+        arity = @module.argument_nodes(args).size();
+        name = @module.name(head.children().[2]);
+        layout = @module.selectors(@type);
+        if not layout.has(name, arity) { return false; }
+        group = MemberLookup{@module, @type}.group(layout, name, arity);
+        for method in contracts(@module, group) {
+            if scalar and not method.result().is_value() { return false; }
+            source = method.source();
+            if source is not Tree { return false; }
+            method_decl = MethodDecl{source};
+            decl = method_decl.regions(@module);
+            if decl.omitted() and inherited_independence(@module, method, method_decl) { continue; }
+            if decl.independent() or (decl.omitted() and method.params().is_empty()) { continue; }
+            rules = decl.rules();
+            if rules is Nil { return false; }
+            if not may_store or not self.borrows_only(rules) { return false; }
+        }
+        return true;
+    }
+    def borrows_only(rules : RegionRules) -> Bool {
+        for edge in rules {
+            if edge is not Retention or not receiver_path(edge.left()) { return false; }
+            @borrows = true;
+        }
+        return true;
+    }
+}

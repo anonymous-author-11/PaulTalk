@@ -1,0 +1,1 @@
+class Bad[+T] { @value : T setters @value }

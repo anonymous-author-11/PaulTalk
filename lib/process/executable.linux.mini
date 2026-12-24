@@ -1,0 +1,17 @@
+import span.Span, types.ProcErr;
+
+no_export readlink, ptalk_errno;
+
+extern def readlink(path : Buffer[u8], destination : Buffer[u8], capacity : i64) -> i64
+extern def ptalk_errno() -> i32
+
+def executable_path() -> String {
+    capacity = 256;
+    while true {
+        buffer = Buffer[u8]{capacity};
+        count = readlink("/proc/self/exe".c_string(), buffer, capacity as i64);
+        if count < 0 { err.raise("readlink failed (${ptalk_errno()})." into ProcErr); }
+        if count < capacity as i64 { return String.from_bytes(Span{buffer, count as i32}); }
+        capacity = capacity * 2;
+    }
+} ~> no_alias

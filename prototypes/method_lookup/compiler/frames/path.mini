@@ -1,0 +1,116 @@
+import declarations.module;
+import frames.access;
+import swiss.swiss_map;
+
+class RecordFields {
+    @fields : Map[String, FieldAccess]
+    @aliases : Map[String, String]
+    @seen : Set[String]
+
+    def init() {
+        @fields = SwissMap{};
+        @aliases = SwissMap{};
+        @seen = SwissSet{};
+    }
+    def root(name : String) -> String {
+        loop = @aliases.get(name);
+        while loop is String {
+            name = loop;
+            loop = @aliases.get(name);
+        }
+        return name;
+    }
+    def field(name : String) -> FieldAccess {
+        direct = @fields.get(name);
+        if direct is FieldAccess { return direct; }
+        root = self.root(name);
+        backing : FieldAccess? = nil;
+        for field in @fields.values() {
+            if self.root(field.name()) != root { continue; }
+            if backing is FieldAccess { err.raise("Ambiguous physical backing for '${name}'."); }
+            backing = field;
+        }
+        if backing is FieldAccess { return backing; }
+        err.raise("No physical field for region '${name}'.");
+    }
+    def equate(left : String, right : String) {
+        a = self.root(left);
+        b = self.root(right);
+        if a == b { return; }
+        if a.byte_at(0) == '$' as u8 { @aliases.[a] = b; }
+        else { @aliases.[b] = a; }
+    }
+    def relations(module : Declarations, node : Syntax) {
+        if node is Tree and node.label() == "no_class_regions" { return; }
+        block = module.tree(node, "class_regions").children().[1];
+        terms = module.tree(module.inner(block), "relations").children().[1];
+        list = module.tree(terms, "some_relations").children().[0];
+        for relation in module.comma_list(list, "one_relation", "more_relations") {
+            retained = relation is Tree and relation.label() == "holds";
+            if retained and virtual_retention(module, relation) { continue; }
+            if retained { module.fail(relation, "Physical retention needs a destination."); }
+            self.equality(module, module.tree(relation, "equality"));
+        }
+    }
+    def equality(module : Declarations, eq : Tree) {
+        left = bound_path(module, eq.children().[0]);
+        tail = eq.children().[1];
+        while tail is Tree {
+            self.equate(left, bound_path(module, tail.children().[-1]));
+            if tail.label() == "equal_path" { break; }
+            tail = module.tree(tail, "more_equal_paths").children().[0];
+        }
+    }
+    def read(scope : ModuleReader, owner : NamedType) {
+        if not @seen.insert(owner.symbol()) { return; }
+        module = scope.class_source(owner);
+        cls = module.class_node(owner.name());
+        if cls is Nil { err.raise("Missing class '${owner.name()}'."); }
+        fields = [] of Tree;
+        list = cls.children().[6];
+        while list is Tree and list.label() != "no_fields" {
+            if list.label() == "field" { fields.append(list); }
+            list = list.children().[0];
+        }
+        // Field access adjusts to the declaring view, including inherited fields.
+        if not fields.is_empty() { scope.require_vtable(owner.symbol()); }
+        prefix = 0;
+        if not fields.is_empty() { prefix = scope.selectors(owner).field_start(); }
+        view = ClassScope{module, cls, owner};
+        for (i, member) in fields.reversed().enumerate() { self.declare(view, member, prefix + i); }
+        self.relations(module, cls.children().[7]);
+        for item in parent_types(module, cls) {
+            self.read(scope, nominal(view, item, view.value_type(item)));
+        }
+    }
+    def declare(view : ClassScope, member : Tree, slot : i32) {
+        field = field_access(view, member, slot);
+        if field.payload().width() > 0 { return; }
+        key = field.name();
+        if @fields.has_key(key) { view.fail(member, "Unsupported field refinement."); }
+        @fields.[key] = field;
+    }
+}
+
+// Retention among public regions adds no equality between their cells.
+def virtual_retention(module : Declarations, node : Syntax) -> Bool {
+    if node is Token {
+        kind = module.grammar().symbols().[node.symbol()];
+        return kind == "REGION" or kind == "HOLDS" or kind == "LPAREN"
+            or kind == "RPAREN" or kind == "COMMA";
+    }
+    if node is Tree {
+        for child in node.children() { if not virtual_retention(module, child) { return false; } }
+    }
+    return true;
+}
+
+def field_name(module : Declarations, node : Syntax) -> String {
+    return field_spelling(module.spelling(node)).to_string();
+}
+
+def bound_path(module : Declarations, node : Syntax) -> String {
+    path = region_path(module, node);
+    if path.is_empty() { return "self"; }
+    return path.replace(".@", ".").remove_prefix(".").to_string();
+}

@@ -1,0 +1,12 @@
+class Bad extends Base {
+
+    def init()
+
+}
+
+class Base {
+    @width : i32
+
+    def init(@width : i32)
+
+}

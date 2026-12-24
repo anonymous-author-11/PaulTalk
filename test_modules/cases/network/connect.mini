@@ -1,0 +1,91 @@
+import std, net;
+
+extern def atoi(text : Buffer[u8]) -> i32 ~> no_alias
+
+def exchange(socket : TcpSocket) {
+    IO.print(socket.connected());
+    taking stream = socket into Stream {
+        stream.write(42);
+        value = stream.next();
+        IO.print(value is u8 and value == 42);
+    }
+}
+
+def expire(host : String, port : i32) {
+    begin {
+        taking socket = TcpSocket{host, port, Timer{200}} { IO.print("connected"); }
+    } with err (e : Exception) => { IO.print(e is Timeout); };
+}
+
+args = ProgramArgs{};
+host = args.[0];
+port = atoi(args.[1].c_string());
+refused = atoi(args.[2].c_string());
+stalled = atoi(args.[3].c_string());
+other = "::1";
+if host == "::1" { other = "127.0.0.1"; }
+
+IO.print("hostname");
+exchange(TcpSocket{"localhost", port, Timer{5000}});
+taking loop = EventLoop{} {
+    begin exchange(TcpSocket{"localhost", port, Timer{5000}}) with sched loop;
+    loop.run();
+}
+
+IO.print("fallback");
+addresses = [Address{host, refused}, Address{host, port}, Address{other, refused}];
+taking loop = EventLoop{} {
+    begin exchange(TcpSocket{addresses}) with sched loop;
+    loop.run();
+}
+
+IO.print("stagger");
+addresses = [Address{host, stalled}, Address{host, port}];
+started = Clock.milliseconds();
+taking loop = EventLoop{} {
+    begin exchange(TcpSocket{addresses}) with sched loop;
+    loop.run();
+}
+IO.print(Clock.milliseconds() - started >= 200);
+
+IO.print("deadline");
+expire(host, stalled);
+taking loop = EventLoop{} {
+    begin expire(host, stalled) with sched loop;
+    IO.print(not loop.is_empty());
+    loop.run();
+    IO.print(loop.is_empty());
+}
+begin TcpSocket{"::not-an-address", port, Timer{0}} with err (e : Exception) => {
+    IO.print(e is Timeout);
+};
+// A single budget covers both pending attempts, rather than restarting for each one.
+addresses = [Address{host, stalled}, Address{host, stalled}, Address{host, port}];
+begin {
+    taking socket = TcpSocket.connect(addresses, Timer{350}) { IO.print("connected"); }
+} with err (e : Exception) => { IO.print(e is Timeout); };
+// The caller may share a timer with earlier work; construction must not restart it.
+addresses = [Address{host, stalled}, Address{host, port}];
+budget = Timer{350};
+Clock.sleep(200);
+begin {
+    taking socket = TcpSocket.connect(addresses, budget) { IO.print("unexpected connection"); }
+} with err (e : Exception) => { IO.print(e is Timeout); };
+IO.print(budget.ready());
+
+IO.print("cancel");
+taking loop = EventLoop{} {
+    begin {
+        taking socket = TcpSocket{[Address{host, stalled}]} { IO.print("unexpected connection"); }
+    } with sched loop;
+    IO.print(not loop.is_empty());
+    loop.cancel();
+    IO.print(loop.is_empty());
+}
+
+IO.print("failure");
+begin TcpSocket{[Address{host, refused}]} with err (e : Exception) => {
+    IO.print(e is IOError);
+    IO.print(e.message());
+};
+begin TcpSocket{[] of Address} with err (e : Exception) => { IO.print(e is IOError); };

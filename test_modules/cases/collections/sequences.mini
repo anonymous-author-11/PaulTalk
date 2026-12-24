@@ -1,0 +1,41 @@
+import std;
+
+def check(source : Sequence[i32], other : Sequence[i32]) {
+    IO.print(source == other and not (source != other));
+    IO.print(source.hash() == other.hash());
+    IO.print(source.starts_with([1, 2]) and source.ends_with([2, 3]));
+    IO.print(source.starts_with([] of i32) and not source.ends_with([0, 1, 2, 3]));
+}
+
+def by_value(a : Pair[i32, i32], b : Pair[i32, i32]) -> bool {
+    return a.second() == b.second();
+}
+
+def contains(items : Collection[Pair[i32, i32]]) -> bool {
+    return items.contains(Pair{2, 7}, by_value);
+}
+
+check(1...3, [1, 2, 3]);
+IO.print(contains({1:7}) and contains([Pair{1, 7}]));
+values = [1, 2, 3, 4];
+tail = values.slice(1, 4);
+IO.print(tail.[-1] == 4 and tail.[-3] == 2 and tail.get(-4) is Nil);
+IO.print(tail.reversed().[-1] == 2 and tail.slice(1, -1) == [3]);
+values.[-1] = 7;
+IO.print(tail.[-1] == 7);
+values.truncate(1);
+values.extend([5, 6, 7]);
+IO.print(tail == [5, 6, 7]);
+values.put_slice(1, 4, values.slice(0, 3));
+IO.print(values == [1, 1, 1, 1]);
+
+base = 5..1;
+down = base.step(-2);
+IO.print(base.is_empty() and down == [5, 3] and down.size() == 2);
+IO.print((5...1).step(-2) == [5, 3, 1] and (1...5).step(-1).is_empty());
+last = (i32.max()...i32.max()).iterator();
+value = last.next();
+IO.print(value is i32 and value == i32.max() and last.next() is Nil);
+IO.print((i32.min()..i32.min()).is_empty());
+IO.print((i32.max()...i32.min()).step(i32.min()) == [i32.max(), -1]);
+begin base.step(0) with err (e : Exception) => { IO.print(true); };

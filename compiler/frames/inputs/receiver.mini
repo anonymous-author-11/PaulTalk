@@ -1,0 +1,114 @@
+import frames.transfer, slots;
+
+// An inherited method sees its declaring class's receiver table. Select each
+// cell from the calling view, falling back to the receiver's stored handle.
+class ReceiverInputs {
+    @arguments : Array[i32]
+
+    abstract def table(code : Emitter, object : i32, group : i32, zero : i32) -> i32
+
+    def groups(code : Emitter, receiver : String) -> i32 {
+        out = code.out();
+        object = code.next_value();
+        zero = code.next_value();
+        fat = receiver_type();
+        out << "%v${object} = \"mid.wrap\"(${receiver}) : (${fat}) -> !ptr\n";
+        out << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        args = [self.table(code, object, input_group(code, 0), zero)];
+        for index in @arguments {
+            while args.size() < index { args.append(zero); }
+            args.append(input_group(code, index));
+        }
+        return cell_table(code, args);
+    }
+}
+
+// The receiver supplies the root cell. The caller supplies all descendants
+// in its output group, which can represent a table or one repeated cell.
+class BoundCells {
+    @root : i32
+    @source : i32?
+    @count : i32
+    getter @count
+
+    def init(@root : i32, @source : i32?, @count : i32) {}
+
+    def copy_to(table : RegionTable, index : i32) {
+        if index == 0 {
+            table.append(@root);
+            return;
+        }
+        source = @source;
+        if source is Nil or index >= @count { err.raise("Invalid result region slot."); }
+        table.copy(source, index);
+    }
+    def table(code : Emitter, inputs : i32, start : i32?) -> i32 {
+        result = RegionTable{code, @count};
+        if start is i32 { result.copy(inputs, start, @count); }
+        else {
+            result.append(@root);
+            source = @source;
+            if source is i32 { result.copy(source, 1, @count - 1); }
+        }
+        return result.finish();
+    }
+}
+
+class FixedInputs extends ReceiverInputs {
+    @slots : Array[i32]
+    @backing : Slots[InputBacking]
+
+    def init(@slots : Array[i32], @backing : Slots[InputBacking], @arguments : Array[i32]) {}
+
+    def install(code : Emitter, object : i32, result : BoundCells) -> i32 {
+        inputs = RegionTable{code, @slots.size()};
+        handles = InputHandles{code, object, null_binding(code)};
+        for (i, index) in @slots.enumerate() {
+            if index < 0 { inputs.append(handles.cell(@backing.get(i))); }
+            else { result.copy_to(inputs, index); }
+        }
+        group = inputs.finish();
+        output = result.table(code, group, self.result_start(result.count()));
+        return install_frame(code, output, cell_table(code, [group]));
+    }
+    // The output frame can borrow a consecutive part of this input frame.
+    def result_start(count : i32) -> i32? {
+        start = @slots.index_of(0);
+        if start is Nil or count > @slots.size() - start { return nil; }
+        for i in 1..count { if @slots.[start + i] != i { return nil; } }
+        return start;
+    }
+    def table(code : Emitter, object : i32, group : i32, zero : i32) -> i32 {
+        cells = Array[i32]{@slots.size()};
+        handles = InputHandles{code, object, zero};
+        for (i, index) in @slots.enumerate() {
+            fallback = handles.cell(@backing.get(i));
+            if index >= 0 { fallback = supplied_cell(code, group, index, fallback); }
+            cells.append(fallback);
+        }
+        return cell_table(code, cells);
+    }
+}
+
+class ExpandedInputs extends ReceiverInputs {
+    @size : RegionWidth
+    @parts : Array[CellTransfer]
+
+    def init(@size : RegionWidth, @parts : Array[CellTransfer], @arguments : Array[i32]) {}
+
+    def table(code : Emitter, object : i32, group : i32, zero : i32) -> i32 {
+        table = region_table(code, @size.emit(code));
+        target = FrameCells{code, table, object, group, zero};
+        for part in @parts { part.write(target); }
+        return table;
+    }
+}
+
+
+def supplied_cell(code : Emitter, group : i32, index : i32, fallback : i32) -> i32 {
+    offset = code.next_value();
+    out = code.out();
+    out << "%v${offset} = arith.constant ${index} : i64\n";
+    return input_cell(code, group, offset, fallback);
+}
+

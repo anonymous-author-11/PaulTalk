@@ -1,0 +1,525 @@
+import routines.storage.retained, routines.storage.buffer_store, routines.storage.fields;
+
+class StoreChecker {
+    @reader : ExpressionReader
+    @placement : ArgumentPlacement
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @signature : Signature
+
+    def init(@reader : ExpressionReader, @placement : ArgumentPlacement) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+        @signature = @reader.signature();
+    } ~> { @module == @reader.module, @bindings == @reader.bindings,
+           @signature == @reader.signature }
+
+    def write(target : Tree, value : Syntax) -> Operation {
+        if target.label() == "index" { return self.index(target, value); }
+        return self.member(target, value);
+    }
+    def schedule(write : MemberWrite) {
+        @reader.graph().schedule(write);
+        sites = @reader.calls();
+        if sites is CallSites { write.record(sites); }
+    }
+    def scope() -> CallScope {
+        scope = CallScope{@bindings.names().snapshot(), @bindings.handlers(), nil};
+        scope.storage(@reader.temporary(), @reader.isolated(), @bindings.returning());
+        return scope;
+    }
+    def member(call : Tree, value : Syntax) -> SetterWrite {
+        parts = call.children();
+        target = @reader.inner(parts.[0]);
+        if target is not Tree or target.label() != "member" {
+            @reader.fail(call, "Cannot assign to the result of a function call.");
+        }
+        args = @reader.argument_nodes(parts.[2]);
+        if not args.is_empty() { @reader.fail(call, "A setter takes only the assigned value."); }
+        member = @reader.tree(target, "member").children();
+        rec = @reader.expression(member.[0]);
+        owner = nominal(@reader, call, rec.typ());
+        name = @reader.name(member.[2]);
+        key = "_set_${name}";
+        input = @reader.member_argument(value);
+        lookup = CallLookup{@module, owner, [input]};
+        lookup.site() = member.[2];
+        selection = lookup.resolve(@module.selectors(owner), key, true);
+        inputs = CallInputs{parts.[2], [value], [input]};
+        inputs.selection() = selection;
+        use = Invocation{rec, key, inputs, self.scope()};
+        source = selection.member().source();
+        if source is ForwardHeader {
+            path = source.member().storage();
+            if path is String { name = path; }
+        }
+        write = SetterWrite{call, member.[0], use, name};
+        self.schedule(write);
+        return write;
+    }
+    def check_setter(write : SetterWrite) {
+        use = write.use();
+        (rec, selection, owner) = (use.receiver(), use.call(), use.owner());
+        (value, input) = (use.inputs().nodes().[0], selection.arguments().[0]);
+        name = write.field();
+        slot = selection.member().slot();
+        param = slot.signature().params().[0];
+        placed = self.setter_value(input, param.typ());
+        if placed is Expr {
+            fields = stored_region(@module, owner, name).steps();
+            output = StoredOutput{fields, nominal(@reader, value, param.typ())};
+            arg = TypedArgument{placed, @module.descriptor(param.typ())};
+            targets = SwissMap[i32, String]{};
+            targets.[0] = "@${name}";
+            selection.place(targets);
+            write.bind([arg] of Argument, output);
+            return;
+        }
+        retains = not param.typ().is_value() and not empty_reference(input);
+        check = retains and not @reader.is_entry();
+        check = check and not @placement.allows_call(rec, selection.methods(), [value], "");
+        if check and self.local_store(rec, name, input) { check = false; }
+        if check and not self.shared_store(rec, ValueSite{value, input}) {
+            title = "The setter for '${name}' retains this value.";
+            advice = Advice{};
+            reason = "This contract forbids the receiver from retaining it.";
+            @bindings.contract_note(advice, reason);
+            @reader.explain(value, title, advice);
+        }
+        args = @reader.arguments(slot.signature(), [value], [input]);
+        write.bind(args, nil);
+    }
+    def local_store(rec : Expr, name : String, input : Expr) -> bool {
+        // A field read from this same fresh receiver already lives long enough.
+        if rec is ConstructedLocal and input is GetterCall {
+            source = input.receiver();
+            if source is Variable and source.slot() == rec.slot() { return true; }
+        }
+        if rec is ConstructedLocal and input is Variable {
+            if self.shared_input(rec.construction().destination(), input) { return true; }
+        }
+        if input is not BufferLocal { return false; }
+        (typ, storage) = (input.typ(), input.storage());
+        if typ is not BufferType or not typ.element().is_value() { return false; }
+        if storage is not LocalPlacement { return false; }
+        rules = @bindings.permissions();
+        root = rec.region_path();
+        if rules is Nil or root is Nil { return false; }
+        path = projected_path(root, ".${name}");
+        dest = @reader.named_storage(path, rules);
+        if dest is Nil or not storage.use(path, dest) { return false; }
+        @bindings.bind_storage(input.name(), path);
+        return true;
+    }
+    // InputResult supplies the same region for every field. Storing a
+    // second input is legal when the contract already shares both regions.
+    def shared_input(dest : Destination, input : Variable) -> bool {
+        if dest is not InputResult or input.slot() >= @signature.params().size() { return false; }
+        allowed = @bindings.aliases(@signature);
+        if allowed is Nil or not allowed.stable(input.name()) { return false; }
+        root = @signature.params().[dest.slot()].name();
+        proof = CallRelations{root, allowed.rules()};
+        return allowed.stable(root) and proof.shares(root, input.name());
+    }
+    def setter_value(input : Expr, typ : ValueType) -> Expr? {
+        if input is StringLiteral and input.typ() == typ {
+            return PlacedResult{input, CallerResult{}};
+        }
+        value = input.underlying();
+        if typ is not NamedType or value is not MethodCall { return nil; }
+        if value.output() is not IndependentOutput or value.typ() != typ { return nil; }
+        return PlacedCall{value, CallerResult{}};
+    }
+    def shared_store(rec : Expr, value : ValueSite) -> bool {
+        if @reader.isolated() or @reader.temporary() is Destination { return false; }
+        owner = @reader.enclosing_class();
+        if owner is Nil or not @signature.has_receiver() or @signature.name() == "init" {
+            return false;
+        }
+        sources = ValueSources{};
+        sources.include(value.value());
+        if sources.unproven() { return false; }
+        origin = self.shared_origin(rec);
+        if origin is String and self.publish(origin, sources, value.site()) { return true; }
+        if rec is not Variable or @signature.result() is not NamedType { return false; }
+        if not shared_result(@module, owner, @signature) { return false; }
+        local = @reader.locals().[rec.slot()];
+        if local is not LocalSlot { return false; }
+        record_return(@reader, local, value.site());
+        for i in sources.slots() {
+            source = @reader.locals().[i];
+            if not source.typ().is_value() { record_return(@reader, source, value.site()); }
+        }
+        return true;
+    }
+    // A result in its receiver's shared storage permits the same writes
+    // through the call and through a local bound to its result.
+    def shared_origin(rec : Expr) -> String? {
+        if rec is MethodLocal { rec = rec.call(); }
+        if rec is Field { return rec.name(); }
+        if rec is Receiver { return "self"; }
+        // A call on an unmodified input can share that input's storage.
+        // publish still checks the receiver and every reference parameter.
+        if rec is Variable and rec.slot() < @signature.params().size() {
+            if @bindings.stable(rec.name()) { return rec.name(); }
+        }
+        if rec is not MethodCall or rec.output() is not ReceiverOutput { return nil; }
+        use = rec.invocation();
+        if use is Nil { return nil; }
+        for fn in use.call().contracts(@module) {
+            decl = fn.source();
+            if decl is not Tree or not MethodDecl{decl}.regions(@reader).omitted() { return nil; }
+        }
+        return self.shared_origin(use.receiver());
+    }
+
+    // Storing through a field lets references escape without returning them.
+    // Only a contract sharing the entire receiver and inputs permits this.
+    def publish(origin : String, sources : ValueSources, at : Syntax) -> bool {
+        allowed = @bindings.aliases(@signature);
+        if allowed is Nil { return false; }
+        proof = CallRelations{"self", allowed.rules()};
+        if not proof.shares("self", origin) { return false; }
+        for param in @signature.params() {
+            if param.typ().is_value() { continue; }
+            if not proof.shares("self", param.name()) { return false; }
+        }
+        for index in sources.slots() {
+            source = @reader.locals().[index];
+            if source is not LocalSlot { return false; }
+            source.publish(at);
+        }
+        return true;
+    }
+
+    def update_tuple(node : Tree, rec : Expr, indices : TupleIndices, rhs : Syntax) -> Operation {
+        value = indices.update(rec, rhs);
+        if rec is Field {
+            at = node.children().[0];
+            stored = FieldWrites{@reader}.checked(at, rec, value);
+            return FieldWrite{node, at, rec, ValueSite{rhs, stored}};
+        }
+        if rec is Variable and @reader.locals().[rec.slot()].typ() == rec.typ() {
+            local = @reader.locals().[rec.slot()];
+            if local is LocalSlot { @reader.origin(local, value); }
+            @reader.replace(local);
+            return LocalWrite{node, local, ValueSite{rhs, value}};
+        }
+        err.raise(@reader.error(node, "Tuple assignment requires a tuple variable or field."));
+    }
+    def index(node : Tree, value : Syntax) -> Operation {
+        parts = node.children();
+        rec = @reader.expression(parts.[0]);
+        target = rec.typ();
+        if target is TupleType {
+            positions = TupleIndices{@reader, target, index_input(@reader, parts.[3])};
+            return self.update_tuple(node, rec, positions, value);
+        }
+        if target is BufferType {
+            index = BufferIndex{@reader, parts.[3]};
+            element = index.access(rec, target, true);
+            stored = self.buffer_store(rec, element.typ(), value);
+            input = ValueSite{value, stored};
+            return BufferWrite{node, element, index.operands(), input};
+        }
+        typ = nominal(@reader, node, rec.typ());
+        nodes = @reader.argument_nodes(parts.[3]);
+        nodes.append(value);
+        lookup = MemberLookup{@module, typ};
+        layout = @module.selectors(typ);
+        group = lookup.group(layout, "[]=", nodes.size());
+        args = Array[Expr]{nodes.size()};
+        for arg in nodes { args.append(@reader.pending(arg)); }
+        possible = lookup.fit_arguments(group, args, nodes);
+        if possible.is_empty() {
+            @reader.fail(node, "No applicable index setter on '${typ.name()}'.");
+        }
+        slot = lookup.index_setter(layout, args, group);
+        member = SelectedMember{slot, contract_source(@module, possible), typ};
+        selection = ResolvedCall{member, possible, args};
+        inputs = CallInputs{parts.[3], nodes, args};
+        inputs.selection() = selection;
+        use = Invocation{rec, "[]=", inputs, self.scope()};
+        write = IndexedWrite{node, parts.[0], use};
+        self.schedule(write);
+        return write;
+    }
+    def check_index(write : IndexedWrite) {
+        use = write.use();
+        (rec, typ, selection) = (use.receiver(), use.owner(), use.call());
+        nodes = use.inputs().nodes();
+        (args, possible) = (selection.arguments(), selection.methods());
+        placements = @placement.place_arguments(rec, selection, nodes);
+        selection.place(placements);
+        allowed = false;
+        if placements is Placements {
+            allowed = permits_placement(@module, typ, possible, placements);
+        }
+        if @reader.isolated() and not allowed { allowed = self.index_effects(rec, possible, args); }
+        if @reader.isolated() and not allowed {
+            calls = @reader.calls();
+            if calls is Nil { @reader.fail(write.site(), "Unproven indexed assignment."); }
+            if calls is CallSites { calls.defer(use.site(), use.name()); }
+        }
+        sig = selection.member().slot().signature();
+        write.bind(@reader.arguments(sig, nodes, args), nil);
+    }
+    def index_effects(rec : Expr, methods : Signatures, args : Array[Expr]) -> bool {
+        typ = rec.typ();
+        if typ is not NamedType { return false; }
+        root = rec.region_path();
+        if root is Nil { return false; }
+        rules = [] of RegionRelation;
+        allowed = @bindings.aliases(@signature);
+        if allowed is Permissions { rules = allowed.rules().copy(); }
+        input_relations(@module, typ, root, rules);
+        for method in contracts(@module, methods) {
+            proof = CallRelations{root, rules};
+            if not self.index_inputs(proof, method, args) { return false; }
+            if not proof.accepts(@module, typ, method) { return false; }
+        }
+        return true;
+    }
+    def index_inputs(proof : CallRelations, fn : MemberSignature, args : Array[Expr]) -> bool {
+        for (i, arg) in args.enumerate() {
+            path = arg.region_path();
+            if arg.typ().is_value() { path = ""; }
+            retained = arg is ElementRead or arg is RetainedLocal;
+            if retained and not fn.only_retains(@reader, i) { return false; }
+            if retained { path = arg.retained_path(); }
+            if path is Nil { return false; }
+            proof.bind(fn.params().[i].name(), path);
+        }
+        return true;
+    }
+    def buffer_store(rec : Expr, typ : ValueType, site : Syntax) -> Expr {
+        root = @reader.inner(site);
+        if typ is TupleType and root is Tree and root.label() == "tuple_literal" {
+            nodes = @reader.tuple_items(root);
+            @reader.check_tuple(root, typ.elements().size(), nodes.size());
+            return self.tuple_store(rec, typ, nodes);
+        }
+        source = @reader.pending(site);
+        if self.store_call(rec, source, site) { return @reader.convert(site, source, typ); }
+        placed : Expr? = nil;
+        scalars = typ is BufferType and typ.element().is_value();
+        if rec is BufferLocal and source is MethodCall and scalars {
+            placed = @reader.place_input(source, ResultRegion{rec.storage(), 0});
+        }
+        if source is PlacedResult {
+            value = source.value();
+            literal = value is StringLiteral and value.plain();
+            fresh = value is Construction and value.slot().initializer().independent();
+            if literal or fresh { placed = self.fresh_element(rec, value); }
+        }
+        if placed is Expr {
+            if rec is BufferLocal { self.forget_elements(rec); }
+            return @reader.convert(site, placed, typ);
+        }
+        stored = @reader.convert(site, source, typ);
+        if rec is BufferLocal and source is ConstructedLocal {
+            if self.store_record(rec, source, site) { return stored; }
+        }
+        if rec is BufferLocal and self.scratch_store(rec, stored) {
+            return stored;
+        }
+        if rec is BufferLocal and survives(source, rec.storage()) {
+            return stored;
+        }
+        self.check_transfer(site, rec, stored, typ);
+        return stored;
+    }
+    def tuple_store(rec : Expr, typ : TupleType, nodes : Nodes) -> Expr {
+        values = Array[Expr]{nodes.size()};
+        for (i, item) in nodes.enumerate() {
+            values.append(self.buffer_store(rec, typ.elements().[i], item));
+        }
+        return TupleLiteral{values, typ};
+    }
+    def fresh_element(rec : Expr, value : Result) -> PlacedResult? {
+        if rec is BufferLocal { return PlacedResult{value, ResultRegion{rec.storage(), 0}}; }
+        if rec is not Field or not @placement.stable_field(rec.name()) { return nil; }
+        return PlacedResult{value, self.buffer_storage(rec.name())};
+    }
+    def buffer_storage(path : String) -> ReceiverStorage {
+        field = ".${field_spelling(path)}";
+        return ReceiverStorage{stored_region(@module, @reader.owner().typ(), field)};
+    }
+    def store_call(rec : Expr, value : Expr, site : Syntax) -> bool {
+        if value.typ().is_value() { return false; }
+        call = self.stored_call(value, site);
+        if call is Nil { return false; }
+        if rec is not Field { return false; }
+        path = rec.region_path();
+        if path is Nil { return false; }
+        frame = call.output();
+        if frame is Nil or not frame.supplies_root() { return false; }
+        // A direct no_alias result can be built in the field's region.
+        // An earlier call bound to a local can precede the field's initialization.
+        direct = value is MethodCall and frame is IndependentOutput;
+        if direct and not @placement.stable_field(rec.name()) { return false; }
+        if not direct and not @placement.stable_owner(rec) { return false; }
+        if not direct and not self.retains_call(path, call) { return false; }
+        if not BufferTarget{path, self.buffer_storage(path)}.place(call) { return false; }
+        calls = @reader.calls();
+        if calls is Nil { return true; }
+        calls.at(@reader.inner(site)).place(path);
+        if value is MethodLocal {
+            origin = value.site();
+            if origin is Syntax { calls.at(@reader.inner(origin)).place(path); }
+        }
+        return true;
+    }
+    def retains_call(path : String, call : MethodCall) -> bool {
+        if not self.retains_input(path, call.receiver()) { return false; }
+        for i in 0..call.arity() {
+            arg = call.input(i);
+            if arg is Nil or not self.retains_input(path, arg) { return false; }
+        }
+        return true;
+    }
+    def stored_call(value : Expr, site : Syntax) -> MethodCall? {
+        if value is MethodCall { return value; }
+        if value is not MethodLocal or value.site() is Nil { return nil; }
+        if @bindings.first_use(value.origin().name(), site) { return value.call(); }
+        return nil;
+    }
+    def retains_input(path : String, value : Expr) -> bool {
+        if value.typ().is_value() { return true; }
+        source = value.retained_path();
+        if source is Nil { return false; }
+        return self.permits_transfer(path, @bindings.storage(source), value.typ());
+    }
+    def forget_elements(buffer : BufferLocal) {
+        contents = @reader.buffer_elements(buffer.name());
+        if contents is BufferContents { contents.add(nil); }
+    }
+    def store_record(buffer : BufferLocal, value : ConstructedLocal, at : Syntax) -> bool {
+        if @reader.buffer_elements(buffer.name()) is Nil { return false; }
+        if not @bindings.first_use(value.name(), at) { return false; }
+        allocation = value.construction();
+        ctor = allocation.value();
+        typ = value.typ();
+        if ctor is not Construction or typ is not NamedType { return false; }
+        if not ctor.slot().initializer().fields_only() { return false; }
+        inputs = [] of Expr;
+        for arg in ctor.args() {
+            if arg is not Expr { return false; }
+            item = arg;
+            if item is TypedArgument { item = item.value(); }
+            if item is not IteratedLocal { inputs.append(item); }
+            if item is IteratedLocal and not self.store_item(buffer, item) { return false; }
+        }
+        if not @placement.scoped_inputs(inputs, buffer.storage()) { return false; }
+        allocation.place(buffer.storage());
+        return true;
+    }
+    def store_item(buffer : BufferLocal, item : IteratedLocal) -> bool {
+        source = item.items().source().underlying();
+        if not @placement.scoped_inputs([source] of Expr, buffer.storage()) { return false; }
+        return item.items().use(buffer.name(), buffer.storage());
+    }
+    def scratch_store(buffer : BufferLocal, value : Expr) -> bool {
+        contents = @reader.buffer_elements(buffer.name());
+        if contents is Nil or buffer.storage() is not TrackedRegion { return false; }
+        path = value.retained_path();
+        contents.add(path);
+        if value is GetterCall and survives(value.receiver(), buffer.storage()) { return true; }
+        if path is Nil { return false; }
+        return @reader.incoming_path(path) or (@signature.has_receiver() and receiver_path(path));
+    }
+    def check_transfer(site : Syntax, dest : Expr, input : Expr, element : ValueType) {
+        if element.is_value() { return; }
+        if input is NullableValue and input.is_empty() { return; }
+        sources = input.tuple_sources();
+        if sources is Array[Expr] {
+            for value in sources { self.check_transfer(site, dest, value, value.typ()); }
+            return;
+        }
+        left = dest.region_path();
+        right = input.retained_path();
+        if left is String and right is String {
+            dest_path = @bindings.storage(left);
+            source_path = @bindings.storage(right);
+            if self.permits_transfer(dest_path, source_path, element) { return; }
+            self.reject_transfer(site, dest_path, source_path);
+        }
+        @reader.fail(site, "Unknown reference source in buffer transfer.");
+    }
+    def reject_transfer(site : Syntax, buffer : String, value : String) {
+        if buffer.starts_with("#") or value.starts_with("#") {
+            @module.fail(site, "This reference may expire while the buffer still holds it.");
+        }
+        title = "This store lets '${buffer}' retain '${value}'.";
+        inputs = @bindings.inputs();
+        if inputs is Nil {
+            @module.fail(site, title);
+            return;
+        }
+        source = inputs.source();
+        reason = "'${value}' must live at least as long as '${buffer}'.";
+        if self.reverse_retention(source, buffer, value) {
+            reason = "The result may retain '${buffer}'. This store requires the reverse.";
+        }
+        @module.explain(site, title, Advice{reason, source.contract_site()});
+    }
+    def reverse_retention(source : RoutineSource, buffer : String, value : String) -> bool {
+        rules = @bindings.permissions();
+        if rules is Nil { return false; }
+        if value != "ret" {
+            returned = source.references().returned_binding();
+            if returned is Nil or returned != value { return false; }
+        }
+        for rule in rules.rules() {
+            if rule is not Retention { continue; }
+            if rule.left() == "ret" and rule.right() == buffer { return true; }
+        }
+        return false;
+    }
+    def permits_transfer(left : String, right : String, element : ValueType) -> bool {
+        if left == right or @reader.is_entry() { return true; }
+        rules = @bindings.aliases(@signature);
+        stable = rules is Permissions and rules.stable(right);
+        if stable and rules is Permissions and not rules.stable(left) {
+            stable = self.initialized_buffer(left);
+        }
+        owner = @reader.enclosing_class();
+        generic = owner is ClassDef and owner.typ() is AppliedType;
+        if stable and generic and rules is Permissions {
+            cases = BufferRegions{@reader, @bindings.facts()};
+            return cases.permits(Retention{left, right}, element, rules.rules(), 0);
+        }
+        if stable and rules is Permissions {
+            if CallRelations{"self", rules.rules()}.permits(left, right, false) { return true; }
+        }
+        if @reader.isolated() or @reader.initializing() { return false; }
+        if not left.starts_with("@") { return false; }
+        for p in @signature.params() { if p.name() == right { return true; } }
+        return false;
+    }
+    // A constructor's first assignment establishes the field that its contract describes.
+    def initialized_buffer(path : String) -> bool {
+        if not @reader.initializing() or not path.starts_with("@") { return false; }
+        if path.contains(".") { return false; }
+        for p in @signature.params() { if p.name() == path { return false; } }
+        return @placement.stable_field(path);
+    }
+    def buffer_method(rec : Expr, typ : BufferType, name : String, site : Syntax) -> Expr {
+        if name != "copy_from" { @reader.fail(site, "Unknown Buffer method."); }
+        nodes = @reader.argument_nodes(site);
+        if nodes.size() != 4 { @reader.fail(site, "Buffer.copy_from expects four arguments."); }
+        source = @reader.expression(nodes.[0]);
+        if source.typ() != typ {
+            actual = source.typ().display();
+            @reader.fail(nodes.[0], "Buffer.copy_from expects ${typ.display()}, got ${actual}.");
+        }
+        self.check_transfer(site, rec, source, typ.element());
+        indices = Array[Expr]{3};
+        for i in 1..4 {
+            value = @reader.expression(nodes.[i]);
+            bad = value.typ() is FloatType or value.width() <= 0 or value.width() > 64;
+            if bad { @reader.fail(nodes.[i], "Expected a buffer index up to 64 bits wide."); }
+            indices.append(Cast{value, ValueType{64}});
+        }
+        return BufferCopy{rec, source, indices, @reader.buffer_layout(typ.element())};
+    }
+}

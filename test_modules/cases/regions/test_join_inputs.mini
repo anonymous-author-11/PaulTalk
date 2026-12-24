@@ -1,0 +1,10 @@
+import io.nested, time;
+
+def finish(loop : NestedLoop) { loop.join((nil)); } ~> { cont holds loop }
+
+def wait(limit : Timer?) {
+    taking tasks = NestedLoop{} { tasks.join(limit); }
+} ~> { cont holds limit }
+taking tasks = NestedLoop{} { finish(tasks); }
+wait(nil);
+print(42);

@@ -1,0 +1,155 @@
+import types.conformance, types.bounds;
+
+// Resolve an additive clause in the declaring class, before any consumer reads
+// its method signature. Each parent is viewed with its actual type arguments.
+class MethodContract {
+    @name : String
+    @static : bool
+    @params : Locals
+    @relations : Array[Syntax]
+    @parents : Map[String, bool]
+
+    def init(@name : String, @static : bool, @params : Locals) {
+        @relations = [];
+        @parents = SwissMap{};
+    }
+    def parents(view : ClassScope) -> bool {
+        inherited = false;
+        for item in parent_types(view.module(), view.node()) {
+            typ = nominal(view, item, view.value_type(item));
+            cached = @parents.get(typ.symbol());
+            if cached is bool { inherited = inherited or cached; }
+            if cached is bool { continue; }
+            module = view.module().declaring_module(typ);
+            cls = module.class_node(typ.name());
+            if cls is Nil { err.raise("Missing parent declaration for '${typ.name()}'."); }
+            parent = ClassScope{module, cls, typ};
+            found = self.declarations(parent);
+            if not found { found = self.parents(parent); }
+            @parents.[typ.symbol()] = found;
+            inherited = inherited or found;
+        }
+        return inherited;
+    }
+    def declarations(view : ClassScope) -> bool {
+        found = false;
+        node = view.node().children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            decl = node;
+            node = decl.children().[0];
+            if decl.label() != "method" { continue; }
+            method = MethodDecl{decl};
+            if method.is_static() != @static or method.name(view) != @name { continue; }
+            if view.parameter_nodes(method.params(), true).size() != @params.size() { continue; }
+            if self.inherit(view, method) { found = true; }
+        }
+        return found;
+    }
+    def check_names(view : ClassScope, method : MethodDecl, clause : Syntax) {
+        params = view.parameters(method.params(), true);
+        for (i, p) in params.enumerate() {
+            own = @params.[i];
+            if p.name() == own.name() { continue; }
+            if not mentions(clause, p.name()) { continue; }
+            view.fail(method.node(), "Inherited contract needs a parameter mapping.");
+        }
+    }
+    def inherit(view : ClassScope, method : MethodDecl) -> bool {
+        clause = method.contract();
+        if clause is Tree and clause.label() == "additive_contract" {
+            self.parents(view);
+            self.check_names(view, method, clause);
+            self.add(view, clause);
+            return true;
+        }
+        term = contract_term(view, clause);
+        if term is Tree and term.label() == "no_contract" {
+            if self.parents(view) { return true; }
+            // The root declaration supplies its default only when there is
+            // no ancestor contract to inherit.
+            params = view.parameters(method.params(), true);
+            implicit = implicit_aliases(view, method, params);
+            if implicit { view.fail(term, "Implicit parent contract."); }
+            return true;
+        }
+        if is_independent(term) { return true; }
+        self.check_names(view, method, term);
+        rule = view.tree(term, "contract").children().[1];
+        list = view.tree(rule, "contract_relations").children().[1];
+        @relations.extend(view.comma_list(list, "one_relation", "more_relations"));
+        return true;
+    }
+    def add(view : ClassScope, clause : Tree) {
+        terms = view.tree(clause.children().[2], "relations");
+        list = view.tree(terms.children().[1], "some_relations").children().[0];
+        @relations.extend(view.comma_list(list, "one_relation", "more_relations"));
+    }
+    def complete(view : ClassScope, method : MethodDecl, clause : Tree) -> Tree {
+        self.parents(view);
+        self.add(view, clause);
+        list = syntax_at(clause, "one_relation", [@relations.[0]]);
+        for i in 1..@relations.size() {
+            parts = [list, clause.children().[1], @relations.[i]] of Syntax;
+            list = syntax_at(clause, "more_relations", parts);
+        }
+        braces = view.tree(clause.children().[2], "relations").children();
+        rule = syntax_at(clause, "contract_relations", [braces.[0], list, braces.[2]]);
+        term = syntax_at(clause, "contract", [clause.children().[0], rule]);
+        children = method.node().children() into Array;
+        children.[13] = syntax_at(clause, "method_contract", [term] of Syntax);
+        return syntax_at(method.node(), "method", children);
+    }
+}
+
+def implicit_aliases(view : ClassScope, method : MethodDecl, params : Locals) -> bool {
+    refs = 0;
+    for p in params { if not p.typ().is_value() { refs = refs + 1; } }
+    result = method.result();
+    if result is Tree and result.label() == "result" {
+        if not view.value_type(result.children().[1]).is_value() { refs = refs + 1; }
+    }
+    if method.is_static() { return refs > 1; }
+    return refs > 0;
+}
+
+def syntax_at(site : Tree, label : String, parts : Array[Syntax]) -> Tree {
+    return Tree{label, parts, site.start(), site.end()};
+}
+
+def complete_method(view : ClassScope, method : MethodDecl) -> MethodDecl {
+    clause = method.contract();
+    if clause is not Tree or clause.label() != "additive_contract" { return method; }
+    params = view.parameters(method.params(), true);
+    contract = MethodContract{method.name(view), method.is_static(), params};
+    return MethodDecl{contract.complete(view, method, clause)};
+}
+
+// A virtual getter's declaration permits its result to use the field's
+// region. An override may compute a fresh value there.
+def getter_body(r : SyntaxReader, site : Tree, field : Token) -> Tree {
+    decl = MethodDecl{site};
+    clause = r.tree(decl.contract(), "method_contract");
+    term = clause.children().[0];
+    if is_independent(term) { return site; }
+    if term is not Tree or term.label() != "no_contract" {
+        r.fail(clause, "Expected the inherited getter contract or no_alias.");
+    }
+    ret = Token{r.words().names().identifier(), "ret", clause.start(), clause.end()};
+    op = region_token(r, clause, "==");
+    tail = syntax_at(clause, "equal_path", [op, field] of Syntax);
+    edge = syntax_at(clause, "equality", [ret, tail] of Syntax);
+    list = syntax_at(clause, "one_relation", [edge] of Syntax);
+    open = region_token(r, clause, "{");
+    close = region_token(r, clause, "}");
+    rule = syntax_at(clause, "contract_relations", [open, list, close] of Syntax);
+    arrow = region_token(r, clause, "~>");
+    body = syntax_at(clause, "contract", [arrow, rule] of Syntax);
+    children = site.children() into Array;
+    children.[13] = syntax_at(clause, "method_contract", [body] of Syntax);
+    return syntax_at(site, "method", children);
+}
+
+def region_token(r : SyntaxReader, site : Tree, spelling : String) -> Token {
+    code = r.words().symbol(spelling);
+    return Token{code, spelling, site.start(), site.end()};
+}

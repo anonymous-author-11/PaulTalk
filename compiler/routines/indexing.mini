@@ -1,0 +1,118 @@
+import routines.context, ir.vector_memory;
+
+class BufferIndex {
+    @reader : RoutineContext
+    @operands : Array[ValueSite]
+    @fallback : Syntax?
+    getter @operands
+
+    def init(@reader : RoutineContext, @operands : Array[ValueSite], @fallback : Syntax?) {}
+
+    def Self.new(reader : RoutineContext, list : Syntax) -> Self {
+        args = reader.argument_nodes(list);
+        if args.is_empty() or args.size() > 3 {
+            reader.fail(list, "Expected an index and optionally a mask and fallback.");
+        }
+        index = ValueSite{args.[0], reader.expression(args.[0])};
+        if args.size() == 1 { return Self{reader, [index], nil}; }
+        mask = ValueSite{args.[1], reader.expression(args.[1])};
+        return Self{reader, [index, mask], args.get(2)};
+    }
+
+    def masked() -> bool { return @operands.size() == 2; }
+
+    def access(source : Expr, buffer : BufferType, writing : bool) -> BufferAccess {
+        index = @operands.[0];
+        (indices, at) = (index.value(), index.site());
+        typ = indices.typ();
+        element = buffer.element();
+        if typ is TupleType and typ.vector() {
+            return self.lanes(source, element, typ, writing);
+        }
+        if self.masked() { @reader.fail(at, "Masked access requires a tuple of indices."); }
+        offset = integer_index(@reader, at, indices);
+        return BufferElement{source, offset, @reader.buffer_layout(element)};
+    }
+    def lanes(source : Expr, element : ValueType, typ : TupleType, writing : bool) -> BufferAccess {
+        index = @operands.[0];
+        (at, indices) = (index.site(), index.value());
+        lane = typ.elements().[0];
+        if lane is FloatType or lane.width() <= 1 { @reader.fail(at, "Expected integer indices."); }
+        if lane.width() > 64 { @reader.fail(at, "Expected indices up to 64 bits wide."); }
+        count = typ.elements().size();
+        result = vector_type(element, count);
+        fill = self.fallback(result, writing);
+        if indices is Ramp and element.width() >= 8 {
+            start = integer_index(@reader, at, indices.value());
+            if not self.masked() { return BufferRange{source, start, result}; }
+            return VectorAccess{source, start, result, self.active(count), fill};
+        }
+        mask = self.active(count);
+        wide = vector_type(ValueType{64}, count);
+        if indices is Ramp { indices = Ramp{integer_index(@reader, at, indices.value()), wide}; }
+        else { indices = Cast{indices, wide}; }
+        if element.width() == 0 {
+            layout = @reader.buffer_layout(element);
+            operands = LaneInputs{indices, mask, fill};
+            return ElementAccess{source, result, operands, layout};
+        }
+        return VectorAccess{source, indices, result, mask, fill};
+    }
+    def active(count : i32) -> Expr {
+        if not self.masked() { return Splat{Truth{true}, vector_type(ValueType{1}, count)}; }
+        site = @operands.[1];
+        typ = site.value().typ();
+        if typ is TupleType and typ.bit_vector_width() == count { return site.value(); }
+        err.raise(@reader.error(site.site(), "Expected a mask of ${count} booleans."));
+    }
+    def fallback(result : TupleType, writing : bool) -> Expr? {
+        element = result.elements().[0];
+        site = @fallback;
+        if site is Syntax {
+            if writing { @reader.fail(site, "A masked store takes no fallback."); }
+            value = @reader.pending(site);
+            if value.typ() == result { return value; }
+            item = @reader.convert(site, value, element);
+            if element.width() > 0 { return Splat{item, result}; }
+            return item;
+        }
+        if not writing and self.masked() and element.width() <= 1 {
+            at = @operands.[0].site();
+            @reader.fail(at, "A masked load of ${element.display()} needs a fallback.");
+        }
+        return nil;
+    }
+}
+
+def item_at(r : SyntaxReader, at : Syntax, obj : Expr, typ : TupleType, n : i32) -> Expr {
+    check_position(r, at, typ, n);
+    return TupleElement{obj, typ, n};
+}
+
+def check_position(r : SyntaxReader, at : Syntax, typ : TupleType, n : i32) {
+    count = typ.elements().size();
+    if n < 0 or n >= count {
+        r.fail(at, "Index ${n} is out of bounds for a tuple of ${count} elements.");
+    }
+}
+
+def index_input(reader : RoutineContext, list : Syntax) -> ValueSite {
+    args = reader.argument_nodes(list);
+    if args.size() != 1 { reader.fail(list, "Expected one integer."); }
+    return ValueSite{args.[0], reader.expression(args.[0])};
+}
+
+def integer_index(reader : RoutineContext, list : Syntax, value : Expr) -> Expr {
+    if value.typ() is FloatType { reader.fail(list, "Expected an integer index."); }
+    if value.width() <= 1 or value.width() > 64 { reader.fail(list, "Expected an integer index."); }
+    return Cast{value, ValueType{64}};
+}
+
+def vector_lanes(reader : RoutineContext, node : Syntax) -> i32 {
+    lanes = reader.expression(node);
+    if lanes is IntegerLiteral {
+        count = lanes.index();
+        if count is i32 and count > 0 { return count; }
+    }
+    err.raise(reader.error(node, "Expected a positive lane count."));
+}

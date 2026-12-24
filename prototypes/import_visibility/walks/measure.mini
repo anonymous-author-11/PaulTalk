@@ -1,0 +1,69 @@
+import fixture;
+import questions.Replay;
+import time;
+import io;
+import program_args;
+import file_system;
+
+class Request {
+    @file : i32
+    @name : String
+    @key : i32
+    @exported : bool
+    @expected : Array[i32]
+
+    def init(input : Decoder, bindings : NameBindings) {
+        @file = input.count();
+        @name = input.text().to_string();
+        @key = bindings.number(@name);
+        @exported = input.count() != 0;
+        @expected = input.array();
+    }
+    def run(walk : ExportWalk, bindings : NameBindings) -> i32 {
+        bindings.select(@key);
+        return walk.search(@file, @name, @key, @exported);
+    }
+    def check(hits : Array[i32]) {
+        if @expected != hits { err.raise("Wrong origins for ${@name} in file ${@file}."); }
+    }
+}
+
+class WalkProject extends ImportGraph {
+    def measure(data : String, repeats : i32) {
+        edges = Reexports{@order, @reader};
+        walk = ExportWalk{edges, @order.size()};
+        bindings = edges.bindings();
+        input = Decoder{data};
+        count = input.count();
+        requests = Array[Request]{count};
+        for i in 0..count { requests.append(Request{input, bindings}); }
+        if not input.done() { err.raise("Unread search requests."); }
+        expected = 0;
+        for req in requests {
+            expected = expected + req.run(walk, bindings);
+            req.check(walk.hits());
+        }
+        start = Clock.nanoseconds();
+        total = 0;
+        for i in 0..repeats {
+            for req in requests { total = total + req.run(walk, bindings); }
+        }
+        elapsed = Clock.nanoseconds() - start;
+        if total != expected * repeats { err.raise("Wrong timed hit count."); }
+        IO.print("walk ${count} ${repeats} ${total} ${elapsed}");
+    }
+}
+
+args = ProgramArgs{} into Array;
+inputs = Path{args.[0]};
+catalog = FileSystem.read(inputs / "catalog");
+trace = FileSystem.read(inputs / "queries.tsv");
+work = FileSystem.read(args.[1]);
+repeats = args.[2] into i32;
+project = Project{};
+graph = IndexedImports{project};
+project.load(graph, Decoder{catalog});
+Replay{graph}.run(trace);
+walks = WalkProject{project};
+project.load(walks, Decoder{catalog});
+walks.measure(work, repeats);

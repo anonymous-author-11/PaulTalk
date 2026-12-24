@@ -1,28 +1,89 @@
-import input;
-import native;
-import output;
+import input.Input, output.Output, chunk_writer.bytes_at, error, pipe_read.ReadRequest;
+import event_native, event_state, pipe_write.WriteRequest, resource;
 
-no_export input, native, output;
+no_export event_native, event_state;
 
-class PipeInput extends Input {}
+class PipeInput extends Input {
+    @control : i64
 
-class PipeOutput extends Output {}
+    def init(@control : i64) {
+        @handle = native_words(@control).[0];
+        @buffer = Buffer{8192};
+        @cursor = 0;
+        @filled = 0;
+        @open = true;
+    }
 
-class Pipe {
-    @input : PipeInput
-    @output : PipeOutput
+    def native_handle() -> i64 {
+        if not @open { err.raise("Pipe input is closed." into IOError); }
+        return @handle;
+    }
 
-    getters @input, @output
-
-    def init() {
-        handles = Buffer[i64].new(2);
-        pipe_create(handles);
-        @input = PipeInput{handles.[0]};
-        @output = PipeOutput{handles.[1]};
+    def refill() {
+        taking request = ReadRequest{@control} {
+            if not request.ready() { request.await(); }
+            if not @open or @cursor < @filled { return; }
+            code = request.error();
+            count = request.read(@buffer);
+            if count < 0 { return; }
+            if code != 0 { self.close(); }
+            if code != 0 { err.raise(IOError{"read pipe", code}); }
+            @cursor = 0;
+            @filled = count;
+            if count == 0 { self.close(); }
+        }
     }
 
     def close() {
-        @input.close();
-        @output.close();
+        if not @open { return; }
+        @open = false;
+        pipe_close(@control);
     }
+}
+
+class PipeOutput extends Output {
+    @control : i64
+
+    def init(@control : i64) {
+        @handle = native_words(@control).[0];
+        @open = true;
+    }
+
+    def write_native(buffer : Buffer[u8], start : i32, count : i32) -> i32 {
+        self.ensure_open();
+        taking request = WriteRequest{@control, bytes_at(buffer, start), count} {
+            request.await();
+            code = request.error();
+            written = request.count();
+            if code != 0 { err.raise(IOError{"write pipe", code}); }
+            return written;
+        }
+    }
+
+    def close() {
+        if not @open { return; }
+        @open = false;
+        pipe_close(@control);
+    }
+}
+
+class Pipe extends Resource {
+    @input : Input
+    @output : Output
+
+    getters @input, @output
+
+    def Self.new() -> Self {
+        handles = Buffer[i64]{4};
+        pipe_create(handles, true, true);
+        return Self{PipeInput{handles.[2]}, PipeOutput{handles.[3]}};
+    }
+
+    def init(@input : Input, @output : Output) {}
+
+    def close() {
+        taking output = @output { @input.close(); }
+    }
+
+    def release() { self.close(); }
 }

@@ -1,0 +1,79 @@
+import display, terminal, environment, io, file_system;
+
+class Reporter extends ErrHandler {
+    @color : bool?
+    @limit : i32?
+    @failed : bool?
+    @report : String?
+    @capture : String?
+    regions { all_alias(@report), all_alias(@capture) }
+
+    def failed() -> bool { return @failed is bool; }
+    def mark_failed() { @failed = true; } ~> no_alias
+    def worker(report : String) { @report = report.copy(); } ~> no_alias
+
+    def collect(mode : String, limit : i32) {
+        self.configure(mode, limit);
+        @capture = "";
+    }
+    def message() -> String {
+        text = @capture;
+        if text is String { return text; }
+        err.raise("Diagnostics were not captured.");
+    }
+
+    def configure(mode : String, limit : i32) {
+        if mode == "always" { @color = true; }
+        if mode == "never" { @color = false; }
+        if mode != "auto" and @color is Nil {
+            err.raise("Expected --color to be 'auto', 'always' or 'never'.");
+        }
+        @limit = limit;
+    }
+    def preference() -> bool? {
+        if @color is bool { return @color; }
+        value = Environment.get("NO_COLOR");
+        if value is String and not value.is_empty() { return false; }
+        term = Environment.get("TERM");
+        if term is String and term == "dumb" { return false; }
+        return nil;
+    }
+    def use_color(terminal : Terminal) -> bool {
+        choice = self.preference();
+        if choice is bool and not choice { return false; }
+        enabled = terminal.enable_ansi();
+        if choice is bool { return choice; }
+        return enabled;
+    } ~> no_alias
+    def raise(e : Exception) {
+        self.mark_failed();
+        report = @report;
+        if report is String {
+            save_errors(report, e);
+            return;
+        }
+        limit = @limit;
+        if limit is Nil { limit = default_error_limit(); }
+        capture = @capture;
+        if capture is String {
+            text = "";
+            color = @color;
+            Display{TextWriter{text}, color is bool and color}.render(e, limit);
+            capture.extend(text);
+            return;
+        }
+        taking terminal = Terminal.stderr() {
+            text = "";
+            display = Display{TextWriter{text}, self.use_color(terminal)};
+            display.render(e, limit);
+            terminal.write(text);
+        }
+    }
+}
+
+def save_errors(report : String, e : Exception) {
+    out = Encoder{};
+    if e is Rejected { e.encode(out); }
+    else { Issue{e}.encode(out); }
+    taking file = File{report, "wb"} { out.data().write_to(file.writer()); }
+} ~> no_alias

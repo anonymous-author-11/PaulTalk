@@ -1,0 +1,79 @@
+import runner.cases, llvm;
+
+class Optimized extends Scenario {
+    @expected : String
+
+    def init(@expected : String)
+    def intermediate_stages() -> bool { return false; }
+
+    abstract def verify(test : Test, project : Project, ir : Definitions) ~> {
+        all_alias(self, project, ir), cont holds (project, err)
+    }
+
+    def region_only() -> bool { return false; }
+    def binary_limit() -> i32 { return 0; }
+
+    def check(test : Test, project : Project) {
+        if self.region_only() and project.compiler().backend() != "region" {
+            test.skip("Checks region cleanup.");
+        }
+        if self.intermediate_stages() { project.save_ir(); }
+        else { project.save_final(); }
+        project.expect(test, @expected);
+        self.check_size(project);
+        self.verify(test, project, self.definitions(project.final_ir()));
+    }
+
+    abstract def definitions(file : Path) -> Definitions
+
+    def check_size(project : Project) {
+        limit = self.binary_limit();
+        if limit == 0 { return; }
+        taking image = File{project.image(), "rb"} {
+            size = image.size();
+            if size > limit { err.raise("Executable is ${size} bytes, expected <= ${limit}."); }
+        }
+    } ~> all_alias
+}
+
+class Codegen extends Optimized {
+
+    abstract def inspect(test : Test, body : FunctionBody) ~> no_alias
+
+    def definitions(file : Path) -> Definitions {
+        return Definitions.extract(file, "^main$", false);
+    }
+    def verify(test : Test, project : Project, ir : Definitions) {
+        self.inspect(test, ir.["main"]);
+    }
+}
+
+class Transfer extends Codegen {
+
+    def inspect(test : Test, body : FunctionBody) { body.direct(); }
+
+}
+
+class Trampoline extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        for name in ["anoint_trampoline", "adjust_trampoline", "VirtualProtect", "mprotect"] {
+            body.forbid(name);
+        }
+        body.forbid("llvm.init.trampoline");
+        body.forbid("llvm.adjust.trampoline");
+        body.exclude("alloca ");
+    }
+}
+
+class ResourceScope extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        for name in ["capture_ip", "Allocate", "EffectCancel", "effect_cancel"] {
+            body.forbid(name);
+        }
+        for prefix in ["Resource", "_release_", "resource_"] { body.forbid_prefix(prefix); }
+        body.forbid_regions("Create");
+        body.forbid_regions("Remove");
+        body.exclude("alloca ");
+        body.exclude("@resource_state");
+    }
+}

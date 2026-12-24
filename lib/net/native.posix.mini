@@ -1,0 +1,315 @@
+import io.error, sys;
+
+no_export sys;
+no_export socket, close, inet_pton, htons, connect, recv, send, getsockopt, setsockopt, ptalk_errno;
+no_export bind, listen, accept, getsockname, ntohs, fcntl, socket_configure;
+no_export inet_ntop, sendto, recvfrom;
+
+extern def socket(family : i32, typ : i32, protocol : i32) -> i32
+extern def close(handle : i32) -> i32
+extern def inet_pton(family : i32, text : Buffer[u8], address : Buffer[u16]) -> i32
+extern def inet_ntop(family : i32, ip : Buffer[u16], text : Buffer[u8], size : u32) -> Buffer[u8]
+    ~> { ret == text }
+extern def htons(port : u16) -> u16
+extern def ntohs(port : u16) -> u16
+extern def connect(handle : i32, address : Buffer[u16], size : u32) -> i32
+extern def bind(handle : i32, address : Buffer[u16], size : u32) -> i32
+extern def listen(handle : i32, backlog : i32) -> i32
+extern def accept(handle : i32, address : Buffer[u16], size : Buffer[u32]) -> i32
+extern def getsockname(handle : i32, address : Buffer[u16], size : Buffer[u32]) -> i32
+extern def fcntl(handle : i32, command : i32, value : i32) -> i32
+extern def recv(handle : i32, buffer : Buffer[u8], count : i64, flags : i32) -> i64
+extern def send(handle : i32, buffer : Buffer[u8], count : i64, flags : i32) -> i64
+extern def sendto(
+    handle : i32, buffer : Buffer[u8], count : i64, flags : i32, address : Buffer[u16], size : u32
+) -> i64 ~> no_alias
+extern def recvfrom(
+    handle : i32, buffer : Buffer[u8], count : i64, flags : i32,
+    address : Buffer[u16], size : Buffer[u32]
+) -> i64 ~> no_alias
+extern def getsockopt(
+    h : i32, level : i32, option : i32, value : Buffer[i32], size : Buffer[u32]
+) -> i32
+extern def setsockopt(
+    h : i32, level : i32, option : i32, value : Buffer[i32], size : u32
+) -> i32
+extern def ptalk_errno() -> i32
+
+def address_kind(address : Buffer[u16]) -> i32 { return address_header_kind(address.[0]); }
+
+def address_size(address : Buffer[u16]) -> i32 {
+    if address_kind(address) == 2 { return 16; }
+    return 28;
+}
+
+def address_parse(text : Buffer[u8], address : Buffer[u16], port : u16, scope : u32) {
+    ip = Buffer[u16]{8};
+    family = 2;
+    if inet_pton(family, text, ip) != 1 {
+        family = ipv6_family();
+        if inet_pton(family, text, ip) != 1 {
+            err.raise("Invalid numeric IP address." into IOError);
+        }
+    }
+    if family == 2 and scope != 0 { err.raise("IPv4 has no scope ID." into IOError); }
+    address.[0] = address_family(family != 2);
+    address.[1] = htons(port);
+    offset = 2;
+    count = 2;
+    if family != 2 { offset = 4; }
+    if family != 2 { count = 8; }
+    for i in 0..count { address.[offset + i] = ip.[i]; }
+    address.[12] = scope as u16;
+    address.[13] = (scope >> 16) as u16;
+    if htons(1) == 1 {
+        address.[12] = (scope >> 16) as u16;
+        address.[13] = scope as u16;
+    }
+} ~> no_alias
+
+def address_port(address : Buffer[u16]) -> i32 { return ntohs(address.[1]) as i32; }
+
+def address_scope(address : Buffer[u16]) -> u32 {
+    if address_kind(address) == 2 { return 0; }
+    first = address.[12] as u32;
+    second = address.[13] as u32;
+    if htons(1) == 1 { return (first << 16) bit_or second; }
+    return first bit_or (second << 16);
+}
+
+def address_host(address : Buffer[u16]) -> String {
+    ip = Buffer[u16]{8};
+    family = address_kind(address);
+    offset = 2;
+    count = 2;
+    if family != 2 { offset = 4; }
+    if family != 2 { count = 8; }
+    for i in 0..count { ip.[i] = address.[offset + i]; }
+    text = Buffer[u8]{46};
+    if inet_ntop(family, ip, text, 46) is Nil {
+        err.raise(IOError{"format IP address", ptalk_errno()});
+    }
+    return String.from_c_string(text);
+} ~> no_alias
+
+def socket_open(family : i32, typ : i32) -> i64 {
+    error = Buffer[i32]{1};
+    handle = socket_try_open(family, typ, error);
+    if handle == -1 { err.raise(IOError{"create socket", error.[0]}); }
+    return handle;
+}
+
+def socket_try_open(family : i32, typ : i32, error : Buffer[i32]) -> i64 {
+    handle = socket(family, typ, 0);
+    if handle < 0 {
+        error.[0] = ptalk_errno();
+        return -1;
+    }
+    socket_configure(handle as i64);
+    return handle as i64;
+}
+
+def socket_configure(handle : i64) {
+    descriptor = handle as i32;
+    enabled = Buffer[i32]{1};
+    enabled.[0] = 1;
+    failed = socket_nonblock(descriptor, enabled) != 0 or socket_sigpipe(descriptor, enabled) != 0;
+    if failed or fcntl(descriptor, 2, 1) < 0 {
+        code = ptalk_errno();
+        close(descriptor);
+        err.raise(IOError{"configure socket", code});
+    }
+}
+
+def socket_connect(handle : i64, address : Buffer[u16]) -> bool {
+    code = socket_begin_connect(handle, address);
+    if code == 0 { return true; }
+    if code == -1 { return false; }
+    socket_close(handle);
+    err.raise(IOError{"connect socket", code});
+}
+
+// Zero is connected, -1 is pending, and positive values are native errors.
+def socket_begin_connect(handle : i64, address : Buffer[u16]) -> i32 {
+    if connect(handle as i32, address, address_size(address) as u32) == 0 { return 0; }
+    code = ptalk_errno();
+    if socket_pending(code) or code == 4 { return -1; }
+    return code;
+}
+
+def socket_bind(handle : i64, address : Buffer[u16]) {
+    if address_kind(address) != 2 {
+        enabled = Buffer[i32]{1};
+        enabled.[0] = 1;
+        if setsockopt(handle as i32, 41, ipv6_only_option(), enabled, 4) != 0 {
+            code = ptalk_errno();
+            socket_close(handle);
+            err.raise(IOError{"set IPv6-only socket", code});
+        }
+    }
+    if bind(handle as i32, address, address_size(address) as u32) != 0 {
+        code = ptalk_errno();
+        socket_close(handle);
+        err.raise(IOError{"bind socket", code});
+    }
+}
+
+def socket_listen(address : Buffer[u16], backlog : i32) -> i64 {
+    handle = socket_open(address_kind(address), 1);
+    socket_bind(handle, address);
+    if listen(handle as i32, backlog) != 0 {
+        code = ptalk_errno();
+        socket_close(handle);
+        err.raise(IOError{"listen on socket", code});
+    }
+    return handle;
+}
+
+def socket_accept(handle : i64) -> i64? {
+    while true {
+        accepted = accept(handle as i32, nil, nil);
+        if accepted >= 0 {
+            socket_configure(accepted as i64);
+            return accepted as i64;
+        }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        if socket_blocked(code) { return nil; }
+        err.raise(IOError{"accept socket", code});
+    }
+}
+
+def socket_local_address(handle : i64) -> Buffer[u16] {
+    address = Buffer[u16]{64};
+    size = Buffer[u32]{1};
+    size.[0] = 128;
+    if getsockname(handle as i32, address, size) != 0 {
+        err.raise(IOError{"read local socket address", ptalk_errno()});
+    }
+    return address;
+}
+
+def socket_local_port(handle : i64) -> i32 { return address_port(socket_local_address(handle)); }
+
+def socket_send_to(handle : i64, buffer : Buffer[u8], count : i32, peer : Buffer[u16]) -> i32? {
+    while true {
+        result = sendto(handle as i32, buffer, count as i64, socket_send_flags(), peer,
+            address_size(peer) as u32);
+        if result >= 0 { return result as i32; }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        if socket_blocked(code) { return nil; }
+        err.raise(IOError{"send datagram", code});
+    }
+} ~> no_alias
+
+def socket_receive(handle : i64, buffer : Buffer[u8], count : i32, peer : Buffer[u16]) -> i32? {
+    size = Buffer[u32]{1};
+    while true {
+        size.[0] = 128;
+        result = recvfrom(handle as i32, buffer, count as i64, 0, peer, size);
+        if result >= 0 { return result as i32; }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        if socket_blocked(code) { return nil; }
+        err.raise(IOError{"receive datagram", code});
+    }
+} ~> no_alias
+
+def socket_error(handle : i64) -> i32 {
+    value = Buffer[i32]{1};
+    size = Buffer[u32]{1};
+    size.[0] = 4;
+    if getsockopt(handle as i32, socket_level(), socket_error_option(), value, size) != 0 {
+        err.raise(IOError{"read socket error", ptalk_errno()});
+    }
+    return value.[0];
+}
+
+def socket_read(handle : i64, buffer : Buffer[u8], count : i32) -> i32? {
+    while true {
+        result = recv(handle as i32, buffer, count as i64, 0);
+        if result >= 0 { return result as i32; }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        if socket_blocked(code) { return nil; }
+        if socket_disconnected(code) { err.raise(Disconnected{"read socket", code}); }
+        err.raise(IOError{"read socket", code});
+    }
+}
+
+def socket_write(handle : i64, buffer : Buffer[u8], count : i32) -> i32? {
+    while true {
+        result = send(handle as i32, buffer, count as i64, socket_send_flags());
+        if result >= 0 { return result as i32; }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        if socket_blocked(code) { return nil; }
+        if socket_disconnected(code) { err.raise(Disconnected{"write socket", code}); }
+        err.raise(IOError{"write socket", code});
+    }
+}
+
+def socket_nodelay(handle : i64, enabled : bool) {
+    value = Buffer[i32]{1};
+    value.[0] = 0;
+    if enabled { value.[0] = 1; }
+    if setsockopt(handle as i32, 6, 1, value, 4) != 0 {
+        err.raise(IOError{"set TCP_NODELAY", ptalk_errno()});
+    }
+}
+
+def socket_blocking(handle : i64, enabled : bool) {
+    value = Buffer[i32]{1};
+    value.[0] = 1;
+    if enabled { value.[0] = 0; }
+    if socket_nonblock(handle as i32, value) != 0 {
+        err.raise(IOError{"set socket blocking mode", ptalk_errno()});
+    }
+}
+
+def socket_close(handle : i64) {
+    if close(handle as i32) != 0 { err.raise(IOError{"close socket", ptalk_errno()}); }
+}
+
+def socket_event_open(handle : i64) -> i64 { return handle; }
+def socket_event_attach(handle : i64, event : i64) {}
+def socket_event_reset(handle : i64, event : i64) {}
+def socket_event_detach(handle : i64) {}
+def socket_event_close(event : i64) {}
+
+def poll_handle(data : Buffer[i64], index : i32) -> i64 {
+    if htons(1) == 1 { return (data.[index] >> 32) as i32 as i64; }
+    return data.[index] as i32 as i64;
+}
+
+def poll_writing(data : Buffer[i64], index : i32) -> bool {
+    events = data.[index] >> 32;
+    if htons(1) == 1 { events = data.[index] >> 16; }
+    return (events bit_and 4) != 0;
+}
+
+def poll_buffer(count : i32) -> Buffer[i64] { return Buffer[i64]{count}; }
+
+def poll_set(data : Buffer[i64], index : i32, handle : i64, writing : bool) {
+    events = 1 as i64;
+    if writing { events = 4 as i64; }
+    descriptor = handle bit_and (0xFFFFFFFF);
+    if htons(1) == 1 {
+        data.[index] = (descriptor << 32) bit_or (events << 16);
+        return;
+    }
+    data.[index] = descriptor bit_or (events << 32);
+}
+
+def poll_ready(data : Buffer[i64], index : i32) -> bool {
+    if htons(1) == 1 { return (data.[index] bit_and 0xffff) != 0; }
+    return ((data.[index] >> 48) bit_and 0xffff) != 0;
+}
+
+def poll_wait(data : Buffer[i64], count : i32, timeout : i32) -> i32 {
+    result = poll_native(data, count, timeout);
+    while result < 0 and ptalk_errno() == 4 { result = poll_native(data, count, timeout); }
+    if result < 0 { err.raise(IOError{"poll sockets", ptalk_errno()}); }
+    return result;
+}

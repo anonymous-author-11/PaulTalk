@@ -1,0 +1,27 @@
+import io;
+
+class Entry {
+    @source : String
+    @direct : String
+    @local : Text
+    getters @source, @direct, @local
+
+    def init(@source : String, @direct : String, @local : Text) {}
+
+}
+
+def snapshot(source : String, text : String) -> Entry {
+    copy = text.copy();
+    return Entry{source, text.copy(), copy};
+} ~> { ret.source == source }
+
+source = "old";
+text = "data";
+entry = snapshot(source, text);
+source.append_codepoint(33);
+text.append_codepoint(33);
+entry.direct().append_codepoint(63);
+IO.print(entry.source());
+IO.print(entry.direct());
+IO.print(entry.local().to_string());
+IO.print(text);

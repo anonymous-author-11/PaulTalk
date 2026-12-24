@@ -1,0 +1,37 @@
+import queue_scheduler;
+
+extern def argc() -> i32 ~> no_alias
+
+def descend(depth : i32) -> i32 {
+    if depth == 0 {
+        sched.yield();
+        return 0;
+    }
+    return depth + descend(depth - 1);
+}
+
+def work(depth : i32) {
+    if descend(depth) != depth * (depth + 1) / 2 { err.raise("Wrong resumed frame."); }
+}
+
+// Leave the outer jobs suspended while another queue runs and goes out of scope.
+def nested() {
+    queue = QueueScheduler{};
+    begin {
+        queue.add(Coro{work, 2});
+        queue.add(Coro{work, 7});
+    } with sched queue;
+    if queue.run() != 4 { err.raise("Lost inner job."); }
+} ~> { cont holds err }
+
+queue = QueueScheduler{};
+for turn in 0..(2 * argc()) {
+    begin {
+        for depth in 0..8 { queue.add(Coro{work, depth}); }
+    } with sched queue;
+    if queue.run(8) != 8 { err.raise("Lost outer job."); }
+    if turn == 0 { nested(); }
+    if turn % 2 == 0 { queue.cancel(); }
+    else { if queue.run() != 8 { err.raise("Lost resumed job."); } }
+}
+print(42);

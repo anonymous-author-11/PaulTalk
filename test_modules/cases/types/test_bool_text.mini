@@ -1,0 +1,9 @@
+import string;
+
+def show(flag : bool) -> String { return "${flag}"; } ~> no_alias
+
+print(show(true));
+print(show(false));
+print(false as String);
+print(true into String);
+print("${1 as u1} ${-1 as i1} ${true}:${false}");

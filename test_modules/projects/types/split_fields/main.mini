@@ -1,0 +1,14 @@
+import a.box;
+import b.box;
+class Duo[A, B] {
+    @first : A
+    @second : B
+
+    def init(@first : A, @second : B) {}
+    def first() -> A { return @first; }
+    def second() -> B { return @second; }
+
+}
+value = Duo[a.box.Box[i32], b.box.Box[i32]]{a.box.Box[i32]{1}, b.box.Box[i32]{2}};
+print(value.first().only_a());
+print(value.second().only_b());

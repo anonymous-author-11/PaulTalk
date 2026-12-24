@@ -1,0 +1,3 @@
+import sha256_writer, file_system.file;
+
+def file_digest(file : File) -> Array[u8] { return SHA256Writer{file}.digest(); } ~> no_alias

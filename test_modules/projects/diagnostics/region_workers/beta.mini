@@ -1,0 +1,3 @@
+import api;
+
+def beta(x : Box, y : Box) { link(x, y); } ~> no_alias

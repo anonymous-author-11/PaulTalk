@@ -1,0 +1,84 @@
+import std;
+
+def show(value : Any) {
+    if value is i32 {
+        IO.print(value);
+        return;
+    }
+    if value is i64 {
+        IO.print(value);
+        return;
+    }
+    IO.print(-1);
+} ~> no_alias
+
+class Probe {
+
+    def init() {}
+
+    def pick[T](flag : bool, value : T) -> i32 {
+        if flag {
+            return 1;
+        } else {
+            return 2;
+        }
+    }
+
+    def at[T](values : Buffer[T], index : i32) -> T { return values.[index]; }
+    def nested[T](values : Buffer[Buffer[T]]) -> T { return values.[0].[1]; }
+    def show[T](value : T) { show(value); }
+    def call[T](fn : () -> T) -> T { return fn.call(); } ~> no_alias
+
+    def all[T](source : Iterable[T], f : (T) -> bool) -> bool {
+        for x in source { if not f.call(x) { return false; } }
+        return true;
+    } ~> no_alias
+
+    def copy[T](source : Buffer[T], target : Buffer[T]) { target.[0] = source.[1]; }
+
+    def change[T](values : Buffer[T], value : T) -> Buffer[T] {
+        values.[1] = value;
+        return values;
+    }
+    def snapshot[T](values : Buffer[T], value : T) {
+        self.change(values, value).[0] = values.[1];
+    }
+}
+
+probe = Probe{};
+IO.print(probe.pick(true, "x"));
+IO.print(probe.pick(false, 99));
+small = Buffer[i32]{2};
+small.[0] = 31;
+small.[1] = 32;
+wide = Buffer[i64]{2};
+wide.[0] = 41;
+wide.[1] = 42;
+nested = Buffer[Buffer[i32]]{1};
+nested.[0] = small;
+IO.print(probe.at(small, 1));
+IO.print(probe.at(wide, 1));
+IO.print(probe.nested(nested));
+show(17);
+show(19 as i64);
+probe.show(23);
+probe.show(29 as i64);
+probe.show((1 as i64) << 40);
+show(true);
+probe.copy(small, small);
+IO.print(small.[0]);
+probe.snapshot(small, 99);
+IO.print(small.[0]);
+IO.print(small.[1]);
+words = Buffer[String]{2};
+words.[1] = "copied";
+probe.copy(words, words);
+IO.print(words.[0]);
+alias large = Tuple[4 x i64];
+tuples = Buffer[large]{2};
+tuples.[1] = (1 as i64, 2 as i64, 3 as i64, 4 as i64);
+probe.copy(tuples, tuples);
+IO.print(tuples.[0].[3]);
+number = () => { 37; };
+IO.print(probe.call(number));
+IO.print(probe.all(0..131072, (x : i32) => { x >= 0; }));

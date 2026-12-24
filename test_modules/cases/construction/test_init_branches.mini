@@ -1,0 +1,92 @@
+class Cell {
+    @value : i32
+    getters @value
+    setters @value
+
+    def init(@value : i32) {}
+
+}
+class Child extends Cell {}
+class CellHolder {
+    @cell : Cell?
+
+    def init(@cell : Cell?) {}
+    def replace(value : Cell?) { @cell = value; } ~> { @cell == value }
+
+    def get() -> Cell {
+        value = @cell;
+        if value is Nil { value = Cell{17}; }
+        return value;
+    } ~> { ret == @cell }
+}
+class Choice {
+    @number : i32
+    @cell : Cell
+    @other : Cell?
+    getters @number, @cell, @other
+    def init(first : bool, second : bool) {
+        if first {
+            if second { @number = 10; }
+            else { @number = 20; }
+            @cell = Child{30};
+            @other = Child{31};
+        } else {
+            @number = 40;
+            @cell = Cell{50};
+            @other = nil;
+        }
+        @number = @number + 1;
+    }
+}
+class Inherited extends Choice {}
+class Guard {
+
+    def init() uses () {}
+    def acquire() uses () {}
+    def release() uses () {}
+
+}
+class Scoped {
+    @value : i32
+    @cell : Cell
+    @other : Cell?
+    getters @value, @cell, @other
+    def init() {
+        taking r = Guard{} {
+            @value = 41;
+            { @cell = Cell{42}; }
+            @other = Cell{43};
+        }
+        @value = @value + 1;
+    }
+}
+
+def buffer(value : Buffer[i32]) -> Buffer[i32] { return value; }
+def cell(value : Cell) -> Cell { return value; }
+
+first = Choice{true, true};
+second = Inherited{true, false};
+third = Choice{false, false};
+print(first.number());
+print(second.number());
+print(third.number());
+print(first.cell().value());
+print(third.cell().value());
+other = first.other();
+if other is Child { print(other.value()); }
+if third.other() is Nil { print(0); }
+values = Buffer[i32]{1};
+buffer(values).[0] = 42;
+print(values.[0]);
+cell(first.cell()).value() = 43;
+print(first.cell().value());
+scoped = Scoped{};
+print(scoped.value());
+print(scoped.cell().value());
+other = scoped.other();
+if other is Cell { print(other.value()); }
+print(CellHolder{nil}.get().value());
+holder = CellHolder{Cell{23}};
+print(holder.get().value());
+holder.replace(nil);
+print(holder.get().value());

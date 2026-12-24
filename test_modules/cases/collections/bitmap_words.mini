@@ -1,0 +1,40 @@
+import bitmap, swiss, io;
+
+bits = Bitmap{130};
+IO.print(bits.size() == 130 and not bits.[0] and not bits.[129]);
+for index in [0, 63, 64, 127, 128, 129] { bits.[index] = true; }
+indices = Array[i32]{6};
+for index in bits.set_indices() { indices.append(index); }
+IO.print(indices == [0, 63, 64, 127, 128, 129]);
+IO.print(bits.[129] and not bits.[1] and bits.get(130) is Nil);
+saved = bits.copy();
+IO.print(saved == bits and saved.hash() == bits.hash());
+cache = SwissMap[Bitmap, String]{};
+cache.put(saved, "found");
+IO.print(cache.[bits]);
+bits.[0] = false;
+IO.print(saved.[0] and not bits.[0] and saved != bits);
+IO.print(bits.hash() == bits.copy().hash());
+bits.[0] = true;
+IO.print(bits == saved and bits.hash() == saved.hash());
+empty = Bitmap{0};
+iterator = empty.set_indices();
+IO.print(iterator.next() is Nil and iterator.next() is Nil);
+IO.print(empty == Bitmap{0} and empty != Bitmap{1} and not empty.put(0, true));
+words = Buffer[u64]{3};
+for index in 0..3 { words.[index] = u64.max(); }
+packed = Bitmap{65, words, 1};
+words.[1] = 0;
+IO.print(packed.[0] and packed.[64] and packed.word(1) == 1 and packed.copy() == packed);
+begin bits.[-1] with err (e : Exception) => { IO.print("read bounds"); };
+begin {
+    bits.[130] = true;
+} with err (e : Exception) => { IO.print("write bounds"); };
+begin Bitmap{-1} with err (e : Exception) => { IO.print("size bounds"); };
+
+joined = Bitmap{130};
+joined.[61] = true;
+joined.hash();
+IO.print(joined.union_with(bits) and not joined.union_with(bits));
+IO.print(joined.[61] and joined.[129] and joined.hash() == joined.copy().hash());
+begin joined.union_with(packed) with err (e : Exception) => { IO.print("different sizes"); };

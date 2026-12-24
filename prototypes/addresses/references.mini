@@ -1,0 +1,192 @@
+import convention, locals, array;
+
+// Scalar users still see individual fields. Calls can use an existing address
+// even when the same value is also examined directly in its caller.
+class References {
+    @abi : Convention
+    @builder : i64
+    @entry : i64
+    @locals : Locals
+    @homes : SwissMap[i64, i64]
+    @pending : Array[i64]
+    @empty : Buffer[u8]
+
+    def init(@abi : Convention, @builder : i64, @entry : i64) {
+        @locals = Locals{@abi.object()};
+        @homes = SwissMap[i64, i64]{};
+        @pending = [];
+        @empty = Buffer[u8]{1};
+    }
+    // Leave the original LLVM value as a placeholder until the last argument
+    // has been converted. If every user wants the address, no fields are read.
+    def defer_read(value : i64, slot : i64) {
+        @homes.put(value, slot);
+        @pending.append(value);
+    }
+    def finish() {
+        while not @pending.is_empty() {
+            value = @pending.pop();
+            if value is not i64 { return; }
+            call = LLVMIsACallInst(value) != 0;
+            self.resolve(value, @homes.[value]);
+            if call { LLVMInstructionEraseFromParent(value); }
+        }
+    }
+    def position(value : i64) {
+        if LLVMIsACallInst(value) != 0 { self.before(value); }
+        else { self.before(LLVMGetFirstInstruction(@entry)); }
+    }
+    def resolve(value : i64, slot : i64) {
+        use = LLVMGetFirstUse(value);
+        while use != 0 {
+            inst = LLVMGetUser(use);
+            use = LLVMGetNextUse(use);
+            if LLVMIsAExtractValueInst(inst) == 0 { continue; }
+            self.position(value);
+            i = LLVMGetIndices(inst).[0];
+            part = LLVMBuildLoad2(@builder, @abi.fields().[i], self.part(slot, i), @empty);
+            LLVMReplaceAllUsesWith(inst, part);
+            LLVMInstructionEraseFromParent(inst);
+        }
+        if LLVMGetFirstUse(value) == 0 { return; }
+        self.position(value);
+        LLVMReplaceAllUsesWith(value, self.read(slot));
+    }
+    def before(inst : i64) {
+        LLVMPositionBuilderBefore(@builder, inst);
+        LLVMSetCurrentDebugLocation2(@builder, LLVMInstructionGetDebugLoc(inst));
+    }
+    def allocate() -> i64 {
+        self.before(LLVMGetFirstInstruction(@entry));
+        return LLVMBuildAlloca(@builder, @abi.object(), @empty);
+    }
+    def part(slot : i64, index : i32) -> i64 {
+        return LLVMBuildStructGEP2(@builder, @abi.object(), slot, index, @empty);
+    }
+    def read(slot : i64) -> i64 {
+        value = LLVMGetUndef(@abi.object());
+        for i in 0..5 {
+            part = LLVMBuildLoad2(@builder, @abi.fields().[i], self.part(slot, i), @empty);
+            value = LLVMBuildInsertValue(@builder, value, part, i, @empty);
+        }
+        @homes.put(value, slot);
+        return value;
+    }
+    def bind(store : i64) {
+        value = LLVMGetOperand(store, 0);
+        if LLVMTypeOf(value) != @abi.object() { return; }
+        slot = LLVMGetOperand(store, 1);
+        if LLVMIsAAllocaInst(slot) == 0 { return; }
+        if LLVMGetInstructionParent(store) == @entry {
+            base = value;
+            if @abi.options().all_views() { base = original_view(value); }
+            source = @homes.get(base);
+            if source is i64 { @locals.bind(slot, source, base == value); }
+        }
+        if not @abi.options().direct() or @locals.is_private(slot) { return; }
+        self.before(store);
+        if not self.copy(slot, value, store) { return; }
+        LLVMInstructionEraseFromParent(store);
+    }
+    def write(slot : i64, value : i64, at : i64) {
+        home = @homes.get(value);
+        if home is i64 and home == slot { return; }
+        if @abi.options().reuse() and self.copy(slot, value, at) { return; }
+        for i in 0..5 {
+            part = LLVMBuildExtractValue(@builder, value, i, @empty);
+            LLVMBuildStore(@builder, part, self.part(slot, i));
+        }
+    }
+    // Copy between existing addresses when a distinct destination is necessary.
+    // The only destinations here are a fresh alloca or a disjoint result slot.
+    def copy(dest : i64, value : i64, at : i64) -> bool {
+        base = original_view(value);
+        home = @homes.get(base);
+        if home is Nil { home = @locals.address(base, at, false); }
+        if home is not i64 or home == 0 or home == dest { return false; }
+        size = LLVMConstInt(@abi.fields().[2], 32, 0);
+        LLVMBuildMemCpy(@builder, dest, 4, home, 4, size);
+        if base != value { LLVMBuildStore(@builder, LLVMGetOperand(value, 1), self.part(dest, 3)); }
+        return true;
+    }
+    def address(value : i64, call : i64, separate_view : bool) -> i64 {
+        home = @homes.get(value);
+        if home is i64 { return home; }
+        local = @locals.address(value, call, separate_view and @abi.options().all_views());
+        if local != 0 { return local; }
+        // A value with no stable home needs one snapshot at its definition.
+        slot = self.allocate();
+        if LLVMIsAInstruction(value) == 0 {
+            self.before(call);
+            self.write(slot, value, call);
+            return slot;
+        }
+        at = LLVMGetNextInstruction(value);
+        self.before(at);
+        self.write(slot, value, at);
+        @homes.put(value, slot);
+        return slot;
+    }
+    // The object is still private while the caller adjusts its vtable offset.
+    // Only transfer ownership when no other consumer needs the original view.
+    def result(call : i64, slot : i64) {
+        current = call;
+        if @abi.options().direct() { self.defer_read(call, slot); }
+        else {
+            current = self.read(slot);
+            LLVMReplaceAllUsesWith(call, current);
+        }
+        while true {
+            next = adjusted_view(current);
+            if next == 0 { return; }
+            self.before(next);
+            LLVMBuildStore(@builder, LLVMGetOperand(next, 1), self.part(slot, 3));
+            @homes.put(next, slot);
+            current = next;
+        }
+    }
+}
+
+// Dispatch changes just one component. A separate offset lets a new view
+// borrow the original reference.
+def original_view(value : i64) -> i64 {
+    while LLVMIsAInsertValueInst(value) != 0 {
+        if LLVMGetNumIndices(value) != 1 or LLVMGetIndices(value).[0] != 3 { break; }
+        value = LLVMGetOperand(value, 0);
+    }
+    return value;
+}
+
+// Follow a chain with one consumer, permitting reads of the other four fields.
+def consumer(value : i64) -> i64 {
+    use = LLVMGetFirstUse(value);
+    result = 0 as i64;
+    while use != 0 {
+        user = LLVMGetUser(use);
+        use = LLVMGetNextUse(use);
+        if LLVMIsAExtractValueInst(user) != 0 and LLVMGetIndices(user).[0] != 3 { continue; }
+        if result != 0 { return 0; }
+        result = user;
+    }
+    return result;
+}
+
+def adjusted_view(value : i64) -> i64 {
+    user = consumer(value);
+    if user == 0 or LLVMIsAInsertValueInst(user) == 0 { return 0; }
+    if LLVMGetNumIndices(user) != 1 or LLVMGetIndices(user).[0] != 3 { return 0; }
+    if LLVMGetInstructionParent(value) != LLVMGetInstructionParent(user) { return 0; }
+    return user;
+}
+
+def returned(call : i64) -> bool {
+    value = call;
+    next = adjusted_view(value);
+    while next != 0 {
+        value = next;
+        next = adjusted_view(value);
+    }
+    user = consumer(value);
+    if user == 0 or LLVMIsAReturnInst(user) == 0 { return false; }
+    return LLVMGetInstructionParent(user) == LLVMGetInstructionParent(call);
+}

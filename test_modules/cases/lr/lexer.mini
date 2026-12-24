@@ -1,0 +1,71 @@
+import lr.parser, ascii;
+
+class Lexer extends Iterator[Token] {
+    @source : String
+    @grammar : Grammar
+    @position : i32
+    @done : bool
+    regions { $elems == @source, $nxt.text$bytes == @source$bytes, $nxt.text holds @source }
+
+    def init(@source : String, @grammar : Grammar) {
+        @position = 0;
+        @done = false;
+    }
+
+    def next() -> Token? {
+        if @done { return nil; }
+        self.skip_space();
+        start = @position;
+        if start == @source.byte_length() {
+            @done = true;
+            return Token{0, "EOF", start, start};
+        }
+        byte = @source.byte_at(@position);
+        @position = @position + 1;
+        name = "";
+        if ASCII.is_alpha(byte) or byte == ('_' as u8) {
+            self.word();
+            name = "IDENT";
+        }
+        if ASCII.is_digit(byte) {
+            self.number();
+            name = "INT";
+        }
+        if name.is_empty() { name = self.punctuation(byte); }
+        symbol = @grammar.symbol(name);
+        return Token{symbol, @source.slice_bytes(start, @position), start, @position};
+    }
+
+    def skip_space() {
+        while @position < @source.byte_length() {
+            if not ASCII.is_whitespace(@source.byte_at(@position)) { break; }
+            @position = @position + 1;
+        }
+    }
+
+    def word() {
+        while @position < @source.byte_length() {
+            byte = @source.byte_at(@position);
+            if not ASCII.is_alnum(byte) and byte != ('_' as u8) { break; }
+            @position = @position + 1;
+        }
+    }
+
+    def number() {
+        while @position < @source.byte_length() {
+            if not ASCII.is_digit(@source.byte_at(@position)) { break; }
+            @position = @position + 1;
+        }
+    }
+
+    def punctuation(byte : u8) -> String {
+        if byte == ('=' as u8) { return "EQUAL"; }
+        if byte == (';' as u8) { return "SEMI"; }
+        if byte == ('+' as u8) { return "PLUS"; }
+        if byte == ('*' as u8) { return "STAR"; }
+        if byte == ('(' as u8) { return "LPAREN"; }
+        if byte == (')' as u8) { return "RPAREN"; }
+        if byte == (',' as u8) { return "COMMA"; }
+        err.raise("Unexpected character at byte ${@position - 1}.");
+    } ~> no_alias
+}

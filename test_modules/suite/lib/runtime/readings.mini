@@ -1,0 +1,99 @@
+import runtime.instruments, swiss;
+
+class Readings {
+    @output : String
+    @values : SwissMap[Text, i64]
+    getter @output
+
+    def init(@output : String, @values : SwissMap[Text, i64])
+
+    def Self.read(raw : String, regions : bool) -> Readings {
+        values = SwissMap[Text, i64]{};
+        text = raw.replace("\r\n", "\n");
+        if regions {
+            audit = Measurements{text};
+            if not audit.valid() { err.raise("Corrupt region free list."); }
+            if audit.live() != 0 { err.raise("${audit.live()} regions remain live at exit."); }
+            text = audit.output();
+        }
+        pair = "\n${text}".split_once("\nPTALK_STATS ", true);
+        if pair is Nil { err.raise("Missing runtime counters.\n${text}"); }
+        output = pair.first().trim().to_string();
+        if output.contains("PTALK_STATS ") { err.raise("Duplicate counters."); }
+        for field in pair.second().trim().split(" ") {
+            item = field.split_once("=");
+            if item is Nil { err.raise("Malformed counter: ${field}"); }
+            key = item.first();
+            if values.has_key(key) { err.raise("Duplicate counter: ${key}"); }
+            values.[key] = item.second() into i64;
+        }
+        return Readings{output, values};
+    } ~> all_alias
+
+    def [](name : String) -> i64 { return @values.[name]; } ~> no_alias
+    def regions() -> bool { return @values.has_key("buckets"); } ~> no_alias
+
+    def switches(test : Test, resumes : i64) {
+        test.equal(self.["job_saves"], resumes);
+        test.equal(self.["job_restores"], resumes);
+        test.equal(self.["job_saved"], self.["job_restored"]);
+        test.at_most(self.["caller_saves"], resumes);
+        test.equal(self.["caller_saves"], self.["caller_restores"]);
+        test.equal(self.["caller_saved"], self.["caller_restored"]);
+        test.at_most(self.["caller_saved"], 64 * resumes);
+        if self.regions() { test.equal(self.["caller_regions"], 0 as i64); }
+    } ~> no_alias
+    def native(test : Test, required : bool) {
+        test.equal(self.["native_alloc"], self.["native_free"]);
+        if required { test.require(self.["native_alloc"] > 0, "Expected native allocations."); }
+    } ~> no_alias
+}
+
+class Measured extends Scenario {
+    @expected : String
+
+    def init(@expected : String)
+    def instrumented() -> bool { return true; }
+    def force_copy() -> bool { return false; }
+    def lifetimes() -> bool { return false; }
+    def inspect(test : Test, stats : Readings) {} ~> { all_alias(self, stats) }
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        first = self.measure(project, project.command());
+        test.equal(first.output(), @expected);
+        self.inspect(test, first);
+    }
+    def prepare(project : Project) {
+        if self.instrumented() { self.instrument(project); }
+    }
+    def instrument(project : Project) {
+        root = project.compiler().runtime();
+        regions = project.compiler().backend() == "region";
+        (force, track) = (self.force_copy(), self.lifetimes());
+        path = root / "probes-${force}-${track}";
+        Instruments{path, regions, force, track}.install();
+        project.options().append("--runtime-dir").append(path.to_string());
+    }
+    def measure(project : Project, command : Command) -> Readings {
+        child = project.run(command);
+        child.success("Program");
+        return Readings.read(child.text(), project.compiler().backend() == "region");
+    } ~> { all_alias(self, project, ret), cont holds (project, err) }
+    def output(test : Test, project : Project, child : Capture) {
+        if not self.instrumented() {
+            test.equal(project.normalized(child.text()), @expected.trim());
+            return;
+        }
+        stats = Readings.read(child.text(), project.compiler().backend() == "region");
+        stats.native(test, true);
+        test.equal(stats.output(), @expected.trim());
+    } ~> { all_alias(self, project, child) }
+}
+
+class Compactions extends Measured {
+    def inspect(test : Test, stats : Readings) {
+        if not stats.regions() { return; }
+        test.require(stats.["compactions"] >= 11, "Expected at least 11 copies.");
+    }
+}

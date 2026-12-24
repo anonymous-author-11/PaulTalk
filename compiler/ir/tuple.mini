@@ -1,0 +1,117 @@
+import types.tuples, statement, declarations.signature;
+
+class TupleLiteral extends Expr {
+    @values : Array[Expr]
+    @typ : TupleType
+    getters @typ, @values
+
+    def init(@values : Array[Expr], @typ : TupleType) {}
+    def width() -> i32 { return 0; }
+    def tuple_sources() -> Array[Expr]? { return @values; }
+
+    def trace(inputs : ValueSources) {
+        for value in @values { inputs.include(value); }
+    }
+
+    def insert(code : Emitter, raw : i32, element : i32, id : i32, i : i32) {
+        out = code.out();
+        shape = @typ.ir_type();
+        at = code.next_value();
+        out << "%v${at} = arith.constant ${i} : i32\n";
+        out << "%v${id} = \"llvm.insertelement\"(%v${raw}, %v${element}, %v${at}) : (";
+        out << "${shape}, ${@values.[i].typ().ir_type()}, i32) -> ${shape}\n";
+    }
+    def emit(code : Emitter) -> i32 {
+        shape = @typ.ir_type();
+        raw = code.next_value();
+        out = code.out();
+        out << "%v${raw} = llvm.mlir.undef : ${shape}\n";
+        for (i, value) in @values.enumerate() {
+            element = value.emit(code);
+            id = code.next_value();
+            if @typ.vector() { self.insert(code, raw, element, id, i); }
+            else { out << "%v${id} = llvm.insertvalue %v${element}, %v${raw}[${i}] : ${shape}\n"; }
+            raw = id;
+        }
+        return raw;
+    }
+}
+
+class TupleOperand extends SavedOperand {
+    def tuple() -> TupleType {
+        typ = @typ;
+        if typ is TupleType { return typ; }
+        err.raise("Expected a tuple operand.");
+    }
+
+    def at(i : i32) -> TupleElement { return TupleElement{self, self.tuple(), i}; }
+
+}
+
+class TupleElement extends Expr {
+    @source : Expr
+    @tuple : TupleType
+    @index : i32
+    getter @source
+
+    def init(@source : Expr, @tuple : TupleType, @index : i32) {}
+    def typ() -> ValueType { return @tuple.elements().[@index]; }
+    def width() -> i32 { return @tuple.elements().[@index].width(); }
+    def retained_path() -> String? { return @source.retained_path(); }
+    def trace(inputs : ValueSources) { inputs.include(@source); }
+
+    def emit(code : Emitter) -> i32 {
+        return tuple_element(code, @source.emit(code), @tuple, @index);
+    }
+
+}
+
+def tuple_element(code : Emitter, raw : i32, tuple : TupleType, index : i32) -> i32 {
+    id = code.next_value();
+    shape = tuple.ir_type();
+    out = code.out();
+    if tuple.vector() {
+        at = code.next_value();
+        out << "%v${at} = arith.constant ${index} : i32\n";
+        out << "%v${id} = \"llvm.extractelement\"(%v${raw}, %v${at}) : (";
+        out << "${shape}, i32) -> ${tuple.elements().[index].ir_type()}\n";
+    }
+    else { out << "%v${id} = llvm.extractvalue %v${raw}[${index}] : ${shape}\n"; }
+    return id;
+}
+
+// Component operations may read each operand several times. Evaluate the two
+// source expressions in order before extracting any components.
+class TupleOperation extends Expr {
+    @left : SavedOperand
+    @right : SavedOperand
+    @result : Expr
+
+    def init(@left : SavedOperand, @right : SavedOperand, @result : Expr) {}
+    def typ() -> ValueType { return @result.typ(); }
+    def width() -> i32 { return 0; }
+    def trace(inputs : ValueSources) { inputs.include(@result); }
+    def tuple_sources() -> Array[Expr]? { return @result.tuple_sources(); }
+
+    def emit(code : Emitter) -> i32 {
+        @left.evaluate(code);
+        @right.evaluate(code);
+        return @result.emit(code);
+    }
+}
+
+class ParallelAssignment extends Statement {
+    @stores : Array[Store]
+    @tuple : SavedOperand?
+
+    def init(@stores : Array[Store], @tuple : SavedOperand?) {}
+
+    def emit(code : Emitter) -> bool {
+        tuple = @tuple;
+        if tuple is SavedOperand { tuple.evaluate(code); }
+        ids = Array[i32]{@stores.size()};
+        for store in @stores { ids.append(store.value().emit(code)); }
+        for (i, store) in @stores.enumerate() { store.write(code, ids.[i]); }
+        return false;
+    }
+}

@@ -1,0 +1,55 @@
+import classes.layout.regions;
+import classes.fields;
+
+class FrameOffsets {
+    @code : Emitter
+    @args : Array[ValueType]
+    @shape : RegionShape
+    @ids : Array[i32]
+
+    def init(@code : Emitter, @args : Array[ValueType], @shape : RegionShape, @ids : Array[i32]) {}
+
+    def offset(path : String) -> i32 {
+        if not @shape.fixed() { return @shape.width(@args, path).size(@code, @ids); }
+        at = @shape.paths().index_of(path);
+        if at is Nil { err.raise("Missing allocation destination '${path}'."); }
+        id = @code.next_value();
+        @code.out() << "%v${id} = arith.constant ${at} : i64\n";
+        return id;
+    }
+}
+
+def hidden_region(out : TextWriter, offsets : FrameOffsets, field : RegionField) -> String {
+    at = offsets.offset(".${field.name()}");
+    n = field.slot();
+    out << "%dest${n} = \"mid.region_slice\"(%frame, %v${at})";
+    out << " : (!ptr, i64) -> !ptr\n";
+    out << "%rc${n} = \"mid.region_load\"(%dest${n}) : (!ptr) -> !ptr\n";
+    out << "%hidden${n} = \"mid.materialize_region\"(%rc${n}) : (!ptr) -> !ptr\n";
+    return "%hidden${n}";
+}
+
+def init_nullable(out : TextWriter, field : Field, offsets : FrameOffsets, bytes : i32) {
+    type = field.typ();
+    if type is not NullableType { return; }
+    i = field.slot();
+    typ = type.ir_type();
+    out << "%tag${i} = llvm.mlir.addressof @nil_typ : !ptr\n";
+    out << "%empty${i} = llvm.mlir.zero : ${typ}\n";
+    out << "%nil${i} = llvm.insertvalue %tag${i}, %empty${i}[0] : ${typ}\n";
+    out << "%field${i} = \"mid.wrap\"(%nil${i}) : (${typ}) -> !ptr\n";
+    value = "%field${i}";
+    if object_payload(type.element()) or type.element() is CoroType {
+        pos = offsets.offset(".${field_spelling(field.name())}");
+        out << "%slot${i} = \"mid.region_slice\"(%frame, %v${pos}) : ";
+        out << "(!ptr, i64) -> !ptr\n";
+        out << "%cell${i} = \"mid.region_load\"(%slot${i}) : (!ptr) -> !ptr\n";
+        out << "%reg${i} = \"mid.materialize_region\"(%cell${i}) : (!ptr) -> !ptr\n";
+        out << "%bound${i} = \"mid.with_region\"(${value}, %reg${i}) : ";
+        out << "(!ptr, !ptr) -> !ptr\n";
+        value = "%bound${i}";
+    }
+    out << "\"mid.set_field\"(%object, ${value}) {offset = ${i} : i64, ";
+    out << "vtable_bytes = ${bytes} : i32, original_type = ${typ}} : ";
+    out << "(!ptr, !ptr) -> ()\n";
+}

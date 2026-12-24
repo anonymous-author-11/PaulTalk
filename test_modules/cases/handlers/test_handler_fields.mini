@@ -1,0 +1,13 @@
+import io;
+class Failure {
+    @description : String
+    @cause : Exception
+
+    def init(@description : String, @cause : Exception) {}
+    def message() { err.raise(@description); }
+    def rethrow() { err.raise(@cause); }
+
+}
+failure = Failure{"first", "second" into Exception};
+begin failure.message() with err (e : Exception) => { IO.print(e.message()); return; };
+begin failure.rethrow() with err (e : Exception) => { IO.print(e.message()); return; };

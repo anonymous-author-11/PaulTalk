@@ -1,0 +1,98 @@
+import optimized;
+
+def check_handler(body : FunctionBody) {
+    for name in ["require_buf", "commit_stack", "malloc", "calloc", "RemoveInternal"] {
+        body.forbid(name);
+    }
+    for prefix in ["Effect", "effect_", "_effect_", "llvm.memcpy", "bump_malloc"] {
+        body.forbid_prefix(prefix);
+    }
+    body.forbid("llvm.eh.unwind.init");
+    body.forbid_regions("Create");
+} ~> no_alias
+
+class HandlerInput extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        check_handler(body);
+        for name in ["save_copy", "Allocate", "AllocateFromRegion", "RemoveBoundRegion"] {
+            body.forbid(name);
+        }
+        body.forbid_prefix("RemoveRegion");
+        body.forbid_prefix("Reap");
+        body.forbid_suffix(".work");
+        clears = 0;
+        for line in body.lines() {
+            if not line.contains("@llvm.memset.") { continue; }
+            clears = clears + 1;
+            test.contains(line.replace(" noundef", ""), "i64 32, i1 false)");
+        }
+        test.at_most(clears, 2);
+        body.limit(140);
+    }
+}
+
+class InlineHandler extends Codegen {
+
+    def maximum() -> i32 { return 0; }
+
+    def inspect(test : Test, body : FunctionBody) {
+        check_handler(body);
+        body.forbid_allocations();
+        body.forbid_prefix("llvm.memset");
+        if self.maximum() > 0 { body.limit(self.maximum()); }
+    }
+}
+
+class HandlerReturn extends InlineHandler {
+
+    def maximum() -> i32 { return 224; }
+
+}
+
+class HandlerCall extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        body.direct();
+        for prefix in ["Effect", "_effect_invoke_", "llvm.memcpy", "llvm.memset"] {
+            body.forbid_prefix(prefix);
+        }
+        for name in ["save_copy", "require_buf", "commit_stack"] { body.forbid(name); }
+        body.forbid_suffix(".work");
+    }
+}
+
+class HandlerGroup extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        body.limit(40);
+        for prefix in ["Effect", "effect_", "Allocate", "llvm.memcpy"] {
+            body.forbid_prefix(prefix);
+        }
+        body.forbid_regions("Create");
+        body.forbid_regions("Remove");
+        saves = 0;
+        for call in body.calls() { if call == "capture_ip" { saves = saves + 1; } }
+        test.at_most(saves, 1);
+    }
+}
+
+class HandlerResume extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        body.limit(131);
+        body.direct();
+        body.forbid_allocations();
+        body.forbid("effect_jump_context");
+        for prefix in ["Reap", "Effect", "_effect_invoke_", "llvm.memcpy", "llvm.memset"] {
+            body.forbid_prefix(prefix);
+        }
+        body.forbid_suffix(".work");
+        body.forbid_suffix(".helper");
+    }
+}
+
+class HandlerRepeat extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        for name in ["effect_dispatch", "effect_park", "effect_stack_space"] {
+            body.forbid(name);
+        }
+        body.forbid_prefix("llvm.memcpy.");
+    }
+}

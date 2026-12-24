@@ -1,0 +1,35 @@
+import overload_base;
+
+item = Item{42};
+print(parent_take(Parent{}, item));
+print(parent_take(Extended{}, item));
+print(child_take(Extended{}, item));
+print(parent_take(Replaced{}, item));
+print(Replaced{}.take(item, 1));
+print(Replaced{}.take(42, 1));
+print(parent_result(Extended{}, item).value());
+print(child_result(Extended{}, item).value());
+print(parent_result(Replaced{}, item).value());
+print(Replaced{}.result(item).value());
+print(Replaced{}.result(42));
+print(parent_fresh(Extended{}, item).value());
+print(parent_fresh(Replaced{}, item).value());
+print(Factory[Replaced].pick(item).value());
+print(Replaced.pick(42));
+print(Built{43}.value());
+print(Built{item}.value());
+print(parent_result(Broad{}, item).value());
+print(Broad{}.result(item).value());
+result = Broad{}.result(Parent{});
+if result is i32 { print(result); }
+else { print(-1); }
+print(parent_take(Wide{}, item));
+print(Wide{}.take(item, 1));
+words = (0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+print(Wide{}.take(words, 17));
+print(Generic{}.take(42, 1));
+print(parent_take(Generic{}, item));
+print(float_take(FloatParent{}));
+print(float_take(FloatChild{}));
+print(FloatChild{}.take(1.5));
+print(FloatChild{}.take(42));

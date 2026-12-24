@@ -1,0 +1,118 @@
+import calls.arguments;
+import literals.numbers;
+import strings.format;
+import frames.results.frame;
+import declarations.module;
+
+class StringStorage {
+    @buffer : i32
+    @size : i32
+    @chars : i32
+    @capacity : i32
+    getters @buffer, @size, @chars, @capacity
+
+    def init(@buffer : i32, @size : i32, @chars : i32, @capacity : i32) {}
+
+}
+
+class StringContents {
+
+    abstract def storage(code : Emitter, bytes : i32) -> StringStorage
+
+}
+
+class LiteralText extends StringContents {
+    @text : String
+    @global : i32?
+
+    def init(@text : String, @global : i32?) {}
+
+    def storage(code : Emitter, bytes : i32) -> StringStorage {
+        n = @text.byte_length();
+        cap = code.next_value();
+        code.out() << "%v${cap} = arith.constant ${n + 1} : i64\n";
+        storage = allocate_bytes(code, bytes, cap);
+        buf = code.next_value();
+        out = code.out();
+        out << "%v${buf} = \"mid.unwrap\"(%v${storage}) : (!ptr) -> !llvm.struct<(ptr)>\n";
+        if n > 0 { self.copy(code, buf); }
+        count = IntegerLiteral{n}.emit(code);
+        chars = IntegerLiteral{@text.char_length()}.emit(code);
+        capacity = IntegerLiteral{n + 1}.emit(code);
+        return StringStorage{buf, count, chars, capacity};
+    }
+    def copy(code : Emitter, buffer : i32) {
+        out = code.out();
+        n = @text.byte_length();
+        dest = code.next_value();
+        out << "%v${dest} = llvm.extractvalue %v${buffer}[0] : !llvm.struct<(ptr)>\n";
+        global = @global;
+        if global is i32 {
+            out << "%str${dest} = llvm.mlir.addressof @_str_${global} : !ptr\n";
+            out << "%len${dest} = arith.constant ${n} : i64\n";
+            out << "\"mid.buffer_copy\"(%str${dest}, %v${dest}, %len${dest}) ";
+            out << ": (!ptr, !ptr, i64) -> ()\n";
+            return;
+        }
+        array = "!llvm.array<${n} x i8>";
+        out << "%str${dest} = llvm.mlir.constant(\"";
+        write_mlir_bytes(out, @text);
+        out << "\") : ${array}\n";
+        out << "%src${dest} = \"mid.wrap\"(%str${dest}) : (${array}) -> !ptr\n";
+        out << "\"mid.assign\"(%v${dest}, %src${dest}) {typ = ${array}} ";
+        out << ": (!ptr, !ptr) -> ()\n";
+    }
+}
+
+// The selected constructor receives these values after the contents have been evaluated.
+class LiteralInputs {
+    @values : Array[OperandSlot]
+    getter @values
+
+    def init() {
+        @values = Array{4};
+        @values.append(OperandSlot{BufferType{UnsignedInteger{8}}});
+        for i in 0..3 { @values.append(OperandSlot{ValueType{32}}); }
+    }
+    def supply(data : StringStorage) {
+        @values.[0].bind(data.buffer());
+        @values.[1].bind(data.size());
+        @values.[2].bind(data.chars());
+        @values.[3].bind(data.capacity());
+    }
+}
+
+class StringLiteral extends Result {
+    @contents : StringContents
+    @call : Result
+    @inputs : LiteralInputs
+    @backing : i32
+
+    def init(@contents : StringContents, @call : Result, @inputs : LiteralInputs, @backing : i32) {}
+    def typ() -> ValueType { return @call.typ(); }
+    def plain() -> Bool { return @contents is LiteralText; }
+    def width() -> i32 { return 0; }
+
+    def emit_at(code : Emitter, dest : Destination) -> i32 {
+        @inputs.supply(@contents.storage(code, dest.region_at(code, @backing)));
+        return @call.emit_at(code, dest);
+    }
+}
+
+def allocate_bytes(code : Emitter, region : i32, cap : i32) -> i32 {
+    out = code.out();
+    size = code.next_value();
+    buf = code.next_value();
+    out << "%v${size} = \"mid.wrap\"(%v${cap}) : (i64) -> !ptr\n";
+    out << "%v${buf} = \"mid.create_buffer\"(%v${size}, %v${region}) ";
+    out << "<{operandSegmentSizes = array<i32: 1, 0, 1>}> {typ = i8, region_id = \"bytes\"} ";
+    out << ": (!ptr, !ptr) -> !ptr\n";
+    return buf;
+}
+
+def literal_text(value : Expr) -> StringLiteral? {
+    value = value.underlying();
+    if value is PlacedResult { value = value.value(); }
+    if value is StringLiteral { return value; }
+    return nil;
+}

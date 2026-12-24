@@ -1,0 +1,51 @@
+import ir.operators, types.function, literals.numbers, views, io;
+
+class CustomType extends ValueType {
+
+    def ir_type() -> String { return "custom"; }
+
+}
+
+class MutableName extends NamedType {
+
+    def rename(name : String) { @qualified = ClassName{name, @qualified.symbol()}; }
+
+}
+
+def symbol_for(width : i32) -> String { return ValueType{width}.symbol(); }
+
+literal = IntegerLiteral{7, 10, false};
+truth = Truth{true};
+integer = type_of(literal);
+boolean = type_of(truth);
+IO.print(integer.width());
+IO.print(boolean.width());
+IO.print(integer.symbol());
+IO.print(CustomType{8}.symbol());
+IO.print(NamedType{ClassName{"Example", "example_type"}}.symbol());
+first = symbol_for(64);
+second = symbol_for(8);
+first.append('!');
+IO.print(first);
+IO.print(second);
+unsigned : ValueType = UnsignedInteger{8};
+(name, symbol) = (unsigned.name(), unsigned.symbol());
+IO.print(name.append('!'));
+IO.print(symbol);
+emitter = Emitter{LineWriter{ModuleText{0}, StaticTypes{}, nil}, 0};
+for n in [0, 42, -17, i32.min()] { IO.print(ScalarConstant{n}.emit(emitter)); }
+named = MutableName{ClassName{"before", "shared_type"}};
+view = ObjectView{literal, named};
+result = type_of(view);
+if result is MutableName { result.rename("Shared!"); }
+IO.print(named.name());
+IO.print(stored_type(view).symbol());
+
+inputs = [Variable{"x", 0, integer}];
+renamed = [Variable{"y", 0, integer}];
+fn = FunctionType{inputs, boolean, [false], false};
+IO.print(fn == FunctionType{renamed, boolean, [false], false});
+IO.print(fn == FunctionType{[Variable{"x", 0, boolean}], boolean, [false], false});
+IO.print(fn == FunctionType{inputs, integer, [false], false});
+union = UnionType{named, NamedType{ClassName{"Other", "other_type"}}};
+IO.print(descriptor_name(NullableType{union}));

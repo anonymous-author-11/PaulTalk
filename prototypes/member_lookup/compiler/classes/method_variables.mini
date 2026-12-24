@@ -1,0 +1,31 @@
+import types.substitution;
+
+// An override binds its own variables even when their names match the base method.
+class MethodVariables extends TypeSubstitution {
+    @base : GenericMethod
+    @override : GenericMethod
+
+    def init(@base : GenericMethod, @override : GenericMethod) {}
+
+    def Self.checked(base : GenericMethod, override : GenericMethod) -> Self {
+        if base.formals().size() != override.formals().size() {
+            err.raise("Override changes the number of method parameters.");
+        }
+        vars = Self{base, override};
+        for (i, param) in base.formals().enumerate() {
+            bounds = override.formals().[i].bounds();
+            if bounds.size() != param.bounds().size() { err.raise("Different method bounds."); }
+            for bound in param.bounds() { vars.check_bound(vars.apply(bound), bounds); }
+        }
+        return vars;
+    }
+    def check_bound(expected : ValueType, bounds : Array[ValueType]) {
+        for other in bounds { if expected == other { return; } }
+        err.raise("Different method bounds.");
+    } ~> no_alias
+    def parameter(typ : TypeParameter) -> TypeParameter {
+        i = typ.index();
+        if i >= @base.formals().size() or @base.formals().[i] != typ { return typ; }
+        return @override.formals().[i];
+    }
+}

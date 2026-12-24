@@ -1,38 +1,26 @@
-import iteration;
-import native;
+import chunk_reader, native;
 
-no_export native;
-
-class Input extends ClosableIterator[i8] {
+class Input extends ChunkReader {
     @handle : i64
-    @buffer : Buffer[i8]
-    @cursor : i32
-    @filled : i32
-    @open : Bool
+    @open : bool
 
     def init(@handle : i64) {
-        @buffer = Buffer[i8].new(8192);
+        @buffer = Buffer{8192};
         @cursor = 0;
         @filled = 0;
         @open = true;
     }
 
-    def next() -> i8? {
-        if not @open { return nil; }
-        if @cursor < @filled { return self.take(); }
-        @filled = handle_read(@handle, @buffer, 8192);
-        @cursor = 0;
-        if @filled == 0 {
-            self.close();
-            return nil;
-        }
-        return self.take();
+    def available() -> i32 {
+        while @cursor >= @filled and @open { self.refill(); }
+        if not @open { return 0; }
+        return @filled - @cursor;
     }
 
-    def take() -> i8 {
-        result = @buffer.[@cursor];
-        @cursor = @cursor + 1;
-        return result;
+    def refill() {
+        @filled = handle_read(@handle, @buffer, 8192);
+        @cursor = 0;
+        if @filled == 0 { self.close(); }
     }
 
     def close() {
@@ -42,4 +30,5 @@ class Input extends ClosableIterator[i8] {
     }
 
     def native_handle() -> i64 { return @handle; }
+
 }

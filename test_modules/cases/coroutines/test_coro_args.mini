@@ -1,0 +1,103 @@
+extern def putchar(value : i32) -> i32
+class Box {
+    @value : i32
+    getters @value
+    setters @value
+
+    def init(@value : i32) uses () {}
+
+}
+class Step {
+
+    def init() uses () {}
+    def pause(c : Coro) uses () { c.call(); } ~> no_alias
+
+}
+
+// Keep all nine arguments separate to test the coroutine calling convention.
+
+def work(a : i32, b : i64, c : f64, flag : bool, box : Box, bytes : Buffer[u8],
+
+    choice : i32?, wide : Tuple[8 x i32], value : Any) uses also (step : Step) {
+    step.pause();
+    putchar(a);
+    putchar(b as i32);
+    if c == 67.0 { putchar(67); }
+    if flag { putchar(68); }
+    putchar(box.value());
+    putchar(bytes.[0] as i32);
+    if choice is i32 { putchar(choice); }
+    putchar(wide.[7]);
+    if value is i32 { putchar(value); }
+} ~> no_alias
+def make(box : Box, bytes : Buffer[u8]) -> Coro uses also (step : Step) {
+    number = 65;
+    job = Coro{work, number, 66, 67.0, true, box, bytes, 71, (0, 0, 0, 0, 0, 0, 0, 72), 73};
+    number = 90;
+    return job;
+} ~> { ret holds (box, bytes, step, err, sched), sched holds ret }
+box = Box{0};
+bytes = Buffer[u8]{1};
+job = nil;
+begin {
+    job = make(box, bytes);
+} with step Step{};
+box.value() = 69;
+bytes.[0] = 70;
+putchar(48);
+if job is Coro { job.call(); }
+putchar(49);
+def invoke(operation : (i32) uses (), value : i32) uses () {
+    operation.call(value);
+}
+operation = (value : i32) uses () => { putchar(value); return; };
+bound = Coro.new(invoke, operation, 74);
+bound.call();
+
+def start(job : Coro) uses () { job.call(); }
+
+nested = Coro{start, Coro{invoke, operation, 75}};
+nested.call();
+
+def argument(value : i32) -> i32 uses () {
+    putchar(value);
+    return value;
+}
+def pair(a : i32, b : i32) uses () {
+    putchar(a);
+    putchar(b);
+}
+
+evaluated = Coro{pair, argument(76), argument(77)};
+putchar(48);
+evaluated.call();
+class Pause {
+
+    abstract def pause(c : Coro) uses () ~> { self holds c }
+
+}
+class Saved extends Pause {
+    @next : Coro?
+    getter @next
+
+    def init() uses () { @next = nil; }
+    def pause(c : Coro) uses () { @next = c; } ~> { @next == c }
+
+}
+def delayed(data : Buffer[i32]) uses also (step : Pause) {
+    putchar(data.[0]);
+    step.pause();
+    putchar(data.[1]);
+}
+def launch() uses also (step : Pause) {
+    data = Buffer[i32]{2};
+    data.[0] = 78;
+    data.[1] = 79;
+    job = Coro{delayed, data};
+    job.call();
+} ~> { step holds (cont, err, sched) }
+saved = Saved{};
+begin launch() with step saved;
+putchar(48);
+next = saved.next();
+if next is Coro { next.call(); }

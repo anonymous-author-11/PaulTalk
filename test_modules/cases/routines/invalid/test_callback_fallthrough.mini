@@ -1,0 +1,1 @@
+f = (ok : bool) => { if ok { return 1; } };

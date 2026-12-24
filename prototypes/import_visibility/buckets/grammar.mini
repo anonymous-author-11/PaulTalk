@@ -1,0 +1,89 @@
+import buckets;
+import production_rows;
+import lr.codec;
+import file_system;
+import program_args;
+import time;
+import io;
+
+class Productions extends Array[Pair[i32, i32]] {
+    def grouped() -> Buckets[i32] {
+        rows = Buckets[i32]{};
+        for entry in self { rows.add(entry.first(), entry.second()); }
+        return rows;
+    }
+}
+
+def scan(row : Indexed[i32], seed : i64) -> i64 {
+    hash = seed;
+    for value in row { hash = (hash * 31) + (value as i64); }
+    return hash;
+}
+
+def arrays(rules : Productions, symbols : i32, repeats : i32) {
+    start = Clock.nanoseconds();
+    rows = Array[Array[i32]]{symbols};
+    for id in 0..symbols { rows.append([] of i32); }
+    for rule in rules { rows.get_unchecked(rule.first()).append(rule.second()); }
+    built = Clock.nanoseconds();
+    hash = 0 as i64;
+    for trial in 0..repeats {
+        for id in 0..symbols { hash = scan(rows.get_unchecked(id), hash + (id as i64)); }
+    }
+    finish = Clock.nanoseconds();
+    IO.print("arrays ${built-start} ${finish-built} ${hash}");
+}
+
+def buckets(rules : Productions, symbols : i32, repeats : i32) {
+    start = Clock.nanoseconds();
+    rows = rules.grouped();
+    built = Clock.nanoseconds();
+    hash = 0 as i64;
+    for trial in 0..repeats {
+        for id in 0..symbols { hash = scan(rows.values(id), hash + (id as i64)); }
+    }
+    finish = Clock.nanoseconds();
+    IO.print("buckets ${built-start} ${finish-built} ${hash}");
+}
+
+def frozen(rules : Productions, symbols : i32, repeats : i32) {
+    start = Clock.nanoseconds();
+    rows = ProductionRows{symbols, rules};
+    built = Clock.nanoseconds();
+    hash = 0 as i64;
+    for trial in 0..repeats {
+        for id in 0..symbols { hash = scan(rows.values(id), hash + (id as i64)); }
+    }
+    finish = Clock.nanoseconds();
+    IO.print("frozen ${built-start} ${finish-built} ${hash}");
+}
+
+def held(rules : Productions, symbols : i32, repeats : i32) {
+    start = Clock.nanoseconds();
+    table = ProductionRows{symbols, rules};
+    rows = Array[Indexed[i32]]{symbols};
+    for id in 0..symbols { rows.append(table.values(id)); }
+    built = Clock.nanoseconds();
+    hash = 0 as i64;
+    for trial in 0..repeats {
+        for id in 0..symbols { hash = scan(rows.get_unchecked(id), hash + (id as i64)); }
+    }
+    finish = Clock.nanoseconds();
+    IO.print("held ${built-start} ${finish-built} ${hash}");
+}
+
+args = ProgramArgs{} into Array;
+data = Decoder{FileSystem.read(args.[0])};
+(symbols, count) = (data.count(), data.count());
+rules = Productions{count};
+for i in 0..count { rules.append(Pair[i32, i32]{data.count(), data.count()}); }
+if not data.done() { err.raise("Extra grammar records."); }
+for trial in 0..8 {
+    for i in 0..4 {
+        which = (trial + i) % 4;
+        if which == 0 { arrays(rules, symbols, 64); }
+        if which == 1 { buckets(rules, symbols, 64); }
+        if which == 2 { frozen(rules, symbols, 64); }
+        if which == 3 { held(rules, symbols, 64); }
+    }
+}

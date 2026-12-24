@@ -1,0 +1,3 @@
+import pkg.types;
+
+def pkg() -> i32 { return 1; }

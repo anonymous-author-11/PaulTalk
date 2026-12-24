@@ -1,0 +1,36 @@
+import backend.tools, project.batches;
+
+class ModuleWorkers {
+    @tools : Toolchain
+    @target : Target
+    @directory : Path
+    getters @tools, @target, @directory
+
+    def init(@tools : Toolchain, @target : Target, @directory : Path) {}
+
+    def Self.from_arguments(args : Array[String]) -> Self {
+        if args.size() != 8 { err.raise("Incomplete backend worker request."); }
+        tools = Toolchain{Path{args.[1]}, Path{args.[6]}};
+        platform = tools.platform(args.[2]);
+        target = Target{args.[2], args.[4], platform.architecture(), args.[3]};
+        return Self{tools, target, Path{args.[5]}};
+    }
+    def run(name : String, files : Array[Path], jobs : i32, work : Path) {
+        count = Math.min(files.size(), jobs);
+        if count == 0 { return; }
+        weights = Array[i64]{files.size()};
+        for file in files { weights.append(FileSystem.info(file).byte_length()); }
+        image = Process.current_executable().to_string();
+        args = ["--${name}", @tools.home().to_string(), @target.triple(), @target.layout()];
+        args.extend([@target.system(), @directory.to_string(), @tools.runtime().to_string()]);
+        commands = Array[Command]{count};
+        for (i, indices) in split_work(weights, count).enumerate() {
+            batch = Array[String]{indices.size()};
+            for index in indices { batch.append(files.[index].to_string()); }
+            manifest = work / "${name}-${i}";
+            FileSystem.write(manifest, "\0".join(batch));
+            commands.append(Command{image}.args(args).arg(manifest.to_string()));
+        }
+        run_commands(commands);
+    }
+}

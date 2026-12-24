@@ -1,16 +1,40 @@
-import stacktrace;
-import string;
+import stacktrace, string, scheduler, ascii;
 
 no_export string;
 no_export stacktrace;
+no_export exit, trace_stderr, trace_color, trace_directory, TraceReport, ReportFrame, write_error;
+
+extern def exit(status : i32) ~> no_alias
+extern def trace_stderr(data : Buffer[u8], size : i32) -> i32 ~> no_alias
+extern def trace_color() -> bool
+extern def trace_directory(data : Buffer[u8], size : i32) ~> no_alias
+
+class ErrHandler {
+    @catch_fn : (Exception) ~> no_alias
+
+    def init() uses() {
+        @catch_fn = (e : Exception) => { e.abort(1); };
+    }
+
+    def init(@catch_fn : (Exception) ~> no_alias) {}
+
+    def raise(e : Exception) {
+        @catch_fn.call(e);
+    } ~> no_alias
+
+    def raise(e : String) {
+        self.raise(e into Exception);
+    } ~> no_alias
+}
 
 class Exception {
     @line_number : i32
     @file_name : String
     @message : String
     @stacktrace : Stacktrace
+    @exit_code : i32?
 
-    getters @message
+    getters @message, @line_number, @file_name, @stacktrace
 
     def init(@message : String) {
         @line_number = 0;
@@ -24,18 +48,54 @@ class Exception {
         @stacktrace = Stacktrace{};
     }
 
-    def set_info(@line_number : i32, @file_name : String) {}
+    // Subclasses can supply an independent copy with their own payload.
+    def duplicate() -> Exception {
+        return Exception{self.message().copy()};
+    } ~> no_alias
 
+    def snapshot() -> Exception {
+        result = self.duplicate();
+        result.restore(self);
+        return result;
+    } ~> no_alias
+    def restore(source : Exception) {
+        if not @file_name.is_empty() { err.raise("Expected a fresh exception."); }
+        @file_name.extend(source.file_name());
+        @line_number = source.line_number();
+        @stacktrace.copy_from(source.stacktrace());
+    } ~> no_alias
+
+    def set_info(@line_number : i32, @file_name : String) {} ~> no_alias
+
+    // Preserve dynamic dispatch to an exception's own report method.
+    def abort(status : i32) {
+        @exit_code = status;
+        self.report();
+        exit(status);
+    }
     def report() {
-        print(
-            "---------\n"
-            .extend("Exception thrown from file ${@file_name}")
-            .extend(" at line ${@line_number} with message")
-            .extend("\n\n${self.message()}\n\nStack trace:\n")
-        );
+        if @exit_code is i32 {
+            report = TraceReport{self.message(), @file_name, @line_number};
+            report.write(@stacktrace);
+            return;
+        }
+        header = "---------\nException thrown";
+        if @line_number > 0 { header.extend(" from file ${@file_name} at line ${@line_number}"); }
+        print(header.extend(" with message\n\n${self.message()}\n\nStack trace:\n"));
         @stacktrace.print();
         print("---------");
     }
+}
+
+// Capture the diagnostic while its source is live. Subclasses can preserve
+// additional information by overriding duplicate().
+class ErrorCapture extends ErrHandler {
+    @error : Exception?
+    regions { all_alias(@error) }
+    getter @error
+
+    def raise(e : Exception) { @error = e.snapshot(); }
+
 }
 
 class InvalidUnicodeError extends Exception {
@@ -69,7 +129,7 @@ class OutOfBounds extends Exception {
     def message() -> String {
         details = @details;
         if details is Nil { return @message; }
-        return "${@message}\n${details.report()}";
+        return details.report();
     }
 }
 
@@ -80,13 +140,98 @@ class OutOfBoundsDetails {
     def init(@bounds : i32, @index : i32) {}
 
     def report() -> String {
-        return "The size of the collection being indexed was ${@bounds}"
-            .extend("\nThe indexing argument was ${@index}");
+        return "Index ${@index} is out of bounds for a collection of size ${@bounds}.";
+    } ~> no_alias
+}
+
+// The native exception entry supplies no handler or output-region frame.
+def report_exception(current_coroutine : Coroutine[() -> Exception]) uses() {
+    exception = current_coroutine.result();
+    if exception is Nil { return; }
+    begin {
+        begin exception.abort(1) with sched BlockingScheduler{};
+    } with err ErrHandler{};
+}
+
+class TraceReport {
+    @header : String
+    @frames : String
+    @frame : ReportFrame
+    @directory : String
+    @guide : String
+    @reset : String
+
+    def init(message : String, file : String, line : i32) {
+        (red, @guide, @reset) = ("", "", "");
+        if trace_color() {
+            (red, @guide, @reset) = ("\u001b[1;91m", "\u001b[1;36m", "\u001b[0m");
+        }
+        @header = "${red}error${@reset}: ${message}\n";
+        if line > 0 { @header.extend("  ${@guide}-->${@reset} ${file}:${line}\n"); }
+        @frames = String{};
+        @frame = ReportFrame{};
+        buffer = Buffer[u8]{1024};
+        trace_directory(buffer, 1024);
+        @directory = String.from_c_string(buffer).replace("\\", "/");
+        if not @directory.is_empty() and not @directory.ends_with("/") { @directory.append('/'); }
+    }
+    def write(trace : Stacktrace) {
+        write_error(@header);
+        for i in 0..trace.size() {
+            if self.frames_at(trace, i) { break; }
+        }
+        if @frames.is_empty() { self.native_frames(trace); }
+        if not @frames.is_empty() { write_error("\nStack trace:\n".extend(@frames)); }
+    } ~> { all_alias(self) }
+    def frames_at(trace : Stacktrace, index : i32) -> bool {
+        depth = 0;
+        while @frame.lookup(trace, index, depth) {
+            if @frame.line() > 0 and self.add() { return true; }
+            depth = depth + 1;
+        }
+        return false;
+    } ~> { all_alias(self) }
+    def add() -> bool {
+        file = @frame.path();
+        if not file.ends_with(".mini") { return false; }
+        name = @frame.display_name();
+        if @frames.is_empty() and @frame.capturing(file, name) { return false; }
+        path = file.remove_prefix(@directory);
+        @frames.extend("  ${name}  ${@guide}${path}:${@frame.line()}${@reset}\n");
+        return name == "top level";
+    }
+    def native_frames(trace : Stacktrace) {
+        for i in 0..trace.size() {
+            @frame.lookup(trace, i, -1);
+            @frames.extend("  ${@frame.display_name()}  ${@frame.hex_address()}\n");
+        }
+    } ~> { all_alias(self) }
+}
+
+class ReportFrame extends NativeFrame {
+    def display_name() -> String {
+        if @name.[0] == 0 { return "<unknown>"; }
+        return String.from_c_string(@name);
+    }
+    def path() -> String {
+        return String.from_c_string(@file).replace("\\", "/");
+    }
+    def capturing(file : String, name : String) -> bool {
+        if file.ends_with("/stacktrace.mini") { return name == "Stacktrace.init"; }
+        if not file.ends_with("/exception.mini") { return false; }
+        return name.ends_with(".init") or name == "ErrHandler.raise";
+    }
+    def hex_address() -> String {
+        raw = @address as u64;
+        result = "0x";
+        for i in 0..16 {
+            part = raw >> ((60 - i * 4) as u64);
+            result.append_codepoint(ASCII.hex_digit(part as u8, false) as i32);
+        }
+        return result;
     }
 }
 
-def report_exception(current_coroutine : Coroutine[() -> Exception]) {
-    exception = current_coroutine.result();
-    if exception is Nil { return; }
-    exception.report();
+def write_error(text : String) {
+    trace_stderr(text.c_string(), text.byte_length());
 }

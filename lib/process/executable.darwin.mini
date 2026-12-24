@@ -1,0 +1,17 @@
+import types.ProcErr;
+
+no_export _NSGetExecutablePath;
+
+extern def _NSGetExecutablePath(buffer : Buffer[u8], size : Buffer[u32]) -> i32
+
+def executable_path() -> String {
+    size = Buffer[u32]{1};
+    size.[0] = 256;
+    while true {
+        capacity = size.[0];
+        if capacity > i32.max() as u32 { err.raise("Executable path is too long." into ProcErr); }
+        buffer = Buffer[u8]{capacity as i32};
+        if _NSGetExecutablePath(buffer, size) == 0 { return String.from_c_string(buffer); }
+        if size.[0] <= capacity { err.raise("_NSGetExecutablePath failed." into ProcErr); }
+    }
+} ~> no_alias

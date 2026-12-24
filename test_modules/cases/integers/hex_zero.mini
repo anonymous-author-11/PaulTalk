@@ -1,0 +1,4 @@
+def unsigned(x : u32) { print(x); }
+
+value = 0x00;
+unsigned(value);

@@ -1,0 +1,2 @@
+import std;
+"1".parse_int[f64]();

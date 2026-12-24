@@ -1,0 +1,36 @@
+import io;
+
+class Box[T] {
+    @item : T
+    getter @item
+
+    def init(@item : T)
+    def pick(value : i32) -> i32 { return value + 1; }
+    def pick(value : String) -> i32 { return value.size(); }
+
+}
+
+class View[T] {
+    @box : Box[T]
+    forwards @box
+
+    def init(@box : Box[T])
+    def pick(value : i32) -> i32 { return value + 10; }
+
+}
+
+class Label {
+    @view : View[String]
+    forwards @view
+
+    def init(@view : View[String])
+
+}
+
+class Title extends Label {}
+
+title = Title{View[String]{Box[String]{"Ada"}}};
+IO.print(title.item());
+IO.print(title.pick(4));
+IO.print(title.pick("hello"));
+IO.print(View[i32]{Box[i32]{99}}.item());

@@ -1,0 +1,59 @@
+import array;
+import exception;
+
+// Grammar rule positions are i32. Keep their order within each nonterminal.
+class ProductionRows {
+    @positions : Buffer[i32]
+    @offsets : Buffer[i32]
+    @count : i32
+
+    def init(@count : i32, entries : Indexed[Pair[i32, i32]]) {
+        if @count < 0 or @count == i32.max() { err.raise("Invalid symbol count."); }
+        n = entries.size();
+        input = Buffer[Tuple[i32, i32]].new(n);
+        cursors = Buffer[i32].new(@count);
+        for i in 0..n {
+            entry = entries.[i];
+            (id, pos) = (entry.first(), entry.second());
+            if id < 0 or id >= @count { err.raise(OutOfBounds{@count, id}); }
+            input.[i] = (id, pos);
+            cursors.[id] = cursors.[id] + 1;
+        }
+        @positions = Buffer.new(n);
+        @offsets = Buffer.new(@count + 1);
+        first = 0;
+        for id in 0..@count {
+            size = cursors.[id];
+            @offsets.[id] = first;
+            cursors.[id] = first;
+            first = first + size;
+        }
+        @offsets.[@count] = first;
+        for i in 0..n {
+            (id, pos) = input.[i];
+            slot = cursors.[id];
+            @positions.[slot] = pos;
+            cursors.[id] = slot + 1;
+        }
+    }
+    def values(id : i32) -> Indexed[i32] {
+        if id < 0 or id >= @count { return RulePositions{@positions, 0, 0}; }
+        first = @offsets.[id];
+        return RulePositions{@positions, first, @offsets.[id + 1] - first};
+    } ~> { ret holds @positions }
+}
+
+class RulePositions extends Indexed[i32] {
+    @positions : Buffer[i32]
+    @first : i32
+    @size : i32
+    getter @size
+
+    def init(@positions : Buffer[i32], @first : i32, @size : i32) {}
+    def get_unchecked(index : i32) -> i32 { return @positions.[@first + index]; }
+
+    def canonicalize(index : i32) -> i32 {
+        if index < 0 { return @size + index; }
+        return index;
+    }
+}

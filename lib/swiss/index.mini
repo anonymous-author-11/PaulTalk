@@ -1,8 +1,10 @@
-import swiss_store;
-import swiss_map;
-import swiss_set;
+import swiss_store, swiss_map, swiss_set, multimap;
 
 no_export swiss_store.SwissStore;
 no_export swiss_store.SwissStoreIterator;
+no_export swiss_store.CallbackStore;
+no_export swiss_map.ProtocolMap, swiss_map.CallbackMap;
+no_export swiss_set.ProtocolSet, swiss_set.CallbackSet;
 
-no_export empty, deleted, occupied_mask, group_width, padding, min_capacity, padded_capacity, h2_to_control;
+no_export empty, deleted, occupy, occupied_mask, group_width, padding;
+no_export min_capacity, padded_capacity, h2_to_control;

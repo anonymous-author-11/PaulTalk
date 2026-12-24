@@ -1,0 +1,98 @@
+import io, io.notifier, queue_scheduler;
+
+class Flag extends Waitable {
+    @value : i32
+    getter @value
+    def init() { @value = 0; }
+    def wait() { @value = 42; }
+}
+
+class Ready extends Notifier {
+    def init() {}
+    def ready() -> bool { return true; }
+    def attach(port : i64) -> bool { return true; }
+    def wait() { err.raise("Already ready."); }
+}
+
+def completed() -> Waitable { return Ready{}; }
+
+class Pending extends Scheduler {
+    @condition : Waitable?
+    @next : Coro?
+
+    def init() {
+        @condition = nil;
+        @next = nil;
+    }
+
+    def wait(condition : Waitable, next : Coro) {
+        @condition = condition;
+        @next = next;
+    } ~> { @condition == condition, @next == next }
+
+    def yield(next : Coro) {
+        @condition = nil;
+        @next = next;
+    } ~> { @next == next }
+
+    def run() {
+        condition = @condition;
+        next = @next;
+        if next is not Coro { return; }
+        if condition is Waitable { condition.wait(); }
+        next.call();
+    }
+}
+
+def work() {
+    flag = Flag{};
+    begin flag.await() with marker flag;
+    IO.print(flag.value());
+}
+
+// The cleanup head must stay current when an older scheduler frame is restored.
+def checked(fail : bool) {
+    begin {
+        buffer = Buffer[i32]{4096};
+        buffer.[0] = 42;
+        sched.wait(Flag{});
+        IO.print(buffer.[0]);
+        if fail { err.raise("expected"); }
+    } with err (e : Exception) => { IO.print("caught"); };
+    sum = 0;
+    for i in 0..64 {
+        scratch = Buffer[i32]{4096};
+        scratch.[0] = i;
+        sum = sum + scratch.[0];
+    }
+    IO.print(sum);
+}
+
+// The same unannotated function uses the root scheduler and a retaining replacement.
+work();
+pending = Pending{};
+begin work() with sched pending;
+IO.print(17);
+pending.run();
+IO.print(99);
+// A ready notifier must bypass even a retaining scheduler, through a Waitable reference.
+begin {
+    completed().await();
+    IO.print("ready");
+} with sched pending;
+checked(true);
+checked(false);
+
+// Returning through the root scheduler must not restore an obsolete cleanup-list head.
+IO.print("yield");
+sched.yield();
+IO.print("resumed");
+queue = QueueScheduler{};
+begin {
+    IO.print(1);
+    sched.yield();
+    IO.print(2);
+} with sched queue;
+IO.print(3);
+queue.run();
+IO.print(4);

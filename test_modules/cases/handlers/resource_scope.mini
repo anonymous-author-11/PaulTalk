@@ -1,0 +1,111 @@
+import io;
+
+class Stop {
+
+    def init() uses () {}
+    def stop() uses () { print(90); }
+
+}
+
+class Resource {
+    @tag : i32
+    getter @tag
+
+    def init(@tag : i32) uses () {}
+    def acquire() uses () { print(@tag); }
+    def release() uses () { print(-@tag); }
+
+}
+
+def leave() uses (stop : Stop) { stop.stop(); }
+
+def returned() -> i32 uses () {
+    taking r = Resource{3} { return 30; }
+    return 0;
+}
+
+taking r = Resource{1} { print(10); }
+begin {
+    taking first = Resource{2}, second : Resource = Resource{first.tag() + 2} { leave(); }
+} with stop Stop{};
+print(returned());
+taking outer = Resource{5} {
+    begin leave() with stop Stop{};
+    print(50);
+}
+taking original = Resource{6} {
+    original = Resource{7};
+    print(60);
+}
+i = 0;
+while i < 3 {
+    i = i + 1;
+    taking r = Resource{8} {
+        if i == 1 { continue; }
+        break;
+    }
+}
+print(i);
+
+class FailedAcquire {
+
+    def init() uses () {}
+
+    def acquire() uses (stop : Stop) {
+        print(99);
+        stop.stop();
+    }
+
+    def release() uses () { print(-99); }
+
+}
+
+class FailedRelease {
+
+    def init() uses () {}
+    def acquire() uses () { print(11); }
+
+    def release() {
+        print(-11);
+        err.raise("release failed");
+    }
+}
+
+begin {
+    taking outer = Resource{9}, failed = FailedAcquire{} { print(999); }
+} with stop Stop{};
+begin {
+    taking outer = Resource{10}, failed = FailedRelease{} { print(110); }
+} with err (e : Exception) => { IO.print(91); };
+original = 120;
+taking original = Resource{12} { print(12); }
+print(original);
+
+def returning_error() -> i32 {
+    taking r = FailedRelease{} { return 111; }
+    return 0;
+}
+begin print(returning_error()) with err (e : Exception) => { IO.print(92); };
+begin {
+    taking r = Resource{13} { "text".bytes().bounds_check(-1); }
+} with err (e : Exception) => { IO.print(93); };
+resource = Resource{14};
+taking resource = resource { print(140); }
+resource = Resource{15};
+begin {
+    taking resource = resource {
+        resource = Resource{16};
+        print(resource.tag());
+    }
+    print(resource.tag());
+} with stop Stop{};
+print(resource.tag());
+taking a = Resource{20}, b = Resource{a.tag() + 1}, c = Resource{b.tag() + 1} {
+    print(c.tag());
+}
+taking resource = Resource{17} {
+    begin {
+        resource = Resource{18};
+    } with stop Stop{};
+    print(resource.tag());
+}

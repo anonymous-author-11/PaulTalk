@@ -1,0 +1,96 @@
+import io;
+
+def resume(pending : Coro) uses () { pending.call(); } ~> no_alias
+
+class Packet {
+    @buffer : Buffer[i32]
+    getters @buffer
+    def init(@buffer : Buffer[i32]) uses () {}
+}
+
+class Scheduler {
+    abstract def observe(source : Buffer[i32], pending : Coro) ~> no_alias
+    abstract def observe(source : Packet, pending : Coro) ~> no_alias
+    abstract def observe(pending : Coro) ~> no_alias
+}
+
+class Observer extends Scheduler {
+    @seen : i32
+    getters @seen
+    setters @seen
+    def init() uses () { @seen = 0; }
+    def observe(source : Buffer[i32], pending : Coro) {
+        resume(pending);
+        @seen = source.[0];
+    } ~> no_alias
+    def observe(source : Packet, pending : Coro) {
+        resume(pending);
+        @seen = source.buffer().[0];
+    } ~> no_alias
+    def observe(pending : Coro) {
+        resume(pending);
+        IO.print(@seen);
+    } ~> no_alias
+}
+
+def work() uses also (worker : Scheduler) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 42;
+    worker.observe(buffer);
+    buffer.[0] = 43;
+}
+
+observer = Observer{};
+begin work() with worker observer;
+IO.print(observer.seen());
+
+def object_work() uses also (worker : Scheduler) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 44;
+    worker.observe(Packet{buffer});
+    buffer.[0] = 45;
+}
+
+begin object_work() with worker observer;
+IO.print(observer.seen());
+
+def receiver_work(observer : Observer) uses also (worker : Scheduler) {
+    worker.observe();
+    observer.seen() = 47;
+}
+
+begin receiver_work(observer) with worker observer;
+
+class Reader {
+    def init() uses () {}
+    def observe(pending : Coro) uses also (other : Packet) {
+        packet = other;
+        resume(pending);
+        IO.print(packet.buffer().[0]);
+    } ~> no_alias
+}
+
+def hidden_work(buffer : Buffer[i32]) uses also (worker : Reader, other : Packet) {
+    worker.observe();
+    buffer.[0] = 49;
+}
+
+buffer = Buffer[i32]{1};
+buffer.[0] = 48;
+begin {
+    begin hidden_work(buffer) with worker Reader{};
+} with other Packet{buffer};
+
+class Stepper {
+    def init() uses () {}
+    def step(c : Coro) { c.call(); } ~> no_alias
+}
+
+def value() -> Buffer[i32] uses also (step : Stepper) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 42;
+    step.step();
+    return buffer;
+} ~> no_alias
+
+begin IO.print(value().[0]) with step Stepper{};

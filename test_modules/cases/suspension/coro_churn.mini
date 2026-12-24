@@ -1,0 +1,29 @@
+import queue_scheduler;
+
+extern def argc() -> i32 ~> no_alias
+
+def stay(rounds : i32) {
+    for i in 0..rounds { sched.yield(); }
+    print(42);
+}
+
+def visit(a : i32, b : i64, c : i32) {
+    sched.yield();
+    if (a as i64) + (c as i64) != b { err.raise("Wrong resumed arguments."); }
+}
+
+def pause() { sched.yield(); }
+
+// Hold the queue open. Alternate two argument sizes without allocating
+// another collection or iterator on each turn.
+rounds = 512 * argc();
+queue = QueueScheduler{};
+begin {
+    queue.add(Coro{stay, 2 * rounds});
+    for i in 0..rounds {
+        queue.add(Coro{visit, i, (i + 7) as i64, 7});
+        queue.add(Coro{pause});
+        if queue.run(6) != 6 { err.raise("Lost a turn."); }
+    }
+    if queue.run() != 1 { err.raise("Lost the final resumption."); }
+} with sched queue;

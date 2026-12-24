@@ -1,0 +1,35 @@
+import types.module_types;
+import time;
+
+class LookupTimes {
+    @count : i32
+    @elapsed : i64
+    getters @count, @elapsed
+
+    def init() {
+        @count = 0;
+        @elapsed = 0;
+    }
+    def record(start : i64) {
+        @elapsed = @elapsed + Clock.nanoseconds() - start;
+        @count = @count + 1;
+    }
+}
+
+class FieldLookup extends ModuleTypes {
+    @times : LookupTimes
+
+    def init(@layouts : ModuleEnvironment, @times : LookupTimes) {
+        @known = KnownSymbols{};
+        @vtables = [];
+        @constants = StaticTypes{};
+        @uses_handlers = false;
+    }
+    def field(typ : NamedType, name : String) -> FieldAccess {
+        start = Clock.nanoseconds();
+        field = @layouts.field(typ, name);
+        self.require_vtable(field.owner().symbol());
+        @times.record(start);
+        return field;
+    }
+}

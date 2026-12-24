@@ -1,0 +1,138 @@
+import frames.borrowed;
+
+// A physical field is read through the view of the class declaring it, even
+// when an overriding getter or a different ancestor view is used elsewhere.
+class FieldAccess extends Equatable[FieldAccess] {
+    @owner : NamedType
+    @name : String
+    @slot : i32
+    @type : ValueType
+    @erased : bool
+    @abi : String
+    @opcode : i32
+    getters @name, @owner, @slot, @abi, @opcode, @erased
+
+    def init(@owner : NamedType, @name : String, @slot : i32, @type : ValueType, @erased : bool) {
+        if @erased { @abi = erased_argument(); }
+        else { @abi = @type.ir_type(); }
+        @opcode = FieldAccess.encoding(@owner, @type, @abi);
+    }
+
+    // Negative words in a projection describe the field getter's result layout.
+    def Self.encoding(owner : NamedType, typ : ValueType, abi : String) -> i32 {
+        if owner.symbol() == "any_typ" { return 0; }
+        if abi == receiver_type() { return -1; }
+        if abi == erased_argument() { return -2; }
+        if abi == "!llvm.struct<(ptr)>" { return -3; }
+        if abi == "!llvm.struct<(ptr, i64)>" and typ.region_type() is BufferType { return -4; }
+        return 0;
+    }
+
+    def payload() -> ValueType { return @type.region_type(); }
+    def nullable() -> bool { return @type is NullableType; }
+    def is_buffer() -> bool { return @type.region_type() is BufferType; }
+    def tagged_buffer() -> bool { return @abi != "!llvm.struct<(ptr)>"; }
+
+    def ==(other : FieldAccess) -> bool {
+        return @slot == other.slot() and @owner.qualified() == other.owner().qualified();
+    }
+    def load(code : Emitter, object : i32) -> i32 {
+        out = code.out();
+        out.require_type(@owner.symbol());
+        id = code.next_value();
+        out << "%v${id} = \"layout.field\"(%v${object}) {owner = \"${@owner.symbol()}\", ";
+        out << "offset = ${@slot} : i64, vtable_bytes = ${8 * (@slot + 1)} : i32, ";
+        out << "original_type = ${@abi}} ";
+        out << ": (!ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+class StoredRegion extends RegionSource {
+    @steps : Array[FieldAccess]
+    @region : RegionGetter?
+    @buffer : bool
+    @guarded : bool
+    getters @steps, @region, @buffer, @guarded
+
+    // A nullable leaf has its own handle. Only following it to another field
+    // or a named region needs a guard.
+    def init(@steps : Array[FieldAccess], @region : RegionGetter?, @buffer : bool) {
+        @guarded = false;
+        for i in 0..@steps.size() {
+            if not @steps.get_unchecked(i).nullable() { continue; }
+            @guarded = self.descends(i);
+            break;
+        }
+    }
+    def init(parent : StoredRegion, field : FieldAccess) {
+        @buffer = field.is_buffer();
+        prefix = parent.steps();
+        @steps = Array{prefix.size() + 1};
+        @steps.extend(prefix);
+        @steps.append(field);
+        @guarded = parent.guarded() or parent.nullable();
+    }
+    def named(region : RegionGetter) -> StoredRegion {
+        return StoredRegion{@steps, region, false};
+    }
+
+    def nullable() -> bool { return not @steps.is_empty() and @steps.[-1].nullable(); }
+
+    def descends(i : i32) -> bool { return i + 1 < @steps.size() or @region is RegionGetter; }
+
+    def emit(code : Emitter, object : i32) -> i32 {
+        return region_cell(code, self.handle(code, object, 0));
+    }
+
+    def handle(code : Emitter, object : i32, start : i32) -> i32 {
+        for i in start..@steps.size() {
+            step = @steps.[i];
+            object = step.load(code, object);
+            if step.nullable() and self.descends(i) { return self.below_nullable(code, object, i); }
+        }
+        access = @region;
+        if access is RegionGetter { return access.load(code, object); }
+        id = code.next_value();
+        op = "mid.region_of";
+        if @buffer { op = "mid.region_of_buffer"; }
+        if @buffer and not @steps.is_empty() and @steps.[-1].tagged_buffer() {
+            return self.buffer_region(code, object, @steps.[-1].nullable());
+        }
+        code.out() << "%v${id} = \"${op}\"(%v${object}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+
+    def handle(code : Emitter, object : i32) -> i32 { return self.handle(code, object, 0); }
+
+    def buffer_region(code : Emitter, object : i32, nullable : bool) -> i32 {
+        out = code.out();
+        result = code.next_value();
+        if nullable {
+            absent = nil_value(code, object);
+            out << "%v${result} = scf.if %v${absent} -> (!ptr) {\n";
+            out << "%zero${result} = llvm.mlir.zero : !ptr\n";
+            out << "scf.yield %zero${result} : !ptr\n} else {\n";
+        }
+        payload = code.next_value();
+        handle = code.next_value();
+        out << "%v${payload} = llvm.getelementptr %v${object}[1]";
+        out << " : (!ptr) -> !ptr, !ptr\n";
+        out << "%v${handle} = \"mid.region_of_buffer\"(%v${payload}) : (!ptr) -> !ptr\n";
+        if not nullable { return handle; }
+        out << "scf.yield %v${handle} : !ptr\n}\n";
+        return result;
+    }
+    def below_nullable(code : Emitter, object : i32, index : i32) -> i32 {
+        test = nil_value(code, object);
+        id = code.next_value();
+        zero = code.next_value();
+        out = code.out();
+        out << "%v${id} = scf.if %v${test} -> (!ptr) {\n";
+        out << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        out << "scf.yield %v${zero} : !ptr\n} else {\n";
+        handle = self.handle(code, object, index + 1);
+        out << "scf.yield %v${handle} : !ptr\n}\n";
+        return id;
+    }
+}

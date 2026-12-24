@@ -1,0 +1,114 @@
+import declarations.signature;
+
+// The source signature and the native signature differ when a method parameter is erased.
+class FunctionType extends ValueType {
+    @inputs : Locals
+    @result : ValueType
+    @erased : Array[Bool]
+    @erased_result : Bool
+    @handlers : Handlers?
+    @independent : Bool
+    getters @inputs, @result, @erased, @erased_result, @handlers, @independent
+
+    def init(@inputs : Locals, @result : ValueType, @erased : Array[Bool], @erased_result : Bool) {
+        @width = 0;
+        @independent = false;
+    }
+
+    def name() -> String { return "function"; }
+    def payload_width() -> i32 { return 64; }
+    def symbol() -> String { return "function_typ"; }
+    def ir_type() -> String { return "!llvm.struct<(ptr)>"; }
+    def is_void() -> Bool { return false; }
+    def require(handlers : Handlers?) { @handlers = handlers; }
+    def isolate() { @independent = true; }
+
+    def child_count() -> i32 {
+        count = 1 + @inputs.size();
+        handlers = @handlers;
+        if handlers is Handlers { return count + handlers.size(); }
+        return count + default_handlers().size();
+    }
+
+    def visit_children(visitor : TypeVisitor) {
+        visitor.visit(@result);
+        for input in @inputs { visitor.visit(input.typ()); }
+        for handler in effective_handlers(@handlers) { visitor.visit(handler.typ()); }
+    }
+    def ==(other : ValueType) -> Bool {
+        if other is not FunctionType { return false; }
+        if @erased_result != other.erased_result() { return false; }
+        if not @erased.corresponds(other.erased(), (a : Bool, b : Bool) => { a == b; }) {
+            return false;
+        }
+        return self.same_signature(other);
+    }
+    def same_signature(other : FunctionType) -> Bool {
+        if @independent != other.independent() {
+            signature = Signature{"", "", @inputs, @result};
+            if not signature.independent_inputs() { return false; }
+        }
+        if not same_handlers(@handlers, other.handlers()) { return false; }
+        return @result == other.result() and @inputs.corresponds(other.inputs(), same_type);
+    } ~> no_alias
+
+    def accepts(fn : Signature) -> Bool {
+        if fn.has_context() or fn.params().size() != @inputs.size() { return false; }
+        if not same_handlers(@handlers, fn.handlers()) { return false; }
+        actual = fn.result();
+        inline_box = @result is AnyType and actual.width() > 0 and actual.width() <= 128;
+        if not inline_box and @result != actual { return false; }
+        for (i, p) in @inputs.enumerate() {
+            target = fn.params().[i].typ();
+            if p.typ() != target and not widens(p.typ(), target) { return false; }
+        }
+        return true;
+    }
+}
+
+// The vtable caller supplies callbacks in the convention of the declaring
+// class. Keep that convention when the subclass spells the arguments concretely.
+// A native address cast supplies the complete machine signature at the call site.
+class NativeFunction extends ValueType {
+    @inputs : Array[ValueType]
+    @result : ValueType
+    getters @inputs, @result
+
+    def init(@inputs : Array[ValueType], @result : ValueType) { @width = 0; }
+
+    def ==(other : ValueType) -> Bool {
+        if other is not NativeFunction { return false; }
+        return @result == other.result() and @inputs == other.inputs();
+    }
+
+    def name() -> String { return "function"; }
+    def symbol() -> String { return "function_typ"; }
+    def ir_type() -> String { return "!llvm.struct<(ptr)>"; }
+    def is_void() -> Bool { return false; }
+
+}
+
+def callback_parameters_match(own : Locals, inherited : Locals) -> Bool {
+    return own.corresponds(inherited, compatible_parameter);
+} ~> no_alias
+
+def compatible_parameter(own : Variable, inherited : Variable) -> Bool {
+    (a, b) = (own.typ(), inherited.typ());
+    if a == b { return true; }
+    return a is FunctionType and b is FunctionType and a.same_signature(b);
+}
+
+def inherit_callbacks(own : Locals, inherited : Locals) {
+    for (i, p) in own.enumerate() {
+        if p.typ() is not FunctionType { continue; }
+        typ = inherited.[i].typ();
+        if p.typ() != typ { own.[i] = Variable{p.name(), p.slot(), typ}; }
+    }
+}
+
+def callback_type(fn : Signature) -> FunctionType {
+    inputs = fn.params();
+    typ = FunctionType{inputs, fn.result(), Array[Bool].filled(inputs.size(), false), false};
+    typ.require(fn.handlers());
+    return typ;
+}

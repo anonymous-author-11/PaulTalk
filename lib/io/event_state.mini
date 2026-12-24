@@ -1,0 +1,242 @@
+// Native storage shared by pipe transfers and readiness notifications.
+import error, native;
+
+extern def native_alloc(size : i64) -> i64
+extern def native_free(address : i64)
+extern def native_words(address : i64) -> Buffer[i64]
+extern def native_bytes(address : i64) -> Buffer[u8]
+extern def memcpy(target : Buffer[u8], source : Buffer[u8], size : i64) -> Buffer[u8]
+    ~> { ret == target }
+
+// Control: handle, current request, references, open, associated port,
+//          subscribed loop, slot, previous and next completed watch.
+// A socket uses the second word for its shared readiness event. Its
+// individual completion notifications have separate request controls.
+// Port: handle, references, open, pending head, poll buffer, poll capacity,
+//       three Windows wait-packet entry points, first completed watch.
+// Request: OVERLAPPED (four words), control, port, references, phase,
+//          count, error, claimed, previous, next, event, byte count, wait packet.
+// Phase 0 is unsubmitted, 1 is pending, 2 is completed, 3 is a POSIX readiness hint,
+// and 4 waits for the preceding write. Word 10 then holds the requested port.
+// Data follows at byte 128. On POSIX, word 14 holds the requested poll events.
+def event_storage(size : i64) -> i64 {
+    address = native_alloc(size);
+    if address == 0 { err.raise("Could not allocate pipe storage." into IOError); }
+    return address;
+}
+
+def event_control() -> i64 {
+    address = event_storage(72);
+    state = native_words(address);
+    state.[0] = -1;
+    state.[2] = 1;
+    state.[3] = 1;
+    return address;
+}
+
+def event_port_state() -> i64 {
+    address = event_storage(80);
+    state = native_words(address);
+    state.[1] = 1;
+    state.[2] = 1;
+    return address;
+}
+
+def event_port_drop(address : i64) {
+    state = native_words(address);
+    state.[1] = state.[1] - 1;
+    if state.[1] != 0 { return; }
+    native_free(state.[4]);
+    native_free(address);
+}
+
+def event_control_drop(address : i64) {
+    state = native_words(address);
+    state.[2] = state.[2] - 1;
+    if state.[2] != 0 { return; }
+    port = state.[4];
+    if port != 0 { event_port_drop(port); }
+    native_free(address);
+}
+
+def event_request_drop(address : i64) {
+    state = native_words(address);
+    state.[6] = state.[6] - 1;
+    if state.[6] != 0 { return; }
+    if state.[13] != 0 { handle_close(state.[13]); }
+    if state.[15] != 0 { handle_close(state.[15]); }
+    event_control_drop(state.[4]);
+    native_free(address);
+}
+
+def event_request_new(control : i64, size : i64) -> i64 {
+    address = event_storage(size);
+    state = native_words(address);
+    state.[4] = control;
+    state.[6] = 1;
+    owner = native_words(control);
+    owner.[2] = owner.[2] + 1;
+    return address;
+}
+
+def event_request(control : i64) -> i64 {
+    owner = native_words(control);
+    address = owner.[1];
+    if address == 0 {
+        address = event_request_new(control, 8320);
+        owner.[1] = address;
+    }
+    state = native_words(address);
+    state.[6] = state.[6] + 1;
+    return address;
+}
+
+def pipe_write_request(control : i64, source : Buffer[u8], count : i32) -> i64 {
+    address = event_request_new(control, 8320);
+    native_words(address).[8] = count as i64;
+    memcpy(native_bytes(address + 128), source, count as i64);
+    return address;
+}
+
+def pipe_write_release(address : i64) {
+    owner = native_words(native_words(address).[4]);
+    if owner.[1] != address { return; }
+    owner.[1] = 0;
+    event_request_drop(address);
+}
+
+def pipe_write_claim(address : i64, port : i64) -> bool {
+    state = native_words(address);
+    owner = native_words(state.[4]);
+    previous = owner.[1];
+    if previous != 0 and native_words(previous).[7] == 2 {
+        pipe_write_release(previous);
+    }
+    if owner.[1] != 0 {
+        state.[7] = 4;
+        state.[10] = port;
+        return false;
+    }
+    owner.[1] = address;
+    state.[6] = state.[6] + 1;
+    state.[7] = 0;
+    return true;
+}
+
+def event_request_ready(address : i64) -> bool {
+    phase = native_words(address).[7];
+    return phase == 2 or phase == 3;
+}
+
+// A dedicated watch owns its control until detach. Only numeric loop and
+// slot IDs cross into native storage. Several loops can share one port.
+def event_subscribe(request : i64, loop : i64, index : i32) {
+    control = native_words(request).[4];
+    owner = native_words(control);
+    owner.[5] = loop;
+    owner.[6] = index as i64;
+    if event_request_ready(request) { event_signal(request); }
+}
+
+// Completed watches form a circular queue so cancelling a queued wait
+// can unlink it before its slot or its native address is reused.
+def event_signal(request : i64) {
+    control = native_words(request).[4];
+    owner = native_words(control);
+    if owner.[5] == 0 or owner.[8] != 0 { return; }
+    port = native_words(owner.[4]);
+    head = port.[9];
+    if head == 0 {
+        owner.[7] = control;
+        owner.[8] = control;
+        port.[9] = control;
+        return;
+    }
+    tail = native_words(head).[7];
+    owner.[7] = tail;
+    owner.[8] = head;
+    native_words(tail).[8] = control;
+    native_words(head).[7] = control;
+}
+
+def event_unsubscribe(control : i64) {
+    owner = native_words(control);
+    owner.[5] = 0;
+    next = owner.[8];
+    if next == 0 { return; }
+    port = native_words(owner.[4]);
+    previous = owner.[7];
+    native_words(previous).[8] = next;
+    native_words(next).[7] = previous;
+    if port.[9] == control { port.[9] = next; }
+    if next == control { port.[9] = 0; }
+    owner.[8] = 0;
+}
+
+def event_pending(address : i64) -> bool { return native_words(address).[3] != 0; }
+
+def event_completed(address : i64, loop : i64) -> i32 {
+    first = native_words(address).[9];
+    if first == 0 { return -1; }
+    control = first;
+    while native_words(control).[5] != loop {
+        control = native_words(control).[8];
+        if control == first { return -1; }
+    }
+    index = native_words(control).[6] as i32;
+    event_unsubscribe(control);
+    return index;
+}
+
+def event_request_error(address : i64) -> i32 { return native_words(address).[9] as i32; }
+
+def event_request_take(address : i64, target : Buffer[u8]) -> i32 {
+    state = native_words(address);
+    if state.[10] != 0 { return -1; }
+    state.[10] = 1;
+    count = state.[8];
+    if count > 0 { memcpy(target, native_bytes(address + 128), count); }
+    owner = native_words(state.[4]);
+    if owner.[1] == address {
+        owner.[1] = 0;
+        event_request_drop(address);
+    }
+    return count as i32;
+}
+
+def event_request_link(address : i64, port : i64) {
+    state = native_words(address);
+    queue = native_words(port);
+    next = queue.[3];
+    state.[5] = port;
+    state.[6] = state.[6] + 1;
+    state.[11] = 0;
+    state.[12] = next;
+    if next != 0 { native_words(next).[11] = address; }
+    queue.[3] = address;
+}
+
+def event_request_done(address : i64, count : i32, code : i32) {
+    state = native_words(address);
+    state.[7] = 2;
+    state.[8] = count as i64;
+    state.[9] = code as i64;
+    port = state.[5];
+    if port == 0 { return; }
+    previous = state.[11];
+    next = state.[12];
+    if previous == 0 { native_words(port).[3] = next; }
+    else { native_words(previous).[12] = next; }
+    if next != 0 { native_words(next).[11] = previous; }
+    state.[5] = 0;
+    event_request_drop(address);
+}
+
+def event_control_clear(address : i64) {
+    state = native_words(address);
+    request = state.[1];
+    state.[1] = 0;
+    state.[3] = 0;
+    if request != 0 { event_request_drop(request); }
+    event_control_drop(address);
+}

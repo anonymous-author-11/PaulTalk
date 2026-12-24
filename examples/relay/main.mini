@@ -1,0 +1,98 @@
+import session, machine, http.routes, net.tls, file_system, options, program_args, io;
+
+class Events extends Handler {
+    @feed : Feed
+
+    def init(@feed : Feed) {}
+
+    def serve(request : Request, output : Connection) {
+        output.head("200 OK", "text/event-stream", "");
+        taking stream = @feed.subscribe() { self.publish(stream, output); }
+    }
+    def publish(stream : Subscription[f64], output : Connection) {
+        while true {
+            value = stream.receive();
+            send_event(output.message(), decimal(value));
+        }
+    }
+}
+
+class Live extends Handler {
+    @feeds : Array[Feed]
+
+    def init(@feeds : Array[Feed]) {}
+
+    def serve(request : Request, output : Connection) {
+        headers = request.headers();
+        host = headers.get("host");
+        if headers.get("origin") != "http://${host}" {
+            output.send("403 Forbidden", "text/plain", "Open the dashboard locally.");
+            return;
+        }
+        ws = WebSocket{output};
+        ws.accept(headers);
+        taking client = Session{ws, @feeds} { client.run(); }
+    }
+}
+
+class Dashboard extends Site {
+    @port : i32
+    @feeds : Feeds
+    @routes : Routes
+    getter @port
+
+    def init(@port : i32, @feeds : Feeds, @routes : Routes) {}
+
+    def background() { @feeds.run(); } ~> { all_alias(@feeds) }
+
+    def get(request : Request, output : Connection) {
+        host = request.headers().get("host");
+        if host != "127.0.0.1:${@port}" and host != "localhost:${@port}" {
+            output.send("403 Forbidden", "text/plain", "Use the local dashboard address.");
+            return;
+        }
+        @routes.serve(request, output);
+    }
+}
+
+def dashboard(args : Arguments, tls : TLS) -> Dashboard {
+    port = args.["port"] into i32;
+    timeout = args.["timeout"] into i32;
+    if port < 1 or port > 65535 { err.raise("Expected a port between 1 and 65535."); }
+    if timeout < 1500 { err.raise("Use a timeout of at least 1500 ms."); }
+    specs = args.positionals();
+    if specs.size() > 12 { err.raise("Relay accepts up to twelve additional feeds."); }
+    items = machine(specs, tls);
+    routes = Routes{};
+    dir = Path{args.["assets"]};
+    page = FileSystem.read_text(dir / "index.html");
+    routes.add("/", Asset{"text/html; charset=utf-8", page});
+    routes.add("/style.css", Asset{"text/css", FileSystem.read_text(dir / "style.css")});
+    routes.add("/app.js", Asset{"text/javascript", FileSystem.read_text(dir / "app.js")});
+    routes.add("/live", Live{items});
+    for feed in items {
+        path = feed.path();
+        if path is String { routes.add(path, Events{feed}); }
+    }
+    return Dashboard{port, Feeds{items, timeout}, routes};
+}
+
+def main() {
+    options = Options{}.value("port", 'p', "8711").value("timeout", 't', "10000");
+    options.value("assets", "examples/relay/public").value("ca", "").flag("help", 'h');
+    args = options.parse(ProgramArgs{});
+    if args.has("help") {
+        IO.print("relay [options] [name=http://host/events ...]");
+        IO.print(options.help());
+        return;
+    }
+    taking tls = TLS{args.["ca"]} {
+        site = dashboard(args, tls);
+        taking listener = TcpListener{"127.0.0.1", site.port()} {
+            IO.print("Relay is listening at http://127.0.0.1:${site.port()}/");
+            site.serve(listener, 24);
+        }
+    }
+}
+
+main();

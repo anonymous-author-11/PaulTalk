@@ -1,0 +1,2 @@
+import rect;
+print(area(3, "four"));

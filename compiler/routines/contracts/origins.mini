@@ -1,0 +1,1367 @@
+import routines.context, frames.results.sources, syntax.escapes;
+
+// The origin of a value is the caller-visible path it denotes, together
+// with any new equalities and retention edges established by producing it.
+class ValueOrigins {
+    @reader : RoutineContext
+    @scope : ModuleReader
+    @rules : BindingRules
+    @sites : CallSites
+    @origins : LocalOrigins
+    @output : ReturnSource?
+    getters @reader, @scope, @rules, @sites, @origins
+    setter @origins
+
+    def init(@reader : RoutineContext, @sites : CallSites, @rules : BindingRules) {
+        @scope = @reader.module();
+        @origins = SwissMap{};
+    } ~> { @scope == @reader.module }
+
+    def checking() -> bool { return not @rules.method().is_empty() or @rules.deferred(); }
+
+    // An initializer can need the origin of a local call result even when
+    // there are no class invariants or explicit method relations to check.
+    def tracing() -> bool {
+        return self.checking() or not @rules.invariants().is_empty() or @sites.needs_proof();
+    }
+
+    def seed(plan : ReturnSources?) {
+        sig = @reader.signature();
+        if plan is ReturnSources { @output = plan.get(0); }
+        for effect in effective_handlers(sig.handlers()) {
+            @origins.[effect.name()] = HandlerOrigin{effect};
+        }
+
+        @origins.["ret"] = BindingOrigin{"ret", sig.result()};
+        result = result_object(sig.result());
+        if result is NamedType and self.uses_input("ret") {
+            input_relations(@scope, result, "ret", @rules.allowed());
+        }
+        cls = @reader.enclosing_class();
+        if cls is ClassDef { self.seed_members(cls); }
+        for param in sig.params() {
+            @origins.[param.name()] = BindingOrigin{param.name(), param.typ()};
+            typ = param.typ();
+            if typ is not NamedType or not self.uses_input(param.name()) { continue; }
+            input_relations(@scope, typ, param.name(), @rules.allowed());
+        }
+    }
+    def seed_members(cls : ClassDef) {
+        if @reader.signature().has_receiver() {
+            @origins.["self"] = BindingOrigin{"self", cls.typ()};
+        }
+        for field in cls.fields() {
+            @origins.[field.name()] = BindingOrigin{field.name(), field.typ()};
+        }
+    }
+    def uses_input(name : String) -> bool {
+        for rule in @rules.method() { if rule.involves(name) { return true; } }
+        return false;
+    }
+    def path(name : String) -> String {
+        origin = @origins.get(name);
+        if origin is BindingOrigin { return origin.path(); }
+        dot = name.last_index_of(".");
+        if dot is Nil { return name; }
+        head = self.path(name.slice_bytes(0, dot).to_string());
+        return "${head}${name.slice_bytes_from(dot)}";
+    }
+
+    // A resolved use already has its receiver, actual arguments and chosen
+    // method. The syntax node supplies the location of each operand.
+    def value(input : ValueSite) -> BindingOrigin? {
+        use = self.invocation(input);
+        if use is Nil { return self.read(input.site()); }
+        call = use.selection();
+        if use.args().is_empty() {
+            receiver = use.receiver();
+            if receiver is ProducedValue { self.track(receiver); }
+            origin = receiver.getter(@scope, call.member());
+            if origin is BindingOrigin { return self.place(input.site(), origin); }
+        }
+        if not self.tracing() { return nil; }
+        origin = self.produced(use);
+        if origin is Nil { return nil; }
+        return self.place(input.site(), origin);
+    }
+    def is_scalar(input : ValueSite) -> bool {
+        use = self.invocation(input);
+        if use is RegionCall { return self.method_call(use, "", true); }
+        return self.scalar(input.site());
+    }
+    def invoke(input : ValueSite, result : String, scalar : bool) -> bool {
+        use = self.invocation(input);
+        if use is RegionCall { return self.method_call(use, result, scalar); }
+        return self.call(input.site(), result, scalar);
+    }
+    def invocation(input : ValueSite) -> RegionCall? {
+        method = input.value().underlying();
+        if method is ElementRead { method = method.call(); }
+        if method is not MethodCall { return nil; }
+        use = method.invocation();
+        if use is Nil { return nil; }
+        node = @scope.inner(input.site());
+        if node is not Tree { return nil; }
+        parts = node.children();
+        receiver = parts.[0];
+        if node.label() == "call" {
+            head = @scope.inner(parts.[0]);
+            if head is not Tree or head.label() != "member" { return nil; }
+            receiver = head.children().[0];
+        }
+        else {
+            label = node.label();
+            explicit = label == "index" or label == "typed_call";
+            if not explicit and not scalar_operator(label) { return nil; }
+        }
+        parent = self.value(ValueSite{receiver, use.receiver()});
+        if parent is Nil { return nil; }
+        return RegionCall{node, parent, use};
+    }
+
+    def read(node : Syntax) -> BindingOrigin? {
+        origin = self.origin(node);
+        if origin is Nil { return nil; }
+        return self.place(node, origin);
+    }
+    def place(node : Syntax, origin : BindingOrigin) -> BindingOrigin {
+        site = @scope.inner(node);
+        if origin is not ProducedValue {
+            if site is not Tree or not @reader.constructs_receiver(site) { return origin; }
+        }
+        path = @reader.placement(site);
+        typ = origin.typ();
+        if path is Nil or typ is Nil { return origin; }
+        if origin is not ProducedValue {
+            if path != "ret" or not origin.path().starts_with("#") { return origin; }
+            @rules.allowed().append(Equality{path, origin.path()});
+            return BindingOrigin{path, typ};
+        }
+        self.check_result(site, path, origin);
+        return ProducedValue{path, typ, origin.links()};
+    }
+    def origin(node : Syntax) -> BindingOrigin? {
+        origin = self.reference(node);
+        if origin is BindingOrigin { return origin; }
+        if not self.tracing() { return nil; }
+        call = @scope.inner(node);
+        if call is Tree and call.label() == "function_literal" {
+            literal = self.literal_origin(call);
+            if literal is LiteralOrigin { return literal; }
+            return nil;
+        }
+        if call is Tree and call.label() == "call" {
+            value = self.callback_result(call);
+            if value is BindingOrigin { return value; }
+        }
+        if call is Tree and call.label() == "parenthesized" {
+            return self.read(call.children().[1]);
+        }
+        if call is Token and @scope.words().is_character(call) {
+            chars = EscapeReader{@scope, call};
+            typ = @scope.character_class(call, chars.character());
+            return ProducedValue{origin_key(call), typ, [] of RegionRelation};
+        }
+        if call is Tree and (call.label() == "range" or call.label() == "inclusive_range") {
+            parts = call.children();
+            if not self.scalar(parts.[0]) or not self.scalar(parts.[2]) { return nil; }
+            typ = @scope.literal_class(call, "Range");
+            return ProducedValue{origin_key(call), typ, [] of RegionRelation};
+        }
+        if call is Tree and call.label() == "string" and self.text_inputs(call) {
+            typ = @scope.literal_class(call, "String");
+            links = [] of RegionRelation;
+            self.placed_result(call, links);
+            return ProducedValue{origin_key(call), typ, links};
+        }
+        if call is Tree and call.label() == "array" { return self.array_value(call); }
+        if call is Tree and call.label() == "into" { return self.conversion_value(call); }
+        if call is Tree and constructs_object(call) { return self.construction(call); }
+        if call is not Tree { return nil; }
+        if call.label() == "index" { return self.indexed_value(call); }
+        if call.label() == "call" or call.label() == "typed_call" or scalar_operator(call.label()) {
+            use = self.member_use(call);
+            if use is RegionCall { return self.produced(use); }
+            if call.label() == "call" { return self.function_result(call); }
+        }
+        return nil;
+    }
+    def construction(call : Tree) -> BindingOrigin? {
+        args = self.arguments(call.children().[2]);
+        typ = self.constructor_type(call);
+        if typ is Nil { return nil; }
+        factory = @sites.at(call.children().[2]).find("Self.new");
+        if factory is NamedCall {
+            return self.produced(RegionCall{call, BindingOrigin{"", typ}, factory, args});
+        }
+        fresh = self.fresh_type(call);
+        root = origin_key(call);
+        if fresh is NamedType { return ProducedValue{root, fresh, [] of RegionRelation}; }
+        return self.record_value(call, typ, args);
+    }
+    def reference(node : Syntax) -> BindingOrigin? {
+        root = @scope.inner(node);
+        if root is Token {
+            if root.text() == "nil" { return BindingOrigin{"", NilType{}}; }
+            name = root.text().to_string();
+            origin = @origins.get(name);
+            if origin is Nil or not self.checking() or not name.starts_with("@") { return origin; }
+            typ = origin.typ();
+            if typ is NamedType and name == origin.path() { @rules.include(@scope, name, typ); }
+            return origin;
+        }
+        if root is not Tree or root.label() != "call" { return nil; }
+        parts = root.children();
+        args = parts.[2];
+        if args is not Tree or args.label() != "no_expressions" { return nil; }
+        member = @scope.inner(parts.[0]);
+        if member is not Tree or member.label() != "member" { return nil; }
+        parent = self.read(member.children().[0]);
+        if parent is Nil { return nil; }
+        if parent is ProducedValue { self.track(parent); }
+        typ = parent.typ();
+        if typ is not NamedType { return nil; }
+        name = @scope.name(member.children().[2]);
+        call = @sites.get(args, name);
+        if call is Nil { return nil; }
+        return parent.getter(@scope, call.member());
+    }
+    def member_use(call : Tree) -> RegionCall? {
+        parts = call.children();
+        if scalar_operator(call.label()) {
+            if parts.size() != 3 { return nil; }
+            method = @sites.at(call).find(@scope.spelling(parts.[1]));
+            if method is Nil { return nil; }
+            receiver = self.read(parts.[0]);
+            if receiver is Nil { return nil; }
+            return RegionCall{call, receiver, method, [parts.[2]]};
+        }
+        if call.label() == "typed_call" { return self.member(call, call, parts.[7]); }
+        if call.label() != "call" { return nil; }
+        head = @scope.inner(parts.[0]);
+        if head is not Tree or head.label() != "member" { return nil; }
+        return self.member(call, head, parts.[2]);
+    }
+    def member(call : Tree, head : Tree, args : Syntax) -> RegionCall? {
+        receiver = self.read(head.children().[0]);
+        key = @scope.name(head.children().[2]);
+        if receiver is Nil { key = "Self.${key}"; }
+        method = @sites.at(args).find(key);
+        if method is Nil { return nil; }
+        if receiver is Nil { receiver = BindingOrigin{"", method.call().member().owner()}; }
+        return RegionCall{call, receiver, method, self.arguments(args)};
+    }
+    def arguments(list : Syntax) -> Nodes {
+        inputs = @sites.inputs(list);
+        if inputs is CallInputs { return inputs.nodes(); }
+        if list is Tree and list.label() == "expressions" {
+            return @scope.comma_list(list.children().[0], "one_expression", "more_expressions");
+        }
+        return [] of Syntax;
+    }
+    def indexed_value(node : Tree) -> BindingOrigin? {
+        source = @scope.inner(node.children().[0]);
+        receiver = self.read(source);
+        if receiver is Nil { return nil; }
+        list = node.children().[3];
+        args = self.arguments(list);
+        buffer = receiver.typ();
+        if buffer is not BufferType {
+            method = @sites.at(list).find("[]");
+            if method is Nil { return nil; }
+            return self.produced(RegionCall{node, receiver, method, args});
+        }
+        if args.size() != 1 or not self.scalar(args.[0]) { return nil; }
+        typ = buffer.element();
+        if typ.is_value() { return BindingOrigin{"", typ}; }
+        path = origin_key(node);
+        backing = receiver.path();
+        if source is Token {
+            contents = @reader.buffer_elements(source.text().to_string());
+            if contents is BufferContents { backing = contents.backing(backing); }
+        }
+        @rules.allowed().append(Retention{backing, path});
+        return ProducedValue{path, typ, [Retention{"ret", backing}] of RegionRelation};
+    }
+    def conversion_value(node : Tree) -> BindingOrigin? {
+        input = node.children().[0];
+        call = @sites.get(node, "into");
+        if call is ResolvedCall {
+            receiver = self.read(input);
+            if receiver is Nil { return nil; }
+            sig = call.member().slot().signature();
+            use = RegionCall{node, receiver, call};
+            if self.method_call(use, "", true) { return BindingOrigin{"", sig.result()}; }
+            return nil;
+        }
+        head = @reader.constructor_head(node.children().[2]);
+        return self.converted_value(node, input, head);
+    }
+    def converted_value(node : Tree, input : Syntax, head : NamedType) -> BindingOrigin? {
+        value = self.read(input);
+        if value is Nil { return nil; }
+        actual = value.typ();
+        if actual is NamedType and actual == head { return value; }
+        call = @sites.at(@scope.inner(input)).conversion();
+        if call is Nil {
+            target = @sites.at(input).constructed();
+            if target is Nil { return nil; }
+            return self.record_value(node, target, [input]);
+        }
+        method = call.member();
+        if not method.is_static() {
+            return self.produced(RegionCall{node, value, call});
+        }
+        owner = BindingOrigin{"", method.owner()};
+        use = ConversionCall{node, owner, call};
+        use.args().append(input);
+        return self.produced(use);
+    }
+
+    def array_value(literal : Tree) -> ProducedValue? {
+        typ = @sites.at(literal).constructed();
+        if typ is not AppliedType { return nil; }
+        links = [] of RegionRelation;
+        inputs = @sites.inputs(literal.children().[1]);
+        if inputs is Nil { return nil; }
+        for i in 0..inputs.nodes().size() {
+            item = inputs.input(i);
+            if self.is_scalar(item) { continue; }
+            value = self.value(item);
+            if value is Nil or value.path().is_empty() { return nil; }
+            if value is ProducedValue { self.track(value); }
+            placed = value.path() == "${origin_key(literal)}.$elems";
+            if placed and value is ProducedValue { links.extend(value.nested("ret.$elems")); }
+            if not placed { links.append(Retention{"ret.$elems", value.path()}); }
+        }
+        binding = @sites.at(literal).retained();
+        if binding is RetainedStorage { self.check_elements(literal, typ, binding.owner(), links); }
+        self.placed_result(literal, links);
+        return ProducedValue{origin_key(literal), typ, links};
+    }
+    def check_elements(site : Syntax, typ : NamedType, owner : String, links : RegionRules) {
+        dest = self.path(owner);
+        allowed = @rules.allowed();
+        proof = CallRelations{"self", allowed};
+        for edge in links {
+            input = edge.right();
+            if edge is not Retention or proof.permits(dest, input, false) { continue; }
+            if caller_holds(@reader.signature(), proof, input) { continue; }
+            @scope.fail(site, "The array element '${input}' may expire before '${dest}'.");
+        }
+        view = self.visible_contract();
+        root = origin_key(site);
+        value = ProducedValue{root, typ, links};
+        effects = value.placed(root);
+        effects.append(Equality{"${root}.$elems", dest});
+        if not view.private_object(root, typ) {
+            @scope.fail(site, "Cannot determine the storage of the array elements.");
+        }
+        problem = view.check(allowed, effects, [] of String);
+        if problem is ContractProblem { self.reject(site, "Invalid array element", problem); }
+    }
+
+    def function_result(call : Tree) -> BindingOrigin? {
+        head = @scope.inner(call.children().[0]);
+        if head is not Token { return nil; }
+        name = head.text().to_string();
+        if @origins.has_key(name) { return nil; }
+        fn = @sites.at(call).callee();
+        if fn is Nil or fn.result().is_void() { return nil; }
+        inputs = @sites.inputs(call.children().[2]);
+        if inputs is Nil or fn.params().size() != inputs.nodes().size() { return nil; }
+        proof = CallRelations{"", @rules.allowed()};
+        backing = fn.borrowed_input();
+        projected = fn is FieldFunction or backing is i32 or not fn.independent_inputs();
+        if projected and not ArgumentBindings{self, proof}.bind(fn.params(), inputs) { return nil; }
+        if not projected and not self.read_inputs(inputs) { return nil; }
+        if backing is i32 {
+            return BindingOrigin{proof.path(fn.params().[backing].name()), fn.result()};
+        }
+        links = [] of RegionRelation;
+        if fn is FieldFunction {
+            field = fn.projection();
+            links.append(Equality{"ret${field.result()}", proof.path(field.input())});
+            return ProducedValue{origin_key(call), fn.result(), links};
+        }
+        if fn is EffectFunction {
+            if not produced_links(fn.effects(), proof, links) { return nil; }
+            if fn.borrows_in_fields() { @sites.checked(call, fn.name()); }
+        } else {
+            relevant = not fn.independent_inputs();
+            if relevant and not produced_links(default_aliases(fn), proof, links) { return nil; }
+        }
+        return ProducedValue{origin_key(call), fn.result(), links};
+    }
+
+    def constructor_type(node : Tree) -> NamedType? {
+        return @sites.at(node.children().[2]).constructed();
+    }
+    def initializers(site : Syntax, typ : NamedType) -> Signatures? {
+        target = @sites.at(site).creation();
+        if target is Nil or target.typ() != typ { return nil; }
+        return target.methods();
+    }
+    def fresh_type(node : Tree) -> NamedType? {
+        if node.label() == "construct_self" { return nil; }
+        list = node.children().[2];
+        target = self.constructor_type(node);
+        if target is Nil { return nil; }
+        creation = @sites.at(list).creation();
+        if creation is ConstructionTarget and creation.independent() {
+            inputs = @sites.inputs(list);
+            if inputs is CallInputs and self.read_inputs(inputs) { return target; }
+            return nil;
+        }
+        methods = self.initializers(list, target);
+        if methods is Nil { return nil; }
+        args = self.arguments(list);
+        for fn in methods {
+            decl = MethodDecl{@scope.tree(fn.source(), "method")};
+            term = decl.term(@scope);
+            plain = term is Tree and term.label() == "no_contract";
+            if not plain and not is_independent(term) { return nil; }
+            if not self.fresh_inputs(fn.params(), args) { return nil; }
+        }
+        return target;
+    }
+    def fresh_inputs(params : Locals, args : Nodes) -> bool {
+        for (i, p) in params.enumerate() {
+            arg = args.[i];
+            if p.typ().is_value() and self.scalar(arg) { continue; }
+            if p.name().starts_with("@") or self.read(arg) is Nil { return false; }
+        }
+        return true;
+    }
+    def record_value(node : Tree, typ : NamedType, args : Nodes) -> ProducedValue? {
+        site = args.get(0);
+        if constructs_object(node) { site = node.children().[2]; }
+        if site is Nil { return nil; }
+        group = self.initializers(site, typ);
+        if group is Nil { return nil; }
+        member = group.[0];
+        for arm in group {
+            if not member.params().corresponds(arm.params(), same_type) { return nil; }
+        }
+        effective = contracts(@scope, group);
+        if effective.size() != 1 { return nil; }
+        decl = effective.[0].source();
+        if decl is not Tree { return nil; }
+        term = MethodDecl{decl}.term(@scope);
+        plain = term is Tree and term.label() == "no_contract";
+        root = origin_key(node);
+        links = [] of RegionRelation;
+        if not plain and not is_independent(term) {
+            clause = RegionClause{@scope, term};
+            laws = clause.rules();
+            if clause.all_alias() { laws = shared_regions(member.params(), member.result(), true); }
+            if laws is Nil { return nil; }
+            call = CallRelations{"ret", @rules.allowed()};
+            inputs = @sites.inputs(site);
+            if inputs is Nil { return nil; }
+            if not ArgumentBindings{self, call}.bind(effective.[0].params(), inputs) { return nil; }
+            if not produced_links(constructor_relations(laws, call), call, links) { return nil; }
+        }
+        view = ContractView{@scope};
+        view.hide(@rules.locals());
+        if not view.private_object(root, typ) { return nil; }
+        for (i, p) in member.params().enumerate() {
+            if not self.field_links(view, p, args.[i], links) { return nil; }
+        }
+        value = ProducedValue{root, typ, links};
+        if not view.produces(@rules.allowed(), value.placed(root)) { return nil; }
+        self.checked_fields(args);
+        return value;
+    }
+    def checked_fields(args : Nodes) {
+        for arg in args { @sites.checked(arg, "field input"); }
+    }
+    def field_links(view : ContractView, p : Variable, arg : Syntax, out : RegionRules) -> bool {
+        if p.typ().is_value() and self.scalar(arg) { return true; }
+        src = self.read(arg);
+        if src is Nil { return false; }
+        if src is LiteralOrigin and not src.function().captures_types() { return true; }
+        if not p.name().starts_with("@") { return true; }
+        at = @scope.inner(arg);
+        field = "ret.${field_spelling(p.name())}";
+        if src is ProducedValue and src.path() == origin_key(at) {
+            out.extend(src.nested(field));
+            return true;
+        }
+        typ = src.typ();
+        if typ is Nil { return false; }
+        if typ is NilType { return true; }
+        if src is ProducedValue { out.extend(src.nested(field)); }
+        if src.path().is_empty() { return typ.is_value(); }
+        if not view.object(src.path(), p.typ(), typ) { return false; }
+        // A field parameter stores this very object, including its already
+        // existing references. Its child paths can be forwarded individually.
+        object = result_object(p.typ());
+        if object is Nil { out.append(Equality{field, src.path()}); }
+        if object is Nil { return true; }
+        for path in @scope.specialization(object).shape().paths() {
+            out.append(Equality{"${field}${path}", "${src.path()}${path}"});
+        }
+        return true;
+    }
+
+    def produced(use : RegionCall) -> ProducedValue? {
+        use = self.prepare_call(use);
+        receiver = use.receiver();
+        self.observe_receiver(use);
+        typ = receiver.typ();
+        if typ is not NamedType { return nil; }
+        group = use.selection().feasible(@scope.imports());
+        result = group.[0].result();
+        if scalar_result(result) { return nil; }
+        links = [] of RegionRelation;
+        for method in contracts(@scope, group) {
+            if not satisfies(@scope.imports(), result, method.result()) { return nil; }
+            if not self.result_links(use, method, links) { return nil; }
+        }
+        if result is ReceiverType { result = typ; }
+        self.placed_result(use.arguments_site(), links);
+        value = ProducedValue{origin_key(use.site()), result, links};
+        backing = use.selection().backing();
+        if backing is String {
+            source = CallRelations{receiver.path(), @rules.allowed()}.path(backing);
+            @rules.element(value.path(), source);
+        }
+        simple = links.is_empty() or links.size() == 1 and links.[0] is not SharedStorage;
+        if simple {
+            self.checked(use);
+            return value;
+        }
+        object = result_object(result);
+        if object is Nil { return nil; }
+        view = ContractView{@scope};
+        view.hide(@rules.locals());
+        if not view.private_object(value.path(), object) { return nil; }
+        if not receiver.path().is_empty() and not receiver.path().starts_with("#") {
+            if not view.object(receiver.path(), typ, typ) { return nil; }
+        }
+        if not self.observe_inputs(view, use) { return nil; }
+        if not view.produces(@rules.allowed(), value.placed(value.path())) { return nil; }
+        self.checked(use);
+        return value;
+    }
+    def result_links(use : RegionCall, method : MemberSignature, links : RegionRules) -> bool {
+        site = method.source();
+        if site is not Tree { return false; }
+        proof = CallRelations{use.receiver().path(), @rules.allowed()};
+        if not ArgumentBindings{self, proof}.member(method, use) { return false; }
+        owner = use.selection().result_owner();
+        if owner is String {
+            path = proof.path(owner);
+            proof.bind("ret", path);
+            links.append(Equality{"ret", path});
+        }
+        clause = MethodDecl{site}.regions(@scope);
+        laws = clause.rules();
+        if laws is RegionRules { return produced_links(laws, proof, links); }
+        if clause.independent() { return true; }
+        if not clause.omitted() and not clause.all_alias() { return false; }
+        start = links.size();
+        if not use.name().starts_with("Self.") {
+            links.append(SharedStorage{"ret", use.receiver().path()});
+        }
+        for param in method.params() {
+            if param.typ().is_value() { continue; }
+            path = proof.path(param.name());
+            if not path.is_empty() { links.append(SharedStorage{"ret", path}); }
+        }
+        // An explicit all_alias still relates the result to its own fields
+        // on a class method with no reference inputs.
+        if links.size() == start and clause.all_alias() {
+            links.append(SharedStorage{"ret", "ret"});
+        }
+        return true;
+    }
+    def argument(use : RegionCall, index : i32) -> BindingOrigin? {
+        node = use.args().[index];
+        call = use.selection();
+        if index >= call.arguments().size() { return self.read(node); }
+        return self.value(ValueSite{node, call.arguments().[index]});
+    }
+    def observe_inputs(view : ContractView, use : RegionCall) -> bool {
+        for i in 0..use.args().size() {
+            source = self.argument(use, i);
+            if source is Nil or source.path().is_empty() { continue; }
+            typ = source.typ();
+            if typ is not NamedType { continue; }
+            if source is ProducedValue { self.track(source); }
+            if source.path().starts_with("#") { continue; }
+            if not view.object(source.path(), typ, typ) { return false; }
+        }
+        return true;
+    }
+
+    def literal_origin(node : Tree) -> BindingOrigin {
+        for fn in @scope.calls() {
+            if fn is not LiteralSignature { continue; }
+            site = fn.literal();
+            if site.start() != node.start() or site.end() != node.end() { continue; }
+            return LiteralOrigin{fn};
+        }
+        return BindingOrigin{"", nil};
+    }
+    // A single allocation destination can satisfy a default argument contract.
+    // Keep this fact local to the argument. Adding it to the result's links
+    // would require every field subsequently assigned that value to share storage.
+    def track_argument(input : ValueSite, origin : ProducedValue) {
+        self.track(origin);
+        if not origin.links().is_empty() or not origin.path().starts_with("#") { return; }
+        value = input.value().underlying();
+        if value is not PlacedResult { return; }
+        storage = @reader.uniform_storage(value);
+        if storage is Destination and storage.uniform() {
+            @rules.allowed().append(SharedStorage{origin.path(), origin.path()});
+        }
+    }
+    def track(origin : ProducedValue) {
+        (path, typ) = (origin.path(), origin.typ());
+        if path.starts_with("#") { @rules.locals().insert(path); }
+        for edge in origin.placed(path) {
+            self.include_field(edge.left());
+            self.include_field(edge.right());
+            @rules.allowed().append(edge);
+        }
+        if typ is NamedType { @rules.allowed().extend(object_equations(@scope, typ, path)); }
+    }
+    def include_field(path : String) {
+        if not path.starts_with("@") { return; }
+        end = path.index_of(".");
+        if end is Nil { return; }
+        field = path.slice_bytes(0, end).to_string();
+        value = @origins.get(field);
+        if value is Nil { return; }
+        typ = value.typ();
+        if typ is NamedType { @rules.include(@scope, field, typ); }
+    }
+
+    // A nil result or an existing reference consumes no allocation cell. A
+    // fresh value needs every object on the path to its destination to exist.
+    def check_destination(site : Syntax, output : ReturnSource) {
+        storage = output.storage();
+        if not storage.guarded() { return; }
+        name = "self";
+        i = output.argument();
+        if i >= 0 { name = @reader.signature().params().[i].name(); }
+        for (index, field) in storage.steps().enumerate() {
+            name = projected_path(name, ".${field_spelling(field.name())}");
+            if not field.nullable() or not storage.descends(index) { continue; }
+            if self.present(name) { continue; }
+            @scope.fail(site, "Cannot allocate the result. ${input_path(name)} may be nil.");
+        }
+    }
+    def present(path : String) -> bool {
+        for origin in @origins.values() {
+            if origin.path() == path and origin.typ() is NamedType { return true; }
+        }
+        return false;
+    }
+    def check_result(site : Syntax, name : String, origin : ProducedValue) {
+        output = @output;
+        if name == "ret" and output is ReturnSource { self.check_destination(site, output); }
+        field = @origins.get(name);
+        if name.starts_with("@") and field is BindingOrigin {
+            typ = field.typ();
+            if typ is NamedType { @rules.include(@scope, name, typ); }
+        }
+        proof = CallRelations{"self", @rules.allowed()};
+        links = origin.placed(name);
+        for edge in links {
+            if proof.allows(edge) { continue; }
+            if name == "ret" and self.publishes(origin, links) { return; }
+            if name.starts_with("@") and self.publishes_field(links) { return; }
+            self.reject_result(site, edge);
+        }
+    }
+    def reject_result(site : Syntax, edge : RegionRelation) {
+        advice = Advice{};
+        name = @reader.signature().name();
+        @reader.bindings().contract_note(advice, "Required by the contract of '${name}'.");
+        @scope.explain(site, "Undeclared result relationship: ${describe_relation(edge)}", advice);
+    }
+    // A local used to construct a field can also reach other fields. Check
+    // all paths visible on the receiver before hiding the local's name.
+    def publishes_field(links : RegionRules) -> bool {
+        cls = @reader.enclosing_class();
+        if cls is Nil or @reader.signature().name() != "init" { return false; }
+        view = self.visible_contract();
+        if not view.object("self", cls.typ(), cls.typ()) { return false; }
+        if not view.produces(@rules.allowed(), links) { return false; }
+        @rules.allowed().extend(links);
+        return true;
+    }
+    def publishes(value : ProducedValue, links : RegionRules) -> bool {
+        typ = value.typ();
+        if typ is Nil { return false; }
+        view = self.visible_contract();
+        if not view.object("ret", @reader.signature().result(), typ) { return false; }
+        receiver = @origins.get("self");
+        if receiver is Nil { return view.produces(@rules.allowed(), links); }
+        owner = receiver.typ();
+        if owner is not NamedType { return view.produces(@rules.allowed(), links); }
+        key = "${@reader.signature().name()}/${@reader.signature().params().size()}";
+        projected = result_projections(@scope, owner, key, @reader.signature());
+        return view.produces(@rules.allowed(), links, projected);
+    }
+
+    def text_inputs(node : Syntax) -> bool {
+        if node is Token { return true; }
+        if node is not Tree { return false; }
+        if node.label() == "string_interpolation" {
+            expr = node.children().[2];
+            if not self.scalar(expr) and not self.string_operand(node, expr) { return false; }
+            return self.text_inputs(node.children().[0]);
+        }
+        for child in node.children() { if not self.text_inputs(child) { return false; } }
+        return true;
+    }
+    def string_operand(site : Tree, expr : Syntax) -> bool {
+        target = @scope.literal_class(site, "String");
+        origin = self.read(expr);
+        if origin is BindingOrigin {
+            typ = origin.typ();
+            if typ is not NamedType { return false; }
+            if typ == target { return true; }
+            call = @sites.at(@scope.inner(expr)).conversion();
+            if call is Nil { return self.converts(site, expr, target); }
+            if call.member().is_static() { return self.converts(site, expr, target); }
+            return self.method_call(RegionCall{site, origin, call}, "", false);
+        }
+        call = @scope.inner(expr);
+        if call is not Tree or call.label() != "call" { return false; }
+        use = self.member_use(call);
+        if use is not RegionCall { return false; }
+        owner = use.receiver().typ();
+        if owner is not NamedType { return false; }
+        use = self.prepare_call(use);
+        group = use.selection().feasible(@scope.imports());
+        for method in group { if method.result() != target { return false; } }
+        return self.method_call(use, "", false);
+    }
+    def converts(site : Tree, expr : Syntax, target : NamedType) -> bool {
+        return self.converted_value(site, expr, target) is BindingOrigin;
+    }
+
+    def checked_expression(node : Syntax) -> bool {
+        if not @rules.method().is_empty() or not @rules.deferred() { return false; }
+        return not @sites.unresolved_in(node);
+    }
+    def check_owner(site : Syntax, value : ProducedValue, placement : ReceiverPlacement) {
+        source = value.typ();
+        if source is Nil { return; }
+        typ = result_object(source);
+        if typ is Nil { return; }
+        proof = self.visible_contract();
+        placed = proof.private_object(value.path(), typ);
+        if not placed { @scope.fail(site, "Unknown resource layout."); }
+        holder = placement.owner();
+        edge : RegionRelation = Retention{holder, value.path()};
+        if placement.exact() { edge = Equality{holder, value.path()}; }
+        problem = proof.check(@rules.allowed(), [edge] of RegionRelation, [] of String);
+        if problem is ContractProblem {
+            self.reject(site, "Storing a resource in '${holder}'", problem);
+        }
+        @rules.allowed().append(edge);
+    }
+    def reject(site : Syntax, action : String, problem : ContractProblem) {
+        advice = Advice{};
+        problem.explain(advice, nil);
+        @reader.bindings().contract_note(advice, "The enclosing contract limits these references.");
+        @scope.explain(site, "${action}: ${problem.message()}", advice);
+    }
+    def visible_contract() -> ContractView {
+        view = ContractView{@scope};
+        view.hide(@rules.locals());
+        receiver = @origins.get("self");
+        if receiver is BindingOrigin {
+            owner = receiver.typ();
+            if owner is NamedType { view.given("self", owner); }
+        }
+        for param in @reader.signature().params() {
+            name = param.name();
+            view.given(name, param.typ());
+            // A type test can expose more relationships of the same input.
+            // A local reassignment cannot change the caller's contract.
+            origin = @origins.get(name);
+            if origin is Nil or origin.path() != name { continue; }
+            narrow = origin.typ();
+            if narrow is NamedType and narrow != param.typ() { view.given(name, narrow); }
+        }
+        return view;
+    }
+
+    def scalar(node : Syntax) -> bool {
+        root = @scope.inner(node);
+        if root is Token {
+            origin = self.read(root);
+            if origin is BindingOrigin { return origin.scalar(); }
+            return @scope.words().is_scalar_literal(root);
+        }
+        if root is not Tree { return false; }
+        if root.label() == "parenthesized" { return self.scalar(root.children().[1]); }
+        if root.label() == "tuple_literal" {
+            for item in @scope.tuple_items(root) { if not self.scalar(item) { return false; } }
+            return true;
+        }
+        if root.label() == "and" or root.label() == "or" { return self.logical(root); }
+        if root.label() == "sizeof" { return true; }
+        if root.label() == "into" {
+            value = self.read(root);
+            return value is BindingOrigin and value.scalar();
+        }
+        if root.label() == "as" {
+            if not @reader.value_type(root.children().[2]).is_value() { return false; }
+            value = root.children().[0];
+            return self.scalar(value) or self.read(value) is BindingOrigin;
+        }
+        if root.label() == "call" or root.label() == "typed_call" or root.label() == "index" {
+            return self.call(root, "", true);
+        }
+        if root.label() == "is" or root.label() == "is_not" { return self.condition_operand(root); }
+        if not scalar_operator(root.label()) { return false; }
+        parts = root.children();
+        if parts.size() == 2 { return self.scalar(parts.[1]); }
+        if parts.size() != 3 { return false; }
+        if self.scalar(parts.[0]) { return self.scalar(parts.[2]); }
+        use = self.member_use(root);
+        return use is RegionCall and self.method_call(use, "", true);
+    }
+    def logical(test : Tree) -> bool {
+        left = test.children().[0];
+        right = test.children().[2];
+        if not self.scalar(left) { return false; }
+        predicate = @scope.inner(left);
+        if predicate is not Tree { return self.scalar(right); }
+        before = @origins;
+        @origins = @origins.copy();
+        self.refine(predicate, test.label() == "and");
+        valid = self.scalar(right);
+        @origins = before;
+        return valid;
+    }
+    def condition_operand(test : Tree) -> bool {
+        value = test.children().[0];
+        if @scope.inner(value) is Token { return true; }
+        return self.read(value) is BindingOrigin or self.call(value, "", false);
+    }
+    def refine(test : Syntax, positive : bool) {
+        node = @scope.inner(test);
+        if node is not Tree { return; }
+        label = node.label();
+        if label == "not" {
+            self.refine(node.children().[1], not positive);
+            return;
+        }
+        // A true conjunction and a false disjunction determine both operands.
+        if (positive and label == "and") or (not positive and label == "or") {
+            self.refine(node.children().[0], positive);
+            self.refine(node.children().[2], positive);
+            return;
+        }
+        if label != "is" and label != "is_not" { return; }
+        name = @scope.inner(node.children().[0]);
+        if name is not Token or not @scope.words().is_identifier(name) { return; }
+        key = name.text().to_string();
+        origin = @origins.get(key);
+
+        if origin is Nil { return; }
+        current = origin.typ();
+        target = @reader.value_type(node.children().[-1]);
+        taken = positive == (node.label() == "is");
+        if current is UnionType {
+            branch = current.left();
+            other = current.right();
+            if target == other { other = branch; }
+            else { if branch != target { return; } }
+            if taken { @origins.[key] = origin.narrowed(target); }
+            else { @origins.[key] = origin.narrowed(other); }
+            return;
+        }
+        base = current;
+        if current is NullableType { base = current.element(); }
+        if taken and base is NamedType and target is NamedType {
+            if not conforms(@scope.imports(), target, base) { return; }
+            @origins.[key] = origin.narrowed(target);
+            return;
+        }
+        if current is not NullableType { return; }
+        if target is not NilType and target != current.element() { return; }
+        remaining = (target is NilType) != taken;
+        if remaining { @origins.[key] = origin.narrowed(current.element()); }
+        else { @origins.[key] = origin.narrowed(NilType{}); }
+    }
+
+    def placed_result(site : Syntax, links : RegionRules) {
+        binding = @sites.at(site).retained();
+        if binding is Nil { return; }
+        result = binding.result();
+        if result is String { links.append(Equality{result, self.path(binding.owner())}); }
+    }
+    def callback_result(call : Tree) -> BindingOrigin? {
+        head = @scope.inner(call.children().[0]);
+        if head is not Tree or head.label() != "member" { return nil; }
+
+        if @scope.name(head.children().[2]) != "call" { return nil; }
+        path = @reader.placement(head);
+        if path is Nil { return nil; }
+        receiver = self.read(head.children().[0]);
+        if receiver is Nil { return nil; }
+        typ = receiver.typ();
+        if typ is not FunctionType or typ.result() is not TypeParameter { return nil; }
+        if not self.read_arguments(self.arguments(call.children().[2])) { return nil; }
+        return ProducedValue{path, typ.result(), [] of RegionRelation};
+    }
+
+    def call(node : Syntax, result : String, scalar : bool) -> bool {
+        call = @scope.inner(node);
+        if call is not Tree { return false; }
+        if call.label() == "index" { return self.index_read(call, result, scalar); }
+        if call.label() == "typed_call" or scalar_operator(call.label()) {
+            use = self.member_use(call);
+            if use is RegionCall { return self.method_call(use, result, scalar); }
+            return false;
+        }
+        if call.label() != "call" { return false; }
+        head = @scope.inner(call.children().[0]);
+        args = self.arguments(call.children().[2]);
+        if head is Token {
+            name = head.text().to_string();
+            if @origins.has_key(name) { return false; }
+            print_call = name == "print" and args.size() == 1;
+            if print_call { return not scalar and self.prints(call, args.[0]); }
+            fn = @sites.at(call).callee();
+            if fn is Nil { return false; }
+            if scalar and not scalar_result(fn.result()) { return false; }
+            inputs = @sites.inputs(call.children().[2]);
+            if inputs is Nil or not self.function_call(fn, inputs, result, call) { return false; }
+            @sites.checked(call, name);
+            return true;
+        }
+        if head is not Tree or head.label() != "member" { return false; }
+        base = @scope.inner(head.children().[0]);
+        origin = self.read(base);
+        name = @scope.name(head.children().[2]);
+        if base is Token and args.is_empty() and (name == "max" or name == "min") {
+            integer = @scope.scalar_type(base.text().to_string());
+            if integer is ValueType and integer.width() > 0 { return true; }
+        }
+        if origin is Nil { name = "Self.${name}"; }
+        method = @sites.at(call.children().[2]).find(name);
+        if origin is Nil and method is NamedCall {
+            origin = BindingOrigin{"", method.call().member().owner()};
+        }
+        if origin is Nil { return false; }
+        typ = origin.typ();
+        if origin is LiteralOrigin and name == "call" {
+            return self.literal_call(origin.function(), args, result, scalar);
+        }
+        if typ is FunctionType and name == "call" {
+            if not scalar_result(typ.result()) { return false; }
+            return (not scalar or not typ.result().is_void()) and self.read_arguments(args);
+        }
+        if typ is CoroType { return self.resume_call(origin, name, args, scalar); }
+        if typ is BufferType {
+            if scalar or name != "copy_from" or args.size() != 4 { return false; }
+            for i in 1..4 { if not self.scalar(args.[i]) { return false; } }
+            source = self.read(args.[0]);
+            if source is Nil { return false; }
+            if typ.element().is_value() { return true; }
+            proof = CallRelations{"self", @rules.allowed()};
+            return proof.permits(origin.path(), source.path(), false);
+        }
+        if method is Nil { return false; }
+        return self.method_call(RegionCall{call, origin, method, args}, result, scalar);
+    }
+    def index_read(call : Tree, result : String, scalar : bool) -> bool {
+        rec = self.read(call.children().[0]);
+        if rec is Nil { return false; }
+        args = self.arguments(call.children().[3]);
+        typ = rec.typ();
+        if typ is not BufferType {
+            method = @sites.at(call.children().[3]).find("[]");
+            if method is Nil { return false; }
+            use = RegionCall{call, rec, method, args};
+            return self.method_call(use, result, scalar);
+        }
+        if args.is_empty() or not self.scalar(args.[0]) { return false; }
+        if args.size() > 1 and not self.scalar(args.[1]) { return false; }
+        if typ.element().is_value() { return args.size() < 3 or self.scalar(args.[2]); }
+        proof = CallRelations{"self", @rules.allowed()};
+        if args.size() == 3 {
+            fallback = self.read(args.[2]);
+            if fallback is Nil { return false; }
+            if not proof.permits(result, fallback.path(), false) { return false; }
+        }
+        return not scalar and proof.permits(result, rec.path(), false);
+    }
+    def prints(call : Tree, node : Syntax) -> bool {
+        if self.scalar(node) { return true; }
+        root = @scope.inner(node);
+        if root is Tree and root.label() == "string" { return self.text_inputs(root); }
+        return self.string_operand(call, root);
+    }
+    def resume_call(origin : BindingOrigin, name : String, args : Nodes, scalar : bool) -> bool {
+        if scalar { return false; }
+        if name != "call" and name != "cancel" { return false; }
+        for arg in args {
+            if self.scalar(arg) { continue; }
+            source = self.read(arg);
+            if source is Nil { return false; }
+            proof = CallRelations{"self", @rules.allowed()};
+            if not proof.permits("${origin.path()}.$input", source.path(), true) { return false; }
+        }
+        return true;
+    }
+    def method_call(use : RegionCall, result : String, scalar : bool) -> bool {
+        use = self.prepare_call(use);
+        origin = use.receiver();
+        self.observe_receiver(use);
+        typ = origin.typ();
+        if typ is not NamedType { return false; }
+        group = use.selection().feasible(@scope.imports());
+        for m in contracts(@scope, group) {
+            if scalar and not m.result().is_value() { return false; }
+            proof = ElementRelations{origin.path(), @rules, @scope};
+            if local_receiver(use.selection()) { proof.confined(@reader.signature()); }
+            output = result;
+            owner = use.selection().result_owner();
+            if output.is_empty() and owner is String { output = proof.path(owner); }
+            proof.bind("ret", output);
+            if not ArgumentBindings{self, proof}.member(m, use) { return false; }
+            if self.temporary_arguments(use, m, proof) { continue; }
+            proof.check(@scope, use.site(), typ, m);
+        }
+        self.checked(use);
+        return true;
+    }
+    // Independent temporary arguments die together after a static call. Check
+    // that sharing them cannot also join two paths visible to the caller.
+    def temporary_arguments(use : RegionCall, fn : MemberSignature, proof : CallRelations) -> bool {
+        if not scalar_result(fn.result()) or fn.params().size() < 2 { return false; }
+        site = fn.source();
+        if site is not Tree or site.label() != "method" { return false; }
+        decl = MethodDecl{site};
+        if not decl.is_static() or not decl.regions(@scope).omitted() { return false; }
+        args = use.args();
+        if args.size() != fn.params().size() { return false; }
+        view = self.visible_contract();
+        roots = [] of String;
+        for (i, p) in fn.params().enumerate() {
+            if p.typ().is_value() { continue; }
+            root = proof.path(p.name());
+            if root != origin_key(@scope.inner(args.[i])) { return false; }
+            if not @rules.locals().contains(root) { return false; }
+            if not view.layout(root, p.typ(), false) { return false; }
+            roots.append(root);
+        }
+        if roots.size() < 2 { return false; }
+        effects = RegionRules{roots.size()};
+        for root in roots { effects.append(SharedStorage{roots.[0], root}); }
+        return view.produces(@rules.allowed(), effects);
+    }
+    def observe_receiver(use : RegionCall) {
+        origin = use.receiver();
+        if origin is not ProducedValue { return; }
+        self.track(origin);
+        site = use.arguments_site();
+        call = use.selection();
+        placement = call.receiver();
+        if placement is BoundReceiverField {
+            self.bound_field(site, origin, placement);
+        }
+        if placement is ReceiverPlacement {
+            self.capture_locals(placement);
+            self.check_owner(site, origin, placement);
+        }
+        fields = call.fields();
+        if fields is Nil { return; }
+        proof = CallRelations{origin.path(), @rules.allowed()};
+        for field in fields { @rules.allowed().append(Equality{proof.path(field), "ret"}); }
+    }
+    def capture_locals(placement : ReceiverPlacement) {
+        captures = placement.locals();
+        if captures is Nil { return; }
+        holder = placement.owner();
+        for name in captures {
+            local = @origins.get(name);
+            if local is BindingOrigin { @rules.allowed().append(Retention{holder, local.path()}); }
+        }
+    }
+    def bound_field(site : Syntax, value : ProducedValue, binding : BoundReceiverField) {
+        rules = @rules.allowed();
+        field = projected_path(value.path(), binding.field());
+        input = binding.input();
+        edge = Equality{field, input};
+        view = self.visible_contract();
+        merged = not view.produces(rules, [edge] of RegionRelation);
+        if merged { @scope.fail(site, "'${field}' cannot share storage with '${input}'."); }
+        rules.append(edge);
+    }
+
+    def checked(use : RegionCall) {
+        @sites.checked(use.arguments_site(), use.name());
+    }
+    def prepare_call(use : RegionCall) -> RegionCall {
+        if not use.selection().aligned() { return use; }
+        arg = self.argument(use, 0);
+        if arg is Nil { err.raise("Unknown allocation source for the receiver."); }
+        path = arg.path();
+        proof = CallRelations{"self", @rules.allowed()};
+        if not proof.shares(path, path) { @scope.fail(use.site(), "Separate argument regions."); }
+        origin = BindingOrigin{path, use.receiver().typ()};
+        use.receiver() = origin;
+        return use;
+    }
+
+    def function_call(fn : Signature, inputs : CallInputs, result : String, site : Syntax) -> bool {
+        if fn.params().size() != inputs.nodes().size() { return false; }
+        if fn.independent_inputs() and scalar_result(fn.result()) and fn is not EffectFunction {
+            return self.read_inputs(inputs);
+        }
+        proof = ElementRelations{"", @rules, @scope};
+        arguments = ArgumentBindings{self, proof};
+        arguments.handlers(fn.handlers());
+        proof.bind("ret", result);
+        if not arguments.bind(fn.params(), inputs) { return false; }
+        if fn is EffectFunction { return arguments.effects(fn, inputs, site); }
+        input = fn.borrowed_input();
+        if input is i32 {
+            return proof.permits(result, proof.path(fn.params().[input].name()), true);
+        }
+        if fn is FieldFunction {
+            field = fn.projection();
+            path = proof.path("ret${field.result()}");
+            return proof.permits(path, proof.path(field.input()), true);
+        }
+        return fn.independent_inputs();
+    }
+    def read_inputs(inputs : CallInputs) -> bool {
+        for i in 0..inputs.nodes().size() {
+            arg = inputs.input(i);
+            if self.value(arg) is BindingOrigin or self.is_scalar(arg) { continue; }
+            if not self.invoke(arg, "", false) { return false; }
+        }
+        return true;
+    }
+    def read_arguments(args : Nodes) -> bool {
+        for arg in args {
+            if self.read(arg) is BindingOrigin or self.scalar(arg) { continue; }
+            if not self.call(arg, "", false) { return false; }
+        }
+        return true;
+    }
+    def literal_call(fn : LiteralSignature, args : Nodes, result : String, scalar : bool) -> bool {
+        if not scalar_result(fn.result()) or args.size() != fn.params().size() { return false; }
+        block = fn.literal().children().[-1];
+        statements = @scope.statements(block);
+        if statements.size() != 1 { return false; }
+        last = statements.[0];
+        if last is not Tree or last.label() != "expression_statement" { return false; }
+        bound = SwissMap[String, BindingOrigin]{};
+        for (i, param) in fn.params().enumerate() {
+            value = self.read(args.[i]);
+            if value is Nil { return false; }
+            bound.[param.name()] = value;
+        }
+        outside = @origins;
+        @origins = bound;
+        checked = self.call(last.children().[0], result, scalar);
+        @origins = outside;
+        return checked;
+    }
+
+    def check_links(site : Syntax, proof : CallRelations, dest : String, links : RegionRules) {
+        for link in links {
+            if link is SharedStorage and link.left() == link.right() { continue; }
+            if link.right() == "!result" or link.right().starts_with("!result.") { continue; }
+            if proof.permits(dest, link.right(), false) { continue; }
+            @scope.fail(site, "The contract must allow '${dest}' to hold '${link.right()}'.");
+        }
+    }
+    def fresh_input(value : Tree) -> bool {
+        if value.label() == "string" { return self.text_inputs(value); }
+        if value.label() == "into" { return self.converted_literal(value); }
+        if value.label() == "array" {
+            elements = value.children().[1];
+            return elements is Tree and elements.label() == "no_expressions";
+        }
+        if constructs_object(value) { return self.fresh_type(value) is NamedType; }
+        return false;
+    }
+    def converted_literal(value : Tree) -> bool {
+        parts = value.children();
+        literal = @scope.inner(parts.[0]);
+        if literal is not Tree or literal.label() != "string" { return false; }
+        if not self.text_inputs(literal) { return false; }
+
+        target = @reader.value_type(parts.[2]);
+        if target is not NamedType { return false; }
+        source = @scope.literal_class(literal, "String");
+        group = self.initializers(parts.[0], target);
+        if group is Nil or group.size() != 1 { return false; }
+        params = group.[0].params();
+        if params.size() != 1 or params.[0].typ() != source { return false; }
+        method = MethodDecl{@scope.tree(group.[0].source(), "method")};
+        term = method.term(@scope);
+        return is_independent(term) or (term is Tree and term.label() == "no_contract");
+    }
+}
+
+// Compare the origins of references at the end of a method. A stored getter
+// preserves a field path even when other methods have the same name.
+alias LocalOrigins = Map[String, BindingOrigin];
+
+// Substitute the actual values into one declaration's contract. A virtual
+// call reuses the same operands for every applicable declaration.
+class ArgumentBindings {
+    @values : ValueOrigins
+    @proof : CallRelations
+
+    def init(@values : ValueOrigins, @proof : CallRelations) {}
+
+    def handlers(required : Handlers?) {
+        origins = @values.origins();
+        continuation = origins.get("cont");
+        if continuation is BindingOrigin { @proof.bind("cont", continuation.path()); }
+        for channel in effective_handlers(required) {
+            installed = origins.get(channel.name());
+            if installed is HandlerOrigin { @proof.bind(channel.name(), installed.path()); }
+        }
+    }
+    def bind(params : Locals, inputs : CallInputs) -> bool {
+        if params.size() != inputs.values().size() { return false; }
+        for (i, p) in params.enumerate() {
+            if not self.input(p, inputs.input(i), nil) { return false; }
+        }
+        return true;
+    }
+    def effects(fn : EffectFunction, inputs : CallInputs, site : Syntax) -> bool {
+        for (i, p) in fn.params().enumerate() {
+            arg = inputs.input(i);
+            kept = @values.sites().at(arg.site()).retained();
+            if kept is Nil { continue; }
+            origin = @values.value(arg);
+            if origin is not ProducedValue { return false; }
+            @values.check_links(arg.site(), @proof, kept.owner(), origin.links());
+            @proof.bind(p.name(), kept.owner());
+        }
+        types = RegionUse{@values.scope(), nil, fn.params(), fn.result()};
+        for edge in fn.effects() {
+            problem = @proof.missing(types, edge);
+            if problem is String { @values.reader().reject_effect(site, fn, problem); }
+        }
+        return true;
+    }
+
+    def member(method : MemberSignature, use : RegionCall) -> bool {
+        self.handlers(method.handlers());
+        (args, params) = (use.args(), method.params());
+        if args.size() > params.size() or args.size() > use.selection().arguments().size() {
+            return false;
+        }
+        for i in 0..args.size() {
+            if not self.selected(params.[i], use, i) { return false; }
+        }
+        if params.size() == args.size() { return true; }
+        tail = params.[-1];
+        if params.size() != args.size() + 1 or tail.typ() is not CoroType { return false; }
+        handler = use.receiver();
+        if handler is not HandlerOrigin { return false; }
+        @proof.capture(tail.name(), handler.continuation());
+        return true;
+    }
+    def selected(p : Variable, use : RegionCall, i : i32) -> bool {
+        call = use.selection();
+        input = ValueSite{use.args().[i], call.arguments().[i]};
+        owner = call.borrowed(i);
+        if owner is String {
+            if not self.input(p, input, nil) { return false; }
+            @proof.bind(p.name(), @proof.path(owner));
+            return true;
+        }
+        placed = call.placement(i);
+        if placed is Nil { return self.input(p, input, nil); }
+        actual = input.value().underlying();
+        if not self.stored_inputs(input, actual) { return false; }
+        if actual is PlacedResult and actual.value() is NewCoro {
+            @proof.bind(p.name(), @proof.path(placed));
+            return true;
+        }
+        return self.input(p, input, placed);
+    }
+    def stored_inputs(input : ValueSite, actual : Expr) -> bool {
+        stored = actual is ConstructedLocal and actual.has_reference_inputs();
+        if actual is PlacedResult {
+            made = actual.value();
+            stored = made is Construction and made.slot().signature().reference_inputs() > 0;
+            if made is DirectCall and made.callee() is EffectFunction { stored = true; }
+        }
+        return not stored or @values.value(input) is ProducedValue;
+    }
+    def input(p : Variable, input : ValueSite, placed : String?) -> bool {
+        node = input.site();
+        root = @values.scope().inner(node);
+        if p.typ() is FunctionType and root is Tree and root.label() == "function_literal" {
+            @proof.bind(p.name(), self.closure(root));
+            return true;
+        }
+        arg = @values.value(input);
+        if arg is ProducedValue { @values.track_argument(input, arg); }
+        if arg is BindingOrigin { @proof.bind(p.name(), arg.path()); }
+        else {
+            path = self.origin(input);
+            if path is Nil { return false; }
+            @proof.bind(p.name(), path);
+        }
+        if placed is String {
+            path = @proof.path(placed);
+            if arg is ProducedValue { @values.check_links(node, @proof, path, arg.links()); }
+            @proof.bind(p.name(), path);
+        }
+        empty = arg is BindingOrigin and arg.typ() is NilType;
+        if p.width() > 0 or empty { @proof.bind(p.name(), ""); }
+        @values.sites().checked(node, "argument");
+        return true;
+    }
+    def closure(root : Tree) -> String {
+        reader = @values.reader();
+        if reader.literal_argument(root).context() is Nil { return ""; }
+        path = reader.placement(root);
+        if path is String { return path; }
+        return origin_key(root);
+    }
+    def origin(input : ValueSite) -> String? {
+        if @values.is_scalar(input) { return ""; }
+        value = @values.scope().inner(input.site());
+        if value is Tree and @values.fresh_input(value) { return origin_key(value); }
+        return nil;
+    }
+}
+
+class LiteralOrigin extends BindingOrigin {
+    @function : LiteralSignature
+    getter @function
+
+    def init(@function : LiteralSignature) {
+        @path = "";
+        if @function.captures_types() { @path = origin_key(@function.literal()); }
+        @typ = callback_type(@function);
+    } ~> { all_alias(@typ, @function) }
+}
+
+def local_receiver(call : ResolvedCall?) -> bool {
+    if call is Nil { return false; }
+    receiver = call.receiver();
+    if receiver is not LocalReceiver { return false; }
+    value = receiver.storage();
+    if value is LocalPlacement { return private_storage(value.chosen()); }
+    return private_storage(value);
+}
+
+def private_storage(value : Destination) -> bool {
+    return value is TrackedRegion and value.owned();
+}

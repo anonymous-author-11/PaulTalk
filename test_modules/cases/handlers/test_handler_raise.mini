@@ -1,0 +1,16 @@
+def store(buffer : Buffer[i32]) {
+    buffer.[0] = 42;
+    err.raise("stop");
+}
+
+def test() {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 6;
+    begin {
+        store(buffer);
+        buffer.[0] = 50;
+    } with err (e : Exception) => { return; };
+    print(buffer.[0]);
+}
+
+test();

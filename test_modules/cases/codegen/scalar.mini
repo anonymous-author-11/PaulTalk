@@ -1,0 +1,3 @@
+def hash(key : Hashable) -> i32 { return key.hash(); }
+
+print(hash(42));

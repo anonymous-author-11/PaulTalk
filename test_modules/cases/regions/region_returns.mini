@@ -1,0 +1,95 @@
+import iteration;
+
+class Item {
+    @bytes : Buffer[u8]
+    def init(@bytes : Buffer[u8]) uses () {}
+    def bytes() -> Buffer[u8] uses () { return @bytes; } ~> { ret == @bytes }
+}
+
+class Existing[T] {
+    $result : Region
+    abstract def get() -> T uses () ~> { ret == $result }
+}
+
+class Held extends Existing[Item] {
+    @value : Item
+    regions { $result == @value }
+    def init(@value : Item) uses () {}
+    def get() -> Item uses () { return @value; }
+    def Self.hidden() -> Existing[Item] uses () {
+        bytes = Buffer[u8]{1};
+        bytes.[0] = 17;
+        return Held{Item{bytes}};
+    } ~> no_alias
+}
+
+class Maker {
+    def init() uses () {}
+    def get[T](value : T) -> T uses () { return value; } ~> { ret == value }
+}
+
+class Built[T] {
+    @value : T
+    def init(value : T) uses () { @value = Maker{}.get(value); } ~> { @value == value }
+    def value() -> T uses () { return @value; } ~> { ret == @value }
+}
+
+class Shared extends ClosableIterator[Built[Item]] {
+    @pending : Item?
+    regions { $elems == @pending, $nxt.value == $elems }
+    def close() {}
+}
+
+def bytes(source : Existing[Item]) -> Buffer[u8] uses () {
+    return source.get().bytes();
+} ~> { ret == source$result.bytes }
+
+def read(source : Existing[Item]) uses () { print(bytes(source).[0] as i32); }
+
+def job(source : Existing[Item]) -> Coro uses () {
+    return Coro{read, source};
+} ~> { ret holds source }
+
+class Base {
+    abstract def read() -> i32 uses () ~> no_alias
+}
+
+class Fresh extends Existing[Item], Base {
+    def init() uses () {}
+    def get() -> Item uses () {
+        buffer = Buffer[u8]{1};
+        buffer.[0] = 23;
+        return Item{buffer};
+    }
+    def read() -> i32 uses () { return self.get().bytes().[0] as i32; }
+}
+
+def hidden() -> Base uses () { return Fresh{}; } ~> no_alias
+
+class Choice[T] {
+    @value : T
+    def init(@value : T) uses () {} ~> no_alias
+    def get(flag : i32) -> T uses () { return @value; } ~> { ret == @value }
+    def get(flag : bool) -> Item uses () {
+        buffer = Buffer[u8]{1};
+        buffer.[0] = 29;
+        return Item{buffer};
+    } ~> no_alias
+}
+
+def choose(flag : i32 | bool) uses () {
+    value = Choice[Item]{Held.hidden().get()}.get(flag);
+    print(value.bytes().[0] as i32);
+}
+
+buffer = bytes(Held.hidden());
+print(buffer.[0] as i32);
+value = Maker{}.get(Held.hidden());
+print(bytes(value).[0] as i32);
+pending = job(Held.hidden());
+pending.call();
+print(Maker{}.get(42));
+print(hidden().read());
+choose(1);
+choose(true);
+print(Built[i32]{47}.value());

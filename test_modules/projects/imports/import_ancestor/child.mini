@@ -1,0 +1,2 @@
+import parent.Parent;
+class Child extends Parent { def init() {} }

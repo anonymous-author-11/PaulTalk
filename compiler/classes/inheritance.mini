@@ -1,0 +1,98 @@
+import classes.override, classes.dispatch.selectors, slots, name_index;
+
+// Selector order is shared with method lookup. Each inherited view keeps its own
+// slots, but calls the implementation selected for the most-derived class.
+class InheritedMethods {
+    @layout : Selectors
+    @views : ClassScopes
+    @ranks : NameIndex[i32]
+    @symbols : NameIndex[bool]
+    @groups : Slots[Methods]
+    @count : i32
+
+    def init(@layout : Selectors, order : Array[String], @views : ClassScopes) {
+        @ranks = NameIndex{};
+        for (i, symbol) in order.enumerate() { @ranks.insert(symbol, i); }
+        @symbols = NameIndex{};
+        @groups = Slots{@layout.count()};
+        @count = 0;
+    }
+
+    def group(fn : Signature) -> Methods {
+        key = fn.selector_key();
+        index = @layout.index(key);
+        if index < 0 { err.raise("No selector for '${key}'."); }
+        group = @groups.get(index);
+        if group is Methods { return group; }
+        group = Methods{};
+        @groups.[index] = group;
+        return group;
+    }
+    def add(fn : Signature) {
+        seen = @symbols.get(fn.symbol());
+        if seen is bool and seen { return; }
+        methods = self.group(fn);
+        for (i, prior) in methods.enumerate() {
+            if not prior.params().corresponds(fn.params(), same_type) { continue; }
+            if self.alternatives(prior, fn) { continue; }
+            if self.rank(fn) >= self.rank(prior) { return; }
+            @symbols.[prior.symbol()] = false;
+            @symbols.[fn.symbol()] = true;
+            methods.[i] = fn;
+            return;
+        }
+        @symbols.[fn.symbol()] = true;
+        methods.append(fn);
+        @count = @count + 1;
+    }
+    def alternatives(left : Signature, right : Signature) -> bool {
+        if left.is_abstract() or right.is_abstract() { return false; }
+        if left is not MethodSignature or right is not MethodSignature { return false; }
+        if left.owner_symbol() == right.owner_symbol() { return true; }
+        first = left;
+        if self.rank(right) < self.rank(left) { first = right; }
+        return @views.[first.owner_symbol()].paths() is not Nil or first.bounds() is not Nil;
+    }
+    def rank(fn : Signature) -> i32 {
+        if fn is MethodSignature {
+            index = @ranks.get(fn.owner_symbol());
+            if index is i32 { return index; }
+        }
+        err.raise("Missing declaring class for '${fn.symbol()}'.");
+    }
+    // Selector indices are assigned from the oldest parent to the child.
+    // Vtable slots run the other way, with each family's arms kept together.
+    def ordered() -> Methods {
+        result = Methods{@count};
+        for i in @groups.indices().reversed() {
+            group = @groups.get(i);
+            if group is Nil { continue; }
+            start = result.size();
+            for fn in group { self.insert(result, start, fn); }
+        }
+        return result;
+    }
+    def insert(result : Methods, start : i32, fn : Signature) {
+        at = result.size();
+        result.append(fn);
+        while at > start {
+            previous = result.[at - 1];
+            if not self.precedes(fn, previous) { break; }
+            result.[at] = previous;
+            at = at - 1;
+        }
+        result.[at] = fn;
+    }
+    def precedes(left : Signature, right : Signature) -> bool {
+        if left is not MethodSignature or right is not MethodSignature { return false; }
+        return self.rank(left) < self.rank(right);
+    }
+}
+
+def shares_field(bases : Array[MethodTable], other : Array[MethodTable], name : String) -> bool {
+    for a in bases {
+        if not has_field(a.fields(), name) { continue; }
+        for b in other { if a.symbol() == b.symbol() { return true; } }
+    }
+    return false;
+}

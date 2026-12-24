@@ -1,0 +1,132 @@
+import nested, slots;
+
+no_export Observation, Interest;
+
+// A source may need several wakeups before it has a result. Poll only
+// from the consumer, never while the scheduler is walking registrations.
+class Selectable extends Resource {
+
+    abstract def poll() -> bool
+    abstract def watches(sources : Array[Notifier]) -> bool ~> { sources$elems holds self }
+
+}
+
+class Observation extends Selectable {
+    @condition : Notifier
+
+    def init(@condition : Notifier) {}
+    def poll() -> bool { return @condition.ready(); }
+    def release() { @condition.release(); }
+
+    def watches(sources : Array[Notifier]) -> bool {
+        sources.append(@condition);
+        return true;
+    }
+}
+
+class Interest[T] {
+    @source : Selectable
+    @value : T
+    getters @source, @value
+
+    def init(@source : Selectable, @value : T) {}
+
+}
+
+// Stable slots let the consumer change a single registration while other
+// operations are suspended. Removing a registration releases its source.
+class Selection[T] extends Resource {
+    @entries : Slots[Interest[T]]
+    @count : i32
+    @cursor : i32
+    @delivered : bool
+    @watches : Array[Notifier]
+    @signal : LoopSignal
+    @port : Port
+    regions { @signal.sources == @watches, @signal.port == @port }
+
+    def init(capacity : i32) {
+        @entries = Slots[Interest[T]]{capacity};
+        (@count, @cursor) = (0, 0);
+        @delivered = false;
+        @port = Port{};
+        @watches = Array{capacity};
+        @signal = LoopSignal{@watches, @port, nil, false};
+    }
+
+    def size() -> i32 { return @count; }
+    def ensure_open() { @port.ensure_open(); }
+    def has(index : i32) -> bool { return @entries.get(index) is not Nil; }
+    def selected() -> i32 { return @cursor - 1; }
+
+    def free_slot() -> i32 {
+        for i in @entries.indices() { if not self.has(i) { return i; } }
+        return @entries.extent();
+    }
+
+    def on(index : i32, condition : Notifier, value : T) {
+        self.set(index, Observation{condition}, value);
+    }
+    def add(source : Selectable, value : T) -> i32 {
+        index = self.free_slot();
+        self.set(index, source, value);
+        return index;
+    }
+    def set(index : i32, source : Selectable, value : T) {
+        self.ensure_open();
+        self.remove(index);
+        @entries.[index] = Interest[T]{source, value};
+        @count = @count + 1;
+    }
+    def remove(index : i32) {
+        item = @entries.get(index);
+        if item is Nil { return; }
+        @entries.[index] = nil;
+        @count = @count - 1;
+        item.source().release();
+    }
+    def next() -> T? {
+        // A continuously ready source must give other coroutines a turn.
+        if @delivered and @count > 0 { sched.yield(); }
+        @delivered = false;
+        while @count > 0 {
+            event = self.poll();
+            @delivered = event is not Nil;
+            if @delivered { return event; }
+            self.wait();
+        }
+        return nil;
+    }
+    def poll() -> T? {
+        for i in @entries.indices() {
+            if @cursor == @entries.extent() { @cursor = 0; }
+            item = @entries.get(@cursor);
+            @cursor = @cursor + 1;
+            if item is not Nil and item.source().poll() { return item.value(); }
+        }
+        return nil;
+    }
+    def wait() {
+        @watches.clear();
+        immediate = false;
+        for i in @entries.indices() {
+            item = @entries.get(i);
+            if item is not Nil and not item.source().watches(@watches) { immediate = true; }
+        }
+        if immediate {
+            sched.yield();
+            return;
+        }
+        taking signal = @signal { sched.wait(signal); }
+    }
+    def clear() {
+        for i in @entries.indices() { self.remove(i); }
+    }
+    def release() {
+        if @count == 0 {
+            @port.close();
+            return;
+        }
+        taking rest = self { rest.clear(); }
+    }
+}

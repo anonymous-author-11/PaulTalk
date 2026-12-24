@@ -1,0 +1,17 @@
+import io;
+
+class Title {
+    @word : String
+    @size : i32
+    getters @word, @size
+
+    def init(source : Text) {
+        (word, size) = (source.to_string(), source.byte_length());
+        @word = word;
+        @size = size;
+    }
+}
+
+title = Title{"fresh"};
+IO.print(title.word());
+IO.print(title.size());

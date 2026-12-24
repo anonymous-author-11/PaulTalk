@@ -1,0 +1,22 @@
+import array;
+
+// Schedule the longest jobs first. The indices refer to the caller's input order.
+def heaviest_first(weights : Array[i64]) -> Array[Pair[i64, i32]] {
+    order = Array[Pair[i64, i32]]{weights.size()};
+    for (i, weight) in weights.enumerate() { order.append(Pair{weight, i}); }
+    order.sort((a : Pair[i64, i32], b : Pair[i64, i32]) => { b.first().compare(a.first()); });
+    return order;
+}
+
+def split_work(weights : Array[i64], count : i32) -> Array[Array[i32]] {
+    totals = Buffer[i64]{count};
+    batches = Array[Array[i32]]{count};
+    for i in 0..count { batches.append([] of i32); }
+    for (weight, index) in heaviest_first(weights) {
+        worker = 0;
+        for i in 1..count { if totals.[i] < totals.[worker] { worker = i; } }
+        batches.[worker].append(index);
+        totals.[worker] = totals.[worker] + weight;
+    }
+    return batches;
+}

@@ -1,0 +1,14 @@
+class PairOps[T] {
+
+    def init() {}
+    def pair(a : T, b : T) -> Tuple[T, T] { return (a, b); }
+    def second(pair : Tuple[T, T]) -> T { return pair.[1]; }
+
+}
+
+class Numbers extends PairOps[i32] {}
+
+numbers = Numbers{};
+print(numbers.second(numbers.pair(17, 42)));
+other = PairOps[i64]{};
+print(other.second(other.pair(23 as i64, 71 as i64)) as i32);

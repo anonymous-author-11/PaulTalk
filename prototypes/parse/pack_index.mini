@@ -1,0 +1,50 @@
+import pack;
+import digest.sha256;
+
+// Two header words; each source has a 64-bit byte offset and a SHA-256 digest.
+class PackIndex {
+    @words : Buffer[i32]
+    @count : i32
+
+    def init(@count : i32) {
+        if @count < 0 or @count > (i32.max() / 4 - 2) / 10 { err.raise("Index too large."); }
+        @words = Buffer.new(2 + 10 * @count);
+        @words.[0] = 0x50544931;
+        @words.[1] = @count;
+    }
+
+    def bytes() -> i32 { return (2 + 10 * @count) * 4; }
+
+    def save(file : File) {
+        TreePack{file, 0}.write(@words, 2 + 10 * @count);
+    }
+    def load(file : File) {
+        TreePack{file, 0}.read(@words, 2 + 10 * @count);
+        if @words.[0] != 0x50544931 or @words.[1] != @count { err.raise("Invalid pack index."); }
+    }
+    def record(i : i32, offset : i64, source : String) {
+        pos = 2 + i * 10;
+        @words.[pos] = offset as i32;
+        @words.[pos + 1] = (offset >> 32) as i32;
+        digest = SHA256{source.bytes()}.digest();
+        for j in 0..8 { @words.[pos + 2 + j] = digest_word(digest, j); }
+    } ~> no_alias
+    def offset(i : i32, source : String) -> i64 {
+        pos = 2 + i * 10;
+        digest = SHA256{source.bytes()}.digest();
+        for j in 0..8 {
+            if @words.[pos + 2 + j] != digest_word(digest, j) { err.raise("Source changed."); }
+        }
+        low = (@words.[pos] as u32) as i64;
+        offset = low bit_or ((@words.[pos + 1] as i64) << 32);
+        if offset < self.bytes() { err.raise("Invalid tree offset."); }
+        return offset;
+    }
+}
+
+def digest_word(bytes : Array[u8], index : i32) -> i32 {
+    pos = index * 4;
+    low = (bytes.[pos] as i32) bit_or ((bytes.[pos + 1] as i32) << 8);
+    high = ((bytes.[pos + 2] as i32) << 16) bit_or ((bytes.[pos + 3] as i32) << 24);
+    return low bit_or high;
+}

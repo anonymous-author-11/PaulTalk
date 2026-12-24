@@ -1,0 +1,10 @@
+import leaf;
+
+class Child extends Parent {
+    @tag : i32
+
+    def init(@tag : i32)
+
+}
+
+def read() -> i32 { return Leaf{}.value(); }

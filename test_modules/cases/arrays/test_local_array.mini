@@ -1,0 +1,6 @@
+import array, io;
+def at_end(text : String) -> bool {
+    words = ["one", text];
+    return words.[1] == "two";
+} ~> no_alias
+IO.print(at_end("two"));

@@ -1,0 +1,38 @@
+import io.native, io.output, io.console;
+
+no_export io.native, io.output, io.console;
+
+// Borrow the process stream. Only changes to the terminal mode belong to this scope.
+class Terminal extends Resource {
+    @handle : i64
+    @mode : u32?
+    @restore : bool
+
+    def Self.stdout() -> Self { return Self{stdout_handle()}; }
+    def Self.stderr() -> Self { return Self{stderr_handle()}; }
+
+    def init(@handle : i64) {
+        @mode = console_mode(@handle);
+        @restore = false;
+    }
+
+    def interactive() -> bool { return @mode is u32; }
+
+    def enable_ansi() -> bool {
+        mode = @mode;
+        if mode is Nil { return false; }
+        ansi = ansi_mode(mode);
+        if @restore or ansi == mode { return true; }
+        @restore = set_console_mode(@handle, ansi);
+        return @restore;
+    }
+    def write(text : Text) {
+        if self.interactive() { write_console(@handle, text); }
+        else { text.write_to(Output{@handle}); }
+    } ~> no_alias
+    def release() {
+        mode = @mode;
+        if @restore and mode is u32 { set_console_mode(@handle, mode); }
+        @restore = false;
+    }
+}

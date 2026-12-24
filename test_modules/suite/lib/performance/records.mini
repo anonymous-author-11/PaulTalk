@@ -1,0 +1,118 @@
+import performance.baseline, performance.utc, runner.report;
+
+// Different reports may share an explicit performance output path.
+// Reserve it before starting the first timed run.
+class BenchmarkOutput extends Resource {
+    @path : Path
+    @lock : Path
+    getter @path
+
+    def init(directory : Path) {
+        file = directory / "perf.json";
+        output = setting("PTALK_PERF_RESULTS_FILE", file.to_string());
+        @path = FileSystem.current_dir() / output;
+        @lock = Path{"${@path}.running"};
+        FileSystem.create_dirs(@path.dirname());
+        FileSystem.create_dir(@lock);
+    } ~> all_alias
+
+    def release() { FileSystem.remove_dir(@lock); }
+
+}
+
+class BenchmarkLog {
+    @baseline : Baseline
+    @records : Array[String]
+    @runs : i32
+    @warmups : i32
+    @count : i32
+    getters @runs, @warmups
+    setter @count
+
+    def init(args : Arguments) {
+        @baseline = Baseline{};
+        @records = [];
+        @count = 0;
+        @runs = args.["runs"] into i32;
+        @warmups = args.["warmups"] into i32;
+        if not args.has("list") { @baseline.load(); }
+    } ~> all_alias
+
+    def limit() -> f64 { return @baseline.limit(); }
+
+    def regression(current : f64, reference : f64) -> bool {
+        return @baseline.regression(current, reference);
+    } ~> no_alias
+
+    def record(name : String, mode : String, series : Benchmark, process : Benchmark?) -> f64 {
+        median = series.median_ns() / 1_000_000_000.0;
+        average = series.mean_ns() / 1_000_000_000.0;
+        baseline = @baseline.duration(name, mode);
+        limit = @baseline.limit();
+        enabled = baseline is f64;
+        time = "null";
+        ratio = "null";
+        regression = false;
+        if baseline is f64 {
+            time = decimal(baseline);
+            ratio = decimal(median / baseline);
+            regression = self.regression(median, baseline);
+        }
+        samples = series.samples().map((n : i64) => { decimal(seconds(n)); });
+        row = String{};
+        out = TextWriter{row};
+        out << "{\"name\":${quoted(name)},\"mode\":${quoted(mode)},";
+        out << "\"median_seconds\":${decimal(median)},";
+        if process is Benchmark {
+            times = process.samples().map((n : i64) => { decimal(seconds(n)); });
+            out << "\"process_seconds\":[${",".join(times)}],";
+        }
+        out << "\"average_seconds\":${decimal(average)},\"baseline_seconds\":${time},";
+        out << "\"regression_ratio\":${ratio},\"max_regression_ratio\":${decimal(limit)},";
+        out << "\"regression_check_enabled\":${enabled},\"runs_seconds\":[${",".join(samples)}]}";
+        @records.append(row);
+        IO.print("${name}/${mode}  median ${median * 1000.0} ms");
+        if regression {
+            err.raise("${name}/${mode} took ${ratio}x its baseline. Limit ${limit}x.");
+        }
+        return median;
+    } ~> all_alias
+    def save(directory : Path, output : Path) {
+        if @records.is_empty() { return; }
+        metadata = self.metadata(directory);
+        text = "{\"meta\":${metadata},\"benchmarks\":[\n${",\n".join(@records)}\n]}\n";
+        FileSystem.write(output, text);
+        IO.print("Benchmark data in ${output}");
+    } ~> all_alias
+    def metadata(directory : Path) -> String {
+        id = setting("PROCESSOR_IDENTIFIER", "");
+        cpu = setting("PTALK_PERF_HOST_CPU", id);
+        commit = setting("GITHUB_SHA", "");
+        stamp = timestamp(directory / "events.jsonl");
+        result = String{};
+        out = TextWriter{result};
+        out << "{\"timestamp_utc\":${quoted(stamp)},\"runs_per_mode\":${@runs},";
+        out << "\"warmup_runs_per_mode\":${@warmups},\"platform\":${quoted(host_system())},";
+        out << "\"host_cpu\":${quoted(cpu)},\"git_sha\":${quoted(commit)},";
+        floor = decimal(@baseline.noise_floor());
+        out << "\"statistic\":\"median\",\"noise_floor_seconds\":${floor},";
+        out << "\"baseline_file\":${quoted(@baseline.path().to_string())},";
+        out << "\"max_regression_ratio\":${decimal(@baseline.limit())},";
+        out << "\"baseline_present\":${@baseline.present()},\"benchmark_count\":${@count}}";
+        return result;
+    }
+}
+
+extern def strftime(out : Buffer[u8], size : i64, format : Buffer[u8], utc : Buffer[u8]) -> i64
+
+// Date the report by the last recorded event, independent of the monotonic
+// clock used to measure elapsed time.
+def timestamp(events : Path) -> String {
+    time = Buffer[i64]{1};
+    time.[0] = FileSystem.info(events).modified().seconds();
+    output = Buffer[u8]{32};
+    format = "%Y-%m-%dT%H:%M:%SZ".c_string();
+    size = strftime(output, 32, format, utc_time(time));
+    if size == 0 { err.raise("Cannot format benchmark date."); }
+    return String.from_c_string(output);
+}

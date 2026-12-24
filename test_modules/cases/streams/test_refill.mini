@@ -1,0 +1,29 @@
+import io;
+
+class Store {
+    @item : String?
+    regions { all_alias(@item) }
+    getter @item
+    setter @item
+
+    def init() {}
+    def fill(value : String) { @item = value.copy(); } ~> no_alias
+    def replace(value : String?) { @item = value; } ~> { @item == value }
+
+}
+
+def refill(store : Store, value : String) {
+    store.replace(nil);
+    store.fill("first");
+    item = store.item();
+    if item is String { IO.print(item); }
+    store.item() = nil;
+    store.fill(value);
+}
+
+store = Store{};
+text = "second";
+refill(store, text);
+text.append_codepoint(33);
+item = store.item();
+if item is String { IO.print(item); }

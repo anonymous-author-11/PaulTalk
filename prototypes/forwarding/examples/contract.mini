@@ -1,0 +1,19 @@
+class Item {
+
+    def init()
+    def view() -> Item { return self; } ~> { ret == self }
+
+}
+
+class Wrapper extends Item {
+    @item : Item
+    regions { @item == self }
+    forwards @item
+
+    def init(@item : Item)
+
+}
+
+item = Item{};
+wrapper = Wrapper{item};
+print(wrapper.view() is Wrapper);

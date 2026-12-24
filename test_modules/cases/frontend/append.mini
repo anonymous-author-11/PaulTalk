@@ -1,0 +1,3 @@
+import text.output, string;
+
+def append(out : TextWriter, text : String) { out << text; }

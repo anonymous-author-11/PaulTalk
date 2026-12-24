@@ -1,0 +1,43 @@
+import spellings;
+import array;
+
+alias Binding = Tuple[i32, u8];
+
+class NameBindings {
+    @names : Spellings
+    @rows : Array[Array[Binding]]
+    @flags : Buffer[u8]
+    @selected : i32
+    getter @flags
+
+    def init(files : i32) {
+        @names = Spellings{};
+        @rows = Array{256};
+        @flags = Buffer.new(files);
+        @selected = -1;
+    }
+    def number(name : String) -> i32 {
+        id = @names.intern(name);
+        if id == @rows.size() { @rows.append([] of Binding); }
+        return id;
+    } ~> no_alias
+    def record(name : String, file : i32, flag : u8) {
+        id = self.number(name);
+        @rows.get_unchecked(id).append((file, flag));
+        if @selected == id { @flags.[file] = @flags.[file] bit_or flag; }
+    } ~> no_alias
+    def select(id : i32) {
+        if id == @selected { return; }
+        if @selected >= 0 { self.apply(@selected, false); }
+        self.apply(id, true);
+        @selected = id;
+    }
+    def apply(id : i32, selected : Bool) {
+        flags = @flags;
+        for fact in @rows.get_unchecked(id) {
+            (file, flag) = fact;
+            if selected { flags.[file] = flags.[file] bit_or flag; }
+            else { flags.[file] = 0; }
+        }
+    }
+}

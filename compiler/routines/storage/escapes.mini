@@ -1,0 +1,73 @@
+import routines.storage.locals, declarations.module, calls.method;
+
+// Check provenance and record which slots can supply the caller's result.
+// The definition graph decides which writes actually reach those uses.
+class Escapes {
+    @module : ModuleReader
+    @locals : Locals
+    @queue : Array[LocalSlot]
+    @checked : Buffer[bool]
+    @results : Buffer[bool]
+    getter @results
+
+    def init(@module : ModuleReader, @locals : Locals) {
+        @queue = Array[LocalSlot]{@locals.size()};
+        @checked = Buffer[bool]{@locals.size()};
+        @results = Buffer[bool]{@locals.size()};
+    }
+
+    def Self.check(module : ModuleReader, locals : Locals) -> Escapes? {
+        analysis : Escapes? = nil;
+        for var in locals {
+            if var is not LocalSlot { continue; }
+            site = var.returned();
+            if site is Nil { site = var.published(); }
+            if site is Nil { continue; }
+            if analysis is Nil { analysis = Escapes{module, locals}; }
+            analysis.trace(var, site);
+            if var.returned() is Syntax { analysis.result(var); }
+        }
+        return analysis;
+    }
+
+    def trace(root : LocalSlot, site : Syntax) {
+        self.enqueue(root, @checked);
+        while true {
+            slot = @queue.pop();
+            if slot is Nil { break; }
+            if slot.unproven() { self.unproven(site, root, slot); }
+            for index in slot.sources() { self.enqueue(@locals.[index], @checked); }
+        }
+    }
+    def unproven(site : Syntax, root : LocalSlot, slot : LocalSlot) {
+        name = root.name();
+        reason = "Unproven result lifetime.";
+        if not name.is_empty() { reason = "Unproven result lifetime for '${name}'."; }
+        note = "The result may refer to storage that expires when this call returns.";
+        if not slot.name().is_empty() and slot.name() != name {
+            note = "The result depends on '${slot.name()}', which may expire on return.";
+        }
+        @module.explain(site, reason, Advice{note, nil});
+    }
+
+    def result(root : LocalSlot) {
+        self.enqueue(root, @results);
+        while true {
+            slot = @queue.pop();
+            if slot is Nil { break; }
+            values = slot.definitions();
+            if values is Nil { continue; }
+            for value in values { self.include(value); }
+        }
+    }
+
+    def include(value : Expr) {
+        if value is Variable { self.enqueue(@locals.[value.slot()], @results); }
+    }
+
+    def enqueue(var : Variable, seen : Buffer[bool]) {
+        if var is not LocalSlot or seen.[var.slot()] { return; }
+        seen.[var.slot()] = true;
+        @queue.append(var);
+    }
+}

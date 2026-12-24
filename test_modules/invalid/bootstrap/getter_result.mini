@@ -1,0 +1,13 @@
+class A {}
+class B {}
+
+class Parent {
+
+    abstract def item() -> A
+
+}
+
+class Child extends Parent {
+    @item : B
+    getter @item
+}

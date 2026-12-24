@@ -1,0 +1,39 @@
+import std;
+
+class Box[T] {
+    @value : T
+
+    def init(@value : T) {}
+    def value() -> T { return @value; }
+
+}
+
+def twice(value : f32) -> f32 { return value + value; }
+def wide(value : f32) -> f64 { return value; }
+def widen(value : f32?) -> f64? { return value; }
+
+IO.print(sizeof(f32) == 4 and sizeof(f64) == 8);
+value = "1.25" into f32;
+IO.print(twice(value) == (2.5 as f32) and wide(value) == 1.25);
+IO.print((16777217 as f32 as f64) == 16777216.0);
+IO.print((1.0000000596046448 as f32) == (1.0 as f32));
+IO.print("1.000000059604644775390625000001".to_f32() > (1.0 as f32));
+IO.print("3.4028234663852886e38".to_f32() == f32.max());
+IO.print("1.401298464324817e-45".to_f32() > (0.0 as f32));
+IO.print("1e39".parse_f32() is Nil and "1e-50".parse_f32() is Nil);
+IO.print(1.0 / wide("-0".to_f32()) < f64.min());
+IO.print(Box{value}.value() == value);
+values = [value, twice(value)];
+IO.print(values.[1] == (2.5 as f32));
+bytes = Buffer[f32]{2};
+bytes.[0] = value;
+bytes.[1] = twice(bytes.[0]);
+IO.print(bytes.[1] == (2.5 as f32));
+result = widen(value);
+IO.print(result is f64 and result == 1.25);
+IO.print(widen(nil) is Nil);
+IO.print(Intrinsic.sqrt_f32(4.0 as f32) == (2.0 as f32));
+IO.print(1.0 / wide(-(0.0 as f32)) < f64.min());
+IO.print("${value}");
+IO.print(value);
+print(value);

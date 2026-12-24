@@ -3,15 +3,19 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/PDLInterp/IR/PDLInterp.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Support/LLVM.h"
+#include "Standalone/Rewrites.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 
 using namespace mlir;
@@ -74,6 +78,12 @@ static Attribute stringToSymbol(PatternRewriter &rewriter, Attribute attr) {
 static Type functionType(PatternRewriter &rewriter, TypeRange inputTypes, TypeRange outputTypes) {
   // Create the function type directly using get()
   return FunctionType::get(rewriter.getContext(), inputTypes, outputTypes);
+}
+
+static void copyMemoryAttrs(PatternRewriter &rewriter, Operation *source, Operation *target) {
+  for (StringRef name : {"tbaa", "alignment"}) {
+    if (auto attribute = source->getAttr(name)) target->setAttr(name, attribute);
+  }
 }
 
 static LogicalResult makeStruct(PatternRewriter &rewriter, PDLResultList &results, ArrayRef<PDLValue> args) {
@@ -289,6 +299,7 @@ static Value unwrapStruct(PatternRewriter &rewriter, Operation *op) {
     state.addOperands(gepOp.getResult());
     state.addTypes(elementType);
     Operation *unwrapOp = rewriter.create(state);
+    copyMemoryAttrs(rewriter, op, unwrapOp);
     
     // Insert value into result
     auto insertValue = rewriter.create<LLVM::InsertValueOp>(
@@ -358,18 +369,20 @@ static void lowerMemcpyStruct(PatternRewriter &rewriter, Operation *op) {
     OperationState memcpyState(op->getLoc(), "mid.memcpy");
     memcpyState.addOperands({sourceGep, destGep});
     memcpyState.addAttribute("type", TypeAttr::get(elementType));
-    rewriter.create(memcpyState);
+    auto copy = rewriter.create(memcpyState);
+    copyMemoryAttrs(rewriter, op, copy);
   }
 }
 
-static void storeOperandsInContainer(PatternRewriter &rewriter, Operation *op, TypeAttr typeAttr, Value destination) {
+static void storeOperandsInContainer(PatternRewriter &rewriter, Operation *op, TypeAttr typeAttr, Value destination, DictionaryAttr attributes) {
   auto operands = op->getOperands();
   auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
   auto containerType = typeAttr.getValue();
   for (size_t i = 0; i < op->getNumOperands(); i++) {
     SmallVector<LLVM::GEPArg, 2> indices{0, i};
     auto gepOp = rewriter.create<LLVM::GEPOp>(op->getLoc(), ptrType, containerType, destination, indices);
-    rewriter.create<LLVM::StoreOp>(op->getLoc(), op->getOperand(i), gepOp.getResult());
+    auto store = rewriter.create<LLVM::StoreOp>(op->getLoc(), op->getOperand(i), gepOp.getResult());
+    for (auto attribute : attributes) store->setAttr(attribute.getName(), attribute.getValue());
   }
 }
 
@@ -556,56 +569,30 @@ static void lowerContinue(PatternRewriter &rewriter, Operation *op) {
   rewriter.replaceOp(op, brOp);
 }
 
-static LogicalResult isNotInEntry(PatternRewriter &rewriter, Operation *op) {
-  // Find the enclosing FuncOp
-  func::FuncOp func = op->getParentOfType<func::FuncOp>();
-  if (!func) {
-    // No enclosing function means it's not in an entry block
-    return failure();
+static LogicalResult canHoistAlloca(PatternRewriter &rewriter, Operation *op) {
+  auto func = op->getParentOfType<func::FuncOp>();
+  auto *count = cast<LLVM::AllocaOp>(op).getArraySize().getDefiningOp();
+  if (!func || !isa_and_nonnull<LLVM::ConstantOp, arith::ConstantOp>(count)) return failure();
+  Block &entry = func.getBody().front();
+  if (op->getBlock() != &entry) return success();
+  for (Operation &before : entry) {
+    if (&before == op) return failure();
+    if (!isa<LLVM::AllocaOp>(before) && !before.hasTrait<OpTrait::ConstantLike>()) return success();
   }
-  // Get the entry block
-  Block *entryBlock = &func.getBody().front();
-  // Get the block containing the operation
-  Block *opBlock = op->getBlock();
-  // Return success if not in entry block, failure if it is
-  return success(opBlock != entryBlock);
+  return failure();
 }
 
 static void hoistAlloca(PatternRewriter &rewriter, Operation *op) {
-  // Find the enclosing FuncOp
-  func::FuncOp func = op->getParentOfType<func::FuncOp>();
-  // Get the entry block
-  Block *entryBlock = &func.getBody().front();
-  // Move operation to the beginning of the entry block
-  op->moveBefore(entryBlock, entryBlock->begin());
+  auto func = op->getParentOfType<func::FuncOp>();
+  Block &entry = func.getBody().front();
+  Operation *count = cast<LLVM::AllocaOp>(op).getArraySize().getDefiningOp();
+  // A later inlined call can split the entry block, so put allocations before calls too.
+  count->moveBefore(&entry, entry.begin());
+  op->moveAfter(count);
 }
 
-namespace {
-struct MyCustomPass : public PassWrapper<MyCustomPass, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MyCustomPass)
-
-  StringRef getArgument() const final { return "my-custom-pass"; }
-  StringRef getDescription() const final {
-    return "This is my custom pass!";
-  }
-  void getDependentDialects(DialectRegistry &registry) const override {
-    // Mark the pdl_interp dialect as a dependent. This is needed, because we
-    // create ops from that dialect as a part of the PDL-to-PDLInterp lowering.
-    registry.insert<pdl_interp::PDLInterpDialect>();
-  }
-  void runOnOperation() final {
-    ModuleOp module = getOperation();
-
-    // Two modules, one containing the
-    // patterns and one containing the operations to rewrite.
-    ModuleOp patternModule = module.lookupSymbol<ModuleOp>(
-        StringAttr::get(module->getContext(), "patterns"));
-    ModuleOp irModule = module.lookupSymbol<ModuleOp>(
-        StringAttr::get(module->getContext(), "ir"));
-    if (!patternModule || !irModule)
-      return;
-
-    RewritePatternSet patternList(module->getContext());
+static FrozenRewritePatternSet freezeRewrites(ModuleOp patternModule) {
+    RewritePatternSet patternList(patternModule.getContext());
 
     patternList.getPDLPatterns().registerConstraintFunction(
         "is_float", isFloat);
@@ -628,7 +615,7 @@ struct MyCustomPass : public PassWrapper<MyCustomPass, OperationPass<ModuleOp>> 
     patternList.getPDLPatterns().registerConstraintFunction(
         "is_empty_llvm_array", isEmptyLLVMArray);
     patternList.getPDLPatterns().registerConstraintFunction(
-        "not_in_entry", isNotInEntry);
+        "can_hoist_alloca", canHoistAlloca);
     patternList.getPDLPatterns().registerRewriteFunction(
         "count_elements", countElements);
     patternList.getPDLPatterns().registerRewriteFunction(
@@ -647,6 +634,8 @@ struct MyCustomPass : public PassWrapper<MyCustomPass, OperationPass<ModuleOp>> 
         "vtable_type", vtableType);
     patternList.getPDLPatterns().registerRewriteFunction(
         "function_type", functionType);
+    patternList.getPDLPatterns().registerRewriteFunction(
+        "copy_memory_attrs", copyMemoryAttrs);
     patternList.getPDLPatterns().registerRewriteFunction(
         "make_struct", makeStruct);
     patternList.getPDLPatterns().registerRewriteFunction(
@@ -690,12 +679,36 @@ struct MyCustomPass : public PassWrapper<MyCustomPass, OperationPass<ModuleOp>> 
     patternList.getPDLPatterns().registerRewriteFunction(
         "hoist_alloca", hoistAlloca);
 
-    patternModule.getOperation()->remove();
+    if (patternModule->getParentOp()) patternModule->remove();
     PDLPatternModule pdlPattern(patternModule);
     patternList.add(std::move(pdlPattern));
 
-    // Invoke the pattern driver with the provided patterns.
-    (void)applyPatternsAndFoldGreedily(irModule.getBodyRegion(), std::move(patternList));
+    return FrozenRewritePatternSet(std::move(patternList));
+}
+
+extern "C" void *ptalkCompileRewrites(MlirModule module) {
+  auto rules = unwrap(module);
+  rules.getContext()->loadDialect<pdl_interp::PDLInterpDialect, arith::ArithDialect,
+      cf::ControlFlowDialect, func::FuncDialect, LLVM::LLVMDialect, vector::VectorDialect>();
+  return new FrozenRewritePatternSet(freezeRewrites(rules));
+}
+
+namespace {
+struct MyCustomPass : public PassWrapper<MyCustomPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MyCustomPass)
+
+  StringRef getArgument() const final { return "my-custom-pass"; }
+  StringRef getDescription() const final { return "Apply the PaulTalk lowering patterns"; }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<pdl_interp::PDLInterpDialect, arith::ArithDialect, cf::ControlFlowDialect,
+        func::FuncDialect, LLVM::LLVMDialect, vector::VectorDialect>();
+  }
+  void runOnOperation() final {
+    ModuleOp module = getOperation();
+    auto rules = module.lookupSymbol<ModuleOp>("patterns");
+    auto ir = module.lookupSymbol<ModuleOp>("ir");
+    if (rules && ir)
+      (void)applyPatternsAndFoldGreedily(ir.getBodyRegion(), freezeRewrites(rules));
   }
 };
 } // namespace

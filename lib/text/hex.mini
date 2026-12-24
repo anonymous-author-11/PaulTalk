@@ -1,0 +1,19 @@
+import ascii, string;
+
+class Hex {
+
+    def Self.encode(bytes : Collection[u8]) -> String { return Self.encode(bytes, false); }
+    ~> no_alias
+
+    def Self.encode(bytes : Collection[u8], upper : bool) -> String {
+        size = 2 * bytes.size();
+        text = Buffer[u8]{size};
+        i = 0;
+        for byte in bytes {
+            text.[i] = ASCII.hex_digit(byte >> 4, upper);
+            text.[i + 1] = ASCII.hex_digit(byte, upper);
+            i = i + 2;
+        }
+        return String{text, size, size, size};
+    } ~> no_alias
+}

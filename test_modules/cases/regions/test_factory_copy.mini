@@ -1,0 +1,19 @@
+import path, lr.codec;
+
+class Paths {
+    @items : Array[Path]
+    getter @items
+
+    def init(input : String) {
+        data = Decoder{input};
+        count = data.count();
+        @items = Array{count};
+        for i in 0..count { @items.append(Path{data.text().to_string()}); }
+    }
+}
+
+data = Encoder{};
+data.number(3);
+for name in ["first", "second", "last"] { data.text(name); }
+paths = Paths{data.data()};
+for path in paths.items() { print(path.to_string()); }

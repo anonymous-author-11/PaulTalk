@@ -1,13 +1,15 @@
 import core;
 
+def path_list_separator() -> String { return ";"; } ~> no_alias
+
 def path_text(text : String) -> String { return text.replace("\\", "/"); }
 
 def path_root_length(text : String) -> i32 {
     bytes = text.bytes();
     size = bytes.size();
     if size >= 3 {
-        colon = bytes.[1] == (':' as i8);
-        slash = bytes.[2] == ('/' as i8);
+        colon = bytes.[1] == (':' as u8);
+        slash = bytes.[2] == ('/' as u8);
         if colon and slash { return 3; }
     }
     if not text.starts_with("//") {
@@ -15,9 +17,9 @@ def path_root_length(text : String) -> i32 {
         return 0;
     }
     cursor = 2;
-    while cursor < size and bytes.[cursor] != ('/' as i8) { cursor = cursor + 1; }
+    while cursor < size and bytes.[cursor] != ('/' as u8) { cursor = cursor + 1; }
     if cursor == size { return size; }
     cursor = cursor + 1;
-    while cursor < size and bytes.[cursor] != ('/' as i8) { cursor = cursor + 1; }
+    while cursor < size and bytes.[cursor] != ('/' as u8) { cursor = cursor + 1; }
     return cursor;
-} ~> no_alias
+}

@@ -1,0 +1,146 @@
+import references;
+
+class Routine {
+    @abi : Convention
+    @builder : i64
+    @refs : References
+    @output : i64
+    @empty : Buffer[u8]
+
+    def init(@abi : Convention, @builder : i64, entry : i64) {
+        @refs = References{@abi, @builder, entry};
+        @empty = Buffer[u8]{1};
+        @output = 0;
+    }
+    def rewrite(old : i64, fn : i64) {
+        entry = LLVMGetFirstBasicBlock(old);
+        inst = LLVMGetFirstInstruction(entry);
+        if old != fn { self.parameters(old, fn, inst); }
+        block = entry;
+        while block != 0 {
+            self.block(inst);
+            block = LLVMGetNextBasicBlock(block);
+            if block != 0 { inst = LLVMGetFirstInstruction(block); }
+        }
+        @refs.finish();
+        if old == fn { return; }
+        block = entry;
+        while block != 0 {
+            next = LLVMGetNextBasicBlock(block);
+            LLVMRemoveBasicBlockFromParent(block);
+            LLVMAppendExistingBasicBlock(fn, block);
+            block = next;
+        }
+    }
+    def block(inst : i64) {
+        while inst != 0 {
+            current = inst;
+            inst = LLVMGetNextInstruction(current);
+            self.instruction(current);
+        }
+    }
+    def instruction(inst : i64) {
+        // Rewriting can erase the instruction. Classify it before changing it.
+        if LLVMIsACallInst(inst) != 0 {
+            self.call(inst);
+            return;
+        }
+        if @output != 0 and LLVMIsAReturnInst(inst) != 0 {
+            self.finish(inst);
+            return;
+        }
+        if @abi.options().reuse() and LLVMIsAStoreInst(inst) != 0 { @refs.bind(inst); }
+    }
+    def parameters(old : i64, fn : i64, first : i64) {
+        original = LLVMGlobalGetValueType(old);
+        signature = LLVMGlobalGetValueType(fn);
+        size = LLVMCountParamTypes(original);
+        total = LLVMCountParamTypes(signature);
+        offset = result_offset(original, signature);
+        view = size + offset;
+        if offset != 0 { @output = LLVMGetParam(fn, 0); }
+        for i in 0..size {
+            arg = LLVMGetParam(old, i);
+            value = LLVMGetParam(fn, i + offset);
+            extra = 0 as i64;
+            if view < total and LLVMTypeOf(arg) == @abi.object() { extra = LLVMGetParam(fn, view); }
+            if extra != 0 { view = view + 1; }
+            if LLVMGetFirstUse(arg) == 0 { continue; }
+            @refs.before(first);
+            self.receive(arg, value, extra);
+        }
+    }
+    def receive(arg : i64, value : i64, view : i64) {
+        if LLVMTypeOf(arg) != @abi.object() {
+            LLVMReplaceAllUsesWith(arg, value);
+            return;
+        }
+        if view == 0 and @abi.options().direct() {
+            @refs.defer_read(arg, value);
+            return;
+        }
+        ref = @refs.read(value);
+        if view != 0 { ref = LLVMBuildInsertValue(@builder, ref, view, 3, @empty); }
+        LLVMReplaceAllUsesWith(arg, ref);
+    }
+    def call(inst : i64) {
+        original = LLVMGetCalledFunctionType(inst);
+        signature = @abi.signature(original);
+        if original == signature { return; }
+        total = LLVMCountParamTypes(signature);
+        offset = result_offset(original, signature);
+        args = Buffer[i64]{total};
+        if offset != 0 {
+            if @output != 0 and returned(inst) { args.[0] = @output; }
+            else { args.[0] = @refs.allocate(); }
+        }
+        self.arguments(inst, args, offset, total);
+        @refs.before(inst);
+        fn = LLVMGetCalledValue(inst);
+        call = LLVMBuildCall2(@builder, signature, fn, args, total, @empty);
+        if offset == 0 { LLVMReplaceAllUsesWith(inst, call); }
+        if offset != 0 and LLVMGetFirstUse(inst) != 0 {
+            @refs.result(inst, args.[0]);
+            if @abi.options().direct() { return; }
+        }
+        LLVMInstructionEraseFromParent(inst);
+    }
+    def arguments(inst : i64, args : Buffer[i64], offset : i32, total : i32) {
+        size = LLVMCountParamTypes(LLVMGetCalledFunctionType(inst));
+        view = size + offset;
+        for i in 0..size {
+            arg = LLVMGetOperand(inst, i);
+            args.[i + offset] = arg;
+            if LLVMTypeOf(arg) != @abi.object() { continue; }
+            @refs.before(inst);
+            if view < total { args.[view] = LLVMBuildExtractValue(@builder, arg, 3, @empty); }
+            if view < total { arg = original_view(arg); }
+            args.[i + offset] = @refs.address(arg, inst, view < total);
+            view = view + 1;
+        }
+    } ~> no_alias
+    def finish(inst : i64) {
+        @refs.before(inst);
+        @refs.write(@output, LLVMGetOperand(inst, 0), inst);
+        LLVMBuildRetVoid(@builder);
+        LLVMInstructionEraseFromParent(inst);
+    }
+}
+
+def transform(context : i64, module : i64, options : Options) {
+    abi = Convention{context, options};
+    builder = LLVMCreateBuilderInContext(context);
+    functions = [] of i64;
+    fn = LLVMGetFirstFunction(module);
+    while fn != 0 {
+        functions.append(fn);
+        fn = LLVMGetNextFunction(fn);
+    }
+    for old in functions {
+        replacement = abi.declare(module, old);
+        entry = LLVMGetFirstBasicBlock(old);
+        if entry != 0 { Routine{abi, builder, entry}.rewrite(old, replacement); }
+        if old != replacement { LLVMDeleteFunction(old); }
+    }
+    LLVMDisposeBuilder(builder);
+}

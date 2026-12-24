@@ -1,0 +1,21 @@
+import array;
+
+class Index {
+    @names : Array[String]
+    getter @names
+
+    def init(name : String, copies : Array[String]) {
+        @names = [];
+        for i in 0..2 {
+            item = name.copy();
+            copies.append(item);
+            @names.append(item);
+        }
+    } ~> { @names$elems == copies$elems }
+}
+
+copies = [] of String;
+index = Index{"a", copies};
+index.names().[0].append('b');
+print(copies.[0]);
+print(copies.[1]);

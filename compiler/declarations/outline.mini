@@ -1,0 +1,72 @@
+import text.codec, syntax.document;
+
+// A cached declaration contains a header, a summary and the syntax tree.
+// The summary and tree can be decoded independently, in either order.
+class InterfaceDecoder {
+    @input : Decoder
+    @table : Tables
+    @source : Source
+    @summary : Decoder?
+
+    def init(@input : Decoder, @table : Tables, @source : Source) {}
+
+    def split() {
+        size = @input.count();
+        @summary = @input.take(@input.remaining() - size);
+    }
+    def summary() -> Decoder {
+        data = @summary;
+        if data is Decoder { return data; }
+        err.raise("Missing declaration summary.");
+    }
+    def tree() -> Syntax {
+        input = @input;
+        count = input.number();
+        if count <= 0 or count > input.remaining() or count > i32.max() / 4 {
+            err.raise("Invalid declaration node count.");
+        }
+        result = SyntaxBuffer{count, count - 1};
+        self.decode(input, result, count);
+        nodes = NodeReader{@source.text(), result, @table};
+        return PagedDocument{nodes}.root();
+    }
+    def decode(input : Decoder, tree : SyntaxBuffer, limit : i32) {
+        (nodes, edges, sizes) = (tree.nodes(), tree.children(), @table.lengths());
+        grammar = @table.parser().grammar();
+        (rules, terminals) = (grammar.rules().size(), grammar.terminals());
+        stack = Buffer[i32]{limit};
+        (used, links, top) = (0, 0, 0);
+        bytes = @source.text().byte_length();
+        while used < limit {
+            kind = input.number();
+            invalid = kind >= rules or (kind < -terminals and kind != i32.min());
+            if invalid { err.raise("Bad rule."); }
+            size = 0;
+            if kind >= 0 { size = sizes.[kind]; }
+            if size > top { err.raise("Missing declaration children."); }
+            top = top - size;
+            (start, end) = (0, 0);
+            if size == 0 { start = input.number(); }
+            else { start = nodes.[stack.[top] * 4 + 1]; }
+            end = start;
+            if kind == i32.min() { end = input.number(); }
+            else { if kind < 0 { end = start + input.number(); } }
+            if size > 0 { end = nodes.[stack.[top + size - 1] * 4 + 2]; }
+            if start < 0 or end < start or end > bytes { err.raise("Invalid declaration span."); }
+            pos = used * 4;
+            nodes.[pos] = kind;
+            nodes.[pos + 1] = start;
+            nodes.[pos + 2] = end;
+            nodes.[pos + 3] = links;
+            edges.copy_from(stack, top, links, size);
+            links = links + size;
+            stack.[top] = used;
+            top = top + 1;
+            used = used + 1;
+        }
+        if top != 1 or links != limit - 1 or not input.done() {
+            err.raise("Incomplete module interface.");
+        }
+        tree.finish(used, links);
+    }
+}

@@ -1,0 +1,5 @@
+import std;
+import util;
+import other;
+value = util.make();
+d = {value: 1};

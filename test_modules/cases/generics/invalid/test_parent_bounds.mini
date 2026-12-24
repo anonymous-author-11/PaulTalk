@@ -1,0 +1,5 @@
+    class Plain { def init() }
+    class Label { def label() -> i32 { return 1; } }
+    class Box[T] extends (Label where T <: Hashable) { def init() }
+
+def take(value : Label) {} take(Box[Plain]{});

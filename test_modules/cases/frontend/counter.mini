@@ -1,0 +1,20 @@
+class Counter {
+    @next : i32
+
+    def init(@next : i32) {}
+    def Self.at(n : i32) -> Self { return Self{n}; }
+
+    def take() -> i32 {
+        old = @next;
+        @next = old + 1;
+        return old;
+    }
+}
+
+class CounterCopy extends Counter {
+
+    def init(other : Counter) { @next = other.take(); }
+
+}
+
+def copy_counter(other : Counter) -> CounterCopy { return CounterCopy{other}; }

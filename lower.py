@@ -11,7 +11,8 @@ from xdsl.pattern_rewriter import (
 )
 from typing import List
 from xdsl.dialects import llvm, arith, memref, pdl
-from xdsl.traits import SymbolTable
+from xdsl.dialects.experimental.math import FPowIOp, IPowIOp, PowFOp
+from xdsl.traits import SymbolTable, is_side_effect_free
 from xdsl.dialects.builtin import (
     ModuleOp,
     IntegerAttr,
@@ -36,16 +37,28 @@ from xdsl.dialects import scf, func, builtin, cf, memref, vector
 from xdsl.printer import Printer
 from utils import builtin_types, vtable_buffer_size
 from itertools import chain
+from type_codegen import LowerTypeComparison
 import random
 
 TBAATagAttr = UnregisteredAttr.with_name_and_type("llvm.tbaa_tag", False)
-BUFFER_TBAA_ROOT = '#llvm.tbaa_root<id = "PaulTalk storage">'
-BUFFER_HEADER_TYPE = f'#llvm.tbaa_type_desc<id = "PaulTalk buffer header", members = {{<{BUFFER_TBAA_ROOT}, 0>}}>'
-BUFFER_PAYLOAD_TYPE = f'#llvm.tbaa_type_desc<id = "PaulTalk buffer payload", members = {{<{BUFFER_TBAA_ROOT}, 0>}}>'
-BUFFER_HEADER_TAG = f"base_type = {BUFFER_HEADER_TYPE}, access_type = {BUFFER_HEADER_TYPE}, offset = 0"
-BUFFER_PAYLOAD_TAG = f"base_type = {BUFFER_PAYLOAD_TYPE}, access_type = {BUFFER_PAYLOAD_TYPE}, offset = 0"
-BUFFER_HEADER_TBAA = ArrayAttr([TBAATagAttr("llvm.tbaa_tag", False, False, BUFFER_HEADER_TAG)])
-BUFFER_PAYLOAD_TBAA = ArrayAttr([TBAATagAttr("llvm.tbaa_tag", False, False, BUFFER_PAYLOAD_TAG)])
+
+def tbaa_type(name, parent):
+    return f'#llvm.tbaa_type_desc<id = "{name}", members = {{<{parent}, 0>}}>'
+
+def tbaa_tag(typ):
+    tag = f"base_type = {typ}, access_type = {typ}, offset = 0"
+    return ArrayAttr([TBAATagAttr("llvm.tbaa_tag", False, False, tag)])
+
+# These parent nodes must match the runtime .ll files structurally, including zero offsets.
+DATA_TBAA_TYPE = tbaa_type("data memory", '#llvm.tbaa_root<id = "coroutine memory">')
+PUBLISHED_TBAA_TYPE = tbaa_type("published memory", DATA_TBAA_TYPE)
+PROGRAM_TBAA_TYPE = tbaa_type("program", PUBLISHED_TBAA_TYPE)
+PROGRAM_TBAA = tbaa_tag(PROGRAM_TBAA_TYPE)
+FIELD_TBAA = tbaa_tag(tbaa_type("object fields", PROGRAM_TBAA_TYPE))
+BUFFER_HEADER_TBAA = tbaa_tag(tbaa_type("PaulTalk buffer header", PROGRAM_TBAA_TYPE))
+BUFFER_PAYLOAD_TBAA = tbaa_tag(tbaa_type("PaulTalk buffer payload", PROGRAM_TBAA_TYPE))
+HANDLER_TBAA = tbaa_tag(tbaa_type("handler values", '#llvm.tbaa_root<id = "coroutine memory">'))
+REGION_TBAA = tbaa_tag(tbaa_type("region handle", tbaa_type("private", PUBLISHED_TBAA_TYPE)))
 
 def get_parent_module(op):
     parent = op.parent_op()
@@ -118,20 +131,66 @@ class LowerHi(ModulePass):
         self.context.load_dialect(llvm.LLVM)
 
     def apply(self, ctx: MLContext, op: ModuleOp) -> None:
-        walker = PatternRewriteWalker(
-            GreedyRewritePatternApplier([
-                LowerReabstract(),
-                LowerTupleCast(),
-                LowerCast(),
-                LowerIntToFloat(),
-                LowerWidenInt(),
-                LowerArithmetic(),
-                LowerLogical(),
-                LowerComparison()
-            ]),
-            apply_recursively=True
-        )
+        patterns = [
+            LowerReabstract(), LowerTupleCast(), LowerCast(), LowerIntToFloat(),
+            LowerWidenInt(), LowerArithmetic(), LowerLogical(), LowerComparison(),
+        ]
+        walker = PatternRewriteWalker(GreedyRewritePatternApplier(patterns), apply_recursively=True)
         walker.rewrite_module(op)
+
+class LowerBufferCopy(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: BufferSetOp, rewriter: PatternRewriter):
+        view = op.value.owner
+        source = view
+        if isinstance(view, ToFatPtrOp):
+            if view.from_typ_name != StringAttr("any_typ") or view.to_typ_name != view.from_typ_name: return
+            if len(view.result.uses) != 1: return
+            source = view.operand.owner
+        if not isinstance(source, BufferGetOp) or len(source.result.uses) != 1: return
+        if source.parameterization is None or op.parameterization is None: return
+        if source.typ != op.typ or source.parent_block() is not op.parent_block(): return
+        start = source
+        if source.parameterization is not op.parameterization:
+            first = source.parameterization.owner
+            second = op.parameterization.owner
+            if not isinstance(first, GetTypeFieldOp) or not isinstance(second, GetTypeFieldOp): return
+            if first.attributes != second.attributes or first.operands != second.operands: return
+            if first.parent_block() is not op.parent_block() or second.parent_block() is not op.parent_block(): return
+            start = first
+        if not self.read_only_between(start, op): return
+
+        size = SizeOp.make(source.parameterization)
+        index = DenseArrayBase.from_list(IntegerType(64), [0])
+        width = llvm.ExtractValueOp(index, size.results[0], IntegerType(64))
+        ptr = llvm.LLVMPointerType.opaque()
+        old = BufferIndexationOp.create(operands=[source.receiver, source.index, width.results[0]], result_types=[ptr])
+        new = BufferIndexationOp.create(operands=[op.receiver, op.index, width.results[0]], result_types=[ptr])
+        copy = BufferCopyOp.create(operands=[old.result, new.result, width.results[0]])
+        # Capture the source address at the read, and preserve overlap semantics at the write.
+        rewriter.insert_op_before([size, width, old], source)
+        rewriter.replace_matched_op([new, copy])
+        if view is not source: rewriter.erase_op(view)
+        rewriter.erase_op(source)
+
+    def read_only_between(self, first, last):
+        fresh = set()
+        current = first
+        while current is not None and current is not last:
+            if isinstance(current, (AllocateOp, WrapOp, ParameterizationsArrayOp)): fresh.update(current.results)
+            elif not self.read_only(current, fresh): return False
+            current = current.next_op
+        return current is last
+
+    def read_only(self, op, fresh):
+        if isinstance(op, llvm.StoreOp):
+            if op.volatile_ or op.ordering and op.ordering.value.data: return False
+            return op.ptr in fresh
+        types = (
+            BufferGetOp, GetFieldOp, GetTypeFieldOp, ToFatPtrOp, UnwrapOp, AddrOfOp, ParameterizationOp,
+            arith.ExtSIOp, arith.ExtUIOp, arith.TruncIOp,
+        )
+        return isinstance(op, types) or is_side_effect_free(op)
 
 class LowerTypes(ModulePass):
     name = "lower-types"
@@ -141,25 +200,12 @@ class LowerTypes(ModulePass):
         self.context.load_dialect(llvm.LLVM)
 
     def apply(self, ctx: MLContext, op: ModuleOp) -> None:
-        walker = PatternRewriteWalker(
-            GreedyRewritePatternApplier([
-                LowerInteger(),
-                LowerBool(),
-                LowerFloat(),
-                LowerNil(),
-                LowerFatPtr(),
-                LowerAny(),
-                LowerReifiedType(),
-                LowerTuple(),
-                LowerTypeParam(),
-                LowerCoroutine(),
-                LowerFunction(),
-                LowerBuffer(),
-                LowerUnion(),
-                LowerIntersection()
-            ]),
-            apply_recursively=True
-        )
+        patterns = [
+            LowerInteger(), LowerBool(), LowerFloat(), LowerNil(), LowerFatPtr(), LowerAny(), LowerReifiedType(),
+            LowerTuple(), LowerTypeParam(), LowerCoroutine(), LowerCoro(), LowerFunction(), LowerBuffer(),
+            LowerUnion(), LowerIntersection(),
+        ]
+        walker = PatternRewriteWalker(GreedyRewritePatternApplier(patterns), apply_recursively=True)
         walker.rewrite_module(op)
 
 class LowerControlFlow(ModulePass):
@@ -171,11 +217,13 @@ class LowerControlFlow(ModulePass):
 
     def apply(self, ctx: MLContext, op: ModuleOp) -> None:
         patterns = [
+            LowerBufferCopy(),
+            LowerEffectInvoke(),
+            LowerResource(),
             LowerMain(),
             LowerIf(),
             LowerWhile(),
-            LowerBreak(),
-            LowerContinue(),
+            LowerLoopTransfer(),
             LowerMethodCall(),
         ]
         applier = GreedyRewritePatternApplier(patterns)
@@ -192,17 +240,16 @@ class LowerMid(ModulePass):
     def apply(self, ctx: MLContext, op: ModuleOp) -> None:
         patterns = [
             LowerUnionize(),
-            LowerFuncDef(),
-            LowerGetterDef(),
-            LowerSetterDef(),
-            LowerAccessorDef(),
+            LowerReUnionize(),
+            LowerEffectsApi(),
+            LowerCopyHandler(),
+            LowerEffectFence(),
+            LowerCreateCoro(),
+            LowerCoroStart(),
+            LowerCoroEntry(),
+            LowerCoroInputRegion(),
             LowerTypeAccessorDef(),
-            LowerFieldAccess(),
-            LowerGetField(),
             LowerGetRegion(),
-            LowerGetHiddenRegion(),
-            LowerSetField(),
-            LowerGetTypeField(),
             LowerRegionOfBuffer(),
             LowerRegionOfCoroutine(),
             LowerCoroutineRegionSlot(),
@@ -213,24 +260,15 @@ class LowerMid(ModulePass):
             LowerCoroGetResult(),
             LowerCheckFlag(),
             LowerParameterization(),
+            LowerTypeComparison(),
             LowerPrint(),
-            LowerTypeDef(),
-            LowerTypeIntegersTable(),
-            LowerTypePtrsTable(),
-            LowerVtable(),
-            LowerHashTable(),
-            LowerOffsetTable(),
             LowerLiteral(),
-            LowerDataSizeDef(),
             LowerBoxDef(),
             LowerBoxUnionDef(),
             LowerNew(),
             LowerUnboxDef(),
-            LowerFormat(),
-            LowerSnprintf(),
             #LowerDataSize(),
             #LowerSize(),
-            LowerCreateBuffer(),
             #LowerParameterizationIndexation(),
             #LowerParameterizationsArray(),
             #LowerGlobalFptr(),
@@ -247,7 +285,6 @@ class LowerMid(ModulePass):
             #LowerPrintF(),
             #LowerUnbox(),
             #LowerToFatPtr(),
-            #LowerReUnionize(),
             #LowerTypID(),
             #LowerRefer(),
             #LowerFieldAccess(),
@@ -326,6 +363,11 @@ class LowerTuple(TypeConversionPattern):
     def convert_type(self, typ: Tuple):
         return llvm.LLVMPointerType.opaque()
 
+class LowerCoro(TypeConversionPattern):
+    @attr_type_rewrite_pattern
+    def convert_type(self, typ: Coro):
+        return llvm.LLVMPointerType.opaque()
+
 class LowerCoroutine(TypeConversionPattern):
     @attr_type_rewrite_pattern
     def convert_type(self, typ: Coroutine):
@@ -354,6 +396,13 @@ class LowerIntersection(TypeConversionPattern):
 class LowerCast(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CastOp, rewriter: PatternRewriter):
+        if op.setup:
+            value = op.setup.block.last_op.results[0]
+            rewriter.inline_block_before_matched_op(op.setup.block)
+            cast = CastOp.make(value, value.type, op.to_typ, op.region)
+            if op.output_region_map is not None: cast.attributes["output_region_map"] = op.output_region_map
+            rewriter.replace_matched_op(cast)
+            return
         to_typ = op.to_typ
         from_typ = op.from_typ
         operand = op.operand
@@ -361,15 +410,23 @@ class LowerCast(RewritePattern):
             "from_typ":from_typ.base_typ(),"to_typ":to_typ.base_typ(),"from_typ_name":from_typ.symbol(), "to_typ_name":to_typ.symbol()
         }
 
-        type_param_base = TypeParameter.make("", "").base_typ()
-        tp_like = lambda t: t.base_typ() == type_param_base or t.base_typ() == Union.from_list([FatPtr.basic("")]).base_typ()
-        should_box = (isinstance(to_typ, TypeParameter) or is_named_fatptr(to_typ, "Object")) and (not isinstance(from_typ, FatPtr)) and not tp_like(from_typ)
-        should_unbox = (isinstance(from_typ, TypeParameter) or is_named_fatptr(from_typ, "Object")) and (not isinstance(to_typ, FatPtr)) and not tp_like(to_typ)
+        if isinstance(to_typ, (Integer, Float, Union)) and self.convert_union(op, rewriter): return
+
+        reference_member = isinstance(from_typ, Union) and isinstance(to_typ, FatPtr) and to_typ in from_typ.types
+        should_box = needs_boxing(from_typ, to_typ) and not reference_member
+        union_reference = isinstance(from_typ, FatPtr) and isinstance(to_typ, Union)
+        should_unbox = isinstance(from_typ, (TypeParameter, Any, FatPtr)) and not boxed_type(to_typ) and not union_reference
         
         if should_box:
+            if isinstance(to_typ, Union): attr_dict["to_typ_name"] = Any().symbol()
             attr_dict["from_typ_size"] = IntegerAttr.from_int_and_width(type_size(from_typ), 32)
-            box_op = BoxOp.create(operands=[operand], result_types=[to_typ], attributes=attr_dict)
+            box_op = BoxOp.build(operands=[operand, op.region], result_types=[to_typ], attributes=attr_dict)
             rewriter.replace_matched_op(box_op)
+            return
+        if isinstance(from_typ, TypeParameter) and isinstance(op.source_bound, Integer) and isinstance(to_typ, (Integer, Union)):
+            unbox = UnboxOp.exact(operand, op.source_bound)
+            widen = CastOp.make(unbox.results[0], op.source_bound, to_typ)
+            rewriter.replace_matched_op([unbox, widen])
             return
         if should_unbox:
             attr_dict["to_typ_size"] = IntegerAttr.from_int_and_width(type_size(to_typ), 32)
@@ -382,7 +439,7 @@ class LowerCast(RewritePattern):
             rewriter.replace_matched_op(reabstract_op)
             return
         
-        if isinstance(to_typ, FatPtr) or isinstance(to_typ, TypeParameter):
+        if isinstance(to_typ, (FatPtr, TypeParameter, Coro, Any)):
             to_fat_ptr_op = ToFatPtrOp.create(operands=[operand], result_types=[to_typ], attributes=attr_dict)
             rewriter.replace_matched_op(to_fat_ptr_op)
             return 
@@ -391,18 +448,18 @@ class LowerCast(RewritePattern):
         from_union = isinstance(from_typ, Union) or isinstance(from_typ, TypeParameter)
         to_union = isinstance(to_typ, Union)
 
-        if same_type or (isinstance(from_typ, FatPtr) and to_union):
+        if same_type:
             cast_op = builtin.UnrealizedConversionCastOp.create(operands=[operand], result_types=[to_typ])
             rewriter.replace_matched_op(cast_op)
             return 
 
         is_tuple_cast = isinstance(from_typ, Tuple) and isinstance(to_typ, Tuple)
         if is_tuple_cast:
-            tuple_cast_op = TupleCastOp.make(operand, from_typ, to_typ)
+            tuple_cast_op = TupleCastOp.make(operand, from_typ, to_typ, op.region)
             rewriter.replace_matched_op(tuple_cast_op)
             return 
         
-        if from_union and to_union:
+        if (from_union or isinstance(from_typ, (FatPtr, Coro))) and to_union:
             reunionize_op = ReUnionizeOp.create(operands=[operand], attributes=attr_dict, result_types=[to_typ])
             rewriter.replace_matched_op(reunionize_op)
             return 
@@ -442,13 +499,91 @@ class LowerCast(RewritePattern):
             rewriter.replace_matched_op(widen_op)
             return 
 
-        if from_integer and to_typ == Float():
+        if from_integer and isinstance(to_typ, Function):
+            address = UnwrapOp.create(operands=[operand], result_types=[from_typ.base_typ()])
+            pointer = llvm.IntToPtrOp(address.results[0])
+            function = WrapOp.make(pointer.results[0], to_typ)
+            rewriter.replace_matched_op([address, pointer, function])
+            return
+
+        if isinstance(from_typ, Float) and isinstance(to_typ, Float):
+            number = UnwrapOp.create(operands=[operand], result_types=[from_typ.base_typ()])
+            convert = arith.ExtFOp if from_typ.bitwidth < to_typ.bitwidth else arith.TruncFOp
+            cast = convert(number.results[0], to_typ.base_typ())
+            rewriter.replace_matched_op([number, cast, WrapOp.make(cast.results[0], to_typ)])
+            return
+
+        if from_integer and isinstance(to_typ, Float):
             attr_dict = {"from_typ":op.from_typ, "to_typ":op.to_typ}
             to_float_op = IntToFloatOp.create(operands=[operand], result_types=[to_typ], attributes=attr_dict)
             rewriter.replace_matched_op(to_float_op)
             return 
 
         raise Exception(f"cast from {from_typ} to {to_typ} not accounted for")
+
+    @staticmethod
+    def numeric_target(source, target):
+        if not isinstance(target, Union): return None
+        if not isinstance(source, (Integer, Float)) or source in target.types.data: return None
+        numbers = [typ for typ in target.types.data if type(typ) is type(source)]
+        if isinstance(source, Integer): numbers = [typ for typ in numbers if typ.signedness == source.signedness]
+        wider = [typ for typ in numbers if typ.bitwidth > source.bitwidth]
+        return min(wider, key=lambda typ: typ.bitwidth, default=None)
+
+    def convert_union(self, op, rewriter):
+        member = nullable_tuple(op.to_typ)
+        if member is not None and self.convert_tuple_member(op, member, rewriter): return True
+        target = self.numeric_target(op.from_typ, op.to_typ)
+        if target is not None:
+            converted = CastOp.make(op.operand, op.from_typ, target)
+            boxed = CastOp.make(converted.results[0], target, op.to_typ, op.region)
+            rewriter.replace_matched_op([converted, boxed])
+            return True
+        if not isinstance(op.from_typ, Union): return False
+        if isinstance(op.to_typ, (Integer, Float)):
+            sources = list(op.from_typ.types.data)
+            if any(type(typ) is not type(op.to_typ) for typ in sources): return False
+            if isinstance(op.to_typ, Integer) and any(typ.signedness != op.to_typ.signedness for typ in sources): return False
+            if any(typ.bitwidth > op.to_typ.bitwidth for typ in sources): return False
+            value = NarrowOp.make(op.operand, op.from_typ, sources.pop(0))
+            result = CastOp.make(value.results[0], value.results[0].type, op.to_typ)
+            ops = [value, result]
+        else:
+            sources = [typ for typ in op.from_typ.types.data if self.numeric_target(typ, op.to_typ) is not None]
+            if not sources: return False
+            attrs = {"from_typ":op.from_typ.base_typ(), "to_typ":op.to_typ.base_typ()}
+            attrs.update(from_typ_name=op.from_typ.symbol(), to_typ_name=op.to_typ.symbol())
+            result = ReUnionizeOp.create(operands=[op.operand], attributes=attrs, result_types=[op.to_typ])
+            ops = [result]
+        for source in sources:
+            value = NarrowOp.make(op.operand, op.from_typ, source)
+            converted = CastOp.make(value.results[0], source, op.to_typ, op.region)
+            check = CheckFlagOp.make(op.operand, op.from_typ, source)
+            flag = UnwrapOp.create(operands=[check.results[0]], result_types=[IntegerType(1)])
+            result = arith.Select(flag.results[0], converted.results[0], result.results[0])
+            ops.extend([value, converted, check, flag, result])
+        rewriter.replace_matched_op(ops)
+        return True
+
+    def convert_tuple_member(self, op, member, rewriter):
+        source = op.from_typ
+        if isinstance(source, Tuple) and source != member:
+            value = CastOp.make(op.operand, source, member, op.region)
+            union = UnionizeOp.make(value.result, member, op.to_typ)
+            rewriter.replace_matched_op([value, union])
+            return True
+        item = nullable_tuple(source)
+        if item is None or item == member: return False
+        check = CheckFlagOp.make(op.operand, source, Nil())
+        flag = UnwrapOp.create(operands=[check.result], result_types=[IntegerType(1)])
+        empty = NarrowOp.make(op.operand, source, Nil())
+        nil = UnionizeOp.make(empty.result, Nil(), op.to_typ)
+        value = NarrowOp.make(op.operand, source, item)
+        widened = CastOp.make(value.result, item, member, op.region)
+        full = UnionizeOp.make(widened.result, member, op.to_typ)
+        branch = scf.If(flag, [op.to_typ], [empty, nil, scf.Yield(nil)], [value, widened, full, scf.Yield(full)])
+        rewriter.replace_matched_op([check, flag, branch])
+        return True
 
 class LowerWidenInt(RewritePattern):
     @op_type_rewrite_pattern
@@ -475,12 +610,39 @@ class LowerIntToFloat(RewritePattern):
         rewriter.replace_matched_op(alloca)
 
 class LowerReabstract(RewritePattern):
+    def constant_function(self, op):
+        operand = op.operand
+        point = op
+        readers = (ReabstractOp, ReferOp, llvm.LoadOp)
+        while isinstance(operand.owner, ReferOp):
+            if any(not isinstance(use.operation, readers) for use in operand.uses): return None
+            point = operand.owner
+            operand = point.value
+        if isinstance(operand.owner, WrapOp):
+            if any(not isinstance(use.operation, readers) for use in operand.uses): return None
+            value = operand.owner.operand.owner
+            return value.global_name if isinstance(value, AddrOfOp) else None
+        if not isinstance(operand.owner, AllocateOp): return None
+        stores = []
+        for use in operand.uses:
+            user = use.operation
+            if isinstance(user, llvm.StoreOp) and user.ptr is operand: stores.append(user)
+            elif not isinstance(user, readers): return None
+        if len(stores) != 1: return None
+        store = stores[0]
+        if store.parent_block() is not point.parent_block(): return None
+        if not isinstance(store.value.owner, AddrOfOp): return None
+        current = store.next_op
+        while current is not None and current is not point: current = current.next_op
+        return store.value.owner.global_name if current is point else None
+
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: ReabstractOp, rewriter: PatternRewriter):
 
         from_typ = op.from_typ
         to_typ = op.to_typ
         operand = op.operand
+        target = self.constant_function(op)
 
         attr_dict = {
             "from_typ":from_typ.base_typ(),"to_typ":to_typ.base_typ(),"from_typ_name":from_typ.symbol(), "to_typ_name":to_typ.symbol()
@@ -497,13 +659,18 @@ class LowerReabstract(RewritePattern):
         unwraps = [UnwrapOp.create(operands=[casts[i].results[0]], result_types=[from_typ.param_types.data[i].base_typ()]) for (i, arg) in enumerate(args)]
         attr_dict = {"ret_type":from_typ.return_type.base_typ() if has_return else llvm.LLVMVoidType()}
         result_types = [] if not has_return else [from_typ.return_type]
-        fptr = f_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
+        if target is None:
+            fptr = f_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
+        else:
+            address = AddrOfOp.from_symbol(target)
+            f_block.add_op(address)
+            fptr = address.results[0]
         operands = [fptr, *[x.results[0] for x in unwraps]]
         call = FPtrCallOp.create(operands=operands, attributes=attr_dict, result_types=result_types)
         frame = None
         output_regions = []
         if op.output_region_map:
-            output_regions = [OutputRegionOp.make(index) for index in op.output_region_map.as_tuple()]
+            output_regions = [OutputRegionSlotOp.make(index) for index in op.output_region_map.as_tuple()]
             frame = SetOutputRegionFrameOp.make([region.results[0] for region in output_regions])
         f_block.add_ops([*wraps, *casts, *unwraps, *output_regions])
         if frame: f_block.add_op(frame)
@@ -516,37 +683,27 @@ class LowerReabstract(RewritePattern):
         f_block.add_op(func.Return(unwrap.results[0]) if has_return else func.Return())
         f_body = Region([f_block])
         value_attrs = [DictionaryAttr({}) for _ in to_typ.param_types.data]
-        arg_attrs = [DictionaryAttr({"llvm.nest":UnitAttr()}), *value_attrs]
+        arg_attrs = value_attrs if target is not None else [DictionaryAttr({"llvm.nest":UnitAttr()}), *value_attrs]
         dict_ary = ArrayAttr(arg_attrs)
         inputs = [t.base_typ() for t in to_typ.param_types.data]
         func_def = func.FuncOp(wrapper_name, FunctionType.from_lists(inputs, ret_type), f_body, arg_attrs=dict_ary)
         top_level = get_parent_module(op)
         rewriter.insert_op_before(func_def, top_level.body.block.first_op)
 
-        tramp_type = llvm.LLVMArrayType.from_size_and_type(24, IntegerType(8))
-        tramp = MallocOp.build(operands=[op.region], attributes={"typ":tramp_type}, result_types=[llvm.LLVMPointerType.opaque()])
-        anoint = AnointTrampolineOp.create(operands=[tramp.results[0]])
         wrapper = AddrOfOp.from_string(wrapper_name)
-        fptr = llvm.LoadOp(operand, llvm.LLVMPointerType.opaque())
-        init_trampoline = llvm.CallIntrinsicOp(
-            "llvm.init.trampoline",
-            [[tramp.results[0], wrapper.results[0], fptr.results[0]]], 
-            []
-        )
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [3, 0])
-        init_trampoline.properties["operandSegmentSizes"] = operandSegmentSizes
-        init_trampoline.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        
-        adjust_trampoline = llvm.CallOp("adjust_trampoline", tramp.results[0], return_type=llvm.LLVMPointerType.opaque())
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [1, 0])
-        adjust_trampoline.properties["operandSegmentSizes"] = operandSegmentSizes
-        adjust_trampoline.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
+        setup = [wrapper]
+        result = wrapper.results[0]
+        if target is None:
+            fptr = llvm.LoadOp(operand, llvm.LLVMPointerType.opaque())
+            operands = [wrapper.results[0], fptr.results[0], op.region]
+            trampoline = TrampolineOp.build(operands=operands, result_types=[llvm.LLVMPointerType.opaque()])
+            setup.extend([fptr, trampoline])
+            result = trampoline.result
         alloca = AllocateOp.make(llvm.LLVMPointerType.opaque())
-        store = llvm.StoreOp(adjust_trampoline.results[0], alloca.results[0])
-        invariant0 = InvariantOp.make(tramp.results[0], 24)
+        store = llvm.StoreOp(result, alloca.results[0])
         
-        rewriter.inline_block_before_matched_op(Block([tramp, anoint, wrapper, fptr, init_trampoline, adjust_trampoline]))
-        rewriter.inline_block_after_matched_op(Block([store, invariant0]))
+        rewriter.inline_block_before_matched_op(Block(setup))
+        rewriter.inline_block_after_matched_op(Block([store]))
         rewriter.replace_matched_op(alloca)
 
 class LowerTupleCast(RewritePattern):
@@ -554,15 +711,14 @@ class LowerTupleCast(RewritePattern):
     def match_and_rewrite(self, op: TupleCastOp, rewriter: PatternRewriter):
         to_typ = op.to_typ
         from_typ = op.from_typ
-        conversion = builtin.UnrealizedConversionCastOp.create(operands=[op.operand], result_types=[llvm.LLVMPointerType.opaque()])
-        alloca = AllocateOp.create(attributes={"typ":to_typ.base_typ()}, result_types=[llvm.LLVMPointerType.opaque()])
-        from_geps = [llvm.GEPOp(conversion.results[0], [0, i], pointee_type=from_typ.base_typ()) for (i, t) in enumerate(from_typ.types)]
-        to_geps = [llvm.GEPOp(alloca.results[0], [0, i], pointee_type=to_typ.base_typ()) for (i, t) in enumerate(to_typ.types.data)]
-        casts = [CastOp.make(from_geps[i].results[0], a, b) for (i, (a, b)) in enumerate(zip(from_typ.types.data, to_typ.types.data))]
-        memcpys = [MemCpyOp.make(casts[i].results[0], to_geps[i].results[0], to_typ.types.data[i]) for (i, t) in enumerate(to_typ.types.data)]
-        rewriter.inline_block_before_matched_op(Block([conversion, *from_geps, *casts]))
-        rewriter.inline_block_after_matched_op(Block([*to_geps, *memcpys]))
-        rewriter.replace_matched_op(alloca)
+        dest = AllocateOp.make(to_typ.base_typ())
+        ops = [dest]
+        for i, (source, target) in enumerate(zip(from_typ.types, to_typ.types, strict=True)):
+            item = TupleGetOp.make(op.operand, i, from_typ)
+            cast = CastOp.make(item.result, source, target, op.region)
+            store = TupleSetOp.make(dest.result, cast.result, i, to_typ)
+            ops.extend([item, cast, store])
+        rewriter.replace_matched_op(ops, [dest.result])
 
 arithmetic_map = {
     (Signedness.SIGNED, "ADD", Signedness.SIGNED):arith.Addi,
@@ -591,12 +747,63 @@ arithmetic_map = {
     "DIV":arith.Divf
 }
 
+def signed_width(typ: Integer) -> int:
+    return typ.bitwidth + int(typ.signedness.data == Signedness.UNSIGNED)
+
+
+class PowerEmitter:
+    def __init__(self, rewriter: PatternRewriter):
+        self.rewriter = rewriter
+
+    def emit(self, operation) -> SSAValue:
+        self.rewriter.insert_op_before_matched_op(operation)
+        return operation.result
+
+    def extend(self, value: SSAValue, typ: Integer, width: int) -> SSAValue:
+        if typ.bitwidth == width: return value
+        extend = arith.ExtSIOp if typ.signedness.data == Signedness.SIGNED else arith.ExtUIOp
+        return self.emit(extend(value, IntegerType(width)))
+
+    def product(self, base: SSAValue, n: int) -> SSAValue:
+        integer = isinstance(base.type, IntegerType)
+        if n == 0:
+            one = IntegerAttr(1, base.type) if integer else builtin.FloatAttr(1.0, base.type)
+            return self.emit(arith.Constant(one))
+        if n == 1: return base
+        mul = arith.Muli if integer else arith.Mulf
+        half = self.product(base, n // 2)
+        square = self.emit(mul(half, half))
+        return self.emit(mul(square, base)) if n % 2 else square
+
+    def power(self, op: hi.ArithmeticOp, base: SSAValue, exponent: SSAValue) -> SSAValue:
+        left, right = op.lhs_type, op.rhs_type
+        if isinstance(right, Float): return self.emit(PowFOp(base, exponent))
+        source = op.rhs.owner
+        if isinstance(source, LiteralOp) and source.value.value.data >= 0:
+            return self.product(base, source.value.value.data)
+        if isinstance(left, Float):
+            n = self.extend(exponent, right, max(32, signed_width(right)))
+            return self.emit(FPowIOp(base, n))
+        # math.ipowi interprets both operands as signed and requires a common type.
+        width = max(signed_width(left), signed_width(right))
+        x = self.extend(base, left, width)
+        n = self.extend(exponent, right, width)
+        value = self.emit(IPowIOp(x, n))
+        if width == left.bitwidth: return value
+        return self.emit(arith.TruncIOp(value, base.type))
+
+
 class LowerArithmetic(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: hi.ArithmeticOp, rewriter: PatternRewriter):
         lhs = UnwrapOp.create(operands=[op.lhs], result_types=[op.lhs_type.base_typ()])
         rhs = UnwrapOp.create(operands=[op.rhs], result_types=[op.rhs_type.base_typ()])
         rewriter.inline_block_before_matched_op(Block([lhs, rhs]))
+
+        if op.op.data == "POW":
+            value = PowerEmitter(rewriter).power(op, lhs.result, rhs.result)
+            rewriter.replace_matched_op(WrapOp.make(value))
+            return
 
         lhs_type = op.lhs_type
         rhs_type = op.rhs_type
@@ -681,6 +888,257 @@ class LowerComparison(RewritePattern):
         rewriter.inline_block_before_matched_op(Block([lhs, rhs, cmp_op]))
         rewriter.replace_matched_op(wrap)
 
+class LowerEffectsApi(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: EffectsApiOp, rewriter: PatternRewriter):
+        ptr = llvm.LLVMPointerType.opaque()
+        void = llvm.LLVMVoidType()
+        signatures = {
+            "EffectRoot":([], void), "EffectCreate":([ptr, ptr], ptr), "EffectOwner":([ptr], ptr),
+            "EffectRegion":([ptr], ptr),
+            "EffectNew":([ptr, ptr, ptr], ptr), "EffectBind":([ptr, IntegerType(32), ptr], void),
+            "EffectNewBound":([ptr, ptr, ptr, IntegerType(64)], ptr), "EffectArgs":([ptr], ptr),
+            "EffectLocal":([ptr, ptr, ptr], ptr),
+            "EffectLocalBound":([ptr, ptr, ptr, IntegerType(64)], ptr),
+            "EffectStart":([ptr, ptr], void),
+            "EffectStartLocal":([ptr, ptr], void),
+            "coroutine_local":([ptr] * 4, void),
+            "EnterRegionBoundary":([ptr, ptr], ptr), "LeaveRegionBoundary":([ptr], void),
+            "EffectBinding":([IntegerType(32)], ptr), "EffectValue":([ptr], ptr), "EffectParent":([ptr], ptr),
+            "SetEffectFrame":([ptr], ptr), "EffectEnter":([ptr] * 8, EffectLayout.installation),
+            "EffectBegin":([ptr] * 3, EffectLayout.installation),
+            "EffectPrepareGroup":([ptr] * 8, void),
+            "EffectGroupTarget":([ptr, IntegerType(1)], ptr),
+            "EffectFinishShared":([ptr], void),
+            "EffectEnterRoot":([ptr] * 8, EffectLayout.installation),
+            "EffectLeaveRoot":([ptr] * 3 + [EffectLayout.environment], void),
+            "EffectTypeBound":([ptr, ptr, IntegerType(64)], void),
+            "InitEffectSlot":([ptr, IntegerType(32), ptr], void),
+            "EffectObjectMemory":([ptr, ptr, ptr], void),
+            "EffectPublish":([ptr], void),
+            "EffectBoundary":([ptr], ptr), "EffectInitial":([ptr], IntegerType(1)), "RegionChanged":([ptr], void),
+            "RegionBucket":([ptr, ptr], ptr),
+            "RegionBoundaryBucket":([ptr], ptr),
+            "EffectCapture":([ptr, ptr, ptr, ptr, IntegerType(1)], EffectLayout.entry),
+            "EffectReturned":([ptr, ptr, EffectLayout.environment, IntegerType(1)], void),
+            "EffectContinue":([ptr, IntegerType(64), ptr, ptr, ptr], void), "EffectResume":([ptr], void),
+            "EffectTailTarget":([ptr], void),
+            "EffectTailEnter":([ptr, ptr], EffectLayout.tail), "EffectTailResume":([ptr, EffectLayout.tail], void),
+            "EffectCancel":([ptr, ptr], void),
+            "EffectInput":([], EffectLayout.input_type.base_typ()), "EffectSend":([ptr, EffectLayout.input_type.base_typ()], void),
+            "EffectFinish":([ptr], void), "EffectLeave":([ptr, IntegerType(1), ptr, ptr, EffectLayout.environment], void),
+            "EffectAbort":([ptr], void), "Cold":([], void),
+            "ResourceEnter":([ptr, ptr, ptr], void), "ResourceLeave":([ptr], void), "ResourceAbort":([ptr], void),
+            "EnableCompaction":([ptr], void), "CompactRegion":([ptr, ptr, IntegerType(32), IntegerType(32)], void),
+            "ResourceRoot":([], EffectLayout.environment), "ResourceRootEnd":([ptr] * 3, void),
+            "BorrowRoot":([], void), "EnterHandlerBoundary":([ptr], void),
+            "BorrowBinding":([ptr], IntegerType(1)), "BorrowScope":([ptr], IntegerType(1)),
+            "GuardRegionCell":([ptr, ptr, ptr, IntegerType(64)], void),
+            "CreateBorrowedRegion":([ptr, ptr, IntegerType(64)], ptr),
+            "InitBorrowSpec":([ptr, ptr, IntegerType(64)], void),
+            "GuardRegionCellFromSpec":([ptr, ptr], void),
+            "CreateRegionFromSpec":([ptr], ptr),
+            "CreateTrackedRegion":([ptr, ptr], ptr), "TrackRegionCell":([ptr, ptr], ptr),
+            "RemoveBorrowedRegion":([ptr, ptr], void), "TryRemoveRegion":([ptr], void),
+        }
+        linkage = llvm.LinkageAttr("external")
+        declarations = [llvm.FuncOp(name, llvm.LLVMFunctionType(args, result), linkage) for name, (args, result) in signatures.items()]
+        memory = llvm.FuncOp("EffectMemory", llvm.LLVMFunctionType([ptr], void), linkage)
+        memory.properties["arg_attrs"] = ArrayAttr([DictionaryAttr({"llvm.nocapture":UnitAttr()})])
+        memory.properties["passthrough"] = ArrayAttr([StringAttr("nofree")])
+        memory.properties["no_unwind"] = UnitAttr()
+        memory.properties["will_return"] = UnitAttr()
+        rewriter.replace_matched_op([*declarations, memory])
+
+class LowerEffectInvoke(RewritePattern):
+    @staticmethod
+    def inputs(body: Region):
+        operands = (value for item in body.walk() for value in item.operands)
+        inputs = tuple(dict.fromkeys(value for value in operands if not body.is_ancestor(value.owner)))
+        mapping = {value:body.first_block.insert_arg(value.type, i) for i, value in enumerate(inputs)}
+        for item in body.walk(): item.operands = [mapping.get(value, value) for value in item.operands]
+        body.last_block.add_op(func.Return())
+        return inputs
+
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: EffectInvokeOp, rewriter: PatternRewriter):
+        body = op.detach_region(op.body)
+        inputs = self.inputs(body)
+        name = op.func_name.data
+        typ = FunctionType.from_lists([value.type for value in inputs], [])
+        # Use func.func so fixed stack temporaries are hoisted before LLVM inlines this body.
+        function = func.FuncOp(name, typ, body)
+        module = get_parent_module(op)
+        attributes = ("cold", "noreturn") if op.cold else ("alwaysinline",)
+        if op.retained: attributes = ("noinline",)
+        function.attributes["passthrough"] = ArrayAttr([StringAttr(attr) for attr in attributes])
+        rewriter.insert_op_before(function, module.body.block.first_op)
+        rewriter.replace_matched_op(func.Call(name, inputs, []))
+
+class LowerResource(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: ResourceOp, rewriter: PatternRewriter):
+        body = op.body
+        operands = (value for item in body.walk() for value in item.operands)
+        inputs = tuple(dict.fromkeys(value for value in operands if not body.is_ancestor(value.owner)))
+        ptr = EffectLayout.pointer
+        payload = llvm.LLVMStructType.from_type_list([value.type for value in inputs])
+        schema = llvm.LLVMStructType.from_type_list([ptr, ptr, ptr, ptr, ptr, IntegerType(64), IntegerType(32), IntegerType(32), payload])
+        record = AllocateOp.make(schema)
+        argument = body.first_block.insert_arg(ptr, 0)
+        stores, loads, mapping = [], [], {}
+        for i, value in enumerate(inputs):
+            source = llvm.GEPOp(argument, [0, 8, i], pointee_type=schema)
+            load = llvm.LoadOp(source.results[0], value.type)
+            target = llvm.GEPOp(record.results[0], [0, 8, i], pointee_type=schema)
+            stores.extend([target, llvm.StoreOp(value, target.results[0])])
+            loads.extend([source, load])
+            mapping[value] = load.results[0]
+        for item in body.walk(): item.operands = [mapping.get(value, value) for value in item.operands]
+        body.first_block.insert_ops_before(loads, body.first_block.first_op)
+        body.last_block.add_op(func.Return())
+        function = func.FuncOp(op.func_name.data, ([ptr], []), op.detach_region(body))
+        module = get_parent_module(op)
+        rewriter.insert_op_before(function, module.body.block.first_op)
+        address = AddrOfOp.from_stringattr(op.func_name)
+        size = TypeSizeOp.create(attributes={"typ":schema}, result_types=[IntegerType(64)])
+        outputs = llvm.ConstantOp(op.outputs, IntegerType(32))
+        continuation = llvm.ConstantOp(op.continuation, IntegerType(32))
+        for i, value in enumerate((size, outputs, continuation), 5):
+            slot = llvm.GEPOp(record.results[0], [0, i], pointee_type=schema)
+            stores.extend([value, slot, llvm.StoreOp(value.results[0], slot.results[0])])
+        enter = llvm.CallOp("ResourceEnter", record.results[0], address.results[0], op.frame)
+        capture = llvm.GEPOp(record.results[0], [0, 8, inputs.index(op.resource)], pointee_type=schema)
+        rewriter.replace_matched_op([record, *stores, address, enter, capture], [record.results[0], capture.results[0]])
+
+class LowerCoroStart(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CoroStartOp, rewriter: PatternRewriter):
+        ptr = EffectLayout.pointer
+        body = Block(arg_types=[ptr])
+        schema = llvm.LLVMArrayType.from_size_and_type(op.count.value.data, ptr)
+        frame = AllocateOp.make(schema)
+        empty = llvm.ZeroOp.create(result_types=[schema])
+        clear = llvm.StoreOp(empty.results[0], frame.results[0])
+        target = "EffectStartLocal" if op.scoped else "EffectStart"
+        start = llvm.CallOp(target, body.args[0], frame.results[0])
+        body.add_ops([frame, empty, clear, start, llvm.ReturnOp.create()])
+        typ = llvm.LLVMFunctionType([ptr], llvm.LLVMVoidType())
+        function = llvm.FuncOp(op.func_name.data, typ, llvm.LinkageAttr("external"), body=Region(body), visibility=1)
+        # A retaining call saves the entire frame that owns its handler table.
+        mode = "alwaysinline" if op.scoped else "noinline"
+        function.properties["passthrough"] = ArrayAttr([StringAttr(mode)])
+        rewriter.replace_matched_op(function)
+
+
+class LowerCoroEntry(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CoroEntryOp, rewriter: PatternRewriter):
+        ptr = EffectLayout.pointer
+        body = Block(arg_types=[ptr])
+        storage = llvm.CallOp("EffectArgs", body.args[0], return_type=ptr)
+        body.add_op(storage)
+        values = []
+        for i, typ in enumerate((ptr, *op.arg_types.data)):
+            address = llvm.GEPOp(storage.results[0], [0, i], pointee_type=op.schema)
+            value = llvm.LoadOp(address.results[0], typ, alignment=1)
+            body.add_ops([address, value])
+            values.append(value.results[0])
+        previous = None
+        if op.region_frame:
+            saved_slot = llvm.GEPOp(storage.results[0], [0, 1 + len(op.arg_types)], pointee_type=op.schema)
+            saved = llvm.LoadOp(saved_slot.results[0], ptr, alignment=1)
+            cont = RegionContinuationOp.create(result_types=[ptr]) if op.uses else llvm.ZeroOp.create(result_types=[ptr])
+            previous = RegionResumeOp.create(operands=[saved.results[0], cont.results[0]], result_types=[ptr])
+            body.add_ops([saved_slot, saved, cont, previous])
+        call = llvm.CallIndirectOp(values[0], *values[1:])
+        body.add_op(call)
+        if previous: body.add_op(RestoreOutputRegionFrameOp.make(previous.results[0]))
+        body.add_op(llvm.ReturnOp.create())
+        typ = llvm.LLVMFunctionType([ptr], llvm.LLVMVoidType())
+        function = llvm.FuncOp(op.func_name.data, typ, llvm.LinkageAttr("external"), body=Region(body), visibility=1)
+        function.properties["passthrough"] = ArrayAttr([StringAttr("alwaysinline")])
+        rewriter.replace_matched_op(function)
+
+class LowerCreateCoro(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CreateCoroOp, rewriter: PatternRewriter):
+        vptr = AddrOfOp.from_stringattr(Coro().symbol())
+        offset = llvm.ConstantOp(IntegerAttr.from_int_and_width(vtable_buffer_size(), 32), IntegerType(32))
+        region_id = llvm.CallOp("RegionId", op.region, return_type=IntegerType(32))
+        value = llvm.UndefOp(Coro().base_typ())
+        ops = [vptr, offset, region_id, value]
+        inputs = self.input_frame(op.inputs, op.region, ops)
+        ops.append(inputs)
+        for i, operand in enumerate((vptr.results[0], op.state, inputs.results[0], offset.results[0], region_id.results[0])):
+            index = DenseArrayBase.from_list(IntegerType(64), [i])
+            value = llvm.InsertValueOp(index, value.results[0], operand)
+            ops.append(value)
+        wrapped = WrapOp.make(value.results[0])
+        rewriter.replace_matched_op([*ops, wrapped], [wrapped.results[0]])
+
+    def input_frame(self, handles, region, ops):
+        if not handles: return llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 64), IntegerType(64))
+        schema = llvm.LLVMArrayType.from_size_and_type(len(handles), RegionStorage.pointer)
+        storage = MallocOp.build(operands=[region], attributes={"typ":schema}, result_types=[RegionStorage.pointer])
+        ops.append(storage)
+        for i, handle in enumerate(handles):
+            address = llvm.GEPOp(storage.results[0], [i], pointee_type=RegionStorage.pointer)
+            ops.extend([address, llvm.StoreOp(handle, address.results[0])])
+        return llvm.PtrToIntOp(storage.results[0])
+
+class LowerCoroInputRegion(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CoroInputRegionOp, rewriter: PatternRewriter):
+        value = UnwrapOp.create(operands=[op.value], result_types=[Coro().base_typ()])
+        index = DenseArrayBase.from_list(IntegerType(64), [2])
+        bits = llvm.ExtractValueOp(index, value.results[0], IntegerType(64))
+        pointer = llvm.IntToPtrOp(bits.results[0])
+        slot = llvm.GEPOp(pointer.results[0], [op.index.value.data], pointee_type=RegionStorage.pointer)
+        handle = llvm.LoadOp(slot.results[0], RegionStorage.pointer)
+        rewriter.replace_matched_op([value, bits, pointer, slot, handle], [handle.results[0]])
+
+class LowerCopyHandler(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: CopyHandlerOp, rewriter: PatternRewriter):
+        ops = []
+        for indices, typ in self.fields(op.typ):
+            source = llvm.GEPOp(op.source, [0, *indices], pointee_type=op.typ)
+            target = llvm.GEPOp(op.target, [0, *indices], pointee_type=op.typ)
+            value = llvm.LoadOp(source.results[0], typ)
+            store = llvm.StoreOp(value.results[0], target.results[0])
+            # Only the installed snapshot is binding data; its source may be a mutable program value.
+            store.attributes["tbaa"] = HANDLER_TBAA
+            ops.extend([source, target, value, store])
+        rewriter.replace_matched_op(ops)
+
+    def fields(self, typ, indices=()):
+        if not isinstance(typ, llvm.LLVMStructType):
+            yield indices, typ
+            return
+        for index, field in enumerate(typ.types): yield from self.fields(field, (*indices, index))
+
+class LowerEffectFence(RewritePattern):
+    @op_type_rewrite_pattern
+    def match_and_rewrite(self, op: EffectFenceOp, rewriter: PatternRewriter):
+        ptr = llvm.LLVMPointerType.opaque()
+        callee = "EffectPublish" if op.publish else "EffectMemory"
+        if op.empty_type is not None and not op.publish:
+            current = llvm.CallOp("invariant_load", op.value, return_type=ptr) if op.stable_type else llvm.LoadOp(op.value, ptr)
+            typ = AddrOfOp.from_stringattr(op.empty_type)
+            fence = llvm.CallOp("EffectObjectMemory", op.value, current.results[0], typ.results[0])
+            rewriter.replace_matched_op([current, typ, fence])
+            return
+        if op.offset is not None:
+            slot = llvm.GEPOp(op.value, [op.offset.value.data], pointee_type=ptr)
+            data = llvm.LoadOp(slot.results[0], ptr)
+            fence = llvm.CallOp(callee, data.results[0])
+            results = [data.results[0]] if op.publish else []
+            rewriter.replace_matched_op([slot, data, fence], results)
+            return
+        results = [op.value] if op.publish else []
+        rewriter.replace_matched_op(llvm.CallOp(callee, op.value), results)
+
 class LowerPrelude(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: PreludeOp, rewriter: PatternRewriter):
@@ -756,30 +1214,39 @@ class LowerCheckFlag(RewritePattern):
     The pattern generates LLVM IR that performs the appropriate type checking
     based on the input operation's type name and structure type.
     """
+    @staticmethod
+    def nil_test(tag, nil, ops):
+        zero = llvm.ZeroOp.create(result_types=[IntegerType(64)])
+        empty = mid.ComparisonOp.make(tag, zero.results[0], "EQ")
+        tagged = mid.ComparisonOp.make(tag, nil, "EQ")
+        either = arith.OrI(tagged.results[0], empty.results[0])
+        ops.extend([zero, empty, tagged, either])
+        return either
+
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CheckFlagOp, rewriter: PatternRewriter):
+        if op.parameterization:
+            call = llvm.CallOp("type_value", op.ptr, op.parameterization, return_type=IntegerType(1))
+            rewriter.insert_op_before_matched_op(call)
+            rewriter.replace_matched_op(WrapOp.make(call.results[0]))
+            return
 
         vptr = llvm.LoadOp(op.ptr, llvm.LLVMPointerType.opaque())
         vptr_int = llvm.PtrToIntOp(vptr.results[0], IntegerType(64))
-        if op.parameterization:
-            candidate_ptr = llvm.LoadOp(op.parameterization, llvm.LLVMPointerType.opaque())
-        else:
-            candidate_ptr = AddrOfOp.from_stringattr(op.typ_name)
+        candidate_ptr = AddrOfOp.from_stringattr(op.typ_name)
         candidate = llvm.PtrToIntOp(candidate_ptr.results[0], IntegerType(64))
+        header = [vptr, vptr_int, candidate_ptr, candidate]
 
-        if op.typ_name.data in builtin_types.keys() and op.typ_name.data not in ["nil_typ", "any_typ"]:
+        if op.typ_name.data in builtin_types and op.typ_name.data not in ["nil_typ", "any_typ"]:
             eq = mid.ComparisonOp.make(vptr_int.results[0], candidate.results[0], "EQ")
-            rewriter.inline_block_before_matched_op(Block([vptr, vptr_int, candidate_ptr, candidate, eq]))
+            rewriter.inline_block_before_matched_op(Block([*header, eq]))
             wrap = WrapOp.make(eq.results[0])
             rewriter.replace_matched_op(wrap)
             return
 
         if op.typ_name.data == "nil_typ":
-            eq = mid.ComparisonOp.make(vptr_int.results[0], candidate.results[0], "EQ")
-            zero = llvm.ZeroOp.create(result_types=[IntegerType(64)])
-            extra_cmp = mid.ComparisonOp.make(vptr_int.results[0], zero.results[0], "EQ")
-            either = arith.OrI(eq.results[0], extra_cmp.results[0])
-            rewriter.inline_block_before_matched_op(Block([vptr, vptr_int, candidate_ptr, candidate, eq, zero, extra_cmp, either]))
+            either = self.nil_test(vptr_int.results[0], candidate.results[0], header)
+            rewriter.inline_block_before_matched_op(Block(header))
             if op.neg: 
                 false = llvm.ZeroOp.create(result_types=[IntegerType(1)])
                 either = mid.ComparisonOp.make(either.results[0], false.results[0], "EQ")
@@ -789,7 +1256,6 @@ class LowerCheckFlag(RewritePattern):
             return
 
         # i64 %tbl_size, i64 %hash_coef, i64 %cand_id, i64 %candidate, ptr %tbl
-
         ints_tbl_type = llvm.LLVMArrayType.from_size_and_type(3, IntegerType(64))
         ptrs_tbl_type = llvm.LLVMArrayType.from_size_and_type(3, llvm.LLVMPointerType.opaque())
         vtbl_type = llvm.LLVMStructType.from_type_list([ints_tbl_type, ptrs_tbl_type])
@@ -814,15 +1280,19 @@ class LowerCheckFlag(RewritePattern):
         args = [subtype_test.results[0], tbl_size.results[0], prime.results[0], cand_id.results[0], candidate.results[0] , hash_tbl_ptr.results[0]]
         call = func.CallIndirect(laundered.results[0], args, [IntegerType(1)])
 
-        rewriter.inline_block_before_matched_op(Block([
-            vptr, vptr_int, candidate_ptr, candidate,
-            prime_ptr, tbl_size_ptr, subtype_test_ptr, hash_tbl_ptr_ptr,prime, tbl_size, subtype_test, wrapper, hash_tbl_ptr,
-            cand_id, laundered, call
-        ]))
-
-        wrap = WrapOp.make(call.results[0])
-        
-        rewriter.replace_matched_op(wrap)
+        fields = [prime_ptr, tbl_size_ptr, subtype_test_ptr, hash_tbl_ptr_ptr]
+        loads = [prime, tbl_size, subtype_test, wrapper, hash_tbl_ptr, cand_id]
+        lookup = [*fields, *loads, laundered, call]
+        if op.may_be_nil:
+            nil = AddrOfOp.from_string("nil_typ")
+            tag = llvm.PtrToIntOp(nil.results[0], IntegerType(64))
+            header.extend([nil, tag])
+            empty = self.nil_test(vptr_int.results[0], tag.results[0], header)
+            false = llvm.ZeroOp.create(result_types=[IntegerType(1)])
+            call = scf.If(empty, [IntegerType(1)], [false, scf.Yield(false)], [*lookup, scf.Yield(call)])
+            lookup = [call]
+        rewriter.inline_block_before_matched_op(Block([*header, *lookup]))
+        rewriter.replace_matched_op(WrapOp.make(call.results[0]))
 
 class LowerAllocate(RewritePattern):
     @op_type_rewrite_pattern
@@ -851,46 +1321,12 @@ class LowerBufferIndexation(RewritePattern):
         rewriter.inline_block_before_matched_op(Block([buf_ptr, idx, null, gep0, idx_bytes]))
         rewriter.replace_matched_op(gep1)
 
-class LowerCreateBuffer(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: CreateBufferOp, rewriter: PatternRewriter):
-        type_size = TypeSizeOp.create(attributes={"typ":op.typ}, result_types=[IntegerType(64)])
-        load = llvm.LoadOp(op.size, IntegerType(32))
-        load_64 = arith.ExtSIOp(load.results[0], IntegerType(64))
-        alloca = AllocateOp.make(llvm.LLVMPointerType.opaque())
-        malloc_size = arith.Muli(load_64.results[0], type_size.results[0])
-        region_ops, region = region_value(op.region)
-        word_size = llvm.ConstantOp(IntegerAttr.from_int_and_width(8, 64), IntegerType(64))
-        allocation_size = arith.Addi(malloc_size.results[0], word_size.results[0])
-        malloc = allocation_call(region, allocation_size.results[0])
-        store_region = llvm.StoreOp(region, malloc.results[0])
-        store_region.attributes["tbaa"] = BUFFER_HEADER_TBAA
-        payload = llvm.GEPOp(malloc.results[0], [8], pointee_type=IntegerType(8))
-        store = llvm.StoreOp(payload.results[0], alloca.results[0])
-        buffer_ops = [malloc, store_region, payload, store]
-        
-        # fill uninitialized memory with zeroes
-        #false = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 1), IntegerType(1))
-        #zero = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 8), IntegerType(8))
-        #args = [malloc.results[0], zero.results[0], malloc_size.results[0], false.results[0]]
-        #declare void @llvm.memset.inline.p0.p0.i64(ptr <dest>, i8 <val>, i64 <len>, i1 <isvolatile>)
-        #memset = llvm.CallIntrinsicOp("llvm.memset.inline.p0.p0.i64", [args], [])
-        #operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [4, 0])
-        #memset.properties["operandSegmentSizes"] = operandSegmentSizes
-        #memset.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-
-        rewriter.inline_block_before_matched_op(Block([type_size, load, load_64, malloc_size, word_size, allocation_size, *region_ops]))
-        rewriter.inline_block_after_matched_op(Block(buffer_ops))
-        #rewriter.inline_block_after_matched_op(Block([false, zero, memset]))
-        rewriter.replace_matched_op(alloca)
-
 class LowerRegionOfBuffer(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: RegionOfBufferOp, rewriter: PatternRewriter):
         payload = llvm.LoadOp(op.buffer, llvm.LLVMPointerType.opaque())
         header = llvm.GEPOp(payload.results[0], [-8], pointee_type=IntegerType(8))
-        region = llvm.LoadOp(header.results[0], llvm.LLVMPointerType.opaque())
-        region.attributes["invariant"] = UnitAttr()
+        region = llvm.CallOp("buffer_region", header.results[0], return_type=llvm.LLVMPointerType.opaque())
         region.attributes["tbaa"] = BUFFER_HEADER_TBAA
         rewriter.inline_block_before_matched_op(Block([payload, header]))
         rewriter.replace_matched_op(region)
@@ -900,10 +1336,8 @@ class LowerRegionOfCoroutine(RewritePattern):
     def match_and_rewrite(self, op: RegionOfCoroutineOp, rewriter: PatternRewriter):
         active_slot = llvm.GEPOp(op.coroutine, [0, 1], pointee_type=CoroLayout.handle)
         active = llvm.LoadOp(active_slot.results[0], llvm.LLVMPointerType.opaque())
-        region_slot = llvm.GEPOp(active.results[0], [0, 1], pointee_type=CoroLayout.active)
-        region = llvm.LoadOp(region_slot.results[0], llvm.LLVMPointerType.opaque())
-        region.attributes["invariant"] = UnitAttr()
-        rewriter.inline_block_before_matched_op(Block([active_slot, active, region_slot]))
+        region = llvm.CallOp("EffectRegion", active.results[0], return_type=EffectLayout.pointer)
+        rewriter.inline_block_before_matched_op(Block([active_slot, active]))
         rewriter.replace_matched_op(region)
 
 class LowerCoroutineRegionSlot(RewritePattern):
@@ -911,7 +1345,7 @@ class LowerCoroutineRegionSlot(RewritePattern):
     def match_and_rewrite(self, op: CoroutineRegionSlotOp, rewriter: PatternRewriter):
         state_slot = llvm.GEPOp(op.coroutine, [0, 0], pointee_type=CoroLayout.handle)
         state = llvm.LoadOp(state_slot.results[0], llvm.LLVMPointerType.opaque())
-        output_slot = llvm.GEPOp(state.results[0], [0, 3, op.index.value.data], pointee_type=op.state_type)
+        output_slot = llvm.GEPOp(state.results[0], [0, 3, 0, op.index.value.data], pointee_type=op.state_type)
         rewriter.inline_block_before_matched_op(Block([state_slot, state]))
         rewriter.replace_matched_op(output_slot)
 
@@ -996,6 +1430,10 @@ class LowerFromBuffer(RewritePattern):
         rewriter.replace_matched_op(alloca)
 
 class LowerParameterization(RewritePattern):
+    @classmethod
+    def has_parameter(cls, ids):
+        return any(isinstance(item, IntegerAttr) or isinstance(item, ArrayAttr) and cls.has_parameter(item) for item in ids)
+
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: ParameterizationOp, rewriter: PatternRewriter):
         module = get_parent_module(op)
@@ -1007,7 +1445,8 @@ class LowerParameterization(RewritePattern):
         # if this parameterization already exists, erase op
         if SymbolTable.lookup_symbol(module, name):
             addr_of = AddrOfOp.from_stringattr(name)
-            rewriter.replace_matched_op(addr_of)
+            payload = llvm.GEPOp(addr_of.results[0], [1], pointee_type=llvm.LLVMPointerType.opaque())
+            rewriter.replace_matched_op([addr_of, payload])
             return
 
         # if the parameterization is an unresolved type parameter, just return the corresponding op argument
@@ -1018,31 +1457,12 @@ class LowerParameterization(RewritePattern):
             rewriter.replace_matched_op(cast)
             return
 
-        # determine if should be static global or malloc
-        # "subtype" in name.data means that one of the nested types is an unresolved type parameter
-        # parameterizations involving unresolved type parameters require dynamic allocations
-        needs_dynamic_allocation = "subtype" in name.data
-        typ = llvm.LLVMArrayType.from_size_and_type(len(op.name_hierarchy.data) + 1, llvm.LLVMPointerType.opaque())
+        needs_dynamic_allocation = self.has_parameter(op.id_hierarchy)
+        typ = llvm.LLVMArrayType.from_size_and_type(len(op.name_hierarchy.data) + 2, llvm.LLVMPointerType.opaque())
 
         if needs_dynamic_allocation:
-            malloc = MallocOp.create(attributes={"typ":typ}, result_types=[llvm.LLVMPointerType.opaque()])
-            addr_of = AddrOfOp.from_stringattr(id)
-            store = llvm.StoreOp(addr_of.results[0], malloc.results[0])
-            rewriter.inline_block_after_matched_op(Block([addr_of, store]))
-            null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
-            gep = llvm.GEPOp(malloc.results[0], [0, len(op.name_hierarchy.data)], pointee_type=typ)
-            store = llvm.StoreOp(null.results[0], gep.results[0])
-            invariant = InvariantOp.make(malloc.results[0], 8 * len(op.id_hierarchy.data))
-            rewriter.inline_block_after_matched_op(Block([null, gep, store, invariant]))
-            for i, id_i in enumerate(op.id_hierarchy.data):
-                if i == 0: continue
-                parameterization = ParameterizationOp.make(op.args, id_i, op.name_hierarchy.data[i])
-                gep = llvm.GEPOp(malloc.results[0], [0, i], pointee_type=typ)
-                store = llvm.StoreOp(parameterization.results[0], gep.results[0])
-                rewriter.inline_block_after_matched_op(Block([parameterization, gep, store]))
-            rewriter.replace_matched_op(malloc)
+            rewriter.replace_matched_op(self.dynamic(op))
             return
-
         # all components of parameterization statically known, can be a static global
         glob = GlobalOp(
             sym_name=name,
@@ -1054,18 +1474,23 @@ class LowerParameterization(RewritePattern):
         ary = llvm.UndefOp(typ)
         glob_block = Block([ary])
         dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
+        count = llvm.ConstantOp(IntegerAttr.from_int_and_width(op.region_counts.data[0].as_tuple()[0], 64), IntegerType(64))
+        count_ptr = llvm.IntToPtrOp(count.results[0])
+        ary = llvm.InsertValueOp(dense_ary, ary.results[0], count_ptr.results[0])
+        glob_block.add_ops([count, count_ptr, ary])
+        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
         id = op.id_hierarchy.data[0]
         addr_of = AddrOfOp.from_stringattr(id)
         ary = llvm.InsertValueOp(dense_ary, ary.results[0], addr_of.results[0])
         glob_block.add_ops([addr_of, ary])
         for i, id_i in enumerate(op.id_hierarchy.data):
             if i == 0: continue
-            dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [i])
-            parameterization = ParameterizationOp.make([], id_i, op.name_hierarchy.data[i])
+            dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [i + 1])
+            parameterization = ParameterizationOp.make([], id_i, op.name_hierarchy.data[i], op.region_counts.data[i])
             ary = llvm.InsertValueOp(dense_ary, ary.results[0], parameterization.results[0])
             glob_block.add_ops([parameterization, ary])
         null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [len(op.id_hierarchy.data)])
+        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [len(op.id_hierarchy.data) + 1])
         ary = llvm.InsertValueOp(dense_ary, ary.results[0], null.results[0])
         ret = llvm.ReturnOp.create(operands=[ary.results[0]])
         glob_block.add_ops([null, ary, ret])
@@ -1074,7 +1499,38 @@ class LowerParameterization(RewritePattern):
         glob_region.parent = glob
         rewriter.insert_op_before(glob, module.body.block.first_op)
         final_addr = AddrOfOp.from_stringattr(name)
-        rewriter.replace_matched_op(final_addr)
+        payload = llvm.GEPOp(final_addr.results[0], [1], pointee_type=llvm.LLVMPointerType.opaque())
+        rewriter.replace_matched_op([final_addr, payload])
+
+    def dynamic(self, op):
+        id = op.id_hierarchy.data[0]
+        count_ops = self.count(op)
+        addr_of = AddrOfOp.from_stringattr(id)
+        ops = [*count_ops, addr_of]
+        values = [count_ops[-1].results[0], addr_of.results[0]]
+        for i, id_i in enumerate(op.id_hierarchy.data):
+            if i == 0: continue
+            counts = op.region_counts.data[i]
+            parameterization = ParameterizationOp.make(op.args, id_i, op.name_hierarchy.data[i], counts)
+            ops.append(parameterization)
+            values.append(parameterization.results[0])
+        cache = StringAttr(f"_type_cache_{len(values)}_{id.data}")
+        ops.append(TypeCacheOp.create(operands=values, attributes={"cache":cache}, result_types=[llvm.LLVMPointerType.opaque()]))
+        return ops
+
+
+    @staticmethod
+    def count(op):
+        fixed, *coefficients = op.region_counts.data[0].as_tuple()
+        ops = []
+        for minimum in (0, 1):
+            factors = coefficients[minimum * len(op.args):(minimum + 1) * len(op.args)]
+            parameters = [arg for arg, count in zip(op.args, factors) for _ in range(count)]
+            attrs = {"base":IntegerAttr(fixed if minimum == 0 else 0, IntegerType(64)), "minimum":IntegerAttr(minimum, IntegerType(64))}
+            ops.append(RegionSizeOp.create(operands=parameters, attributes=attrs, result_types=[IntegerType(64)]))
+        attrs = {"base":IntegerAttr(0, IntegerType(64))}
+        value = RegionSumOp.create(operands=[item.results[0] for item in ops], attributes=attrs, result_types=[IntegerType(64)])
+        return [*ops, value]
 
 class LowerDataSize(RewritePattern):
     @op_type_rewrite_pattern
@@ -1180,6 +1636,8 @@ class LowerLiteral(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: LiteralOp, rewriter: PatternRewriter):
         debug_code(op)
+        large_string = isinstance(op.value, BytesAttr) and len(op.value.data) >= 4096
+        if large_string and self.lower_string(op, rewriter): return
         if isinstance(op.value, StringAttr):
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
             alphabet = alphabet + alphabet.lower() + "_"
@@ -1205,6 +1663,29 @@ class LowerLiteral(RewritePattern):
         rewriter.replace_matched_op(alloca)
         debug_code(alloca)
 
+    def lower_string(self, op: LiteralOp, rewriter: PatternRewriter) -> bool:
+        uses = list(op.result.uses)
+        if len(uses) != 1: return False
+        target = uses[0].operation
+        if not isinstance(target, BufferSetOp) or target.value is not op.result: return False
+        if target.parameterization is not None or target.typ != op.typ: return False
+        if not isinstance(op.typ, llvm.LLVMArrayType) or op.typ.type != IntegerType(8): return False
+        if op.typ.size.data != len(op.value.data): return False
+        name = random_letters(10) + "_string"
+        constant = GlobalOp(global_type=op.typ, sym_name=name, linkage="internal", value=op.value, constant=True)
+        module = get_parent_module(op)
+        rewriter.insert_op_before(constant, module.body.block.first_op)
+        source = AddrOfOp.from_string(name)
+        size = llvm.ConstantOp(IntegerAttr.from_int_and_width(len(op.value.data), 64), IntegerType(64))
+        ptr = llvm.LLVMPointerType.opaque()
+        destination = BufferIndexationOp.create(operands=[target.receiver, target.index, size.results[0]], result_types=[ptr])
+        copy = BufferCopyOp.create(operands=[source.result, destination.result, size.results[0]])
+        # Only replace this literal's initialization copy; other array assignments keep their lowering.
+        rewriter.insert_op_before([source, size, destination], target)
+        rewriter.replace_op(target, copy)
+        rewriter.erase_matched_op()
+        return True
+
 class LowerNext(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: NextOp, rewriter: PatternRewriter):
@@ -1227,38 +1708,57 @@ class LowerPrintfDecl(RewritePattern):
 
 
 class LowerCoroCreate(RewritePattern):
+    @staticmethod
+    def record(op, typ, before):
+        if op.scoped:
+            storage = AllocateOp.make(typ)
+            zero = llvm.ZeroOp.create(result_types=[typ])
+            clear = llvm.StoreOp(zero.results[0], storage.results[0])
+            before.extend([storage, zero, clear])
+            return storage
+        size = TypeSizeOp.create(attributes={"typ":typ}, result_types=[IntegerType(64)])
+        storage = allocation_call(op.region, size.results[0])
+        before.extend([size, storage])
+        return storage
+
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: CoroCreateOp, rewriter: PatternRewriter):
-        state_size = TypeSizeOp.create(attributes={"typ":op.state_type}, result_types=[IntegerType(64)])
-        state = allocation_call(op.region, state_size.results[0])
-        active_size = TypeSizeOp.create(attributes={"typ":CoroLayout.active}, result_types=[IntegerType(64)])
-        active = allocation_call(op.region, active_size.results[0])
+        before = []
+        state = self.record(op, op.state_type, before)
+        active = self.record(op, CoroLayout.active, before)
         func_ptr = llvm.LoadOp(op.func, llvm.LLVMPointerType.opaque())
         trampoline = AddrOfOp.from_symbol(op.trampoline)
         output_count = CoroLayout(op.state_type).output_count
-        if output_count:
-            frame = llvm.GEPOp(state.results[0], [0, 3, 0], pointee_type=op.state_type)
-            null = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
-            output_slots = [llvm.GEPOp(state.results[0], [0, 3, i], pointee_type=op.state_type) for i in range(output_count)]
-            output_stores = [llvm.StoreOp(null.results[0], slot.results[0]) for slot in output_slots]
-            frame_ops = [frame, null, *output_slots, *output_stores]
+        continuation = op.continuation_slot.value.data if op.continuation_slot else None
+        frame = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
+        cells = [llvm.GEPOp(state.results[0], [0, 3, 0, i], pointee_type=op.state_type) for i in range(output_count)]
+        null = frame.results[0]
+        inits = [llvm.CallOp("InitRegionCell", cell.results[0], null) for i, cell in enumerate(cells) if i != continuation]
+        if continuation is not None and not op.scoped:
+            cell = cells[continuation].results[0]
+            # This slot is fixed to the coroutine's own region; only returned-value cells are lazy.
+            handle = llvm.StoreOp(op.region, cell)
+            handle.attributes["tbaa"] = REGION_TBAA
+            destination = llvm.GEPOp(cell, [1], pointee_type=llvm.LLVMPointerType.opaque())
+            clear = llvm.StoreOp(null, destination.results[0])
+            inits.extend([handle, destination, clear])
+        frame_ops = [frame, *cells, *inits]
+        if op.scoped:
+            owner = AllocateOp.make(RegionStorage.cell)
+            bind = llvm.CallOp("InitRegionCell", owner.results[0], op.region)
+            frame_ops.extend([owner, bind, llvm.StoreOp(func_ptr.results[0], state.results[0])])
+            init = llvm.CallOp("coroutine_local", state.results[0], active.results[0], owner.results[0], trampoline.results[0])
         else:
-            frame = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
-            frame_ops = [frame]
-        init_args = [state.results[0], active.results[0], op.region, func_ptr.results[0], trampoline.results[0], frame.results[0]]
-        init = llvm.CallOp("coroutine_init", *init_args)
-        init.properties["operandSegmentSizes"] = DenseArrayBase.from_list(IntegerType(32), [6, 0])
-        init.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        size_slot = llvm.GEPOp(active.results[0], [0, 0, 7], pointee_type=CoroLayout.active)
-        store_size = llvm.StoreOp(state_size.results[0], size_slot.results[0])
+            init_args = [state.results[0], active.results[0], op.region, func_ptr.results[0], trampoline.results[0], op.inputs]
+            init = llvm.CallOp("coroutine_init", *init_args)
         arg_slots = [llvm.GEPOp(state.results[0], [0, i + 4], pointee_type=op.state_type) for i, _arg in enumerate(op.args)]
         arg_stores = [llvm.StoreOp(arg, slot.results[0]) for arg, slot in zip(op.args, arg_slots)]
         handle = AllocateOp.make(CoroLayout.handle)
         state_slot = llvm.GEPOp(handle.results[0], [0, 0], pointee_type=CoroLayout.handle)
         active_slot = llvm.GEPOp(handle.results[0], [0, 1], pointee_type=CoroLayout.handle)
         stores = [llvm.StoreOp(state.results[0], state_slot.results[0]), llvm.StoreOp(active.results[0], active_slot.results[0])]
-        setup = [init, size_slot, store_size, *arg_slots, *arg_stores]
-        before = [state_size, state, active_size, active, func_ptr, trampoline, *frame_ops, *setup]
+        setup = [init, *arg_slots, *arg_stores]
+        before.extend([func_ptr, trampoline, *frame_ops, *setup])
         rewriter.inline_block_before_matched_op(Block(before))
         rewriter.inline_block_after_matched_op(Block([state_slot, active_slot, *stores]))
         rewriter.replace_matched_op(handle)
@@ -1269,24 +1769,34 @@ class LowerCoroTrampoline(RewritePattern):
         body = Block([])
         state = body.insert_arg(llvm.LLVMPointerType.opaque(), 0)
         layout = CoroLayout(op.state_type)
-        output_count = layout.output_count
+        output_count = op.return_regions.value.data
+        cells = [llvm.GEPOp(state, [0, 3, 0, i], pointee_type=op.state_type) for i in range(layout.output_count)]
+        body.add_ops(cells)
+        if op.local_cell:
+            slot = llvm.GEPOp(state, [0, 0, 4], pointee_type=op.state_type)
+            cells[output_count] = llvm.LoadOp(slot.results[0], EffectLayout.pointer)
+            body.add_ops([slot, cells[output_count]])
+        if op.region_inputs: self.captured_frame(body, cells, output_count)
+        else: body.add_op(SetOutputRegionFrameOp.make([cell.results[0] for cell in cells]))
         if output_count > 1:
-            slots = [llvm.GEPOp(state, [0, 3, i], pointee_type=op.state_type) for i in range(output_count)]
+            slots = cells[:output_count]
             handle = MaterializeRegionOp.make(slots[0].results[0])
             stores = [llvm.StoreOp(handle.results[0], slot.results[0]) for slot in slots[1:]]
-            body.add_ops([*slots, handle, *stores])
+            body.add_ops([handle, *stores])
         arg_types = layout.arg_types
         arg_slots = [llvm.GEPOp(state, [0, i + 4], pointee_type=op.state_type) for i, _typ in enumerate(arg_types)]
         args = [llvm.LoadOp(slot.results[0], typ) for slot, typ in zip(arg_slots, arg_types)]
         func_slot = llvm.GEPOp(state, [0, 0, 0], pointee_type=op.state_type)
         func_ptr = llvm.LoadOp(func_slot.results[0], llvm.LLVMPointerType.opaque())
-        func_ptr.attributes["invariant"] = UnitAttr()
+        func_ptr.attributes["tbaa"] = PROGRAM_TBAA
+        empty = llvm.ZeroOp.create(result_types=[EffectLayout.pointer])
+        consume = llvm.StoreOp(empty.results[0], func_slot.results[0])
         result_types = [] if op.ret_type == llvm.LLVMVoidType() else [op.ret_type]
         func_type = FunctionType.from_lists(arg_types, result_types)
         callee = builtin.UnrealizedConversionCastOp.create(operands=[func_ptr.results[0]], result_types=[func_type])
         call_args = [arg.results[0] for arg in args]
         call = func.CallIndirect(callee.results[0], call_args, result_types)
-        setup = [*arg_slots, *args, func_slot, func_ptr, callee, call]
+        setup = [*arg_slots, *args, func_slot, func_ptr, empty, consume, callee, call]
         body.add_ops(setup)
         if result_types and op.ret_flag:
             flag_slot = llvm.GEPOp(state, [0, 2, 0], pointee_type=op.state_type)
@@ -1300,6 +1810,16 @@ class LowerCoroTrampoline(RewritePattern):
         body.add_op(func.Return())
         trampoline = func.FuncOp(op.func_name.data, ([llvm.LLVMPointerType.opaque()], []), region=Region([body]))
         rewriter.replace_matched_op(trampoline)
+
+    @staticmethod
+    def captured_frame(body, cells, output_count):
+        ptr = llvm.LLVMPointerType.opaque()
+        table = RegionTableOp.create(operands=[cell.results[0] for cell in cells], result_types=[ptr])
+        null = llvm.ZeroOp.create(result_types=[ptr])
+        inputs = RegionInputsOp.create(result_types=[ptr])
+        body.add_ops([table, null, inputs])
+        cont = cells[-1].results[0] if len(cells) > output_count else null.results[0]
+        body.add_op(RegionInstallOp.create(operands=[table.results[0], inputs.results[0], cont], result_types=[ptr]))
 
 class LowerCoroGetResult(RewritePattern):
     @op_type_rewrite_pattern
@@ -1480,6 +2000,13 @@ class LowerMemCpy(RewritePattern):
             rewriter.inline_block_before_matched_op(Block([gep0, gep1, new_memcpy]))
         rewriter.erase_matched_op()
 
+def scalar_box_region(value, typ):
+    if not isinstance(typ, (IntegerType, Float16Type, Float32Type, Float64Type)): return []
+    slot = llvm.GEPOp(value, [0, 4], pointee_type=FatPtr.basic("").base_typ())
+    zero = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 32), IntegerType(32))
+    return [slot, zero, llvm.StoreOp(zero.results[0], slot.results[0])]
+
+
 class LowerBox(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: BoxOp, rewriter: PatternRewriter):
@@ -1491,10 +2018,11 @@ class LowerBox(RewritePattern):
             store0 = llvm.StoreOp(vptr.results[0], alloca.results[0])
             memcpy = MemCpyOp.make(op.operand, gep0.results[0], op.from_typ)
             set_offset = SetOffsetOp.create(operands=[alloca.results[0]], attributes={"to_typ":op.to_typ_name})
-            rewriter.inline_block_after_matched_op(Block([gep0, memcpy, vptr, store0, set_offset]))
+            region = scalar_box_region(alloca.results[0], op.from_typ)
+            rewriter.inline_block_after_matched_op(Block([gep0, memcpy, vptr, store0, *region, set_offset]))
             rewriter.replace_matched_op(alloca)
             return
-        malloc = MallocOp.create(attributes={"typ":op.from_typ}, result_types=[llvm.LLVMPointerType.opaque()])
+        malloc = MallocOp.build(operands=[op.region], attributes={"typ":op.from_typ}, result_types=[llvm.LLVMPointerType.opaque()])
         alloca = AllocateOp.make(op.to_typ)
         gep0 = llvm.GEPOp(alloca.results[0],[0,1], pointee_type=op.to_typ)
         if len(op.from_typ_name.data) == 0:
@@ -1576,11 +2104,19 @@ class LowerUnionize(RewritePattern):
 class LowerReUnionize(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: ReUnionizeOp, rewriter: PatternRewriter):
-        smaller = op.from_typ if sum(x.bitwidth for x in op.from_typ.types.data[1:]) < sum(x.bitwidth for x in op.from_typ.types.data[1:]) else op.to_typ
-        alloca = AllocateOp.make(op.to_typ)
-        memcpy = MemCpyOp.make(op.operand, alloca.results[0], smaller)
-        rewriter.inline_block_after_matched_op(Block([memcpy]))
-        rewriter.replace_matched_op(alloca)
+        # The common prefix copy in LowerReUnionize in patterns.mlir requires
+        # the payload to start at the same offset in both tagged values.
+        source, target = op.from_typ, op.to_typ
+        if tuple_storage(source).alignment == tuple_storage(target).alignment: return
+        tag = llvm.LLVMPointerType.opaque()
+        payload = IntegerType(min(type_size(source), type_size(target)) - type_size(tag))
+        result = AllocateOp.make(target)
+        copy_tag = MemCpyOp.make(op.operand, result.results[0], tag)
+        src = llvm.GEPOp(op.operand, [0, 1], pointee_type=source)
+        dst = llvm.GEPOp(result.results[0], [0, 1], pointee_type=target)
+        bits = llvm.LoadOp(src, payload, alignment=1)
+        copy = llvm.StoreOp(bits, dst, alignment=1)
+        rewriter.replace_matched_op([result, copy_tag, src, dst, bits, copy], [result.results[0]])
 
 class LowerGlobal(RewritePattern):
     @op_type_rewrite_pattern
@@ -1601,97 +2137,8 @@ class LowerGlobal(RewritePattern):
         glob.regions = (op.detach_region(op.body),)
         rewriter.replace_matched_op(glob)
 
-class LowerTypeIntegersTable(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: TypeIntegersTableOp, rewriter: PatternRewriter):
 
-        first_tbl_type = llvm.LLVMArrayType.from_size_and_type(3, IntegerType(64))
-        first_tbl = llvm.UndefOp(first_tbl_type)
-        rewriter.insert_op_before_matched_op(first_tbl)
 
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-        hashid = llvm.ConstantOp(op.hash_id, IntegerType(64))
-        first_tbl = llvm.InsertValueOp(dense_ary, first_tbl.results[0], hashid.results[0])
-        rewriter.inline_block_before_matched_op(Block([hashid, first_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-        hash_coef = llvm.ConstantOp(op.prime, IntegerType(64))
-        first_tbl = llvm.InsertValueOp(dense_ary, first_tbl.results[0], hash_coef.results[0])
-        rewriter.inline_block_before_matched_op(Block([hash_coef, first_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [2])
-        tbl_size = llvm.ConstantOp(op.tbl_size, IntegerType(64))
-        first_tbl = llvm.InsertValueOp(dense_ary, first_tbl.results[0], tbl_size.results[0])
-        rewriter.insert_op_before_matched_op(tbl_size)
-
-        rewriter.replace_matched_op(first_tbl)
-
-class LowerTypePtrsTable(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: TypePtrsTableOp, rewriter: PatternRewriter):
-        second_tbl_type = llvm.LLVMArrayType.from_size_and_type(7, llvm.LLVMPointerType.opaque())
-
-        second_tbl = llvm.UndefOp(second_tbl_type)
-        rewriter.insert_op_before_matched_op(second_tbl)
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-        subtype_test = AddrOfOp.from_stringattr(op.subtype_test)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], subtype_test.results[0])
-        rewriter.inline_block_before_matched_op(Block([subtype_test, second_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-        hashtbl = AddrOfOp.from_stringattr(op.hash_tbl)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], hashtbl.results[0])
-        rewriter.inline_block_before_matched_op(Block([hashtbl, second_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [2])
-        offset_tbl = AddrOfOp.from_stringattr(op.offset_tbl)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], offset_tbl.results[0])
-        rewriter.inline_block_before_matched_op(Block([offset_tbl, second_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [3])
-        data_size_fn = AddrOfOp.from_stringattr(op.data_size_fn)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], data_size_fn.results[0])
-        rewriter.inline_block_before_matched_op(Block([data_size_fn, second_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [4])
-        box_fn = AddrOfOp.from_stringattr(op.box_fn)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], box_fn.results[0])
-        rewriter.inline_block_before_matched_op(Block([box_fn, second_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [5])
-        unbox_fn = AddrOfOp.from_stringattr(op.unbox_fn)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], unbox_fn.results[0])
-        rewriter.inline_block_before_matched_op(Block([unbox_fn, second_tbl]))
-
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [6])
-        size_fn = AddrOfOp.from_stringattr(op.size_fn)
-        second_tbl = llvm.InsertValueOp(dense_ary, second_tbl.results[0], size_fn.results[0])
-        rewriter.inline_block_before_matched_op(Block([size_fn]))
-
-        rewriter.replace_matched_op(second_tbl)
-
-class LowerVtable(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: VtableOp, rewriter: PatternRewriter):
-        third_tbl_type = llvm.LLVMArrayType.from_size_and_type(len(op.methods.data), llvm.LLVMPointerType.opaque())
-        third_tbl = llvm.UndefOp(third_tbl_type)
-
-        for i, method_attr in enumerate(op.methods.data):
-            rewriter.insert_op_before_matched_op(third_tbl)
-            dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [i])
-
-            if isinstance(method_attr, SymbolRefAttr):
-                addr_of = AddrOfOp.from_symbol(method_attr)
-                third_tbl = llvm.InsertValueOp(dense_ary, third_tbl.results[0], addr_of.results[0])
-                rewriter.insert_op_before_matched_op(addr_of)
-                continue
-            offset = llvm.ConstantOp(method_attr, IntegerType(64))
-            offset_ptr = llvm.IntToPtrOp(offset.results[0])
-            third_tbl = llvm.InsertValueOp(dense_ary, third_tbl.results[0], offset_ptr.results[0])
-            rewriter.inline_block_before_matched_op(Block([offset, offset_ptr]))
-
-        rewriter.replace_matched_op(third_tbl)
 
 class LowerExternalTypeDef(RewritePattern):
     @op_type_rewrite_pattern
@@ -1708,107 +2155,8 @@ class LowerExternalTypeDef(RewritePattern):
         )
         rewriter.replace_matched_op(class_glob)
 
-class LowerTypeDef(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: TypeDefOp, rewriter: PatternRewriter):
 
-        first_tbl_type = llvm.LLVMArrayType.from_size_and_type(3, IntegerType(64))
-        second_tbl_type = llvm.LLVMArrayType.from_size_and_type(7, llvm.LLVMPointerType.opaque())
-        third_tbl_type = llvm.LLVMArrayType.from_size_and_type(len(op.methods.data), llvm.LLVMPointerType.opaque())
-        vtbl_type = llvm.LLVMStructType.from_type_list([first_tbl_type, second_tbl_type, third_tbl_type])
-        
-        vtable_block = Block([])
-        vtable: IRDLOperation = llvm.UndefOp(vtbl_type)
-        vtable_block.add_op(vtable)
 
-        tbl_size = IntegerAttr.from_int_and_width(len(op.hash_tbl) - 1, 64)
-        attr_dict = {"hash_id":op.hash_id,"prime":op.prime,"tbl_size":tbl_size}
-        first_tbl = TypeIntegersTableOp.create(attributes=attr_dict, result_types=[first_tbl_type])
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-        vtable = llvm.InsertValueOp(dense_ary, vtable.results[0], first_tbl.results[0])
-        vtable_block.add_ops([first_tbl, vtable])
-
-        attr_dict = {
-            "subtype_test":StringAttr("subtype_test"), "hash_tbl":StringAttr(op.class_name.data + "_hashtbl"),
-            "offset_tbl":StringAttr(op.class_name.data + "_offset_tbl"), "base_typ":op.base_typ,
-            "data_size_fn":op.data_size_fn, "box_fn":op.box_fn, "unbox_fn":op.unbox_fn, "size_fn":op.size_fn
-        }
-        second_tbl = TypePtrsTableOp.create(attributes=attr_dict, result_types=[second_tbl_type])
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-        vtable = llvm.InsertValueOp(dense_ary, vtable.results[0], second_tbl.results[0])
-        vtable_block.add_ops([second_tbl, vtable])
-
-        third_tbl = VtableOp.create(attributes={"methods":op.methods}, result_types=[third_tbl_type])
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [2])
-        vtable = llvm.InsertValueOp(dense_ary, vtable.results[0], third_tbl.results[0])
-        vtable_block.add_ops([third_tbl, vtable, llvm.ReturnOp.create(operands=[vtable.results[0]])])
-
-        class_glob = GlobalOp(
-            sym_name=op.class_name,
-            global_type=vtbl_type,
-            linkage=llvm.LinkageAttr("external"),
-            constant=True
-        )
-        class_glob.regions = (Region([vtable_block]),)
-
-        rewriter.insert_op_before_matched_op(HashTableOp.create(attributes={"tbl":op.hash_tbl,"class_name":op.class_name}))
-        rewriter.insert_op_before_matched_op(OffsetTableOp.create(attributes={"tbl":op.offset_tbl,"class_name":op.class_name}))
-        rewriter.replace_matched_op(class_glob)
-
-class LowerHashTable(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: HashTableOp, rewriter: PatternRewriter):
-        tbl_typ = llvm.LLVMArrayType.from_size_and_type(len(op.tbl.data), llvm.LLVMPointerType.opaque())
-
-        class_tbl = GlobalOp(
-            sym_name=op.class_name.data + "_hashtbl",
-            global_type=tbl_typ,
-            linkage=llvm.LinkageAttr("external"),
-            constant=True
-        )
-
-        tbl_block = Block([])
-        tbl: IRDLOperation = llvm.UndefOp(tbl_typ)
-        tbl_block.add_op(tbl)
-        for i in range(len(op.tbl.data)):
-            dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [i])
-            if isinstance(op.tbl.data[i], SymbolRefAttr):
-                symbol = AddrOfOp.from_symbol(op.tbl.data[i])
-                tbl = llvm.InsertValueOp(dense_ary, tbl.results[0], symbol.results[0])
-                tbl_block.add_ops([symbol, tbl])
-                continue
-            zero = llvm.ZeroOp.create(result_types=[llvm.LLVMPointerType.opaque()])
-            tbl = llvm.InsertValueOp(dense_ary, tbl.results[0], zero.results[0])
-            tbl_block.add_ops([zero, tbl])
-        tbl_block.add_op(llvm.ReturnOp.create(operands=[tbl.results[0]]))
-        class_tbl.regions = (Region([tbl_block]),)
-        
-        rewriter.replace_matched_op(class_tbl)
-
-class LowerOffsetTable(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: OffsetTableOp, rewriter: PatternRewriter):
-        tbl_typ = llvm.LLVMArrayType.from_size_and_type(len(op.tbl.data), IntegerType(32))
-
-        class_tbl = GlobalOp(
-            sym_name=op.class_name.data + "_offset_tbl",
-            global_type=tbl_typ,
-            linkage=llvm.LinkageAttr("external"),
-            constant=True
-        )
-
-        tbl_block = Block([])
-        tbl: IRDLOperation = llvm.UndefOp(tbl_typ)
-        tbl_block.add_op(tbl)
-        for i in range(len(op.tbl.data)):
-            dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [i])
-            lit = llvm.ConstantOp(op.tbl.data[i], IntegerType(32))
-            tbl = llvm.InsertValueOp(dense_ary, tbl.results[0], lit.results[0])
-            tbl_block.add_ops([lit, tbl])
-        tbl_block.add_op(llvm.ReturnOp.create(operands=[tbl.results[0]]))
-        class_tbl.regions = (Region([tbl_block]),)
-        
-        rewriter.replace_matched_op(class_tbl)
 
 class LowerGlobalStr(RewritePattern):
     @op_type_rewrite_pattern
@@ -1894,53 +2242,6 @@ class LowerPrint(RewritePattern):
         rewriter.replace_matched_op(printf_call)
         debug_code(op)
 
-class LowerFormat(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: FormatOp, rewriter: PatternRewriter):
-        debug_code(op)
-        op_typ = op.typ
-        load = llvm.LoadOp(op.msg, op_typ)
-        input_val = load.results[0]
-        rewriter.insert_op_before_matched_op(load)
-        if op_typ == IntegerType(1) or op_typ == IntegerType(8):
-            cast_op = arith.ExtSIOp(input_val, IntegerType(32))
-            rewriter.insert_op_before_matched_op(cast_op)
-            input_val = cast_op.results[0]
-            op_typ = IntegerType(32)
-
-        format_str = AddrOfOp.from_string(format_strings[op_typ])
-        size = llvm.ConstantOp(IntegerAttr.from_int_and_width(32, 32), IntegerType(32))
-        buf = llvm.LoadOp(op.buf, llvm.LLVMPointerType.opaque())
-        operands = [buf.results[0], size.results[0], format_str.result, input_val]
-        snprintf_call = SnprintFOp.create(operands=operands, result_types=[IntegerType(32)])
-        wrap = WrapOp.make(snprintf_call.results[0])
-        
-        rewriter.insert_op_before_matched_op(format_str)
-        rewriter.insert_op_before_matched_op(size)
-        rewriter.insert_op_before_matched_op(buf)
-        rewriter.insert_op_before_matched_op(snprintf_call)
-        rewriter.replace_matched_op(wrap)
-        debug_code(op)
-
-class LowerSnprintf(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: SnprintFOp, rewriter: PatternRewriter):
-        operands = [op.buf, op.size, op.fmt_ptr, *op.args]
-        variadic_args = max(0, len(operands) - 3)
-        call = llvm.CallOp("snprintf", *operands, return_type=IntegerType(32), variadic_args=variadic_args)
-        operand_segment_sizes = DenseArrayBase.from_list(IntegerType(32), [len(operands), 0])
-        call.properties["operandSegmentSizes"] = operand_segment_sizes
-        call.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        call_type = llvm.LLVMFunctionType(
-            [llvm.LLVMPointerType.opaque(), IntegerType(32), llvm.LLVMPointerType.opaque()],
-            output=llvm.IntegerType(32),
-            is_variadic=True
-        )
-        call.properties["callee_type"] = call_type
-        call.properties["var_callee_type"] = call_type
-        call.attributes["tbaa"] = BUFFER_PAYLOAD_TBAA
-        rewriter.replace_matched_op(call)
-
 class LowerMain(RewritePattern):
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: MainOp, rewriter: PatternRewriter):
@@ -1950,11 +2251,21 @@ class LowerMain(RewritePattern):
         last_block = op.body.last_block
         first_block = op.body.first_block
         if not last_block or not first_block: raise Exception("no blocks!")
+        boundary_exit = last_block.last_op
         last_block.add_ops([ret_val, ret_op])
         argc = first_block.insert_arg(IntegerType(32), 0)
         argv = first_block.insert_arg(llvm.LLVMPointerType.opaque(), 1)
         setup = SetupExceptionOp.create(operands=[argc, argv])
         rewriter.insert_op_before(setup, first_block.first_op)
+        resources = llvm.CallOp("ResourceRoot", return_type=EffectLayout.environment)
+        indices = [DenseArrayBase.from_list(IntegerType(64), [i]) for i in range(3)]
+        parts = [llvm.ExtractValueOp(index, resources.results[0], EffectLayout.pointer) for index in indices]
+        first_block.insert_ops_after([resources, *parts], setup)
+        release = llvm.CallOp("ResourceRootEnd", *[part.results[0] for part in parts])
+        # Restore the enclosing resource and resumption chains before leaving the boundary.
+        leave = isinstance(boundary_exit, llvm.CallOp) and boundary_exit.callee == SymbolRefAttr("LeaveRegionBoundary")
+        last_block.insert_op_before(release, boundary_exit if leave else ret_val)
+        if op.borrowing: first_block.insert_op_after(llvm.CallOp("BorrowRoot"), setup)
         body = op.detach_region(op.body)
         main_decl = func.FuncOp(op.main_name.data, FunctionType.from_lists([IntegerType(32), llvm.LLVMPointerType.opaque()], [IntegerType(32)]), region=body)
         rewriter.replace_matched_op(main_decl)
@@ -2002,6 +2313,10 @@ class LowerWhile(RewritePattern):
         if not surrounding_block or not condition_first_block or not condition_last_block or not body_last_block or not body_first_block:
             raise Exception("no blocks!")
         end_block = surrounding_block.split_before(op)
+        # Short-circuit lowering can split the condition block. Bind the destinations now.
+        for transfer in op.loop_region.walk():
+            if not isinstance(transfer, (BreakOp, ContinueOp)) or transfer.to.parent is not op.before_region: continue
+            transfer.successors[0] = end_block if isinstance(transfer, BreakOp) else condition_first_block
         op.before_region.move_blocks_before(end_block)
         br = cf.Branch(condition_first_block)
         surrounding_block.add_op(br)
@@ -2043,81 +2358,16 @@ class LowerIf(RewritePattern):
         rewriter.erase_matched_op()
         debug_code(op)
 
-class LowerBreak(RewritePattern):
+class LowerLoopTransfer(RewritePattern):
     @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: BreakOp, rewriter: PatternRewriter):
+    def match_and_rewrite(self, op: BreakOp | ContinueOp, rewriter: PatternRewriter):
         parent_block = op.parent_block()
-        parent_region = op.parent_region()
-        if not parent_block or not parent_region: raise Exception(f"op should have parents")
-        condition_block = op.to
-        if not isinstance(condition_block.last_op, cf.ConditionalBranch): raise Exception("not a conditional branch")
-        exit_block = condition_block.last_op.successors[-1]
-        br = cf.Branch(exit_block)
+        if not parent_block: raise ValueError("Loop transfer has no parent block")
         if op != parent_block.last_op:
             dead_block = parent_block.split_before(op.next_op)
             rewriter.replace_op(dead_block.last_op, cf.Branch(dead_block))
-        rewriter.replace_matched_op(br)
+        rewriter.replace_matched_op(cf.Branch(op.to))
 
-class LowerContinue(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: ContinueOp, rewriter: PatternRewriter):
-        parent_block = op.parent_block()
-        parent_region = op.parent_region()
-        if not parent_block or not parent_region: raise Exception(f"op should have parents")
-        condition_block = op.to
-        if not isinstance(condition_block.last_op, cf.ConditionalBranch): raise Exception("not a conditional branch")
-        br = cf.Branch(condition_block)
-        next_op = op.next_op
-        if op != parent_block.last_op:
-            dead_block = parent_block.split_before(op.next_op)
-            rewriter.replace_op(dead_block.last_op, cf.Branch(dead_block))
-        rewriter.replace_matched_op(br)
-
-class LowerFuncDef(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: FunctionDefOp, rewriter: PatternRewriter):
-        debug_code(op)
-        void_return = op.result_type == llvm.LLVMVoidType()
-        body = op.body
-        last_block = body.last_block
-        if not last_block: raise Exception("no last block")
-        exit_block = Block([])
-        terminator = cf.Branch(exit_block)
-        last_block.add_op(terminator)
-        if not void_return: exit_arg = exit_block.insert_arg(op.result_type, 0)
-
-        # Convert return ops into branches to exit block
-        ret_ops = chain.from_iterable([[op for op in block.ops if isinstance(op, ReturnOp)] for block in body.blocks])
-        for ret_op in ret_ops:
-            parent_block = ret_op.parent_block()
-            parent_region = ret_op.parent_region()
-            if not parent_block or not parent_region or parent_region != body: continue
-            if void_return:
-                br = cf.Branch(exit_block)
-            else:
-                unwrap = UnwrapOp.create(operands=[ret_op.value], result_types=[op.result_type])
-                rewriter.insert_op_before(unwrap, ret_op)
-                br = cf.Branch(exit_block, unwrap.results[0])
-            rewriter.insert_op_before(br, ret_op)
-            dead_block = parent_block.split_before(ret_op)
-            rewriter.replace_op(dead_block.last_op, cf.Branch(dead_block))
-
-        # Add a return op to the exit block
-        new_ret = func.Return(exit_arg) if not void_return else func.Return()
-        exit_block.add_op(new_ret)
-        body.add_block(exit_block)
-        result_types = [] if void_return else [op.result_type]
-        body = op.detach_region(body)
-
-        # Any branch to exit block with the wrong number of arguments is converted into infinite loop
-        for block in body.blocks:
-            if not isinstance(block.last_op, cf.Branch): continue
-            if not void_return and exit_block in block.last_op.successors and len([*block.last_op.arguments]) == 0:
-                rewriter.replace_op(block.last_op, cf.Branch(block))
-
-        func_op = func.FuncOp(name=op.func_name.data, function_type=([arg.type for arg in body.first_block.args], result_types), region=body)
-        rewriter.replace_matched_op(func_op)
-        debug_code(op)
 
 class LowerFPtrCall(RewritePattern):
     @op_type_rewrite_pattern
@@ -2176,28 +2426,65 @@ class LowerParameterizationIndexation(RewritePattern):
         rewriter.replace_matched_op(cast)
 
 class LowerMethodCall(RewritePattern):
+    def dispatch_value(self, argument, tag, dynamic, ops):
+        ptr = llvm.LLVMPointerType.opaque()
+        if not dynamic:
+            empty = llvm.ZeroOp.create(result_types=[ptr])
+            ops.append(empty)
+            return empty.results[0]
+        payload_type = argument.type.types.data[1]
+        index = DenseArrayBase.from_list(IntegerType(64), [1])
+        data = llvm.ExtractValueOp(index, argument, payload_type)
+        ops.append(data)
+        if payload_type != ptr:
+            data = llvm.IntToPtrOp(data.results[0])
+            ops.append(data)
+        # Type matching reads only the tag and object address, not the rest of a fat pointer or union.
+        value = AllocateOp.make(llvm.LLVMArrayType.from_size_and_type(2, ptr))
+        slot = llvm.GEPOp(value.results[0], [1], pointee_type=ptr)
+        ops.extend([value, slot, llvm.StoreOp(tag, value.results[0]), llvm.StoreOp(data.results[0], slot.results[0])])
+        return value.results[0]
+
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: MethodCallLike, rewriter: PatternRewriter):
 
         result_type = None if op.ret_type_unq == llvm.LLVMVoidType() else op.ret_type_unq
         
-        dense_ary_0 = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-        dense_ary_1 = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [3])
         vptr = op.vptr()
         invariant1 = InvariantOp.make(vptr.results[0], op.vtable_size.value.data * 8)
-        vtbl_type = llvm.LLVMArrayType.from_size_and_type(op.vtable_size.value, llvm.LLVMPointerType.opaque())
         adjustment = op.adjustment(vtable_buffer_size())
+        prefix = [vptr, invariant1]
+        if isinstance(op, TypeMethodCallOp):
+            bound = AddrOfOp.from_stringattr(op.class_name)
+            adjustment = llvm.CallOp("get_offset", vptr.results[0], bound.results[0], return_type=IntegerType(32))
+            prefix.append(bound)
         offsetted = llvm.GEPOp.from_mixed_indices(vptr.results[0], [adjustment.results[0]], pointee_type=llvm.LLVMPointerType.opaque())
 
         fptr_ptr = llvm.GEPOp.from_mixed_indices(offsetted.results[0], [op.offset.value.data], pointee_type=llvm.LLVMPointerType.opaque())
         fptr = llvm.LoadOp(fptr_ptr.results[0], llvm.LLVMPointerType.opaque())
-        concrete_ary = llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque() for t in op.vptrs.data])
+        arity = len(op.vptrs.data)
+        ops = [*prefix, adjustment, offsetted, fptr_ptr, fptr]
+        target = fptr.results[0]
+        if arity or not isinstance(op, MethodCallOp):
+            target = self.select_method(op, arity, target, ops)
+        if op.handler_call: ops.append(llvm.CallOp("EffectTailTarget", target))
+        call = llvm.CallIndirectOp(target, *op.method_args(), return_type=result_type)
+        if op.cold: ops.append(llvm.CallOp("Cold"))
+        if op.ret_type == llvm.LLVMVoidType():
+            rewriter.inline_block_before_matched_op(Block(ops))
+            rewriter.replace_matched_op(call)
+            return
+        rewriter.inline_block_before_matched_op(Block([*ops, call]))
+        rewriter.replace_matched_op(WrapOp.make(call.results[0]))
+
+    def select_method(self, op, arity, selector, ops):
+        concrete_ary = llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque()] * (2 * arity + 1))
         concrete_types = AllocateOp.make(concrete_ary)
-        ops = [vptr, invariant1, adjustment, offsetted, fptr_ptr, fptr, concrete_types]
+        ops.append(concrete_types)
 
         ary_0 = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
         for (i, element) in enumerate(op.vptrs.data):
-            is_fat_ptr = op.args[i].type == FatPtr.basic("").base_typ() and element == NoneAttr()
+            is_fat_ptr = op.args[i].type == FatPtr.basic("").base_typ() and isinstance(element, (NoneAttr, UnitAttr))
             is_type_param = op.args[i].type == TypeParameter.make("", "").base_typ()
             is_struct = isinstance(op.args[i].type, llvm.LLVMStructType)
             is_union = is_struct and len(op.args[i].type.types.data) == 2 and op.args[i].type.types.data[0] == llvm.LLVMPointerType.opaque()
@@ -2208,219 +2495,23 @@ class LowerMethodCall(RewritePattern):
             gep1 = llvm.GEPOp(concrete_types.results[0], [0, i], pointee_type=concrete_ary)
             store = llvm.StoreOp(v.results[0], gep1.results[0])
             ops.extend([v, gep1, store])
+            value = self.dispatch_value(op.args[i], v.results[0], is_fat_ptr or is_union or is_type_param, ops)
+            value_slot = llvm.GEPOp(concrete_types.results[0], [0, arity + i], pointee_type=concrete_ary)
+            value_address = llvm.StoreOp(value, value_slot.results[0])
+            ops.extend([value_slot, value_address])
 
-        behavior_call = llvm.CallOp(op.wrapper_name(), fptr.results[0], *op.behavior_args(concrete_types.results[0]), return_type=llvm.LLVMPointerType.opaque())
+        context_slot = llvm.GEPOp(concrete_types.results[0], [0, 2 * arity], pointee_type=concrete_ary)
+        context_store = llvm.StoreOp(op.parameterizations, context_slot.results[0])
+        ops.extend([context_slot, context_store])
 
-        call_indirect = llvm.CallIndirectOp(behavior_call.results[0], *op.method_args(), return_type=result_type)
-        #call_indirect.properties["no_unwind"] = UnitAttr()
+        arguments = op.behavior_args(concrete_types.results[0])
+        behavior_call = llvm.CallOp(op.wrapper_name(), selector, *arguments, return_type=llvm.LLVMPointerType.opaque())
+        ops.append(behavior_call)
+        return behavior_call.results[0]
 
-        if(op.ret_type == llvm.LLVMVoidType()):
-            rewriter.inline_block_before_matched_op(Block([*ops, behavior_call]))
-            rewriter.replace_matched_op(call_indirect)
-            return
 
-        wrap = WrapOp.make(call_indirect.results[0])
-        rewriter.inline_block_before_matched_op(Block([*ops, behavior_call, call_indirect]))
-        rewriter.replace_matched_op(wrap)
 
-class LowerAccessorDef(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: AccessorDefOp, rewriter: PatternRewriter):
-        body_block = Block([])
-        body = Region([body_block])
-        pair_type = llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()])
-        pair = llvm.UndefOp(pair_type)
-        getter = AddrOfOp.from_stringattr(op.getter_name)
-        setter = AddrOfOp.from_stringattr(op.setter_name)
-        dense_ary0 = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-        insert1 = llvm.InsertValueOp(dense_ary0, pair.results[0], getter.results[0])
-        dense_ary1 = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-        insert2 = llvm.InsertValueOp(dense_ary1, insert1.results[0], setter.results[0])
-        ret = llvm.ReturnOp.create(operands=[insert2.results[0]])
-        body.block.add_ops([getter, setter, pair, insert1, insert2, ret])
 
-        glob = GlobalOp(
-                sym_name=op.meth_name,
-                global_type=pair_type,
-                linkage=llvm.LinkageAttr("internal"),
-                constant=True
-        )
-        glob.regions = (body,)
-        body.parent = glob
-        rewriter.replace_matched_op(glob)
-
-class LowerDataSizeDef(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: DataSizeDefOp, rewriter: PatternRewriter):
-        return_type = llvm.LLVMStructType.from_type_list([IntegerType(64), IntegerType(64)])
-        ftype = llvm.LLVMFunctionType([llvm.LLVMPointerType.opaque()], return_type)
-        body_block = Block([])
-        parameterization = body_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-        body = Region([body_block])
-
-        current_offset = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 64), IntegerType(64))
-        max_align = llvm.ConstantOp(IntegerAttr.from_int_and_width(1, 64), IntegerType(64))
-        false = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 1), IntegerType(1))
-        zero = llvm.ConstantOp(IntegerAttr.from_int_and_width(0, 64), IntegerType(64))
-        one = llvm.ConstantOp(IntegerAttr.from_int_and_width(1, 64), IntegerType(64))
-        sixty_three = llvm.ConstantOp(IntegerAttr.from_int_and_width(63, 64), IntegerType(64))
-        body_block.add_ops([current_offset, max_align, false, zero, one, sixty_three])
-
-        for i, t in enumerate(op.types.data):
-            if isinstance(t, IntegerAttr):
-                # not statically known size
-                gep = llvm.GEPOp(parameterization, [t.value.data + 1], pointee_type=llvm.LLVMPointerType.opaque())
-                load0 = llvm.LoadOp(gep.results[0], llvm.LLVMPointerType.opaque())
-                call = SizeOp.make(load0.results[0])
-
-                dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-                size = llvm.ExtractValueOp(dense_ary, call.results[0], IntegerType(64))
-                dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-                alignment = llvm.ExtractValueOp(dense_ary, call.results[0], IntegerType(64))
-                body_block.add_ops([gep, load0, call, size, alignment])
-            else:
-                # a statically known field
-                size = TypeSizeOp.create(attributes={"typ":t}, result_types=[IntegerType(64)])
-                alignment = TypeAlignmentOp.create(attributes={"typ":t}, result_types=[IntegerType(64)])
-                body_block.add_ops([size, alignment])
-            cmp_align = arith.Cmpi(alignment.results[0], max_align.results[0], "ugt")
-            max_align = arith.Select(cmp_align.results[0], alignment.results[0], max_align.results[0])
-            rem = arith.RemUI(current_offset.results[0], alignment.results[0])
-            cmp_rem = mid.ComparisonOp.make(zero.results[0], rem.results[0], "EQ")
-            high_end_pad = mid.ArithmeticOp.make("SUB", alignment.results[0], rem.results[0])
-            padding = arith.Select(cmp_rem.results[0], zero.results[0], high_end_pad.results[0])
-            padded_size = mid.ArithmeticOp.make("ADD", size.results[0], padding.results[0])
-            current_offset = mid.ArithmeticOp.make("ADD", current_offset.results[0], padded_size.results[0])
-            body_block.add_ops([
-                cmp_align, max_align,
-                rem, cmp_rem, high_end_pad, padding, padded_size, current_offset
-            ])
-
-        rem_final = arith.RemUI(current_offset.results[0], max_align.results[0])
-        cmp_rem_final = mid.ComparisonOp.make(rem_final.results[0], zero.results[0], "EQ")
-        high_pad_final = mid.ArithmeticOp.make("SUB", max_align.results[0], rem_final.results[0])
-        padding_final = arith.Select(cmp_rem_final.results[0], zero.results[0], high_pad_final.results[0])
-        final_size = mid.ArithmeticOp.make("ADD", current_offset.results[0], padding_final.results[0])
-
-        undef = llvm.UndefOp(return_type)
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [0])
-        insert1 = llvm.InsertValueOp(dense_ary, undef.results[0], final_size.results[0])
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-        insert2 = llvm.InsertValueOp(dense_ary, insert1.results[0], max_align.results[0])
-
-        ret = llvm.ReturnOp.create(operands=[insert2.results[0]])
-        body_block.add_ops([rem_final, cmp_rem_final, high_pad_final, padding_final, final_size, undef, insert1, insert2, ret])
-
-        func_op = llvm.FuncOp(op.meth_name.data, ftype, body=body, linkage=llvm.LinkageAttr("external"))
-        rewriter.replace_matched_op(func_op)
-
-class LowerGetterDef(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: GetterDefOp, rewriter: PatternRewriter):
-        body_block = Block([])
-        data_ptr = body_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-        body = Region([body_block])
-
-        field_ops, field_gep = layout_field_address(data_ptr, op.types.data, op.offset.value.data)
-        body_block.add_ops(field_ops)
-        if op.box:
-            if op.parameterization:
-                parameterization = AddrOfOp.from_stringattr(op.parameterization)
-                specialized = llvm.LoadOp(parameterization.results[0], llvm.LLVMPointerType.opaque())
-                box_fn_ptr = llvm.GEPOp(specialized.results[0], [7], pointee_type=llvm.LLVMPointerType.opaque())
-                box_fn = llvm.LoadOp(box_fn_ptr.results[0], llvm.LLVMPointerType.opaque())
-                box_type = TypeParameter.make("", "").base_typ()
-                body_block.add_ops([parameterization, specialized, box_fn_ptr, box_fn])
-
-                return_val = llvm.CallOp("box_wrapper", box_fn.results[0], field_gep.results[0], parameterization.results[0], return_type=box_type)
-                operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [3, 0])
-                return_val.properties["operandSegmentSizes"] = operandSegmentSizes
-                return_val.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-
-            if not op.parameterization and isinstance(op.types.data[op.offset.value.data], IntegerAttr):
-                parameterization_ptr = llvm.GEPOp(data_ptr, [op.types.data[op.offset.value.data].value.data], pointee_type=llvm.LLVMPointerType.opaque())
-                parameterization = llvm.LoadOp(parameterization_ptr.results[0], llvm.LLVMPointerType.opaque())
-                specialized = llvm.LoadOp(parameterization.results[0], llvm.LLVMPointerType.opaque())
-                box_fn_ptr = llvm.GEPOp(specialized.results[0], [7], pointee_type=llvm.LLVMPointerType.opaque())
-                box_fn = llvm.LoadOp(box_fn_ptr.results[0], llvm.LLVMPointerType.opaque())
-                box_type = TypeParameter.make("", "").base_typ()
-                body_block.add_ops([parameterization_ptr, parameterization, specialized, box_fn_ptr, box_fn])
-
-                return_val = llvm.CallOp("box_wrapper", box_fn.results[0], field_gep.results[0], parameterization.results[0], return_type=box_type)
-                operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [3, 0])
-                return_val.properties["operandSegmentSizes"] = operandSegmentSizes
-                return_val.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-            if not op.parameterization and not isinstance(op.types.data[op.offset.value.data], IntegerAttr):
-                specialized = AddrOfOp.from_stringattr(op.specialized_name)
-                box_fn_ptr = llvm.GEPOp(specialized.results[0], [7], pointee_type=llvm.LLVMPointerType.opaque())
-                box_fn = llvm.LoadOp(box_fn_ptr.results[0], llvm.LLVMPointerType.opaque())
-                box_type = TypeParameter.make("", "").base_typ()
-                body_block.add_ops([specialized, box_fn_ptr, box_fn])
-                return_val = llvm.CallOp("box_wrapper", box_fn.results[0], field_gep.results[0], field_gep.results[0], return_type=box_type)
-                operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [3, 0])
-                return_val.properties["operandSegmentSizes"] = operandSegmentSizes
-                return_val.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        else:
-            return_val = UnwrapOp.create(operands=[field_gep.results[0]], result_types=[op.original_type])
-
-        ret = llvm.ReturnOp.create(operands=[return_val.results[0]])
-        body_block.add_ops([return_val, ret])
-
-        func_op = func.FuncOp(op.meth_name.data, ([llvm.LLVMPointerType.opaque()], [op.original_type]), region=body)
-        rewriter.replace_matched_op(func_op)
-
-class LowerSetterDef(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: SetterDefOp, rewriter: PatternRewriter):
-        body_block = Block([])
-        data_ptr = body_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
-        value = body_block.insert_arg(op.original_type, 1)
-        body = Region([body_block])
-
-        field_ops, field_gep = layout_field_address(data_ptr, op.types.data, op.offset.value.data)
-        body_block.add_ops(field_ops)
-        if op.unbox:
-            if op.parameterization:
-                parameterization = AddrOfOp.from_stringattr(op.parameterization)
-                specialized = llvm.LoadOp(parameterization.results[0], llvm.LLVMPointerType.opaque())
-                unbox_fn_ptr = llvm.GEPOp(specialized.results[0], [8], pointee_type=llvm.LLVMPointerType.opaque())
-                unbox_fn = llvm.LoadOp(unbox_fn_ptr.results[0], llvm.LLVMPointerType.opaque())
-                body_block.add_ops([parameterization, specialized, unbox_fn_ptr, unbox_fn])
-
-                do_set = llvm.CallOp("unbox_wrapper", unbox_fn.results[0], value, parameterization.results[0], field_gep.results[0])
-                operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [4, 0])
-                do_set.properties["operandSegmentSizes"] = operandSegmentSizes
-                do_set.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-            if not op.parameterization and isinstance(op.types.data[op.offset.value.data], IntegerAttr):
-                parameterization_ptr = llvm.GEPOp(data_ptr, [op.types.data[op.offset.value.data].value.data], pointee_type=llvm.LLVMPointerType.opaque())
-                parameterization = llvm.LoadOp(parameterization_ptr.results[0], llvm.LLVMPointerType.opaque())
-                specialized = llvm.LoadOp(parameterization.results[0], llvm.LLVMPointerType.opaque())
-                unbox_fn_ptr = llvm.GEPOp(specialized.results[0], [8], pointee_type=llvm.LLVMPointerType.opaque())
-                unbox_fn = llvm.LoadOp(unbox_fn_ptr.results[0], llvm.LLVMPointerType.opaque())
-                body_block.add_ops([parameterization_ptr, parameterization, specialized, unbox_fn_ptr, unbox_fn])
-                do_set = llvm.CallOp("unbox_wrapper", unbox_fn.results[0], value, parameterization.results[0], field_gep.results[0])
-                operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [4, 0])
-                do_set.properties["operandSegmentSizes"] = operandSegmentSizes
-                do_set.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-            if not op.parameterization and not isinstance(op.types.data[op.offset.value.data], IntegerAttr):
-                specialized = AddrOfOp.from_stringattr(op.specialized_name)
-                unbox_fn_ptr = llvm.GEPOp(specialized.results[0], [8], pointee_type=llvm.LLVMPointerType.opaque())
-                unbox_fn = llvm.LoadOp(unbox_fn_ptr.results[0], llvm.LLVMPointerType.opaque())
-                body_block.add_ops([specialized, unbox_fn_ptr, unbox_fn])
-                do_set = llvm.CallOp("unbox_wrapper", unbox_fn.results[0], value, field_gep.results[0], field_gep.results[0])
-                operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [4, 0])
-                do_set.properties["operandSegmentSizes"] = operandSegmentSizes
-                do_set.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-        else:
-            wrapped_value = WrapOp.make(value)
-            do_set = MemCpyOp.make(wrapped_value.results[0], field_gep.results[0], op.original_type)
-            body_block.add_op(wrapped_value)
-
-        ret = llvm.ReturnOp.create()
-        body_block.add_ops([do_set, ret])
-
-        func_op = func.FuncOp(op.meth_name.data, ([llvm.LLVMPointerType.opaque(), op.original_type], []), region=body)
-        rewriter.replace_matched_op(func_op)
 
 class LowerBoxDef(RewritePattern):
     @op_type_rewrite_pattern
@@ -2458,7 +2549,8 @@ class LowerBoxDef(RewritePattern):
         small_struct = mid.ComparisonOp.make(data_size.results[0], threshold.results[0], "LE")
         br = cf.ConditionalBranch(small_struct.results[0], no_box_block, [], box_block, [])
 
-        entry.add_ops([alloca, gep, vptr, store, data_size_fn, call, data_size, false, threshold, small_struct, br])
+        region = scalar_box_region(alloca.results[0], op.typ)
+        entry.add_ops([alloca, gep, vptr, store, *region, data_size_fn, call, data_size, false, threshold, small_struct, br])
 
         malloc = allocation_call(None, data_size.results[0])
         
@@ -2616,7 +2708,7 @@ class LowerTypeAccessorDef(RewritePattern):
         data_ptr = body_block.insert_arg(llvm.LLVMPointerType.opaque(), 0)
         ftype = ([llvm.LLVMPointerType.opaque()], [llvm.LLVMPointerType.opaque()])
         if op.id_hierarchy:
-            return_ptr = ParameterizationOp.make([], op.id_hierarchy, op.name_hierarchy)
+            return_ptr = ParameterizationOp.make([], op.id_hierarchy, op.name_hierarchy, op.region_counts)
             ret = func.Return(return_ptr.results[0])
             body.block.add_ops([return_ptr, ret])
             func_op = func.FuncOp(name=op.meth_name.data, function_type=ftype, region=body)
@@ -2629,54 +2721,7 @@ class LowerTypeAccessorDef(RewritePattern):
         func_op = func.FuncOp(name=op.meth_name.data, function_type=ftype, region=body)
         rewriter.replace_matched_op(func_op)
 
-class LowerFieldAccess(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: FieldAccessOp, rewriter: PatternRewriter):
 
-        fat_base = FatPtr.basic("").base_typ()
-
-        vptr = llvm.LoadOp(op.fat_ptr, llvm.LLVMPointerType.opaque())
-        invariant2 = InvariantOp.make(vptr.results[0], op.vtable_bytes.value.data)
-
-        adjustment_ptr = llvm.GEPOp(op.fat_ptr, [0, 3], pointee_type=fat_base)
-        adjustment = llvm.LoadOp(adjustment_ptr.results[0], IntegerType(32))
-
-        offsetted = llvm.GEPOp.from_mixed_indices(vptr.results[0], [adjustment.results[0]], pointee_type=llvm.LLVMPointerType.opaque())
-        fptr_ptr = llvm.GEPOp.from_mixed_indices(offsetted.results[0], [op.offset.value.data], pointee_type=llvm.LLVMPointerType.opaque())
-        fptr = llvm.LoadOp(fptr_ptr.results[0], llvm.LLVMPointerType.opaque())
-        
-        rewriter.inline_block_before_matched_op(Block([vptr, invariant2, adjustment_ptr, adjustment, offsetted, fptr_ptr]))
-        rewriter.replace_matched_op(fptr)
-
-class LowerGetField(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: GetFieldOp, rewriter: PatternRewriter):
-        fat_base = FatPtr.basic("").base_typ()
-        data_ptr_ptr = llvm.GEPOp(op.fat_ptr, [0, 1], pointee_type=fat_base)
-        data_ptr = llvm.LoadOp(data_ptr_ptr.results[0], llvm.LLVMPointerType.opaque())
-        attr_dict = {"vtable_bytes":op.vtable_bytes, "offset":op.offset}
-        pair_addr = FieldAccessOp.create(operands=[op.fat_ptr], attributes=attr_dict, result_types=[llvm.LLVMPointerType.opaque()])
-        
-        pair_type = llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()])
-        
-        getter_ptr = llvm.GEPOp(pair_addr.results[0], [0, 0], pointee_type=pair_type)
-        getter = llvm.LoadOp(getter_ptr.results[0], llvm.LLVMPointerType.opaque())
-        #dict_ary = ArrayAttr([DictionaryAttr({"llvm.readonly":UnitAttr()})])
-        field = llvm.CallIndirectOp(getter.results[0], data_ptr.results[0], return_type=op.original_type)
-        field.properties["no_unwind"] = UnitAttr()
-        field.properties["will_return"] = UnitAttr()
-        field.properties["memory_effects"] = llvm.MemEffectsAttr("other = none, argMem = read, inaccessibleMem = readwrite")
-        wrap = WrapOp.make(field.results[0])
-        rewriter.inline_block_before_matched_op(Block([data_ptr_ptr, data_ptr, pair_addr, getter_ptr, getter, field]))
-        if op.assumed_type:
-            assumed_type = AddrOfOp.from_stringattr(op.assumed_type)
-            assume = llvm.CallOp("assume_offset", wrap.results[0], assumed_type.results[0])
-            operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [2, 0])
-            assume.properties["operandSegmentSizes"] = operandSegmentSizes
-            assume.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-            rewriter.inline_block_after_matched_op(Block([assumed_type, assume]))
-        
-        rewriter.replace_matched_op(wrap)
 
 class LowerGetRegion(RewritePattern):
     @op_type_rewrite_pattern
@@ -2688,58 +2733,11 @@ class LowerGetRegion(RewritePattern):
         call = llvm.CallIndirectOp(getter.results[0], unwrapped.results[0], return_type=llvm.LLVMPointerType.opaque())
         call.properties["no_unwind"] = UnitAttr()
         call.properties["will_return"] = UnitAttr()
-        call.properties["memory_effects"] = llvm.MemEffectsAttr("other = none, argMem = read, inaccessibleMem = readwrite")
+        # Generated region getters only follow fields or load an existing handle.
+        call.properties["memory_effects"] = llvm.MemEffectsAttr("other = read, argMem = read, inaccessibleMem = none")
         rewriter.inline_block_before_matched_op(Block([getter, unwrapped]))
         rewriter.replace_matched_op(call)
 
-class LowerGetHiddenRegion(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: GetHiddenRegionOp, rewriter: PatternRewriter):
-        dense_ary = DenseArrayBase.create_dense_int_or_index(IntegerType(64), [1])
-        data_ptr = llvm.ExtractValueOp(dense_ary, op.fat_ptr, llvm.LLVMPointerType.opaque())
-        field_ops, field_gep = layout_field_address(data_ptr.results[0], op.types.data, op.offset.value.data)
-        region = llvm.LoadOp(field_gep.results[0], llvm.LLVMPointerType.opaque())
-        rewriter.inline_block_before_matched_op(Block([data_ptr, *field_ops]))
-        rewriter.replace_matched_op(region)
-
-class LowerGetTypeField(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: GetTypeFieldOp, rewriter: PatternRewriter):
-        fat_base = FatPtr.basic("").base_typ()
-        data_ptr_ptr = llvm.GEPOp(op.fat_ptr, [0, 1], pointee_type=fat_base)
-        data_ptr = llvm.LoadOp(data_ptr_ptr.results[0], llvm.LLVMPointerType.opaque())
-        attr_dict = {"vtable_bytes":op.vtable_bytes, "offset":op.offset}
-        accessor = FieldAccessOp.create(operands=[op.fat_ptr], attributes=attr_dict, result_types=[llvm.LLVMPointerType.opaque()])
-
-        call = llvm.CallOp("typegetter_wrapper", accessor.results[0], data_ptr.results[0], return_type=llvm.LLVMPointerType.opaque())
-        operandSegmentSizes = DenseArrayBase.from_list(IntegerType(32), [2, 0])
-        call.properties["operandSegmentSizes"] = operandSegmentSizes
-        call.properties["op_bundle_sizes"] = DenseArrayBase.from_list(IntegerType(32), [])
-    
-        rewriter.inline_block_before_matched_op(Block([data_ptr_ptr, data_ptr, accessor]))
-        rewriter.replace_matched_op(call)
-
-class LowerSetField(RewritePattern):
-    @op_type_rewrite_pattern
-    def match_and_rewrite(self, op: SetFieldOp, rewriter: PatternRewriter):
-        fat_base = FatPtr.basic("").base_typ()
-        data_ptr_ptr = llvm.GEPOp(op.fat_ptr, [0, 1], pointee_type=fat_base)
-        data_ptr = llvm.LoadOp(data_ptr_ptr.results[0], llvm.LLVMPointerType.opaque())
-        attr_dict = {"vtable_bytes":op.vtable_bytes, "offset":op.offset}
-        pair_addr = FieldAccessOp.create(operands=[op.fat_ptr], attributes=attr_dict, result_types=[llvm.LLVMPointerType.opaque()])
-        
-        pair_type = llvm.LLVMStructType.from_type_list([llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()])
-        
-        setter_ptr = llvm.GEPOp(pair_addr.results[0], [0, 1], pointee_type=pair_type)
-        setter = llvm.LoadOp(setter_ptr.results[0], llvm.LLVMPointerType.opaque())
-        unwrap = UnwrapOp.create(operands=[op.value], result_types=[op.original_type])
-        #dict_ary = ArrayAttr([DictionaryAttr({"llvm.writeonly":UnitAttr()}), DictionaryAttr({})])
-        set_field = llvm.CallIndirectOp(setter.results[0], data_ptr.results[0], unwrap.results[0])
-        set_field.properties["no_unwind"] = UnitAttr()
-        set_field.properties["will_return"] = UnitAttr()
-        set_field.properties["memory_effects"] = llvm.MemEffectsAttr("other = none, argMem = readwrite, inaccessibleMem = none")
-        rewriter.inline_block_before_matched_op(Block([data_ptr_ptr, data_ptr, pair_addr, setter_ptr, setter, unwrap]))
-        rewriter.replace_matched_op(set_field)
 
 class LowerCall(RewritePattern):
     @op_type_rewrite_pattern

@@ -1,0 +1,30 @@
+import array;
+
+extern def GC_clear_stack(value : i64) -> i64
+extern def GC_gcollect()
+
+class Width[T] {
+    def init() {}
+    def callback() -> () -> i64 { return () => { sizeof(T); }; } ~> no_alias
+}
+
+def callbacks() -> Array[() -> i64] {
+    values = Array[() -> i64]{};
+    for i in 0..64 { values.append(Width[i64]{}.callback()); }
+    return values;
+} ~> no_alias
+
+values = callbacks();
+GC_clear_stack(0);
+GC_gcollect();
+storage = Array[Buffer[i64]]{};
+for i in 0..512 {
+    buffer = Buffer[i64]{2};
+    buffer.[0] = 0;
+    buffer.[1] = 0;
+    storage.append(buffer);
+}
+GC_gcollect();
+valid = true;
+for callback in values { valid = valid and callback.call() == 8; }
+if valid and storage.size() == 512 { print(42); }

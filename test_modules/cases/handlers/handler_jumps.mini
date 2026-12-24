@@ -1,0 +1,73 @@
+import resource;
+
+class Step {
+    @id : i32
+
+    def init(@id : i32) {}
+
+    def pause(next : Coro) {
+        print(@id);
+        next.call();
+    }
+}
+
+class Guard extends Resource {
+
+    def init() {}
+    def release() { print(90); }
+
+}
+
+def pause() uses also (step : Step) { step.pause(); }
+
+def loops() uses also (step : Step) {
+    for i in 0..2 {
+        begin {
+            pause();
+            taking guard = Guard{} { break; }
+        } with step Step{2};
+        print(99);
+    }
+    pause();
+    for i in 0..2 {
+        begin {
+            pause();
+            taking guard = Guard{} { continue; }
+        } with step Step{3};
+        print(99);
+    }
+    pause();
+}
+
+def leave() {
+    begin {
+        pause();
+        taking guard = Guard{} { return; }
+    } with step Step{4};
+    print(99);
+}
+
+def answer() -> i32 {
+    begin {
+        pause();
+        taking guard = Guard{} { return 42; }
+    } with step Step{5};
+    return 99;
+}
+
+def exits() uses also (step : Step) {
+    leave();
+    pause();
+    print(answer());
+    pause();
+}
+
+begin {
+    loops();
+    exits();
+    begin {
+        loops();
+        exits();
+    } with step Step{6};
+    pause();
+} with step Step{1};

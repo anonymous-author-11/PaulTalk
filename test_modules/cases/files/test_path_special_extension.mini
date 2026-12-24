@@ -1,0 +1,16 @@
+import std;
+
+IO.print(Path{"."}.with_extension("txt").to_string());
+IO.print(Path{".."}.with_extension("txt").to_string());
+IO.print(Path{"/"}.with_extension("txt").to_string());
+IO.print(Path{".."}.basename());
+IO.print(Path{".."}.dirname().to_string());
+IO.print(Path{"/base"}.basename());
+IO.print(Path{"/base"}.dirname().to_string());
+IO.print(Path{"foo/bar"}.join("../baz").to_string());
+IO.print(Path{".gitignore"}.stem());
+
+hidden_ext = Path{".gitignore"}.extension();
+IO.print(hidden_ext);
+
+IO.print(Path{"foo.tar.gz"}.with_extension("").to_string());

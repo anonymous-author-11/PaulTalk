@@ -1,0 +1,47 @@
+import notifier.Notifier, port.Port, time, error.IOError;
+
+class Timeout extends IOError {
+
+    def duplicate() -> Exception { return Timeout{self.message().copy()}; }
+
+}
+
+// A wait can finish because its source is ready or because its timer expired.
+class TimedWatcher extends Notifier {
+    @source : Notifier
+    @timer : Timer
+
+    def init(@source : Notifier, @timer : Timer) {}
+
+    def await_ready() {
+        self.await();
+        if @timer.ready() { err.raise("IO deadline expired." into Timeout); }
+    } ~> { sched holds self }
+
+    def ready() -> bool { return @timer.ready() or @source.ready(); }
+
+    def poll_timeout() -> i32 {
+        remaining = @timer.poll_timeout();
+        recheck = @source.poll_timeout();
+        if recheck >= 0 and recheck < remaining { return recheck; }
+        return remaining;
+    }
+
+    def attach(port : i64) -> bool {
+        if self.ready() { return true; }
+        return @source.attach(port) or @timer.ready();
+    }
+
+    def wait() {
+        taking port = Port{} { self.wait(port); }
+    }
+
+    def wait(port : Port) {
+        taking watcher = self {
+            while not port.watch(watcher) { port.poll(self.poll_timeout()); }
+        }
+    } ~> no_alias
+
+    def detach() { @source.detach(); }
+
+}

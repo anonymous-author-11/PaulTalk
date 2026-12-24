@@ -1,0 +1,19 @@
+extern def _create_locale(category : i32, name : Buffer[u8]) -> Buffer[u8] ~> no_alias
+extern def _free_locale(locale : Buffer[u8])
+extern def _strtod_l(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f64
+extern def _strtof_l(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f32
+
+def number_locale() -> Buffer[u8] {
+    name = Buffer[u8]{2};
+    name.[0] = 67;
+    name.[1] = 0;
+    return _create_locale(4, name);
+} ~> no_alias
+
+def free_number_locale(locale : Buffer[u8]) { _free_locale(locale); }
+def read_f64(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f64 {
+    return _strtod_l(text, end, locale);
+}
+def read_f32(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f32 {
+    return _strtof_l(text, end, locale);
+}

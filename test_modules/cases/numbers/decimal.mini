@@ -1,0 +1,18 @@
+import string;
+
+def wide(a : i128, b : u128) -> String { return "${a}/${b}"; } ~> no_alias
+def half(value : f16) -> String { return "${value}"; } ~> no_alias
+def decimal(value : u64) -> String { return value into String; } ~> no_alias
+
+print(wide(i128.min(), u128.max()));
+print(wide(-4294967297, 4294967297));
+print(half(1.5 as f16));
+x = -2.25 as f32;
+print("${x} / ${1.25}");
+print("${i64.min()}:${u64.max()}");
+print("${i8.min()}:${u8.max()}:${i16.min()}:${u16.max()}");
+print("${i32.min()}:${u32.max()}:${0}");
+print(decimal(u64.max()));
+print(u128.max() as String);
+print((1.5 as f16) into String);
+print("${f64.max()}".size());

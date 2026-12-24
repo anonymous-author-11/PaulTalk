@@ -1,0 +1,56 @@
+import classes.member_signature;
+import calls.generic_slot;
+import types.substitution;
+
+// Class arguments come from the declaring view. A direct Self parameter
+// or result follows the receiver, including calls inherited from a base.
+class MethodBinding extends TypeSubstitution {
+    @view : ClassScope
+    @owner : NamedType
+    @site : Tree
+
+    def init(@view : ClassScope, @owner : NamedType, @site : Tree) {}
+
+    def parameter(typ : TypeParameter) -> ValueType {
+        cls = @view.typ();
+        if typ is not ClassParameter or cls is not AppliedType { return typ; }
+        if typ.owner() != cls.symbol() { return typ; }
+        return cls.argument(typ.index());
+    }
+
+    def nullable(typ : ValueType) -> ValueType { return @view.nullable_type(@site, typ); }
+    def union(a : ValueType, b : ValueType) -> ValueType { return @view.union_type(@site, a, b); }
+
+    def handlers(original : Handlers?) -> Handlers? {
+        if original is Nil or @view.typ() is not AppliedType { return original; }
+        result = Handlers{original.size()};
+        for h in original { result.append(self.handler(h)); }
+        return result;
+    }
+    def handler(h : HandlerType) -> HandlerType {
+        if h is not DeclaredHandler { return h; }
+        return DeclaredHandler{@view, h.name(), self.apply(h.typ())};
+    }
+    def member(typ : ValueType) -> ValueType {
+        if typ is ReceiverType { return @owner; }
+        if @view.typ() is not AppliedType { return typ; }
+        result = self.apply(typ);
+        if result is TupleType and typ is TupleType and result.ir_type() != typ.ir_type() {
+            return SpecializedTuple{result, typ};
+        }
+        return result;
+    }
+    def bind(original : MemberSignature) -> MemberSignature {
+        params = original.params();
+        actual = Locals{params.size()};
+        for p in params {
+            typ = self.member(p.typ());
+            actual.append(Variable{p.name(), p.slot(), typ});
+        }
+        result = self.member(original.result());
+        method = MemberSignature{@site, actual, result, original.erased()};
+        if original.erased_result() { method.erase_result(); }
+        method.require(self.handlers(original.handlers()));
+        return method;
+    }
+}

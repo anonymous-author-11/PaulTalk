@@ -1,0 +1,231 @@
+import routines.storage.destinations, routines.storage.call_flow, ir.casts, ir.operators;
+import ir.tuple.TupleElement, literals.arrays.ArrayBuffer;
+import profiling.loops;
+
+// Walk the operands of the resolved expression. The same call selection
+// drives both the dependency graph and the eventual call instruction.
+class ValueFlow {
+    @plan : Destinations
+    @graph : Requirements
+    @scope : ModuleReader
+    @definitions : Definitions
+    @source : RoutineInputs
+    @site : Syntax
+    @advice : LoopAdvice?
+    getters @definitions, @advice
+    setters @definitions, @site
+
+    def init(@plan : Destinations, @source : RoutineInputs) {
+        @graph = @plan.graph();
+        @scope = @plan.reader().module();
+        @site = @source.block();
+        profile = @scope.profile();
+        if profile is RegionProfile { @advice = LoopAdvice{@plan, profile}; }
+        @definitions = Definitions{@graph, @plan.reader().locals().size()};
+        for p in @plan.reader().signature().params() {
+            if not p.typ().is_value() { @definitions.write(p.slot(), 0); }
+        }
+    } ~> all_alias
+
+    def input(source : ValueSite) -> i32 {
+        @site = source.site();
+        return self.read(source.value());
+    }
+    def read(value : Expr) -> i32 {
+        value = value.underlying();
+        if value is Variable { return @definitions.read(value.slot()); }
+        if value is TypedArgument { return self.read(value.value()); }
+        if value is SavedOperand { return self.read(value.expression()); }
+        if value is TemporaryValue {
+            self.read(value.value());
+            return -1;
+        }
+        if value is NullableValue {
+            inner = value.value();
+            if inner is Nil { return -1; }
+            return self.read(inner);
+        }
+        if value is UnionValue { return self.read(value.value()); }
+        if value is BoxedAny { return self.read(value.value()); }
+        if value is ElementRead { return self.read(value.call()); }
+        if value is Membership {
+            self.read(value.value());
+            return -1;
+        }
+        if value is PrintNumber {
+            self.read(value.value());
+            return -1;
+        }
+        if value is ContinuationCall {
+            self.read(value.coro());
+            return -1;
+        }
+        if value is CoroutineAccess { return self.coroutine(value); }
+        if value is MethodCall { return self.method(value); }
+        if value is PlacedResult { return self.placed(value); }
+        if value is StringLiteral {
+            if not value.plain() { self.opaque(); }
+            return @graph.value();
+        }
+        if value is DirectCall or value is ClassCall {
+            result = -1;
+            if not scalar_result(value.typ()) { result = @graph.value(); }
+            if value is DirectCall { return self.direct(value, result); }
+            if value is ClassCall { self.result(value, result); }
+            return result;
+        }
+        if value is BufferElement {
+            self.read(value.index());
+            owner = self.read(value.source());
+            if value.typ().is_value() { return -1; }
+            return owner;
+        }
+        if value is ArrayBuffer { return self.elements(value.items()); }
+        if value is TupleElement {
+            owner = self.read(value.source());
+            if value.typ().is_value() { return -1; }
+            return owner;
+        }
+        if value.typ() is TupleType {
+            sources = value.tuple_sources();
+            if sources is Array[Expr] { return self.elements(sources); }
+        }
+        if value is ConstantExpr or value is NilLiteral or value is FunctionAddress { return -1; }
+        if value is Field and value.typ().is_value() { return -1; }
+        if value is Field { return @plan.field(value); }
+        if value is Receiver { return 0; }
+        if value is Cast { return self.read(value.value()); }
+        if value is Binary {
+            self.read(value.left());
+            self.read(value.right());
+            return -1;
+        }
+        return self.opaque();
+    }
+    // A hidden operand (for example a capture of a callback literal) can
+    // publish a local without an ordinary argument or field assignment.
+    def opaque() -> i32 {
+        for local in @plan.reader().locals() {
+            id = @definitions.at(local.slot());
+            if id <= 0 { continue; }
+            if @source.references().mentions(local.name(), @site) { @graph.escape(id); }
+        }
+        return 0;
+    } ~> all_alias
+    def coroutine(value : CoroutineAccess) -> i32 {
+        state = self.read(value.coroutine());
+        if value is CoroutineCall {
+            input = value.input();
+            if input is Expr { @graph.store(state, self.read(input)); }
+        }
+        if scalar_result(value.typ()) { return -1; }
+        return state;
+    }
+    def elements(sources : Array[Expr]) -> i32 {
+        id = @graph.value();
+        for item in sources { @graph.hold(id, self.read(item)); }
+        return id;
+    }
+    def placed(value : PlacedResult) -> i32 {
+        result = value.value();
+        id = @graph.value();
+        if result is Construction {
+            self.construct(result, id);
+        }
+        else { self.result(result, id); }
+        @plan.request(id, value);
+        return id;
+    }
+    def construct(call : Construction, id : i32) {
+        inputs = CallFlow{@plan, -1, id, call.args().size()};
+        self.arguments(inputs, call.args());
+        inputs.constructor(call.typ(), call.slot().initializer());
+    }
+    def result(result : Result, id : i32) {
+        if result is DirectCall {
+            self.direct(result, id);
+            return;
+        }
+        if result is ClassCall {
+            inputs = CallFlow{@plan, -1, id, result.args().size()};
+            self.arguments(inputs, result.args());
+            if not result.independent() { inputs.shared(); }
+            return;
+        }
+        if result is BufferAllocation {
+            self.read(result.count());
+            return;
+        }
+        if result is NewCoro {
+            @graph.hold(id, self.read(result.function()));
+            for arg in result.arguments() { @graph.hold(id, self.read(arg)); }
+            @graph.edge(id, @graph.capture());
+            return;
+        }
+        if result is NewCoroutine {
+            for arg in result.arguments() { @graph.hold(id, self.read(arg)); }
+            return;
+        }
+        if result is StringLiteral {
+            if not result.plain() { self.opaque(); }
+            return;
+        }
+        self.opaque();
+        @graph.escape(id);
+    }
+    def arguments(call : CallFlow, args : CallArgs) {
+        for arg in args {
+            if arg is Expr { call.argument(self.read(arg)); }
+            else { call.argument(self.opaque()); }
+        }
+    }
+    def direct(call : DirectCall, id : i32) -> i32 {
+        inputs = CallFlow{@plan, -1, id, call.arguments().size()};
+        advice = @advice;
+        for value in call.arguments() {
+            arg = self.read(value);
+            if advice is LoopAdvice { advice.call(value.underlying(), arg, @site); }
+            inputs.argument(arg);
+        }
+        inputs.function(call.callee());
+        return id;
+    }
+    def method(call : MethodCall) -> i32 {
+        use = call.invocation();
+        if use is Nil { return self.opaque(); }
+        id = -1;
+        if not scalar_result(call.typ()) { id = @graph.value(); }
+        self.invoke(use, id, call);
+        output = call.output();
+        if id <= 0 or output is Nil { return id; }
+        if output.supplies_root() { @plan.request(id, call); }
+        return id;
+    }
+    def invoke(use : Invocation, id : i32, call : MethodCall?) {
+        receiver = self.read(use.receiver());
+        advice = @advice;
+        if advice is LoopAdvice { advice.call(use.receiver().underlying(), receiver, @site); }
+        if receiver <= 0 and id <= 0 and use.call().arguments().is_empty() { return; }
+        inputs = CallFlow{@plan, receiver, id, use.call().arguments().size()};
+        fields = @graph.fields();
+        // A setter's call site ends before the assigned value. Hidden reads
+        // such as interpolations belong to the argument being evaluated.
+        site = @site;
+        for (i, arg) in use.call().arguments().enumerate() {
+            @site = use.inputs().nodes().[i];
+            input = self.read(arg);
+            inputs.argument(input);
+            if call is MethodCall and arg is StringLiteral { @plan.argument(call, i, input); }
+            if input > 0 and receiver > input { @plan.earlier(use, receiver, i, input); }
+            if fields is InitializerStorage and input > 0 { self.retain(fields, use, i, input); }
+        }
+        @site = site;
+        inputs.method(use);
+    }
+    def retain(storage : InitializerStorage, use : Invocation, index : i32, id : i32) {
+        receiver = use.receiver().underlying();
+        if receiver is not Field and receiver is not RegionLocal { return; }
+        arg = ArgumentRegion{@scope, use.call(), index, use.inputs().nodes().[index]};
+        storage.retained(id, receiver, arg);
+    }
+}

@@ -1,0 +1,134 @@
+import routines.resources, calls.arguments.ValueSite, coroutines.state.active_coroutine_layout;
+
+def installation_type() -> String {
+    return "!llvm.struct<(i1, ptr, ptr, struct<(ptr, ptr, ptr)>)>";
+}
+
+def pointer_slots(code : Emitter, count : i32) -> i32 {
+    return stack_storage(code, "!llvm.array<${count} x !ptr>");
+}
+
+def binding_call(out : IRWriter, name : String, args : Indexed[i32], result : String) {
+    out << "func.call @" << name << "(";
+    out.operands(args);
+    out << ") : (";
+    out.pointer_types(args.size());
+    out << ") -> ";
+    out << result << "\n";
+}
+
+// The native fields of one installation. Peers share a landing point and have
+// individual parent links, continuation storage, and cleanup boundaries.
+class InstalledBinding {
+    @binding : i32
+    @stored : i32
+    @parent : i32
+    @bucket : i32
+    @cell : i32
+    @links : i32
+    @retains : bool
+    @storage : i32
+    @spec : i32
+    getters @binding, @retains, @stored, @links
+
+    def init(e : Emitter, source : HandlerBinding, @stored : i32) {
+        @retains = source.retains();
+        @storage = 0;
+        @spec = 0;
+        @parent = named_binding(e, source.effect().name());
+        @binding = pointer_slots(e, 6);
+        @links = pointer_slots(e, 2);
+        @cell = null_binding(e);
+        @bucket = @cell;
+        owner = source.owner();
+        if owner is RegionSource { @cell = region_cell(e, owner.handle(e, @stored)); }
+        else {
+            // An outer handler can copy this frame. Its cleanup list must keep
+            // the changes made while that continuation runs.
+            @spec = borrow_spec(e);
+            @storage = private_cell(e, @spec);
+            self.bucket(e, @storage);
+        }
+    } ~> { all_alias(e, source.owner) }
+
+    def bucket(e : Emitter, cell : i32) {
+        empty = null_binding(e);
+        @bucket = e.next_value();
+        e.out() << "%v${@bucket} = func.call @RegionBucket(%v${empty}, %v${cell}) ";
+        e.out() << ": (!ptr, !ptr) -> !ptr\n";
+    } ~> no_alias
+    def release(e : Emitter) {
+        if @storage != 0 { release_cell(e, @storage, @spec); }
+    }
+
+    def prepare(e : Emitter, context : i32, previous : i32) {
+        args = [@binding, @stored, @parent, context, @bucket, @cell, @links, previous];
+        binding_call(e.out(), "EffectPrepareGroup", args, "()");
+    }
+    def enter(e : Emitter, context : i32) -> i32 {
+        local = null_binding(e);
+        if not @retains and @storage == 0 {
+            self.bucket(e, @cell);
+            local = stack_storage(e, active_coroutine_layout());
+        }
+        inputs = [@binding, @stored, @parent, context, local, @bucket, @cell, @links];
+        state = e.next_value();
+        e.out() << "%v${state} = ";
+        binding_call(e.out(), "EffectEnter", inputs, installation_type());
+        return state;
+    }
+}
+
+class HandlerBinding {
+    @effect : LocalHandler
+    @input : ValueSite
+    @owner : RegionSource?
+    @retains : bool
+    @empty : bool
+    getters @effect, @input, @owner, @retains
+
+    def init(@effect : LocalHandler, @input : ValueSite, @owner : RegionSource?, @retains : bool) {
+        @empty = false;
+    }
+
+    def fieldless() { @empty = true; }
+    def evaluate(e : Emitter) -> i32 { return @input.value().emit(e); }
+
+    // A nonlocal exit returns here without an ordinary LLVM control-flow edge
+    // from the handler's stores. Reload the object held by the binding.
+    def reload(e : Emitter, entry : InstalledBinding) {
+        typ = @effect.typ();
+        if typ is not NamedType { return; }
+        stored = entry.stored();
+        id = e.next_value();
+        out = e.out();
+        if @empty {
+            out << "%type${id} = llvm.load %v${stored} {handler_value} : !ptr -> !ptr\n";
+            out << "%empty${id} = llvm.mlir.addressof @\"${typ.symbol()}\" : !ptr\n";
+            out << "llvm.call @EffectObjectMemory(%v${stored}, %type${id}, %empty${id}) ";
+            out << ": (!ptr, !ptr, !ptr) -> ()\n";
+            return;
+        }
+        out << "%field${id} = llvm.getelementptr %v${stored}[1] : (!ptr) -> !ptr, !ptr\n";
+        out << "%v${id} = llvm.load %field${id} {handler_value} : !ptr -> !ptr\n";
+        out << "llvm.call @EffectMemory(%v${id}) : (!ptr) -> ()\n";
+    }
+
+    def install(e : Emitter) -> InstalledBinding {
+        value = self.evaluate(e);
+        return InstalledBinding{e, self, self.store(e, value, @effect.typ())};
+    }
+    def store(e : Emitter, value : i32, typ : ValueType) -> i32 {
+        // Capturing a binding copies the entire handler record, including scalar handlers.
+        record = receiver_type();
+        slot = stack_storage(e, record);
+        out = e.out();
+        if typ is not NamedType {
+            zero = e.next_value();
+            out << "%v${zero} = llvm.mlir.zero : ${record}\n";
+            out << "llvm.store %v${zero}, %v${slot} {handler_value} : ${record}, !ptr\n";
+        }
+        out << "llvm.store %v${value}, %v${slot} {handler_value} : ${typ.ir_type()}, !ptr\n";
+        return slot;
+    }
+}

@@ -1,0 +1,27 @@
+import reader;
+import loaded_pages;
+import iteration.buffer_writer;
+
+class PagedDocument extends SyntaxDocument, PageLoader {
+    @loaded : LoadedPages
+    @views : Buffer[Syntax]
+    @reader : NodeReader
+    regions { @views == self, self holds @reader }
+
+    def init(@source : Source, @table : Tables, @tree : SyntaxBuffer) {
+        count = @tree.edges();
+        @loaded = LoadedPages{count};
+        @views = Buffer.new(count);
+        @reader = NodeReader{@source.text(), @tree, @table};
+    } ~> { @reader.records == @tree.nodes, @reader.lengths == @table.lengths,
+           @reader.rules == @table.parser.grammar.rules, @reader.text == @source.text }
+    def child(edge : i32) -> Syntax {
+        @loaded.ensure(edge, self);
+        return @views.[edge];
+    }
+    def load(first : i32, end : i32) {
+        output = BufferWriter[Syntax]{@views, first, end};
+        (reader, edges) = (@reader, @tree.children());
+        for i in first..end { output.write(reader.read(self, edges.[i])); }
+    }
+}

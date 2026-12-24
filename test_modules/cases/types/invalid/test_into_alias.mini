@@ -1,0 +1,3 @@
+class Box { def init() {} }
+
+def fresh(value : Box) -> Box { return value into Box; } ~> no_alias

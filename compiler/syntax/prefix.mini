@@ -1,0 +1,153 @@
+import recovery, syntax.imports.ImportSpec;
+
+// A module name and the leading imports, read using the compiler's lexer and
+// grammar tables. The full parse diagnoses an import after a top-level statement.
+class ImportSection {
+    @names : Array[ImportSpec]
+    @module : String?
+    getters @names, @module
+
+    def init(@names : Array[ImportSpec], @module : String?) {}
+
+    def Self.new(source : Source, language : Language) -> Self {
+        text = source.text();
+        bytes = text.c_string();
+        cursor = Cursor{source, bytes, language};
+        spelling = DirectiveNames{text};
+        read_directives(cursor, language, spelling);
+        return Self{spelling.names(), spelling.module()};
+    }
+}
+
+class DirectiveNames {
+    @names : Array[ImportSpec]
+    @module : String?
+    @source : String
+    @first : i32
+    @end : i32
+    @joined : String?
+    @group : String?
+    @original : String?
+    getters @names, @module
+
+    def init(@source : String) {
+        @names = [];
+        (@first, @end) = (-1, -1);
+    }
+
+    def include(start : i32, end : i32) {
+        byte = @source.byte_at(start);
+        if byte == '{' as u8 {
+            path = self.take();
+            @group = path.slice_bytes(0, path.byte_length() - 1).to_string();
+            return;
+        }
+        if byte == '}' as u8 {
+            self.select();
+            @group = nil;
+            return;
+        }
+        if byte == ',' as u8 {
+            self.select();
+            return;
+        }
+        if end == start + 2 and @source.slice_bytes(start, end) == "as" {
+            @original = self.take();
+            return;
+        }
+        if start != @end and @first >= 0 { self.flush(); }
+        if start != @end { @first = start; }
+        @end = end;
+    } ~> all_alias
+    def span() -> StringView {
+        // Identifiers and the separating dots are ASCII tokens.
+        return StringView{@source, @first, @end, @end - @first};
+    } ~> { ret.str == @source }
+    def flush() {
+        joined = @joined;
+        if joined is Nil { joined = ""; }
+        joined.extend(self.span());
+        @joined = joined;
+    }
+    def take() -> String {
+        joined = @joined;
+        if joined is Nil { joined = self.span().to_string(); }
+        else { joined.extend(self.span()); }
+        @joined = nil;
+        (@first, @end) = (-1, -1);
+        return joined;
+    }
+    def select() {
+        if @first < 0 { return; }
+        name = self.take();
+        alias_name : String? = nil;
+        original = @original;
+        if original is String {
+            alias_name = name;
+            name = original;
+            @original = nil;
+        }
+        group = @group;
+        if group is String { @names.append(ImportSpec{group, name, alias_name}); }
+        else { @names.append(ImportSpec{name, nil, alias_name}); }
+    } ~> all_alias
+    def finish(declared : bool) {
+        if declared { @module = self.take(); }
+        else { self.select(); }
+    } ~> all_alias
+}
+
+def read_directives(input : Cursor, language : Language, spelling : DirectiveNames) {
+    table = language.tables();
+    (blocks, actions, stride) = (table.blocks(), table.actions(), table.stride());
+    (left, sizes) = (table.left(), table.lengths());
+    symbols = language.statements();
+    (imported, declared) = (symbols.import_token(), symbols.module_token());
+    semi = symbols.semicolon();
+    (state, top, capacity) = (0, 0, 16);
+    stack = Buffer[i32]{capacity};
+    directive = -1;
+    token = input.next(state);
+    while directive >= 0 or token == imported or token == declared {
+        block = blocks.[state * stride + (token >> 4)];
+        action = actions.[block * 16 + (token bit_and 15)];
+        if action == 0 { report_syntax(input, state, token); }
+        if action == i32.max() { break; }
+        state = action - 1;
+        if action < 0 {
+            rule = -action - 1;
+            top = top - sizes.[rule];
+            if top < 0 { err.raise("Invalid parser reduction."); }
+            lhs = left.[rule];
+            block = blocks.[stack.[top] * stride + (lhs >> 4)];
+            state = actions.[block * 16 + (lhs bit_and 15)] - 1;
+            if state < 0 { err.raise("Invalid parser goto."); }
+        }
+        top = top + 1;
+        if top == capacity {
+            if capacity > i32.max() / 2 { err.raise("Parser stack is too large."); }
+            capacity = capacity * 2;
+            next = Buffer[i32]{capacity};
+            next.copy_from(stack, 0, 0, top);
+            stack = next;
+        }
+        stack.[top] = state;
+        if action < 0 { continue; }
+        shifted = token;
+        (start, end) = (input.start(), input.position());
+        token = input.next(state);
+        if directive < 0 {
+            directive = shifted;
+            continue;
+        }
+        if shifted != semi {
+            spelling.include(start, end);
+            continue;
+        }
+        spelling.finish(directive == declared);
+        directive = -1;
+    }
+    // The first token after the imports belongs to the program. If reading
+    // it failed, continue in the full parser so later errors are visible.
+    if input.errors().failed() { report_syntax(input, state, token); }
+}

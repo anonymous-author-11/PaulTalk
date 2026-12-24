@@ -1,0 +1,26 @@
+class Owner {
+    @saved : Data?
+    getter @saved
+
+    def init() {}
+    def store(value : Data) { @saved = value; }
+
+}
+class Data {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+    def save(owner : Owner) -> i32 {
+        owner.store(self);
+        return @value;
+    }
+}
+def publish(owner : Owner) -> i32 {
+    return Data{42}.save(owner);
+} ~> { all_alias(owner) }
+owner = Owner{};
+print(publish(owner));
+saved = owner.saved();
+if saved is Data { print(saved.value()); }

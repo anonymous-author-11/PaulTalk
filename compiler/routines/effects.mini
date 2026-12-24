@@ -1,0 +1,148 @@
+import routines.contracts.resumption, handlers.continuation, handlers.capture;
+import routines.class_calls;
+
+class HandlerCalls {
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+
+    def init(@reader : ExpressionReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+    } ~> { @module == @reader.module, @bindings == @reader.bindings }
+
+    def expression(effect : HandlerType, name : String, args : Syntax) -> Expr {
+        capture = self.suspension(effect, name, self.inputs(args));
+        if capture is Suspension { return capture; }
+        err.raise(@reader.error(args, "A nonresuming handler has no value."));
+    }
+    def statement(effect : HandlerType, name : String, call : Tree) -> Suspension | HandlerAbort {
+        inputs = self.inputs(call.children().[2]);
+        (nodes, args) = (inputs.nodes(), inputs.values());
+        typ = nominal(@reader, call, effect.typ());
+        layout = @module.selectors(typ);
+        lookup = CallLookup{@module, typ, args};
+        capture = self.suspension(effect, name, inputs);
+        if capture is Suspension { return capture; }
+        resolved = lookup.resolve(layout, name, true);
+        @bindings.record(call.children().[2], name, resolved);
+        slot = resolved.member().slot();
+        valid = scalar_result(slot.signature().result());
+        if not valid { @reader.fail(call, "Handler returns an object."); }
+        @module.require_vtable(typ.symbol());
+        for fn in abort_api() { @module.declare_external(fn); }
+        self.place_inputs(effect, resolved.methods(), inputs);
+        values = @reader.arguments(slot.signature(), nodes, args);
+        return HandlerAbort{HandlerValue{effect}, slot, values, @reader.signature()};
+    }
+    def inputs(site : Syntax) -> CallInputs {
+        nodes = @reader.argument_nodes(site);
+        values = Array[Expr]{nodes.size()};
+        for node in nodes { values.append(self.input(node)); }
+        return CallInputs{site, nodes, values};
+    }
+    def input(node : Syntax) -> Expr {
+        root = @reader.inner(node);
+        if root is not Tree or not constructs_object(root) { return @reader.member_argument(node); }
+        head = root.children().[0];
+        if head is Token and head.text() == "Coro" { return @reader.member_argument(node); }
+        typ = @reader.constructor_head(head);
+        return TemporaryInput{ClassCalls{@reader}.construct(root, typ, false)};
+    }
+
+    def place_inputs(h : HandlerType, group : Signatures, inputs : CallInputs) {
+        (nodes, args) = (inputs.nodes(), inputs.values());
+        for (i, arg) in args.enumerate() {
+            if arg is not TemporaryInput { continue; }
+            made = arg.value();
+            owned = self.handler_owns(group, i, made);
+            if owned { args.[i] = PlacedResult{made, HandlerRegion{h.name()}}; }
+            else { args.[i] = @reader.place(nodes.[i], made); }
+        }
+    }
+    def handler_owns(group : Signatures, index : i32, made : Result) -> bool {
+        if made is not Construction { return false; }
+        if made.slot().signature().reference_inputs() != 0 { return false; }
+        holder = retained_by(@module, contracts(@module, group), index, "");
+        return holder is String and holder == "self";
+    }
+
+    def suspension(h : HandlerType, name : String, inputs : CallInputs) -> Suspension? {
+        (at, args) = (inputs.site(), inputs.values());
+        typ = h.typ();
+        if typ is not NamedType { return nil; }
+        layout = @module.selectors(typ);
+        arity = args.size() + 1;
+        if not layout.has(name, arity) { return nil; }
+        // Infer method parameters from the written arguments. The last formal
+        // then specifies the type the continuation will receive.
+        lookup = CallLookup{@module, typ, args};
+        lookup.under(@bindings.facts());
+        group = lookup.group(layout, name, arity);
+        tail = group.[0].params().[-1].typ();
+        if tail is not CoroType { return nil; }
+        @reader.check_capture(at, h);
+        for method in group {
+            other = method.params().[-1].typ();
+            if tail != other { @reader.fail(at, "Ambiguous continuation type."); }
+        }
+        slot = lookup.handler_slot(layout, name, group, tail);
+        member = SelectedMember{slot, contract_source(@reader, group), typ};
+        @bindings.record(at, name, ResolvedCall{member, group, args});
+        self.place_inputs(h, group, inputs);
+        self.retained_resources(h, group, args);
+        values = @reader.arguments(slot.signature(), inputs.nodes(), args);
+        for api in capture_api() { @module.declare_external(api); }
+        @module.require_vtable(typ.symbol());
+        check = ResumeContract{@reader, h, contracts(@module, group)};
+        site = check.site(inputs, tail);
+        return Suspension{site, HandlerValue{h}, slot, values};
+    }
+    def retained_resources(effect : HandlerType, group : Signatures, args : Array[Expr]) {
+        for (i, arg) in args.enumerate() {
+            if arg is not ResourceLocal { continue; }
+            retains = retains_argument(@module, group, i);
+            if retains { arg.allocation().retain(effect.name(), @bindings.handlers()); }
+        }
+    }
+
+    def resume(coro : Expr, typ : CoroType, name : String, args : Syntax) -> Expr {
+        input = typ.input_type();
+        if input is Nil or name == "cancel" {
+            @reader.no_arguments(args, "Coro.${name}");
+            if name == "cancel" { @reader.require_handlers(args, nil); }
+            return continuation_call(@module, args, coro, name);
+        }
+        nodes = @reader.argument_nodes(args);
+        if name != "call" or nodes.size() != 1 { @reader.fail(args, "Expected .call(value)."); }
+        value = @reader.convert(nodes.[0], @reader.pending(nodes.[0]), input);
+        checked = input.is_value() or @reader.is_entry() or self.accepts_resume(coro, value);
+        if not checked and not self.place_resume(nodes.[0], coro, input) {
+            @reader.fail(args, "Unproven continuation input lifetime.");
+        }
+        ptr = PointerType{0};
+        boxed = NativeType{"input", "input", erased_ir()};
+        send = runtime_function("EffectSend", [ptr, boxed] of ValueType, ValueType{0});
+        @module.declare_external(send);
+        @module.require_vtable(input.symbol());
+        return ResumeWith{coro, value};
+    }
+    def place_resume(node : Syntax, coro : Expr, input : ValueType) -> bool {
+        if coro is not Variable or @reader.input_slot(coro) is Nil { return false; }
+        dest = ResumeStorage{coro, @module.stored_regions(input)};
+        path = "${coro.name()}.$input";
+        if not @reader.place_fresh(node, path, dest) { return false; }
+        calls = @reader.calls();
+        if calls is CallSites { calls.at(@reader.inner(node)).place(path); }
+        return true;
+    }
+    def accepts_resume(coro : Expr, value : Expr) -> bool {
+        rules = @bindings.permissions();
+        source = value.region_path();
+        target = coro.region_path();
+        if rules is not Permissions or source is not String or target is not String {
+            return false;
+        }
+        proof = @reader.effect_context("self", rules.rules());
+        return proof.permits("${target}.$input", source, true);
+    }
+}

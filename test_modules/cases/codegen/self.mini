@@ -1,0 +1,14 @@
+import io;
+
+class Base {
+    @value : i32
+    getter @value
+
+    def Self.new(value : i32) -> Self { return Self{value, 0}; }
+    def init(@value : i32, ignored : i32)
+
+}
+
+class Child extends Base {}
+
+IO.print(Child{42}.value());

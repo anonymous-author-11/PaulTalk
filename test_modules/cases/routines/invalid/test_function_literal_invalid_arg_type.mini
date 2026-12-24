@@ -1,0 +1,7 @@
+import core;
+
+def test_func(x : i32) {}
+
+def test() {
+    test_func.call("hello"); // Invalid arg type
+}

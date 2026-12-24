@@ -1,0 +1,95 @@
+import llvm;
+
+extern def LLVMGetFirstBasicBlock(fn : i64) -> i64
+extern def LLVMGetNextBasicBlock(block : i64) -> i64
+extern def LLVMGetBasicBlockTerminator(block : i64) -> i64
+extern def LLVMIsABranchInst(value : i64) -> i64
+extern def LLVMIsASwitchInst(value : i64) -> i64
+extern def LLVMIsConditional(branch : i64) -> i32
+extern def LLVMGetCondition(branch : i64) -> i64
+extern def LLVMGetNumSuccessors(terminator : i64) -> u32
+extern def LLVMGetSuccessor(terminator : i64, index : u32) -> i64
+extern def LLVMTypeOf(value : i64) -> i64
+extern def LLVMGetIntTypeWidth(typ : i64) -> u32
+extern def LLVMIsAConstantInt(value : i64) -> i64
+extern def LLVMConstIntGetZExtValue(value : i64) -> u64
+extern def LLVMConstInt(typ : i64, value : u64, sign_extend : i32) -> i64
+extern def LLVMInt1TypeInContext(context : i64) -> i64
+extern def LLVMCreateBuilderInContext(context : i64) -> i64
+extern def LLVMDisposeBuilder(builder : i64)
+extern def LLVMPositionBuilderBefore(builder : i64, instruction : i64)
+extern def LLVMBuildSwitch(builder : i64, test : i64, fallback : i64, count : u32) -> i64
+extern def LLVMAddCase(switch : i64, value : i64, target : i64)
+extern def LLVMBuildCondBr(builder : i64, test : i64, yes : i64, no : i64) -> i64
+extern def LLVMInstructionGetAllMetadataOtherThanDebugLoc(
+    instruction : i64, count : Buffer[i64]
+) -> i64
+extern def LLVMValueMetadataEntriesGetKind(entries : i64, index : u32) -> u32
+extern def LLVMValueMetadataEntriesGetMetadata(entries : i64, index : u32) -> i64
+extern def LLVMDisposeValueMetadataEntries(entries : i64)
+extern def LLVMMetadataAsValue(context : i64, metadata : i64) -> i64
+extern def LLVMSetMetadata(instruction : i64, kind : u32, value : i64)
+extern def LLVMInstructionGetDebugLoc(instruction : i64) -> i64
+extern def LLVMInstructionSetDebugLoc(instruction : i64, location : i64)
+
+// Attributor explores conditional branches more aggressively than equivalent
+// switches. Keep both successor order and profile weights when changing form.
+class Branches extends Resource {
+    @context : i64
+    @builder : i64
+    @false_value : i64
+
+    def init(program : LLVMModule) {
+        @context = LLVMGetModuleContext(program.handle());
+        @builder = LLVMCreateBuilderInContext(@context);
+        @false_value = LLVMConstInt(LLVMInt1TypeInContext(@context), 0, 0);
+    }
+
+    def release() { LLVMDisposeBuilder(@builder); }
+
+    def convert(program : LLVMModule, switches : Bool) {
+        fn = LLVMGetFirstFunction(program.handle());
+        while fn != 0 {
+            self.function(fn, switches);
+            fn = LLVMGetNextFunction(fn);
+        }
+    }
+    def function(fn : i64, switches : Bool) {
+        block = LLVMGetFirstBasicBlock(fn);
+        while block != 0 {
+            term = LLVMGetBasicBlockTerminator(block);
+            if switches { self.to_switch(term); }
+            else { self.to_branch(term); }
+            block = LLVMGetNextBasicBlock(block);
+        }
+    }
+    def to_switch(term : i64) {
+        if LLVMIsABranchInst(term) == 0 or LLVMIsConditional(term) == 0 { return; }
+        LLVMPositionBuilderBefore(@builder, term);
+        sw = LLVMBuildSwitch(@builder, LLVMGetCondition(term), LLVMGetSuccessor(term, 0), 1);
+        LLVMAddCase(sw, @false_value, LLVMGetSuccessor(term, 1));
+        self.replace(term, sw);
+    }
+    def to_branch(term : i64) {
+        if LLVMIsASwitchInst(term) == 0 or LLVMGetNumSuccessors(term) != 2 { return; }
+        value = LLVMGetOperand(term, 0);
+        if LLVMGetIntTypeWidth(LLVMTypeOf(value)) != 1 { return; }
+        tag = LLVMIsAConstantInt(LLVMGetOperand(term, 2));
+        if tag == 0 or LLVMConstIntGetZExtValue(tag) != 0 { return; }
+        LLVMPositionBuilderBefore(@builder, term);
+        yes = LLVMGetSuccessor(term, 0);
+        self.replace(term, LLVMBuildCondBr(@builder, value, yes, LLVMGetSuccessor(term, 1)));
+    }
+    def replace(old : i64, fresh : i64) {
+        count = Buffer[i64].new(1);
+        metadata = LLVMInstructionGetAllMetadataOtherThanDebugLoc(old, count);
+        for i in 0..(count.[0] as i32) {
+            kind = LLVMValueMetadataEntriesGetKind(metadata, i as u32);
+            entry = LLVMValueMetadataEntriesGetMetadata(metadata, i as u32);
+            LLVMSetMetadata(fresh, kind, LLVMMetadataAsValue(@context, entry));
+        }
+        LLVMDisposeValueMetadataEntries(metadata);
+        LLVMInstructionSetDebugLoc(fresh, LLVMInstructionGetDebugLoc(old));
+        LLVMInstructionEraseFromParent(old);
+    }
+}

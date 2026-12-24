@@ -1,0 +1,4 @@
+import io;
+
+IO.stdout() << " \tX\r\nY ".bytes();
+IO.stderr() << " Y\n".bytes();

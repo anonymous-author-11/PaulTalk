@@ -1,0 +1,20 @@
+class Parent[T] {
+
+    def init() {}
+    def pick(item : Parent[T], n : i32) -> i32 { return n; }
+
+}
+class Child[T] extends Parent[T] {
+
+    def pick(item : Child[T], n : i32) -> i32 { return n + 10; }
+
+}
+class Concrete extends Child[i32] {}
+
+def choose(view : Parent[i32], item : Parent[i32]) -> i32 { return view.pick(item, 73); }
+
+choice = Concrete{};
+print(choice.pick(Parent[i32]{}, 17));
+print(choice.pick(Child[i32]{}, 19));
+print(choose(choice, Parent[i32]{}));
+print(choose(choice, Child[i32]{}));

@@ -1,0 +1,11 @@
+class Item { def read() -> i32 uses () { return 1; } }
+class Keeper {
+    @saved : Coro?
+
+    def save(job : Coro) uses () { @saved = job; } ~> { @saved == job }
+
+}
+def work(unused : Item, needed : Item, keeper : Keeper) uses () {
+    needed.read();
+    begin hold.save() with hold keeper;
+} ~> { keeper.saved holds keeper }

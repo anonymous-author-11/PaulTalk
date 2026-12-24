@@ -1,0 +1,21 @@
+import std;
+
+class Bar {
+    def Self.new(value : i32) -> Foo {
+        return Foo.new(value);
+    }
+
+    def value() -> i32 { return 0; }
+
+}
+
+class Foo extends Bar {
+    @value : i32
+
+    def init(@value : i32) {}
+    def value() -> i32 { return @value; }
+
+}
+
+foo = Foo.new(31);
+IO.print(foo.value());

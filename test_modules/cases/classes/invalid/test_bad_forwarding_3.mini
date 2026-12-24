@@ -1,0 +1,14 @@
+class Base {
+    @x : i32
+
+    def init(@x : i32)
+
+}
+class Child extends Base {
+    @base : Base
+    forwards @base
+
+    def init(@base : Base)
+
+}
+Child{3};

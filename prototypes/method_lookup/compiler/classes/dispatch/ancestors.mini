@@ -1,0 +1,169 @@
+import classes.slots;
+import digest.sha256;
+import bytes;
+import ir.writer;
+import classes.descriptor;
+
+class Ancestor {
+    @name : String
+    @offset : i32
+    @id : u64
+    @table : MethodTable?
+    getters @name, @offset, @id, @table
+
+    def init(@name : String, @offset : i32, @table : MethodTable?) {
+        @id = read_u64_le(SHA256{@name.bytes()}.digest(), 0);
+    }
+}
+
+alias Views = Array[Ancestor];
+
+class Ancestors {
+    @views : Views
+    @buckets : Array[i32]
+    @prime : u64
+    getters @views, @buckets, @prime
+
+    def init(@views : Views, @buckets : Array[i32], @prime : u64) {}
+
+    def Self.new(views : Views) -> Self {
+        size = 1;
+        while size < views.size() { size = size * 2; }
+        buckets = Array[i32].filled(size, -1);
+        // The ABI's multiplier sequence starts at the second SplitMix64 output.
+        stride = 0x9e3779b97f4a7c15 as u64;
+        state = views.[0].id() + stride;
+        for attempt in 0..1024 {
+            state = state + stride;
+            prime = Self.mix(state) bit_or 1;
+            if Self.place(views, buckets, prime) { return Self{views, buckets, prime}; }
+            if attempt == 50 { buckets = Array[i32].filled(2 * size, -1); }
+            else { buckets.fill(-1); }
+        }
+        err.raise("Could not place ancestors in vtable.");
+    }
+    def Self.mix(value : u64) -> u64 {
+        value = (value bit_xor (value >> 30)) * (0xbf58476d1ce4e5b9 as u64);
+        value = (value bit_xor (value >> 27)) * (0x94d049bb133111eb as u64);
+        return value bit_xor (value >> 31);
+    }
+    def Self.place(views : Views, buckets : Array[i32], prime : u64) -> Bool {
+        mask = (buckets.size() - 1) as u64;
+        for (rank, view) in views.enumerate() {
+            product = view.id() * prime;
+            slot = ((product bit_xor (product >> 32)) bit_and mask) as i32;
+            if buckets.[slot] != -1 { return false; }
+            buckets.[slot] = rank;
+        }
+        return true;
+    }
+    def emit(out : IRWriter) {
+        symbols = Array[String]{@buckets.size()};
+        offsets = Array[String]{@buckets.size()};
+        for rank in @buckets {
+            symbol = "-1 : i64";
+            offset = 0;
+            if rank >= 0 { symbol = "@\"${escape_symbol(@views.[rank].name())}\""; }
+            if rank >= 0 { offset = @views.[rank].offset(); }
+            symbols.append(symbol);
+            offsets.append("${offset} : i32");
+        }
+        out << "hash_tbl = [";
+        out.separated(symbols, ", ", emit_spelling);
+        out << "], offset_tbl = [";
+        out.separated(offsets, ", ", emit_spelling);
+        out << "], prime = ${@prime as i64} : i64, ";
+        out << "hash_id = ${@views.[0].id() as i64} : i64, ";
+    }
+    def emit_match(out : IRWriter) {
+        name = escape_symbol(@views.[0].name());
+        out << "func.func @\"_type_match_${name}\"(%source: !ptr, %target: !ptr, ";
+        out << "%exact: i1, %value: i1) -> i32 {\n";
+        out << "%tag = llvm.load %target : !ptr -> !ptr\n";
+        out << "%true = arith.constant true\n%inexact = arith.xori %exact, %true : i1\n";
+        out << "%rank0 = arith.constant -1 : i32\n";
+        code = DescriptorEmitter{out, 0};
+        owner = @views.[0].table();
+        if owner is Nil { err.raise("Missing receiver class table."); }
+        out << "%params = llvm.getelementptr %source[1] : (!ptr) -> !ptr, !ptr\n";
+        for (i, view) in @views.enumerate() {
+            symbol = escape_symbol(view.name());
+            out << "%ancestor${i} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+            out << "%eq${i} = llvm.icmp \"eq\" %tag, %ancestor${i} : !ptr\n";
+            eligible = "%true";
+            if i != 0 { eligible = "%inexact"; }
+            out << "%ok${i} = arith.andi %eq${i}, ${eligible} : i1\n";
+            out << "%n${i} = arith.constant ${i} : i32\n";
+            out << "%rank${i + 1} = arith.select %ok${i}, %n${i}, %rank${i} : i32\n";
+            table = view.table();
+            if table is MethodTable { match_parameters(code, owner, table, i); }
+        }
+        out << "func.return %rank${@views.size()} : i32\n}\n";
+    }
+}
+
+def ordered_views(views : Views, order : Array[String]) -> Array[Ancestor] {
+    result = Array[Ancestor]{views.size()};
+    for symbol in order {
+        for view in views { if view.name() == symbol { result.append(view); } }
+    }
+    if result.size() != views.size() { err.raise("Incomplete ancestor order."); }
+    return result;
+}
+
+// A nominal overload accepts any arguments. An applied invariant view compares each descriptor.
+def match_parameters(code : Emitter, owner : MethodTable, table : MethodTable, rank : i32) {
+    args = formal_fields(table.fields());
+    out = code.out();
+    if args.is_empty() { return; }
+    out << "cf.cond_br %ok${rank}, ^view${rank}, ^next${rank}\n^view${rank}:\n";
+    out << "%ts${rank} = llvm.getelementptr %target[1] : (!ptr) -> !ptr, !ptr\n";
+    out << "%first${rank} = llvm.load %ts${rank} : !ptr -> !ptr\n";
+    out << "%null${rank} = llvm.mlir.zero : !ptr\n";
+    out << "%empty${rank} = llvm.icmp \"eq\" %first${rank}, %null${rank} : !ptr\n";
+    out << "cf.cond_br %empty${rank}, ^accept${rank}, ^args${rank}\n^accept${rank}:\n";
+    out << "func.return %n${rank} : i32\n^args${rank}:\n";
+    matched = "%true";
+    for (i, arg) in args.enumerate() {
+        id = "${rank}_${i}";
+        actual = match_argument(code, owner, id, arg);
+        out << "%want${id} = llvm.getelementptr %ts${rank}[${i}]";
+        out << " : (!ptr) -> !ptr, !ptr\n";
+        out << "%arg${id} = llvm.load %want${id} : !ptr -> !ptr\n";
+        pair = "${actual}, %arg${id}";
+        exact = "%true";
+        if arg.variance() != 0 { exact = "%exact"; }
+        if arg.variance() < 0 { pair = "%arg${id}, ${actual}"; }
+        out << "%cmp${id} = \"mid.type_match\"(${pair}, ${exact})";
+        out << " : (!ptr, !ptr, i1) -> i1\n";
+        out << "%both${id} = arith.andi ${matched}, %cmp${id} : i1\n";
+        matched = "%both${id}";
+    }
+    out << "%result${rank} = arith.select ${matched}, %n${rank}, %rank0 : i32\n";
+    out << "func.return %result${rank} : i32\n^next${rank}:\n";
+}
+
+// A value supplies the descriptor stored in its data. A type used as an overload
+// pattern supplies its direct type arguments, from which the ancestor argument is formed.
+def match_argument(code : Emitter, owner : MethodTable, id : String, field : TypeSlot) -> String {
+    info = field.info();
+    if info is ConstantDescriptor { return "%v${info.emit(code)}"; }
+    arg = field.typ();
+    offset = stored_type_slot(owner.fields(), arg);
+    out = code.out();
+    gep = " : (!ptr) -> !ptr, !ptr\n";
+    out << "%data${id} = llvm.load %params : !ptr -> !ptr\n";
+    out << "%stored${id} = llvm.getelementptr %data${id}[${offset}]" << gep;
+    if arg is ClassParameter {
+        out << "%formal${id} = llvm.getelementptr %params[${arg.index()}]" << gep;
+        out << "%slot${id} = arith.select %value, %stored${id}, %formal${id} : !ptr\n";
+        out << "%actual${id} = llvm.load %slot${id} : !ptr -> !ptr\n";
+        return "%actual${id}";
+    }
+    out << "cf.cond_br %value, ^stored${id}, ^descriptor${id}\n^stored${id}:\n";
+    out << "%read${id} = llvm.load %stored${id} : !ptr -> !ptr\n";
+    out << "cf.br ^match${id}(%read${id} : !ptr)\n^descriptor${id}:\n";
+    desc = info.emit(code);
+    out << "cf.br ^match${id}(%v${desc} : !ptr)\n^match${id}(%actual${id} : !ptr):\n";
+    return "%actual${id}";
+}

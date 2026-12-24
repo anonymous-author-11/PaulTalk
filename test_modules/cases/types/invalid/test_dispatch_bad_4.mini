@@ -1,0 +1,10 @@
+class A { def init() {} }
+class B extends A {}
+class Pick {
+
+    def pick(value : A) -> A { return value; }
+    def pick(value : B) -> i32 { return 0; }
+
+}
+
+def narrow(pick : Pick, value : A) -> A { return pick.pick(value); }

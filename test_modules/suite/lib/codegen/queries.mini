@@ -1,0 +1,182 @@
+import optimized;
+
+class RegionQueries extends Optimized {
+
+    def definitions(file : Path) -> Definitions {
+        return Definitions.extract(file, "^main$|[.]sized$|StringBytes", false);
+    }
+
+    def intermediate_stages() -> bool { return true; }
+
+    def verify(test : Test, project : Project, ir : Definitions) {
+        direct = project.run(self.direct(project));
+        direct.success("Direct invocation");
+        test.equal(project.normalized(direct.text()), @expected);
+        sized = ir.find("sized");
+        if sized is FunctionBody { test.at_most(sized.indirects(), 8); }
+        else { ir.["main"].direct(); }
+        directory = project.directory();
+        library = self.library(directory, project.compiler().host());
+        self.accessors(test, library, true);
+        if not project.compiler().host() {
+            release = self.definitions(directory / "ir" / "release.bc");
+            self.accessors(test, release, false);
+        }
+        self.accessors(test, ir, false);
+    }
+    def direct(project : Project) -> Command {
+        return project.command().arg("direct");
+    }
+    def library(directory : Path, host : bool) -> Definitions {
+        if host { return self.definitions(directory / "ir/lto_prelink.ll"); }
+        stage = "restored";
+        if not FileSystem.exists(directory / "ir" / "restored.bc") { stage = "prelink"; }
+        return self.definitions(directory / "ir" / "${stage}.bc");
+    }
+    def accessors(test : Test, ir : Definitions, required : bool) {
+        (getter, element) = (false, false);
+        for symbol in ir.names() {
+            end = self.end_getter(symbol);
+            if end { test.at_most(ir.[symbol].indirects(), 2); }
+            getter = getter or end;
+            if not symbol.contains(".StringBytes.get_unchecked_") { continue; }
+            element = true;
+            test.at_most(ir.[symbol].indirects(), 5);
+        }
+        if not required { return; }
+        test.require(getter, "Missing StringBytes.end before pruning.");
+        test.require(element, "Missing StringBytes.get_unchecked before pruning.");
+    } ~> no_alias
+    def end_getter(name : Text) -> bool {
+        for owner in ["StringBytes", "ValidStringBytes"] {
+            method = ".${owner}.end";
+            if name.ends_with(method) or name.contains("${method}_from_") { return true; }
+        }
+        return false;
+    } ~> no_alias
+}
+
+class Encoding extends Optimized {
+    def definitions(file : Path) -> Definitions {
+        return Definitions.extract(file, "^main$|[.]Character[.]write_into", false);
+    }
+    def verify(test : Test, project : Project, ir : Definitions) {
+        self.check_writers(ir);
+    }
+    def check_writers(ir : Definitions) {
+        method = ".Character.write_into_";
+        found = false;
+        for name in ir.names() {
+            if not name.contains(method) or not name.contains("buffer") { continue; }
+            found = true;
+            self.writer(ir.[name]);
+        }
+        if not found { self.inlined(ir.["main"]); }
+    } ~> { all_alias(self, ir) }
+
+    def writer(body : FunctionBody) { body.exclude("call void %"); } ~> no_alias
+    def inlined(body : FunctionBody) { body.direct(); } ~> no_alias
+
+}
+
+class CharacterRegion extends Encoding {
+
+    def region_only() -> bool { return true; }
+
+    def verify(test : Test, project : Project, ir : Definitions) {
+        self.check_writers(ir);
+        found = false;
+        count = 0;
+        for call in ir.["main"].calls() {
+            if call == "rand" { found = true; }
+            if not found { continue; }
+            if call.starts_with("Create") and call.contains("Region") { count = count + 1; }
+            if call != "printf" and call != "puts" { continue; }
+            test.at_most(count, 1);
+            return;
+        }
+        err.raise("Expected an output after rand().");
+    }
+
+    def writer(body : FunctionBody) { body.forbid_regions("Create"); } ~> no_alias
+    def inlined(body : FunctionBody) {} ~> no_alias
+
+}
+
+class EmptyRegion extends Optimized {
+    def definitions(file : Path) -> Definitions {
+        return Definitions.extract(file, "[.]work$", true);
+    }
+
+    def region_only() -> bool { return true; }
+
+    def verify(test : Test, project : Project, ir : Definitions) {
+        path = DispatchPaths{ir};
+        path.collect();
+        path.check(test);
+    }
+}
+
+// Follow only calls that can lead from work to the dynamic invocation.
+// LLVM may inline any subset of the helpers, including all of them.
+class DispatchPaths {
+    @ir : Definitions
+    @work : FunctionBody
+    @bodies : SwissMap[String, FunctionBody]
+    @opaque : SwissSet[String]
+    regions { all_alias(@bodies, @opaque, @work) }
+
+    def init(@ir : Definitions) {
+        @work = @ir.required("work");
+        @bodies = SwissMap{};
+        @opaque = SwissSet{};
+    }
+
+    def collect() {
+        pending = @work.calls().copy();
+        while not pending.is_empty() {
+            name = pending.pop();
+            if name is Nil { break; }
+            if not @ir.has(name) or @bodies.has_key(name) { continue; }
+            body = @ir.[name];
+            @bodies.[name] = body;
+            if body.contains("call void %") { @opaque.put(name); }
+            pending.extend(body.calls());
+        }
+        previous = -1;
+        while previous != @opaque.size() {
+            previous = @opaque.size();
+            self.callers();
+        }
+    }
+    def callers() {
+        for (name, body) in @bodies {
+            if self.reaches_call(body) { @opaque.put(name); }
+        }
+    }
+    def reaches_call(body : FunctionBody) -> bool {
+        for name in body.calls() { if @opaque.contains(name) { return true; } }
+        return false;
+    } ~> no_alias
+    def check(test : Test) {
+        dynamic = @work.contains("call void %") or self.reaches_call(@work);
+        test.require(dynamic, "The scheduler call must remain opaque.");
+        printed = self.inspect(@work);
+        for name in @opaque { printed = self.inspect(@bodies.[name]) or printed; }
+        test.require(printed, "Expected the constant 43 in the printf call.");
+    } ~> no_alias
+    def inspect(body : FunctionBody) -> bool {
+        body.forbid_regions("Create");
+        body.forbid_regions("Remove");
+        for name in ["TryRemoveRegion", "RemoveInternal", "GuardRegionCell"] { body.forbid(name); }
+        printed = false;
+        for line in body.lines() {
+            clean = line.replace(" noundef", "");
+            if line.contains("@printf(") and clean.contains("i32 43)") { printed = true; }
+            if not line.contains("@Allocate(") { continue; }
+            if clean.contains("i64 0,") or clean.contains("i64 0)") { continue; }
+            err.raise("Only the empty Ready object may be allocated.\n${line}");
+        }
+        return printed;
+    } ~> no_alias
+}

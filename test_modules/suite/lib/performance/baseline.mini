@@ -1,0 +1,59 @@
+import runner.document, runner.selection, file_system;
+
+class Baseline {
+    @path : Path
+    @limit : f64
+    @values : SwissMap[String, f64]
+    getters @path, @limit
+
+    def init() {
+        path = setting("PTALK_PERF_BASELINE_FILE", "artifacts/perf/perf_baseline.json");
+        @path = Path{path};
+        @limit = setting("PTALK_PERF_MAX_REGRESSION_RATIO", "1.25") into f64;
+        if not (@limit >= 1.0) { err.raise("Expected a regression limit of at least 1."); }
+        @values = SwissMap{};
+    } ~> all_alias
+
+    def noise_floor() -> f64 { return 0.001; }
+
+    def regression(current : f64, reference : f64) -> bool {
+        return current > @limit * reference and current > reference + self.noise_floor();
+    } ~> no_alias
+
+    def present() -> bool { return not @values.is_empty(); }
+
+    def load() {
+        if not FileSystem.exists(@path) { return; }
+        input = Document{FileSystem.read_text(@path)};
+        input.open('{');
+        found = false;
+        while true {
+            name = input.key();
+            if name == "benchmarks" { self.entries(input); }
+            else { input.skip(); }
+            found = found or name == "benchmarks";
+            if not input.more('}') { break; }
+        }
+        input.finish();
+        if not found { err.raise("Missing benchmarks object in ${@path}."); }
+    } ~> all_alias
+    def entries(input : Document) {
+        input.open('{');
+        if input.accept('}') { return; }
+        while true {
+            name = input.key();
+            self.read(name, input.fields());
+            if not input.more('}') { break; }
+        }
+    } ~> all_alias
+    def read(name : String, modes : Map[String, String]) {
+        for (mode, raw) in modes {
+            value = raw into f64;
+            if not (value > 0.0) { err.raise("Invalid baseline for ${name}/${mode}."); }
+            @values.["${name}/${mode}"] = value;
+        }
+    } ~> all_alias
+    def duration(name : String, mode : String) -> f64? {
+        return @values.get("${name}/${mode}");
+    } ~> no_alias
+}

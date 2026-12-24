@@ -23,6 +23,7 @@ RULE_MESSAGES = {
     "split-comprehension": "Comprehensions must remain on one line.",
     "split-call": "Function and method calls must remain on one line.",
     "split-signature": "Function and method signatures must remain on one line.",
+    "tuple-return": "Do not return tuples from Python functions or lambdas.",
 }
 INDENT_LEVEL_LIMIT = 3
 INDENT_WIDTH = 4
@@ -287,6 +288,32 @@ def collect_token_style_messages(repo_root: Path, files: list[Path]) -> list[dic
     return messages
 
 
+def tuple_result(value: ast.AST | None) -> bool:
+    if isinstance(value, ast.Tuple): return True
+    if isinstance(value, ast.IfExp): return tuple_result(value.body) or tuple_result(value.orelse)
+    return isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "tuple"
+
+
+def collect_file_return_messages(path: Path, repo_root: Path) -> list[dict[str, object]]:
+    try:
+        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError:
+        return []
+    messages = []
+    rel_path = path.relative_to(repo_root).as_posix()
+    for node in ast.walk(module):
+        if not isinstance(node, (ast.Return, ast.Lambda)): continue
+        value = node.value if isinstance(node, ast.Return) else node.body
+        if not tuple_result(value): continue
+        detail = "Return one result; use a named type when distinct results belong together."
+        messages.append(style_message("AITUPLE", "tuple-return", rel_path, node.lineno, node.col_offset + 1, detail, node.end_lineno))
+    return messages
+
+
+def collect_return_messages(repo_root: Path, files: list[Path]) -> list[dict[str, object]]:
+    return [message for path in files for message in collect_file_return_messages(path, repo_root)]
+
+
 def signature_end_line(tokens: list[tokenize.TokenInfo], index: int) -> int | None:
     depth = 0
     for token in tokens[index + 1:]:
@@ -520,6 +547,7 @@ def format_message(message: dict[str, object]) -> str:
         "split-comprehension",
         "split-call",
         "split-signature",
+        "tuple-return",
     }
     if msg_id in TARGET_RULES or symbol in TARGET_SYMBOLS or symbol in extra_symbols:
         shame_text = RULE_MESSAGES.get(
@@ -568,6 +596,7 @@ def main() -> int:
     indent_messages = collect_indent_messages(repo_root, files)
     hidden_import_messages = collect_hidden_import_messages(repo_root, files)
     token_style_messages = collect_token_style_messages(repo_root, files)
+    token_style_messages.extend(collect_return_messages(repo_root, files))
     blank_line_messages = collect_blank_line_messages(repo_root, files)
     multiline_messages = collect_multiline_messages(repo_root, files)
     if "No module named pylint" in stderr:

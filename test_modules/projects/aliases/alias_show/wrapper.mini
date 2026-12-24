@@ -1,0 +1,3 @@
+import inner;
+no_export Box;
+alias Exported = Box;

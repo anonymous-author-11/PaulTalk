@@ -1,0 +1,6 @@
+def f(ok : bool) -> i32 {
+    while true {
+        if ok { break; }
+        return 1;
+    }
+}

@@ -1,0 +1,202 @@
+import backend.emission, project.batches, frontend, file_system, text.codec, math;
+
+class ModuleJob {
+    @part : ModulePart
+    @output : CompiledModule
+    getters @part, @output
+
+    def init(@part : ModulePart, @output : CompiledModule) {}
+
+}
+
+def source_weight(jobs : Indexed[ModuleJob]) -> i64 {
+    bytes = 0 as i64;
+    for job in jobs { bytes = bytes + job.part().weight(); }
+    return bytes;
+}
+
+// Spread copies across roughly equal amounts of source. A worker usually
+// receives its largest files first, and may get just part of a large file.
+
+def compaction_interval() -> i64 { return 65536; }
+
+// Keep a file's groups on one worker when the project has enough other
+// files for parallelism. A rebuild of one big file can use several workers.
+class SourceJobs {
+    @jobs : Indexed[ModuleJob]
+    getter @jobs
+
+    def init(@jobs : Indexed[ModuleJob])
+    def first() -> ModulePart { return @jobs.[0].part(); }
+
+    def split(limit : i32) -> Array[SourceJobs] {
+        count = @jobs.size();
+        if count <= limit { return [self]; }
+        first = 0;
+        // Vtables and synthesized methods can cost as much as the bodies.
+        if self.first().bodies().declarations() { first = 1; }
+        batches = Array[SourceJobs]{first + 1 + (count - first - 1) / limit};
+        if first == 1 { batches.append(SourceJobs{@jobs.slice(0, 1)}); }
+        for start in (first..count).step(limit) {
+            end = Math.min(start + limit, count);
+            batches.append(SourceJobs{@jobs.slice(start, end)});
+        }
+        return batches;
+    }
+    def weight(frontend : Frontend) -> i64 {
+        source = self.first().source();
+        tokens = frontend.summary(source.name()).tokens() as i64;
+        return tokens * source_weight(@jobs) / ((source.text().byte_length() as i64) + 1);
+    }
+    def encode() -> String {
+        out = Encoder{};
+        first = self.first();
+        out.text(first.id());
+        out.text(first.source().name());
+        out.text(@jobs.[0].output().directory().to_string());
+        main = 0;
+        profile = 0;
+        if first.main() { main = 1; }
+        if first.profile() { profile = 1; }
+        out.number(main);
+        out.number(profile);
+        out.number(@jobs.size());
+        for job in @jobs {
+            span = job.part().bodies();
+            out.number(span.first());
+            out.number(span.limit());
+            out.text(job.output().name());
+        }
+        return out.data();
+    }
+    def Self.read(frontend : Frontend, input : Decoder) -> Self {
+        id = input.text().to_string();
+        source = frontend.source(input.text().to_string());
+        directory = Path{input.text().to_string()};
+        main = input.number() == 1;
+        profile = input.number() == 1;
+        count = input.count();
+        jobs = Array[ModuleJob]{count};
+        for i in 0..count {
+            span = RoutineRange{input.number(), input.number()};
+            part = ModulePart{source, id, main and span.declarations(), span};
+            part.profile() = profile;
+            output = CompiledModule{directory, input.text().to_string()};
+            jobs.append(ModuleJob{part, output});
+        }
+        return Self{jobs};
+    }
+}
+
+class ModuleBatch {
+    @jobs : Array[ModuleJob]
+    getter @jobs
+
+    def init() { @jobs = []; }
+    def add(job : ModuleJob) { @jobs.append(job); }
+
+    def multiple_batches() -> bool {
+        return @jobs.size() > 1 and source_weight(@jobs) > compaction_interval();
+    }
+    // A body edit also invalidates the declaration record for its file.
+    // Both parts use the same parsed source and checked declarations.
+    def single_body() -> bool {
+        if @jobs.size() != 2 { return false; }
+        (first, second) = (@jobs.[0].part(), @jobs.[1].part());
+        return first.bodies().declarations() and first.id() == second.id();
+    }
+
+    def files() -> Array[SourceJobs] { return self.files(@jobs.size()); }
+
+    def files(limit : i32) -> Array[SourceJobs] {
+        files = Array[SourceJobs]{@jobs.size()};
+        start = 0;
+        while start < @jobs.size() {
+            end = self.file_end(start);
+            file = SourceJobs{@jobs.slice(start, end)};
+            files.extend(file.split(limit));
+            start = end;
+        }
+        return files;
+    }
+    def file_end(start : i32) -> i32 {
+        id = @jobs.[start].part().id();
+        i = start + 1;
+        while i < @jobs.size() and @jobs.[i].part().id() == id { i = i + 1; }
+        return i;
+    }
+    def schedule(frontend : Frontend, count : i32) -> Array[SourceJobs] {
+        files = self.files(1 + (@jobs.size() - 1) / count);
+        weights = Array[i64]{files.size()};
+        for file in files { weights.append(file.weight(frontend)); }
+        ordered = Array[SourceJobs]{files.size()};
+        for entry in heaviest_first(weights) { ordered.append(files.[entry.second()]); }
+        return ordered;
+    }
+}
+
+// A worker checks all independent bodies in its batch. Publication requires
+// a complete module, and any diagnostics go back to the parent together.
+class BatchCompiler extends Resource {
+    @frontend : Frontend
+    @output : ModuleOutput
+    @backend : Backend?
+    @errors : Diagnostics
+    @stage : Path
+    getters @frontend, @output
+
+    def init(@frontend : Frontend, @output : ModuleOutput, @stage : Path) {
+        @errors = Diagnostics{};
+    }
+
+    def error_limit() -> i32 { return @errors.limit(); }
+    def failed() -> bool { return @errors.failed(); }
+    def limit_errors(count : i32) { @errors.limit() = count; }
+
+    def run(batch : ModuleBatch) {
+        for file in batch.files() { self.check(file); }
+        self.finish();
+    }
+
+    def check(file : SourceJobs) { begin self.compile(file) with err @errors; }
+    def finish() { @errors.finish(); }
+
+    def compile(file : SourceJobs) {
+        unit = @frontend.read(file.first());
+        if file.first().profile() { unit.profile(RegionProfile{}); }
+        for job in file.jobs() { begin self.emit(job, unit) with err @errors; }
+    }
+    def emit(job : ModuleJob, unit : TranslationUnit) {
+        output = job.output();
+        if output.ready() { return; }
+        text = ModuleText{job.part().weight() as i32};
+        text.features().heap() = @output.options().heap();
+        if @output.share_calls() { unit.share_calls(text.features()); }
+        lines = LineTable{job.part().source(), text, @output.triple(), @output.options().debug()};
+        unit.emit(job.part().bodies(), text, lines, @errors);
+        if @errors.failed() { return; }
+        input = LoweringInput{text, lines};
+        file = output.directory() / "${input.key()}${@output.extension()}";
+        if not FileSystem.exists(file) { self.lower(input, file); }
+        output.publish(@stage, file, unit.references() into Array, text.features().requests());
+    }
+    def lower(input : LoweringInput, file : Path) {
+        staged = @stage / "module${@output.extension()}";
+        self.backend().write(input, staged);
+        FileSystem.publish_if_absent(staged, file);
+    }
+    // Compile the MLIR rules on first use and share them across batches.
+    def backend() -> Backend {
+        backend = @backend;
+        if backend is Nil {
+            backend = Backend{@output.options(), @output.open()};
+            @backend = backend;
+        }
+        return backend;
+    }
+    def release() {
+        backend = @backend;
+        if backend is Backend { backend.release(); }
+    }
+}
+

@@ -1,0 +1,25 @@
+import lookup;
+import declarations.imports.index.ImportGraph;
+
+class IndexedImports extends ImportGraph {
+    @index : NameLookup?
+
+    def invalidate() { @index = nil; }
+
+    def index() -> NameLookup {
+        saved = @index;
+        if saved is NameLookup { return saved; }
+        index = NameLookup{@order, @reader};
+        @index = index;
+        return index;
+    }
+    def origins(module : String, name : String) -> Set[String] {
+        return self.index().origins(module, name);
+    }
+    def origin(module : String, name : String) -> String? {
+        return self.index().type_origin(module, name, false);
+    }
+    def exported_type(module : String, name : String) -> String? {
+        return self.index().type_origin(module, name, true);
+    }
+}

@@ -1,0 +1,22 @@
+import string;
+
+def pair(left : String, right : String) -> String { return "(${left}:${right})"; } ~> no_alias
+def row(name : String, n : i32) -> String { return "${name}[${n}] = ${n + 1}"; } ~> no_alias
+
+def change(text : String) -> i32 {
+    text.append('!');
+    return text.size();
+}
+
+print(pair("one", "two"));
+print(row("x", -2));
+word = "λ";
+print("${word}${change(word)}${word}${change(word)}${word}");
+print(word);
+text = "a\0b";
+s = "λ%\0${text}${7}${""}\0";
+print(s.byte_length());
+print(s.char_length());
+for byte in s.bytes() { print(byte as i32); }
+print("${""}${""}".size());
+print("${nil}:${"100%"}");

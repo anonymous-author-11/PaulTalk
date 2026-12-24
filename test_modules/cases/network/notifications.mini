@@ -1,0 +1,127 @@
+import io, net, time, resources, io.port, io.pipe;
+
+class Flag extends Notifier {
+    @open : bool
+
+    def init() { @open = false; }
+    def fire() { @open = true; }
+    def ready() -> bool { return @open; }
+    def wait() { err.raise("Unexpected blocking wait."); }
+    def attach(port : i64) -> bool { return false; }
+
+}
+
+def read(socket : TcpSocket) {
+    stream = socket into Stream;
+    value = stream.next();
+    if value is Nil { err.raise("Unexpected EOF."); }
+    print(value as i32);
+}
+
+def signal(flag : Flag) {
+    flag.await();
+    print(199);
+} ~> { cont holds flag }
+
+def send(client : TcpSocket, byte : u8) {
+    data = Buffer[u8]{1};
+    data.[0] = byte;
+    sent = client.write(data, 1);
+    if sent is Nil or sent != 1 { err.raise("Incomplete write."); }
+}
+
+def expect(socket : TcpSocket, expected : u8) {
+    data = Buffer[u8]{1};
+    if socket.receive(data, 1, nil) != 1 or data.[0] != expected { err.raise("Wrong socket."); }
+}
+
+def later(clients : Array[TcpSocket], pipe : Pipe) {
+    Clock.sleep(10);
+    send(clients.[1], 81);
+    pipe.output().write(82);
+    send(clients.[3], 83);
+}
+
+def check_pipe(input : Input) {
+    byte = input.next();
+    if byte is Nil or byte != 82 { err.raise("Wrong pipe value."); }
+}
+
+def closed(socket : TcpSocket) {
+    begin expect(socket, 0) with err (e : Exception) => {
+        IO.print(e is IOError);
+        return;
+    };
+}
+
+def mixed(clients : Array[TcpSocket], servers : Array[TcpSocket]) {
+    taking loop = EventLoop{}, pipe = Pipe{} {
+        begin expect(servers.[1], 80) with sched loop;
+        loop.cancel();
+        begin expect(servers.[3], 83) with sched loop;
+        begin later(clients, pipe) with sched loop;
+        begin expect(servers.[4], 84) with sched loop;
+        begin check_pipe(pipe.input()) with sched loop;
+        begin expect(servers.[1], 81) with sched loop;
+        send(clients.[4], 84);
+        loop.run_until(Timer{5000});
+        begin closed(servers.[4]) with sched loop;
+        servers.[4].close();
+        loop.run_until(Timer{5000});
+    }
+}
+
+connections = Resources{};
+listener = TcpListener{"127.0.0.1", 0};
+connections.add(listener);
+address = listener.local_address();
+clients = Array[TcpSocket]{5};
+servers = Array[TcpSocket]{5};
+for i in 0..5 {
+    client = TcpSocket{address};
+    connections.add(client);
+    clients.append(client);
+    socket = listener.accept();
+    connections.add(socket);
+    servers.append(socket);
+    if not client.connected() { client.finish_connect(); }
+}
+// Direct and polled waits share a loop. A second loop shares its port.
+port = Port{};
+loop = EventLoop{port};
+other = EventLoop{port};
+flag = Flag{};
+begin {
+    loop.add(Coro{read, servers.[0]});
+    loop.add(Coro{read, servers.[1]});
+    loop.add(Coro{signal, flag});
+    loop.add(Coro{read, servers.[2]});
+} with sched loop;
+begin other.add(Coro{read, servers.[3]}) with sched other;
+print(loop.run(4));
+print(other.run(1));
+flag.fire();
+print(loop.collect());
+print(loop.run(1));
+send(clients.[3], 33);
+port.poll(100);
+print(loop.collect());
+print(other.run_until(Timer{5000}));
+send(clients.[1], 11);
+limit = Timer{5000};
+while loop.run(1) == 0 {
+    if limit.ready() { err.raise("Missing socket completion."); }
+    loop.poll(limit);
+}
+// Cancel with a notification queued, then immediately reuse the loop.
+send(clients.[0], 22);
+port.poll(100);
+loop.cancel();
+begin loop.add(Coro{read, servers.[4]}) with sched loop;
+print(loop.run(1));
+print(loop.collect());
+send(clients.[4], 44);
+print(loop.run_until(Timer{5000}));
+loop.close();
+mixed(clients, servers);
+connections.release();

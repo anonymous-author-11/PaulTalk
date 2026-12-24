@@ -1,0 +1,63 @@
+extern def check_regions(stage : i32) ~> no_alias
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+
+class Value {
+    @number : i32
+    getter @number
+
+    def init(@number : i32)
+
+}
+
+class Packet {
+    @value : Value
+    @scratch : Buffer[i32]
+    getter @value
+
+    def init(@value : Value) {
+        @scratch = Buffer{262144};
+        @scratch.[0] = 7;
+    }
+
+    def read() -> i32 { return checked_read(@scratch); }
+
+}
+
+def checked(value : Value, packet : Packet) -> Value {
+    print(packet.read());
+    return value;
+} ~> { ret == value }
+
+class Client {
+    @saved : Value?
+    @packet : Packet?
+    getters @saved, @packet
+
+    def init()
+
+    def unpack(packet : Packet) {
+        @saved = packet.value();
+    } ~> { @saved == packet.value }
+
+    def keep(packet : Packet) { @packet = packet; } ~> { @packet == packet }
+
+    def run(value : Value) {
+        packet = Packet{value};
+        self.unpack(packet);
+        check_regions(1);
+
+        second = Packet{value};
+        print(checked(value, second).number());
+        check_regions(2);
+
+        self.keep(Packet{value});
+    }
+}
+
+client = Client{};
+client.run(Value{42});
+check_regions(3);
+saved = client.saved();
+if saved is Value { print(saved.number()); }
+kept = client.packet();
+if kept is Packet { print(kept.read()); }

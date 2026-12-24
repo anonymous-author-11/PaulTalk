@@ -1,0 +1,154 @@
+import classes.member_signature, classes.contracts, calls.generic_slot, types.substitution;
+
+// Class arguments come from the declaring view. A direct Self parameter
+// or result follows the receiver, including calls inherited from a base.
+class MethodBinding extends ClassArguments {
+    @owner : NamedType
+
+    def init(@view : ClassScope, @owner : NamedType, @site : Tree) {}
+
+    def handlers(original : Handlers?) -> Handlers? {
+        if original is Nil or @view.typ() is not AppliedType { return original; }
+        result = Handlers{original.size()};
+        for h in original { result.append(self.handler(h)); }
+        return result;
+    }
+    def handler(h : HandlerType) -> HandlerType {
+        if h is not DeclaredHandler { return h; }
+        return DeclaredHandler{@view, h.name(), self.apply(h.typ())};
+    }
+    def member(typ : ValueType) -> ValueType {
+        if typ is ReceiverType { return @owner; }
+        if @view.typ() is not AppliedType { return typ; }
+        result = self.apply(typ);
+        if result is TupleType and typ is TupleType and result.ir_type() != typ.ir_type() {
+            return SpecializedTuple{result, typ};
+        }
+        return result;
+    }
+    def bind(original : MemberSignature) -> MemberSignature {
+        params = original.params();
+        actual = Locals{params.size()};
+        for p in params {
+            param = Parameter{p.name(), p.slot(), self.member(p.typ())};
+            if p is Parameter { param.site() = p.site(); }
+            actual.append(param);
+        }
+        written = original.result();
+        result = self.member(written);
+        method = MemberSignature{@site, actual, result, original.erased()};
+        if original.erased_result() { method.erase_result(); }
+        tuple = result is NullableType and result.element() is TupleType;
+        if tuple and method.erased_result() and written is NullableType {
+            method.erase_member(self.apply(written.element()));
+        }
+        method.require(self.handlers(original.handlers()));
+        return method;
+    }
+}
+
+class MemberTypes {
+    @reader : DeclarationReader
+    @base : ClassScope
+    @names : Array[String]?
+
+    def init(@reader : DeclarationReader, @base : ClassScope, @names : Array[String]?) {}
+
+    def specialized(node : Syntax, typ : ValueType) -> ValueType {
+        if typ is not TupleType { return typ; }
+        owner = @base.typ();
+        names = @names;
+        if owner is not AppliedType and names is Nil { return typ; }
+        cls = @base.node();
+        open = declared_class(@base, cls, owner);
+        view = ClassScope{@base.module(), cls, open};
+        reader : DeclarationReader = view;
+        if names is Array[String] {
+            formals = Array[MethodParameter]{names.size()};
+            symbol = owner.symbol();
+            origin = BoundSpelling{symbol};
+            for (i, name) in names.enumerate() { formals.append(MethodParameter{name, origin, i}); }
+            reader = MethodDeclaration{view, symbol, formals};
+        }
+        native = reader.value_type(node);
+        if native is TupleType and native.ir_type() != typ.ir_type() {
+            return SpecializedTuple{typ, native};
+        }
+        return typ;
+    }
+
+    def erased(node : Syntax) -> bool {
+        names = @names;
+        root = @reader.inner(node);
+        if root is Tree and root.label() == "nullable" {
+            return self.erased(root.children().[0]);
+        }
+        if names is Array[String] and root is Token and names.contains(root.text().to_string()) {
+            return true;
+        }
+        return @base.erased(node);
+    }
+    def read(method : MethodDecl, self_type : NamedType) -> MemberSignature {
+        signature = self.signature(method, self_type);
+        signature.require(@reader.handlers(method.node().children().[10]));
+        if @names is Array[String] { signature.declared_in(@base); }
+        return signature;
+    }
+    def signature(method : MethodDecl, self_type : NamedType) -> MemberSignature {
+        nodes = @reader.parameter_nodes(method.params(), true);
+        params = Array[Variable]{nodes.size()};
+        erased = Array[bool]{nodes.size()};
+        for (i, node) in nodes.enumerate() {
+            decl = @reader.parameter(node);
+            name = @reader.parameter_name(decl);
+            root = @reader.inner(decl.children().[2]);
+            param = Parameter{name, i, self.member_type(root, self_type)};
+            param.site() = @reader.location(decl);
+            params.append(param);
+            erased.append(self.erased(root));
+        }
+        result = method.result();
+        if result is Tree and result.label() == "no_result" {
+            return MemberSignature{method.node(), params, ValueType{0}, erased};
+        }
+        node = @reader.tree(result, "result").children().[1];
+        root = @reader.inner(node);
+        result_type = self.member_type(root, self_type);
+        sig = MemberSignature{method.node(), params, result_type, erased};
+        if self.erased(root) { sig.erase_result(); }
+        tuple = result_type is NullableType and result_type.element() is TupleType;
+        if tuple and sig.erased_result() and root is Tree and root.label() == "nullable" {
+            sig.erase_member(@reader.value_type(root.children().[0]));
+        }
+        return sig;
+    }
+    def member_type(root : Syntax, receiver : NamedType) -> ValueType {
+        if root is Token and root.text() == "Self" { return receiver; }
+        return self.specialized(root, @reader.value_type(root));
+    }
+}
+
+def getter_type(view : ClassScope, name : String) -> MemberSignature {
+    node = view.node().children().[6];
+    while node is Tree and node.label() != "no_fields" {
+        parts = node.children();
+        if node.label() == "field" and view.spelling(parts.[1]) == name {
+            typ = parts.[3];
+            result = MemberTypes{view, view, nil}.specialized(typ, view.value_type(typ));
+            sig = MemberSignature{parts.[1], [] of Variable, result, [] of bool};
+            if view.erased(typ) { sig.erase_result(); }
+            return sig;
+        }
+        node = parts.[0];
+    }
+    err.raise(view.error(view.node(), "Missing getter field '${name}'."));
+}
+
+def accessor_type(view : ClassScope, name : String) -> MemberSignature {
+    if not name.starts_with("_set_") { return getter_type(view, "@${name}"); }
+    field = "@${name.remove_prefix("_set_")}";
+    getter = getter_type(view, field);
+    source = view.setter_name(getter.source(), view.node().children().[6]);
+    param = Parameter{"value", 0, getter.result(), source.parameter()};
+    return MemberSignature{source, [param] of Variable, ValueType{0}, [getter.erased_result()]};
+}

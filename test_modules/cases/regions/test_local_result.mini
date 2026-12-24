@@ -1,0 +1,18 @@
+class Box {
+    @value : String
+    getter @value
+
+    def init(@value : String) {}
+
+}
+
+def make() -> Box { return Box{"before"}; } ~> all_alias
+def append(box : Box) { box.value().extend(" after"); } ~> all_alias
+
+def run() {
+    box = make();
+    append(box);
+    print(box.value());
+}
+
+run();

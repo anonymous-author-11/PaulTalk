@@ -1,0 +1,39 @@
+import resource, path, info, entry;
+
+no_export path, info, entry;
+
+class DirScan extends Resource {
+    @closed : bool
+    getter @closed
+
+    abstract def close()
+    def release() { self.close(); }
+
+}
+
+class DirHandle extends DirScan {
+    @path : Path
+    @state : Buffer[u8]
+
+    abstract def read_entry() -> Buffer[u8]? ~> { ret == @state }
+
+    def next_entry() -> Buffer[u8]? {
+        while not @closed {
+            data = self.read_entry();
+            if data is Nil { return nil; }
+            if not dot_entry(data) { return data; }
+        }
+        return nil;
+    } ~> { ret == @state }
+
+    def read() -> Entry? {
+        while not @closed {
+            data = self.next_entry();
+            if data is Nil { return nil; }
+            name = entry_name(data);
+            item = entry_info(@path.join(name), data);
+            if item is Entry { return item; }
+        }
+        return nil;
+    } ~> { all_alias(ret.path, @path) }
+}

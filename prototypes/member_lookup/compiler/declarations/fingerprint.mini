@@ -1,0 +1,63 @@
+import syntax.parser;
+import digest.sha256;
+
+class InterfaceRules {
+    @block : i32
+    @empty : i32
+    @method_types : i32
+    getters @block, @empty, @method_types
+
+    def init(grammar : Grammar) {
+        (@block, @empty, @method_types) = (-1, -1, -1);
+        for (i, rule) in grammar.rules().enumerate() {
+            if rule.label() == "block" { @block = i; }
+            if rule.label() == "no_statements" { @empty = i; }
+            if rule.label() == "method_types" { @method_types = i; }
+        }
+        if @block < 0 or @empty < 0 or @method_types < 0 { err.raise("Missing interface rule."); }
+    }
+}
+
+// Same fingerprint as the current compiler. Skip bodies while preserving empty
+// blocks, method type-parameter positions, and the original declaration text.
+class InterfaceFingerprint {
+    @source : String
+    @end : i32
+    @out : TextWriter
+    @rules : InterfaceRules
+
+    def init(@source : String, @out : TextWriter, @rules : InterfaceRules) {
+        @end = @source.byte_length();
+    }
+    def write(tree : SyntaxBuffer, table : Tables) {
+        (data, edges, count) = (tree.nodes(), tree.children(), tree.count());
+        lengths = table.lengths();
+        stack = Buffer[i32].new(count);
+        stack.[0] = count - 1;
+        top = 1;
+        while top > 0 {
+            top = top - 1;
+            pos = stack.[top] * 4;
+            kind = data.[pos];
+            if kind < 0 { continue; }
+            if self.omit_block(data, edges, pos) { continue; }
+            if kind == @rules.method_types() { @out << "g${data.[pos + 1]};"; }
+            size = lengths.[kind];
+            stack.copy_from(edges, data.[pos + 3], top, size);
+            top = top + size;
+        }
+        self.text(0);
+    }
+    def omit_block(data : Buffer[i32], edges : Buffer[i32], pos : i32) -> Bool {
+        if data.[pos] != @rules.block() { return false; }
+        self.text(data.[pos + 2]);
+        body = edges.[data.[pos + 3] + 1];
+        if data.[body * 4] == @rules.empty() { @out << "e"; }
+        else { @out << "b"; }
+        @end = data.[pos + 1];
+        return true;
+    }
+    def text(start : i32) {
+        @out << "${@end - start}:" << @source.slice_bytes(start, @end);
+    }
+}

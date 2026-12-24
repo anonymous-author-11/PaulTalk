@@ -741,6 +741,127 @@ TODO:
 	- No splitting comprehensions on multiple lines [check!]
 	- No splitting signature on multiple lines [check!]
 
+- Use MLIR C API? [check!]
+- Test rationalization [check!]
+	- "Fast" suite near unusable [check!]
+- Folder reorganization
+	- lib/exhibits vs test_modules [check!]
+- inference from field assignment [check!]
+	- For generic types too [check!]
+- Allow use of iterator in for-loop [check!]
+- Upcast builtins to protocols [check!]
+- rename "do {...} with" to "start {...} with" and "with x = y {...}" to "taking x = y {...}" [check!]
+- Rationalize string module [check!]
+- New linter rule not more than 10 fields [check!]
+- Use u8 where appropriate [check!]
+- Clean up switch-on-type proliferation [check!]
+- Multiple taking [check!]
+- Finish import statements [check!]
+- Debug info [check!]
+- Small fixes [check!]
+	- f16 type [check!]
+	- Optional braces for init with empty body [check!]
+	- Rename Bool to bool [check!]
+	- Dumb symbol naming, do "module.class.method" instead of "class.method$module" [check!]
+	- Linter: don't split "taking" clause onto multiple lines [check!]
+	- Buffer.new(size) replace with Buffer{size} [check!]
+- Simd ops [check!]
+	- We could have special-cased all() and any() functions which take tuples of Booleans
+		- Necessary for ergonomics if tuple comparison produces tuples of Booleans
+		- Compile to SIMD intrinsics
+		- For other Iterable[Bool] it can just lower to .all() and .any() methods
+		- Should also enable bitwise operations for tuples
+	- Allow indexing tuples with tuples
+	- Also have special vector lowerings for tuple cast where it could be an arith.extsi etc.
+		- Basically have to rewrite those casts (widen, truncate, floatify) to accept vectors
+	- Add masking to tuple loads/stores
+		- tup.[indices].mask(tuple_of_bools)
+	- Horizontal reductions for tuples
+		- sum(tuple) / product(tuple)
+		- max(tuple) / min(tuple)
+		- any(tuple) / all(tuple) for Tuple[Bool]
+		- first(tuple) / last(tuple) for Tuple[Bool]
+	- Logical ops for boolean tuples
+	- Add vector lowerings for tuple arithmetic 
+		- Simplest case [check!]
+		- Should have to do stuff like widen and floatify vectors of ints
+- [] of T -> auto 'into' elements [check!]
+- Binary literals [check!]
+- Resilience and error reporting [check!]
+- ^ operator [check!]
+- Review integer literal interpretation [check!]
+- Investigate copying for region retention problems [check!]
+- Diagnostic advice for "compact" insertion [check!]
+- Conditional conformance [check!]
+- Stdlib refactoring
+- Real benchmarks
+- Complex annotations
+- Overriding handlers
+- "uses also" vs "uses only"
+- detain
+- "is" or "with" or "joins" or "by" for region equality?
+- Documentation
+- Could allow customization of default handler list?
+- Allow defining contracts at top-level and inside classes
+- Separate out compiler tests vs stdlib tests
+- Improve the build cache
+- Update stdlib suggestions
+- Stderr overload for Exception
+- Review string interpolation lowering and syntax
+- Remove old yield features
+- Insert implicit zero-arg constructors for uninited fields
+- Array and dictionary comprehensions
+	- But not generator comprehensions
+- Moving around cached files
+- Reform IR
+- How many extra words added to instances?
+- Inline mlir / instrinsics
+- Find minimal pipeline for codegen results
+- Change file extension
+- Testing features
+- Update design docs
+- Stdlib work
+- Fix tuples
+- Named arguments
+- Compile-time or runtime region diagnostics
+	- Loop-spanning lifetime checker
+- Variadic externs
+	- Apparently the calling convention is weird
+- Spec?
+- Collection.size() i64 ?
+- Multiple instantiation inheritance
+- Scheduler memory retention with compaction
+	- Can't relocate stacks
+- Build sick dashboards with paultalk?
+- Fix Exception type
+- Review Iterator$nxt
+- Try out benchmarks game shootout
+- Package manager work
+- What high ROI tools are we missing?
+- Command.arg vs <<
+- Handle git backlog
+- Integrate ptalk-compact into ptalk
+- Reliance on Clang
+- Reform CI
+
+- Test ideas
+	- 'assert [bool expression]' construct
+	- Compiler records value of every subexpression in rhs
+	- On failure compiler constructs neat graphic showing why
+	- test declaration with automatic discovery
+	- What would be minimum to dogfood our test suite?
+
+- Multithread ideas
+	- Syntactically associate a lock with a field
+	- Construct for multi-word atomic read
+		- Essentially version number + retry loop
+	- Delegating
+		- Run section on core that held lock
+	- Atomic
+		- Hold all acquired locks for duration of block
+	- Abort
+		- If within atomic block, do this rollback action
+
 - Use ~> +{ ... } and ~> -{ ... } syntax to add/subtract from region facts
 - Consider tying virtual regions to types
 	- E.g. $elems : Region[T]
@@ -894,22 +1015,6 @@ TODO:
 - Consider To[T] as a builtin type
 	- Auto-casts passed arguments using 'into'
 	- in AST: Into.concrete_method -> MethodDef | None
-
-- Allow indexing tuples with tuples
-
-- Also have special vector lowerings for tuple cast where it could be an arith.extsi etc.
-	- Basically have to rewrite those casts (widen, truncate, floatify) to accept vectors
-
-- Add masking to tuple loads/stores
-- Horizontal reductions for tuples
-	- sum(tuple) / product(tuple)
-	- max(tuple) / min(tuple)
-	- any(tuple) / all(tuple) for Tuple[Bool]
-	- first(tuple) / last(tuple) for Tuple[Bool]
-- Logical ops for boolean tuples
-- Add vector lowerings for tuple arithmetic 
-	- Simplest case [check!]
-	- Should have to do stuff like widen and floatify vectors of ints
 
 - Anything which desugars into something else should have a member called desugaring
 - BinaryOp and MethodCall should have a member for their concrete implementation
@@ -1107,11 +1212,7 @@ TODO:
 - Change the console's "active code page" in the main() prelude
 	- to make puts / printf display unicode correctly
 	- Obviously OS-specific
-- We could have special-cased all() and any() functions which take tuples of Booleans
-	- Necessary for ergonomics if tuple comparison produces tuples of Booleans
-	- And could compile to SIMD intrinsics (_mm_movemask_ps)
-	- For other Iterable[Bool] it can just lower to .all() and .any() methods
-	- Should also enable bitwise operations for tuples
+
 - The lack of closures may be a problem
 	- Iterable.map function can't take any extra parameters
 	- I could require explicit capture like C++

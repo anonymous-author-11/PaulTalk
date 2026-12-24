@@ -1,0 +1,30 @@
+import ir.emitter, ascii;
+
+def string_address(code : Emitter, index : i32) -> i32 {
+    id = code.next_value();
+    code.out() << "%v${id} = llvm.mlir.addressof @_str_${index} : !ptr\n";
+    return id;
+}
+
+def emit_strings(out : TextWriter, strings : Indexed[String]) {
+    for (i, text) in strings.enumerate() {
+        out << "llvm.mlir.global private constant @_str_${i}(\"";
+        write_mlir_bytes(out, text);
+        out << "\\00\") : !llvm.array<${text.byte_length() + 1} x i8>\n";
+    }
+}
+
+def write_mlir_bytes(out : TextWriter, text : String) {
+    start = 0;
+    size = text.byte_length();
+    for i in 0..size {
+        byte = text.byte_at(i);
+        if byte >= 32 and byte < 127 and byte != 34 and byte != 92 { continue; }
+        if start < i { out << text.slice_bytes(start, i); }
+        out << '\\' << Character{ASCII.hex_digit(byte >> 4, true) as i32};
+        out << Character{ASCII.hex_digit(byte, true) as i32};
+        start = i + 1;
+    }
+    if start == 0 { out << text; }
+    else { if start < size { out << text.slice_bytes_from(start); } }
+}

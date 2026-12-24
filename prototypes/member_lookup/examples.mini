@@ -1,0 +1,64 @@
+import frontend;
+import scalar_tables;
+
+def read_module(text : String) -> ModuleReader {
+    parser = FileParser{make_parser(), nil};
+    files = ModuleFiles{ImportGraph{parser}, parser.grammar()};
+    source = Source{"example", text};
+    declarations = Declarations{source, "", "example", files};
+    declarations.read(parser.parse(source));
+    files.modules().ids().["example"] = declarations;
+    types = ModuleTypes{ModuleEnvironment{files}};
+    return ModuleReader{source, parser.grammar(), "example", types};
+}
+
+def receivers() {
+    source = "class Base { def mirror(value : Self) -> Self { return value; } } ";
+    source.extend("class Left extends Base {} class Right extends Base {}");
+    reader = read_module(source);
+    left = reader.imports().declared("Left", "example");
+    right = reader.imports().declared("Right", "example");
+    dynamic = ReceiverType{left};
+    receiver(reader, left);
+    receiver(reader, right);
+    receiver(reader, dynamic);
+    receiver(reader, left);
+}
+
+def receiver(reader : ModuleReader, owner : NamedType) {
+    lookup = MemberLookup{reader, owner};
+    method = lookup.candidates(reader.selectors(owner), "mirror", 1).[0];
+    if method.result() != owner { err.raise("Wrong Self result."); }
+    if method.params().[0].typ() != owner { err.raise("Wrong Self parameter."); }
+}
+
+def bounds() {
+    source = "class Box[T] { def value(x : T) -> T where T <: i32 { return x; } }";
+    reader = read_module(source);
+    parameter = ClassParameter{"P", BoundSpelling{"Caller"}, 0};
+    head = reader.imports().declared("Box", "example");
+    owner = bound_application(head, [parameter] of ValueType);
+    lookup = MemberLookup{reader, owner};
+    layout = reader.selectors(owner);
+    if not lookup.candidates(layout, "value", 1).is_empty() { err.raise("Unproved bound."); }
+    parameter.bounds().append(ValueType{32});
+    if lookup.candidates(layout, "value", 1).size() != 1 { err.raise("Updated bound."); }
+}
+
+def refresh() {
+    source = "class Base { def value() -> i32 { return 1; } } class Child extends Base {}";
+    reader = read_module(source);
+    child = reader.imports().declared("Child", "example");
+    lookup = MemberLookup{reader, child};
+    before = lookup.candidates(reader.selectors(child), "value", 0).[0];
+    updated = read_module(source.replace("i32", "i64"));
+    reader.imports().ids().["example"] = updated.imports().ids().["example"];
+    reader.types().layouts().refresh(reader.imports().declared("Base", "example"));
+    after = lookup.candidates(reader.selectors(child), "value", 0).[0];
+    if before.result().width() != 32 { err.raise("Initial method result."); }
+    if after.result().width() != 64 { err.raise("Refreshed method result."); }
+}
+
+receivers();
+bounds();
+refresh();

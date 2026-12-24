@@ -1,0 +1,126 @@
+import classes.contracts, syntax.document, classes.forwarding.interface;
+
+// Build one ordinary method call at the forwarding clause. The field's
+// declared class supplies the signature, including its type arguments.
+class ForwardCall {
+    @site : Tree
+    @words : Vocabulary
+    @method : MethodSignature
+
+    def init(@site : Tree, @words : Vocabulary, @method : MethodSignature)
+
+    def word(text : String) -> Token {
+        return Token{@words.names().identifier(), text, @site.start(), @site.end()};
+    }
+    def token(text : String) -> Token {
+        return Token{@words.symbol(text), text, @site.start(), @site.end()};
+    }
+    def node(label : String, children : Nodes) -> Tree {
+        return RewrittenTree{@site, label, children};
+    }
+
+    def empty(label : String) -> Tree { return self.node(label, [] of Syntax); }
+    def wrap(label : String, value : Syntax) -> Tree { return self.node(label, [value]); }
+
+    def arguments() -> Tree {
+        params = @method.params();
+        if params.is_empty() { return self.empty("no_expressions"); }
+        list = self.wrap("one_expression", self.word(params.[0].name()));
+        for i in 1..params.size() {
+            arg = self.word(params.[i].name());
+            list = self.node("more_expressions", [list, self.token(","), arg] of Syntax);
+        }
+        return self.wrap("expressions", list);
+    }
+
+    // A type supplied only by the caller cannot be inferred a second time
+    // from the arguments of the generated call.
+    def explicit(fn : GenericMethod) -> bool {
+        for p in fn.formals() {
+            occurs = TypeOccurrence{p};
+            found = false;
+            for arg in fn.params() { found = found or occurs.find(arg.typ()); }
+            if not found { return true; }
+        }
+        return false;
+    }
+    def types(fn : GenericMethod) -> Tree {
+        params = fn.formals();
+        list = self.wrap("one_type", self.word(params.[0].name()));
+        for i in 1..params.size() {
+            typ = self.word(params.[i].name());
+            list = self.node("more_types", [list, self.token(","), typ] of Syntax);
+        }
+        return self.wrap("types", list);
+    }
+    def invoke(name : String, args : Tree) -> Tree {
+        field = @site.children().[-1];
+        fn = @method;
+        if fn is not GenericMethod or not self.explicit(fn) {
+            member = self.node("member", [field, self.token("."), self.word(name)]);
+            return self.node("call", [member, self.token("("), args, self.token(")")] of Syntax);
+        }
+        return self.node("typed_call", [
+            field, self.token("."), self.word(name),
+            self.token("["), self.types(fn), self.token("]"),
+            self.token("("), args, self.token(")")
+        ] of Syntax);
+    }
+    def statement() -> Tree {
+        name = @method.name();
+        setter = name.starts_with("_set_");
+        args = self.arguments();
+        if setter {
+            name = name.remove_prefix("_set_").to_string();
+            args = self.empty("no_expressions");
+        }
+        call = self.invoke(name, args);
+        end = self.token(";");
+        if setter {
+            arg = self.word(@method.params().[0].name());
+            return self.node("assignment", [call, self.token("="), arg, end] of Syntax);
+        }
+        if @method.result().is_void() {
+            return self.node("expression_statement", [call, end] of Syntax);
+        }
+        value = self.wrap("optional_expression", call);
+        return self.node("return", [self.token("return"), value, end] of Syntax);
+    }
+
+    def operand(typ : ValueType) -> BoundOperand {
+        return BoundOperand{@site, @words.names().identifier(), typ};
+    }
+    def constraints(path : ParentBound) -> Tree {
+        left = self.operand(path.actual());
+        right = self.operand(path.upper());
+        op = self.token("<:");
+        prior = path.prior();
+        if prior is Nil { return self.node("bound", [left, op, right] of Syntax); }
+        items = [self.constraints(prior), self.token(","), left, op, right] of Syntax;
+        return self.node("more_bounds", items);
+    }
+    def bounds(path : ParentBound?) -> Tree {
+        if path is Nil { return self.empty("no_bounds"); }
+        terms = [self.token("where"), self.constraints(path)] of Syntax;
+        clause = self.node("bounds", terms);
+        @method.bounds() = clause;
+        return clause;
+    }
+    def declaration(clause : Tree, item : InterfaceMethod) -> Tree {
+        body = self.wrap("statements", self.wrap("first_statement", self.statement()));
+        block = self.node("block", [self.token("{"), body, self.token("}")] of Syntax);
+        parts = [
+            self.empty("no_methods"), self.empty("no_abstract"), self.token("def"),
+            self.word(@method.name()), self.empty("no_method_types"), self.token("("),
+            self.empty("no_method_parameters"), self.token(")"), self.empty("no_result"),
+            self.empty("no_yields"), self.empty("no_uses"), self.bounds(item.conditions()),
+            self.wrap("body", block), clause
+        ] of Syntax;
+        generic = item.generic();
+        if generic is GenericOrigin {
+            source = generic.node().children();
+            for i in [4, 6, 8, 10] { parts.[i] = source.[i]; }
+        }
+        return self.node("method", parts);
+    }
+}

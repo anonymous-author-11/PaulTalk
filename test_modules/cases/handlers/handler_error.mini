@@ -1,0 +1,45 @@
+import exception, io;
+
+class Reporter {
+    @count : i32
+    getters @count
+
+    def init() { @count = 0; }
+
+    def raise(e : Exception) {
+        @count = @count + 1;
+        e.report();
+    } ~> no_alias
+}
+
+def checked(value : i32?) -> i32 uses also (report : Reporter) {
+    if value is Nil {
+        e = "A value is required." into Exception;
+        e.set_info(42, "handler_error.mini");
+        report.raise(e);
+    }
+    return value;
+} ~> no_alias
+
+def work(value : i32?) -> i32 uses also (report : Reporter) {
+    scratch = Buffer[i32]{4096};
+    scratch.[0] = 11;
+    result = checked(value);
+    return result + scratch.[0];
+} ~> no_alias
+
+reporter = Reporter{};
+begin IO.print(work(31)) with report reporter;
+IO.print("success");
+
+for i in 0..3 {
+    begin {
+        IO.print(work(nil));
+        IO.print("unreachable");
+    } with report reporter;
+    IO.print("after error");
+}
+reporter.raise("Ordinary call." into Exception);
+IO.print("ordinary return");
+IO.print(reporter.count());
+IO.print("finished");

@@ -1,0 +1,255 @@
+import calls.selection, calls.arguments.InputCells, syntax.document.node_id;
+
+// Operations that take part in a routine's call and lifetime analysis.
+class BodyCall {
+
+    abstract def record(sites : CallSites)
+
+    def lower(module : ModuleReader) {}
+
+}
+
+class CallSites {
+    @sites : Map[i32, SiteFacts]
+    @pending : Array[Obligation]
+
+    def init() {
+        @sites = SwissMap{};
+        @pending = [] of Obligation;
+    }
+    def at(site : Syntax) -> SiteFacts {
+        key = node_id(site);
+        facts = @sites.get(key);
+        if facts is SiteFacts { return facts; }
+        entry = SiteFacts{};
+        @sites.[key] = entry;
+        return entry;
+    }
+    def record(use : Invocation) {
+        facts = self.at(use.site());
+        facts.attach(use);
+        facts.arguments(use.inputs());
+    }
+    def get(site : Syntax, name : String) -> ResolvedCall? {
+        facts = @sites.get(node_id(site));
+        if facts is Nil { return nil; }
+        return facts.get(name);
+    }
+    def inputs(list : Syntax) -> CallInputs? {
+        facts = @sites.get(node_id(list));
+        if facts is Nil { return nil; }
+        return facts.inputs();
+    }
+    def place_call(site : Tree, field : String) {
+        self.at(site).place(field);
+        self.at(site.children().[2]).release();
+    }
+    def defer(site : Syntax, name : String) {
+        for proof in @pending { if proof.matches(site, name) { return; } }
+        @pending.append(Obligation{site, name});
+    }
+    def checked(site : Syntax, name : String) {
+        for (i, proof) in @pending.enumerate() {
+            if not proof.matches(site, name) { continue; }
+            @pending.remove_at(i);
+            return;
+        }
+    }
+    def pending_in(node : Syntax) -> Obligation? {
+        for proof in @pending {
+            site = proof.site();
+            if node.start() <= site.start() and site.end() <= node.end() { return proof; }
+        }
+        return nil;
+    }
+
+    def unresolved_in(node : Syntax) -> bool { return self.pending_in(node) is Obligation; }
+
+    def needs_proof() -> bool { return not @pending.is_empty(); }
+
+    def report(reader : SyntaxReader, proof : Obligation) {
+        proof.report(reader, self.get(proof.site(), proof.name()));
+    }
+    def finish(reader : SyntaxReader) {
+        for proof in @pending { self.report(reader, proof); }
+    }
+}
+
+// An initializer can have several dynamically applicable declarations.
+class ConstructionTarget {
+    @typ : NamedType
+    @methods : Signatures?
+    @independent : bool
+    getters @typ, @methods, @independent
+    setter @independent
+
+    def init(@typ : NamedType) { @independent = false; }
+    def init(@typ : NamedType, @methods : Signatures) { @independent = false; }
+
+}
+
+class SiteFacts {
+    @calls : Array[NamedCall]?
+    @creation : ConstructionTarget?
+    @inputs : CallInputs?
+    @retained : RetainedStorage?
+    @placement : String?
+    @stored : String?
+    @iteration : CheckedIteration?
+    @callee : Signature?
+    @conversion : ResolvedCall?
+    getters @creation, @inputs, @retained, @placement, @stored, @iteration, @callee, @conversion
+
+    def init() {}
+    def construct(typ : NamedType) { @creation = ConstructionTarget{typ}; }
+    def arguments(inputs : CallInputs) { @inputs = inputs; }
+    def place(field : String) { @placement = field; }
+    def store(source : String) { @stored = source; }
+    def iterate(item : ValueType, source : String?) { @iteration = CheckedIteration{item, source}; }
+
+    def record(name : String, call : ResolvedCall) { self.attach(NamedCall{name, call}); }
+
+    def initialize(typ : NamedType, arms : Signatures) {
+        @creation = ConstructionTarget{typ, arms};
+    }
+    def constructed() -> NamedType? {
+        creation = @creation;
+        if creation is ConstructionTarget { return creation.typ(); }
+        return nil;
+    }
+
+    // A single expression can invoke several methods, e.g. a read followed by a store.
+    def attach(use : NamedCall) {
+        actions = @calls;
+        if actions is Nil { actions = Array[NamedCall]{1}; }
+        actions.append(use);
+        @calls = actions;
+    }
+    def find(name : String) -> NamedCall? {
+        actions = @calls;
+        if actions is Nil { return nil; }
+        for use in actions.reversed() { if use.name() == name { return use; } }
+        return nil;
+    }
+    def get(name : String) -> ResolvedCall? {
+        use = self.find(name);
+        if use is NamedCall { return use.call(); }
+        return nil;
+    }
+
+    def convert(call : ResolvedCall) { @conversion = call; }
+    def bind(fn : Signature) { @callee = fn; }
+    def retain(owner : String) { @retained = RetainedStorage{owner}; }
+    def retain(owner : RetainedStorage) { @retained = owner; }
+    def release() { @retained = nil; }
+
+    def retaining() -> String? {
+        binding = @retained;
+        if binding is Nil { return nil; }
+        return binding.owner();
+    }
+}
+
+class NamedCall {
+    @name : String
+    @call : ResolvedCall
+    getters @name, @call
+
+    def init(@name : String, @call : ResolvedCall) {}
+
+}
+
+// A routine can change its flow bindings and handlers between resolving
+// an invocation and checking its effects. Preserve the lexical point of use.
+class CallScope {
+    @variables : Locals
+    @handlers : Handlers?
+    @target : Destination?
+    @temporary : Destination?
+    @isolated : bool
+    @returning : bool
+    getters @variables, @handlers, @target, @temporary, @isolated, @returning
+
+    def init(@variables : Locals, @handlers : Handlers?, @target : Destination?) {
+        (@isolated, @returning) = (false, false);
+    }
+    def storage(temporary : Destination?, isolated : bool, returning : bool) {
+        @temporary = temporary;
+        (@isolated, @returning) = (isolated, returning);
+    } ~> { @temporary == temporary }
+}
+
+// A source method application keeps the typed receiver, actual arguments and
+// complete overload decision. Input and result storage may still be constrained
+// by its consumers after this operation has been resolved.
+class Invocation extends NamedCall {
+    @receiver : Expr
+    @inputs : CallInputs
+    @scope : CallScope
+    @receiver_cells : InputCells?
+    @holds_receiver : bool
+    @protected : bool
+    getters @receiver, @inputs, @scope, @receiver_cells, @holds_receiver
+
+    def init(@receiver : Expr, @name : String, @inputs : CallInputs, @scope : CallScope) {
+        @call = @inputs.selected();
+        (@holds_receiver, @protected) = (false, false);
+    } ~> { @call == @inputs.selection }
+
+    def target() -> Destination? { return @scope.target(); }
+    def owner() -> NamedType { return @call.member().owner(); }
+    def site() -> Syntax { return @inputs.site(); }
+    def typ() -> ValueType { return @call.member().slot().signature().result(); }
+
+    def protect() { @protected = true; }
+    def checks_effects() -> bool { return not @protected and not @call.aligned(); }
+
+    def bind_receiver(cells : InputCells?, held : bool) {
+        (@receiver_cells, @holds_receiver) = (cells, held);
+    }
+    def check_alignment(sites : CallSites?) {
+        if @call.aligned() and sites is CallSites { sites.defer(self.site(), @name); }
+    }
+}
+
+class CheckedIteration {
+    @item : ValueType
+    @source : String?
+    getters @item, @source
+
+    def init(@item : ValueType, @source : String?) {}
+
+}
+
+class RetainedStorage {
+    @owner : String
+    @result : String?
+    getters @owner, @result
+
+    def init(@owner : String) {}
+    def init(@owner : String, @result : String) {}
+
+}
+
+class Obligation {
+    @site : Syntax
+    @name : String
+    getters @site, @name
+
+    def init(@site : Syntax, @name : String) {}
+
+    def matches(site : Syntax, name : String) -> bool {
+        return node_id(@site) == node_id(site) and name == @name;
+    }
+    def report(reader : SyntaxReader, call : ResolvedCall?) {
+        if @name.starts_with("@") {
+            title = "Cannot prove the value stored in '${@name}' lives as long as the field.";
+            reader.fail(@site, title);
+        }
+        title = "Cannot verify the storage required by '${@name}'.";
+        if call is ResolvedCall and call.methods().size() == 1 {
+            call.methods().[0].report_contract(reader, @site, title);
+        }
+        reader.fail(@site, title);
+    }
+}

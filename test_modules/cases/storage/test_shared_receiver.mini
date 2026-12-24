@@ -1,0 +1,28 @@
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32)
+
+    def Self.make() -> Item { return Item{41}; } ~> all_alias
+    def view() -> Item { return self; }
+    def increment() { @value = @value + 1; }
+
+}
+
+class Record {
+    @left : Item
+    @right : Item
+    regions { all_alias(@left, @right) }
+    getters @left, @right
+
+    def init() {
+        item = Item.make();
+        @left = item.view();
+        @right = item.view();
+    } ~> no_alias
+}
+
+record = Record{};
+record.left().increment();
+print(record.right().value());

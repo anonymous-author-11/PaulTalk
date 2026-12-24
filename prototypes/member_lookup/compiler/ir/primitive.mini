@@ -1,0 +1,126 @@
+import ir.writer;
+import types.value;
+
+// The native layout described by a builtin vtable. Tuple and union sizes
+// depend on their applied type and are supplied by the runtime.
+class PrimitiveLayout {
+    @symbol : String
+    @type : String
+    getters @symbol, @type
+
+    def init(@symbol : String, @type : String) {}
+
+    def header(out : IRWriter, match : String) {
+        box = "_box_${@symbol}";
+        unbox = "_unbox_${@symbol}";
+        if self.boxed() {
+            box = "_box_Default";
+            unbox = "_unbox_Default";
+        }
+        size = "_data_size_${@symbol}";
+        out << "base_typ = ${@type}, data_size_fn = \"${size}\", size_fn = \"${size}\", ";
+        out << "box_fn = \"${box}\", unbox_fn = \"${unbox}\", match_fn = \"${match}\", ";
+        out << "project_fn = [0 : i64]} : () -> ()\n";
+    }
+    def helpers(out : IRWriter) {
+        if @symbol != "tuple_typ" and @symbol != "union_typ" {
+            out << "\"mid.data_size_def\"() {meth_name = \"_data_size_${@symbol}\", ";
+            out << "types = [${@type}]} : () -> ()\n";
+        }
+        if self.boxed() { return; }
+        self.box(out);
+        if @symbol != "union_typ" { self.unbox(out); }
+    }
+
+    def boxed() -> Bool { return @symbol == "any_typ" or @symbol == "coro_typ"; }
+
+    def box(out : IRWriter) {
+        out << "func.func @_box_${@symbol}(%src: !ptr, %desc: !ptr) -> !erased {\n";
+        out << "%tag = llvm.mlir.addressof @${@symbol} : !ptr\n";
+        out << "%zero = llvm.mlir.zero : i192\n";
+        out << "%payload = \"mid.wrap\"(%zero) : (i192) -> !ptr\n";
+        if @symbol == "tuple_typ" or @symbol == "union_typ" { self.box_aggregate(out); }
+        else { self.copy(out, "%src", "%payload"); }
+        out << "%bits = \"mid.unwrap\"(%payload) : (!ptr) -> i192\n";
+        out << "%empty = llvm.mlir.undef : !erased\n";
+        out << "%tagged = llvm.insertvalue %tag, %empty[0] : !erased\n";
+        out << "%boxed = llvm.insertvalue %bits, %tagged[1] : !erased\n";
+        out << "func.return %boxed : !erased\n}\n";
+    }
+    def box_aggregate(out : IRWriter) {
+        self.size(out);
+        if @symbol == "union_typ" {
+            out << "%word = arith.constant 32 : i64\n%full = arith.cmpi eq, %size, %word : i64\n";
+            out << "cf.cond_br %full, ^identity, ^copy\n^identity:\n";
+            out << "%unboxed = llvm.call @_box_Default(%src, %desc) ";
+            out << ": (!ptr, !ptr) -> !erased\n";
+            out << "func.return %unboxed : !erased\n^copy:\n";
+        }
+        out << "%target = scf.if %inline -> !ptr {\n";
+        out << "scf.yield %payload : !ptr\n} else {\n";
+        out << "%heap = llvm.call @bump_malloc(%size) : (i64) -> !ptr\n";
+        out << "llvm.store %heap, %payload : !ptr, !ptr\n";
+        out << "scf.yield %heap : !ptr\n}\n";
+        out << "\"mid.buffer_copy\"(%src, %target, %size) : (!ptr, !ptr, i64) -> ()\n";
+    }
+    def unbox(out : IRWriter) {
+        out << "func.func @_unbox_${@symbol}(%value: !erased, ";
+        out << "%desc: !ptr, %dst: !ptr) {\n";
+        out << "%bits = llvm.extractvalue %value[1] : !erased\n";
+        out << "%payload = \"mid.wrap\"(%bits) : (i192) -> !ptr\n";
+        if @symbol == "tuple_typ" {
+            self.size(out);
+            out << "%heap = llvm.load %payload : !ptr -> !ptr\n";
+            out << "%src = arith.select %inline, %payload, %heap : !ptr\n";
+            out << "\"mid.buffer_copy\"(%src, %dst, %size) : (!ptr, !ptr, i64) -> ()\n";
+        }
+        else { self.copy(out, "%payload", "%dst"); }
+        out << "func.return\n}\n";
+    }
+    def copy(out : IRWriter, src : String, dst : String) {
+        out << "%raw = llvm.load ${src} {alignment = 1 : i64} : !ptr -> ${@type}\n";
+        out << "llvm.store %raw, ${dst} {alignment = 1 : i64} : ${@type}, !ptr\n";
+    }
+    def size(out : IRWriter) {
+        out << "%layout = llvm.call @_data_size_${@symbol}(%desc) ";
+        out << ": (!ptr) -> !llvm.struct<(i64, i64)>\n";
+        out << "%size = llvm.extractvalue %layout[0] : !llvm.struct<(i64, i64)>\n";
+        out << "%limit = arith.constant 16 : i64\n%inline = arith.cmpi ule, %size, %limit : i64\n";
+    }
+}
+
+class IntegerLayout extends PrimitiveLayout {
+    @integer : ValueType
+    @prefix : String
+    getter @prefix
+
+    def init(@integer : ValueType) {
+        (@symbol, @type) = (@integer.symbol(), @integer.ir_type());
+        @prefix = "${integer_prefix(@integer)}$lib.builtins";
+    }
+    def methods(out : IRWriter) {
+        width = @integer.width();
+        sign = "1";
+        if @integer is UnsignedInteger { sign = "0"; }
+        self.constant(out, "width", "i32", "${width}");
+        self.constant(out, "is_signed", "i1", sign);
+        name = "${@prefix}_Self_from_bits_valueu128";
+        out << "func.func @\"${name}\"(%context: !ptr, %bits: i128) -> !object {\n";
+        bits = "%bits";
+        if width < 128 {
+            out << "%narrow = arith.trunci %bits : i128 to ${@type}\n";
+            bits = "%narrow";
+        }
+        out << "%ptr = \"mid.wrap\"(${bits}) : (${@type}) -> !ptr\n";
+        out << "%boxed = \"mid.box\"(%ptr) {from_typ = ${@type}, to_typ = !object, ";
+        out << "from_typ_name = \"${@symbol}\", to_typ_name = \"Integer$lib.builtins\", ";
+        out << "from_typ_size = ${width} : i32} : (!ptr) -> !ptr\n";
+        out << "%value = \"mid.unwrap\"(%boxed) : (!ptr) -> !object\n";
+        out << "func.return %value : !object\n}\n";
+    }
+    def constant(out : IRWriter, name : String, type : String, value : String) {
+        out << "func.func @\"${@prefix}_Self_${name}\"(%context: !ptr) -> ${type} {\n";
+        out << "%value = llvm.mlir.constant(${value} : ${type}) : ${type}\n";
+        out << "func.return %value : ${type}\n}\n";
+    }
+}

@@ -1,0 +1,40 @@
+import old_hashmaps.hash_perf_utils, hash_elements.copy_and_find;
+
+extern def take_write_count() -> i64
+
+n = 600_000;
+keys = Array[i32].new(n);
+for i in 0..n { keys.put_unchecked(i, i); }
+shuffle_i32(keys, n, PRNG.new(222));
+take_write_count();
+table = SwissMap[i32, i32]{};
+for i in 0..n { table.insert(i, i); }
+
+insert_writes = take_write_count();
+sum : i64 = 0;
+for i in 0..n {
+    value = table.get(keys.get_unchecked(i));
+    if value is i32 { sum = sum + (value as i64); }
+}
+hit_writes = take_write_count();
+misses = 0;
+for i in 0..n {
+    value = table.get(keys.get_unchecked(i) + n);
+    if value is Nil { misses = misses + 1; }
+}
+miss_writes = take_write_count();
+removed = 0;
+for i in 0..n {
+    value = table.remove(keys.get_unchecked(i));
+    if value is i32 { removed = removed + 1; }
+}
+remove_writes = take_write_count();
+print(sum);
+print(misses);
+print(removed);
+print(table.size());
+print(copy_and_find());
+print(insert_writes);
+print(hit_writes);
+print(miss_writes);
+print(remove_writes);

@@ -1,0 +1,110 @@
+import indexed;
+import swiss.swiss_map;
+
+class Lookup {
+
+    abstract def get(path : String) -> i32? ~> no_alias
+
+}
+
+class MapLookup extends Lookup {
+    @slots : Map[String, i32]
+
+    def init(@slots : Map[String, i32]) {}
+    def get(path : String) -> i32? { return @slots.get(path); }
+
+}
+
+// Preserve the original compiler's map as the control for this benchmark.
+def baseline_index(paths : Indexed[String]) -> Map[String, i32] {
+    slots = SwissMap[String, i32]{};
+    for (i, path) in paths.enumerate() {
+        slots.get_or_insert(path, i);
+        end = path.byte_length();
+        while end > 0 {
+            end = end - 1;
+            if path.byte_at(end) != '.' as u8 { continue; }
+            prefix = path.slice_bytes(0, end + 1).to_string();
+            if slots.get_or_insert(prefix, i) != i { break; }
+        }
+    }
+    return slots;
+}
+
+class SortedLookup extends Lookup {
+    @paths : Indexed[String]
+
+    def init(@paths : Indexed[String]) {}
+
+    def get(path : String) -> i32? {
+        (first, last) = (0, @paths.size());
+        while first < last {
+            middle = first + (last - first) / 2;
+            if @paths.[middle].compare(path) < 0 { first = middle + 1; }
+            else { last = middle; }
+        }
+        if first == @paths.size() { return nil; }
+        value = @paths.[first];
+        if value == path or (path.ends_with(".") and value.starts_with(path)) { return first; }
+        return nil;
+    }
+}
+
+class PrefixLookup extends Lookup {
+    // First child, next sibling, byte, first matching slot plus one.
+    @data : Buffer[i32]
+    @capacity : i32
+    @used : i32
+
+    def init(paths : Indexed[String]) {
+        @capacity = Math.max(8, paths.size() * 4);
+        @data = Buffer.new(@capacity * 4);
+        @used = 1;
+        for (i, path) in paths.enumerate() { self.add(path, i + 1); }
+    }
+    def add(path : String, value : i32) {
+        node = 0;
+        bytes = path.c_string();
+        for i in 0..path.byte_length() {
+            byte = bytes.[i] as i32;
+            node = self.child(node, byte);
+            if byte == 46 and @data.[node + 3] == 0 { @data.[node + 3] = value; }
+        }
+        if @data.[node + 3] == 0 { @data.[node + 3] = value; }
+    } ~> no_alias
+    def child(parent : i32, byte : i32) -> i32 {
+        data = @data;
+        node = data.[parent];
+        while node != 0 and data.[node + 2] != byte { node = data.[node + 1]; }
+        if node != 0 { return node; }
+        if @used == @capacity { self.grow(); }
+        node = @used * 4;
+        @used = @used + 1;
+        @data.[node + 1] = @data.[parent];
+        @data.[node + 2] = byte;
+        @data.[parent] = node;
+        return node;
+    }
+    def grow() {
+        if @capacity > i32.max() / 8 { err.raise("Too many region path bytes."); }
+        size = @capacity * 2;
+        data = Buffer[i32].new(4 * size);
+        data.copy_from(@data, 0, 0, 4 * @used);
+        @data = data;
+        @capacity = size;
+    }
+    def get(path : String) -> i32? {
+        data = @data;
+        node = 0;
+        bytes = path.c_string();
+        for i in 0..path.byte_length() {
+            byte = bytes.[i] as i32;
+            node = data.[node];
+            while node != 0 and data.[node + 2] != byte { node = data.[node + 1]; }
+            if node == 0 { return nil; }
+        }
+        value = data.[node + 3];
+        if value == 0 { return nil; }
+        return value - 1;
+    }
+}

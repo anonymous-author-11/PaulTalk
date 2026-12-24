@@ -1,0 +1,231 @@
+import ir.constants, ir.locations, ir.instructions, path, slots;
+
+class IRWriter extends UTF8Writer {
+    @instructions : ModuleText
+    @constants : StaticTypes
+    @definitions : Array[IRDefinition]
+    @selectors : Slots[String]
+    @initializers : InitializerOutputs
+    @entries : DirectEntries
+    @uses_nil : bool
+    @projects : bool
+    @lines : LineTable?
+    getters @instructions, @constants, @uses_nil, @projects, @lines, @initializers, @entries
+
+    def init(@instructions : ModuleText, @constants : StaticTypes, @lines : LineTable?) {
+        @output = @instructions;
+        @definitions = [];
+        @selectors = Slots{32};
+        @initializers = InitializerOutputs{};
+        @entries = DirectEntries{};
+        @uses_nil = false;
+        @projects = false;
+    } ~> { @output == @instructions }
+
+    def mark_call() { @instructions.features().calls() = true; }
+    def mark_power() { @instructions.features().powers() = true; }
+    def mark_vector() { @instructions.features().vectors() = true; }
+    def use_nil() { @uses_nil = true; }
+    def use_projection() { @projects = true; }
+
+    def locate(offset : i32?) -> i32? {
+        lines = @lines;
+        if lines is Nil { return nil; }
+        old = lines.position();
+        lines.mark(offset);
+        return old;
+    }
+    def aliases() {
+        self << "!ptr = !llvm.ptr\n!object = !llvm.struct<(ptr, ptr, i64, i32, i32)>\n";
+    }
+    def runtime() {
+        self << "\"mid.utils_api\"() : () -> ()\n";
+        self << "llvm.func @EnterRegionFrame(!ptr, !ptr, !ptr) -> !ptr\n";
+    }
+    def module_header() {
+        lines = @lines;
+        if lines is Nil {
+            self << "module {\n";
+            return;
+        }
+        path = Path{lines.source().name()};
+        file = escape_symbol(path.basename().to_string());
+        directory = escape_symbol(path.dirname().to_string());
+        self << "#file = #llvm.di_file<\"${file}\" in \"${directory}\">\n";
+        self << "#unit = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C, ";
+        self << "file = #file, producer = \"PaulTalk\", isOptimized = ";
+        if lines.debug() { self << "false"; }
+        else { self << "true"; }
+        self << ", emissionKind = LineTablesOnly>\n";
+        self << "#sub = #llvm.di_subroutine_type<callingConvention = DW_CC_normal>\n";
+        self << "module attributes {llvm.target_triple = \"${escape_symbol(lines.triple())}\"} {\n";
+    }
+    def end_function(symbol : String, name : String, offset : i32) {
+        lines = @lines;
+        if lines is LineTable {
+            line = lines.source().line_number(offset);
+            self << " loc(fused<#llvm.di_subprogram<id = distinct[${lines.next_scope()}]<>, ";
+            self << "compileUnit = #unit, scope = #file, name = \"${escape_symbol(name)}\", ";
+            self << "linkageName = " << symbol.remove_prefix("@") << ", file = #file, ";
+            self << "line = ${line}, scopeLine = ${line}, subprogramFlags = \"Definition\", ";
+            self << "type = #sub>>[\"${escape_symbol(lines.source().name())}\":${line}:1])";
+        }
+        self << "\n";
+    }
+
+    def define(item : IRDefinition) -> i32 {
+        index = @definitions.size();
+        @definitions.append(item);
+        return index;
+    }
+    def emit_definitions() {
+        // A definition can schedule more definitions while being emitted.
+        i = 0;
+        while i < @definitions.size() {
+            @definitions.[i].emit(self);
+            i = i + 1;
+        }
+    } ~> all_alias
+    // A single-method selector only reads a slot from the dynamic vtable.
+    // Identical slots can share the same function even across object files.
+    def selector(index : i32) -> String {
+        saved = @selectors.get(index);
+        if saved is String { return saved; }
+        name = "@__pt_slot_${index}";
+        @selectors.[index] = name;
+        self << "func.func " << name << "(%receiver: " << receiver_type();
+        self << ", %args: !ptr) -> !ptr attributes {llvm.linkage = #llvm.linkage<linkonce_odr>, ";
+        self << "passthrough = [\"alwaysinline\"]} {\n";
+        self << "%vtable = llvm.extractvalue %receiver[0] : " << receiver_type() << "\n";
+        self << "%slot = llvm.getelementptr %vtable[${index}] : (!ptr) -> !ptr, !ptr\n";
+        self << "%method = llvm.load %slot : !ptr -> !ptr\nfunc.return %method : !ptr\n}\n";
+        return name;
+    }
+    def require_type(symbol : String) {
+        @constants.require(symbol);
+    }
+    def set_offset(value : String, owner : String) {
+        self.require_type(owner);
+        self << "\"mid.set_offset\"(${value}) {to_typ = \"${owner}\"} : (!ptr) -> ()\n";
+    }
+    def declare_type(symbol : String, declared : Spellings) {
+        if declared.insert(symbol) {
+            self << "\"mid.external_typedef\"() {class_name = \"${symbol}\"} : () -> ()\n";
+        }
+    }
+
+    def flag(name : String, value : bool) {
+        self << name << " = arith.constant ";
+        if value { self << "true\n"; }
+        else { self << "false\n"; }
+    } ~> no_alias
+
+    def operands(values : Indexed[i32]) {
+        for i in 0..values.size() {
+            if i != 0 { self << ", "; }
+            self << "%v${values.[i]}";
+        }
+    } ~> no_alias
+    def pointer_types(count : i32) {
+        if count == 0 { return; }
+        self << "!ptr";
+        for i in 1..count { self << ", !ptr"; }
+    }
+}
+
+// A split module publishes the flag with the initializer, so a cached caller
+// sees edits to the body at link time. Whole modules only need local flags.
+class InitializerOutputs {
+    @names : Spellings
+    @reads : Slots[bool]
+    @used : Slots[bool]
+
+    def init() {
+        @names = Spellings{};
+        @reads = Slots{8};
+        @used = Slots{8};
+    }
+
+    def index(name : String) -> i32 { return @names.intern(name); } ~> no_alias
+
+    def define(name : String, needed : bool) {
+        @reads.[self.index(name)] = needed;
+    }
+    def test(out : TextWriter, id : i32) {
+        @used.[id] = true;
+        out << "%flag = llvm.mlir.addressof " << @names.name(id) << " : !ptr\n";
+        out << "%needed = llvm.load %flag : !ptr -> i1\n";
+    }
+    def emit(out : TextWriter, whole : bool) {
+        linkage = "";
+        if whole { linkage = "private "; }
+        for i in 0..@names.size() {
+            needed = @reads.get(i);
+            if (whole or needed is Nil) and @used.get(i) is Nil { continue; }
+            out << "llvm.mlir.global " << linkage << "constant " << @names.name(i) << "(";
+            if needed is bool { out << "${needed}"; }
+            out << ") : i1\n";
+        }
+    }
+}
+
+// The vtable names a constant defined with the method body. Recompiling a
+// single body can therefore revoke a shortcut in every cached class view.
+class DirectEntries {
+    @owners : Spellings
+    @names : Spellings
+    @definitions : Slots[bool]
+    @targets : Slots[String]
+
+    def init() {
+        (@owners, @names) = (Spellings{}, Spellings{});
+        (@definitions, @targets) = (Slots[bool]{8}, Slots[String]{8});
+    }
+
+    def declare(owner : String) { @owners.insert(owner); }
+    def local(owner : String) -> bool { return @owners.find(owner) >= 0; }
+    def reference(name : String) { @names.insert(name); }
+
+    def define(name : String, method : String, needs_frame : bool) {
+        id = @names.intern(name);
+        @definitions.[id] = true;
+        if not needs_frame { @targets.[id] = method; }
+    }
+    def emit(out : TextWriter, whole : bool) {
+        linkage = "";
+        if whole { linkage = "private "; }
+        for i in 0..@names.size() {
+            out << "llvm.mlir.global " << linkage << "constant " << @names.name(i) << "() : !ptr";
+            if @definitions.get(i) is bool { self.body(out, @targets.get(i)); }
+            out << "\n";
+        }
+    }
+    def body(out : TextWriter, method : String?) {
+        out << " {\n%target = ";
+        if method is String { out << "llvm.mlir.addressof " << method << " : !ptr\n"; }
+        else { out << "llvm.mlir.zero : !ptr\n"; }
+        out << "llvm.return %target : !ptr\n}";
+    }
+}
+
+class IRDefinition {
+
+    abstract def emit(out : IRWriter)
+
+}
+
+def write_indices(out : IRWriter, name : String, words : Array[i32]) {
+    write_index_table(out, name, words, 32);
+}
+
+def write_index_table(out : IRWriter, name : String, words : Array[i32], width : i32) {
+    count = words.size();
+    out << "llvm.mlir.global private constant @" << name << "(dense<[";
+    for (i, value) in words.enumerate() {
+        if i > 0 { out << ", "; }
+        out.number(value);
+    }
+    out << "]> : tensor<${count}xi${width}>) : !llvm.array<${count} x i${width}>\n";
+}
+
+def emit_spelling(text : String, out : TextWriter) { out.write(text); }

@@ -1,0 +1,236 @@
+import classes.slots, classes.descriptor, ir.tuple;
+
+def erased_ir() -> String { return "!llvm.struct<(ptr, i192)>"; }
+
+class SpecializedTuple extends TupleType {
+    @native : TupleType
+    getter @native
+
+    def init(typ : TupleType, @native : TupleType) {
+        @width = 0;
+        @elements = typ.elements();
+    } ~> { @elements == typ.elements }
+
+}
+
+class GenericSlot extends MethodSlot {
+    @erased : Array[bool]
+    @erased_result : bool
+    @parameters : Array[Descriptor]?
+    @boxed_member : TupleType?
+    setter @boxed_member
+
+    def init(@signature : Signature, @offset : i32, @erased : Array[bool], @erased_result : bool) {
+        @size = @offset + 1;
+    }
+    def argument_ir(index : i32) -> String {
+        if @erased.[index] { return erased_ir(); }
+        typ = @signature.params().[index].typ();
+        if typ is SpecializedTuple { return typ.native().ir_type(); }
+        return typ.ir_type();
+    }
+    def dispatch_payload(i : i32) -> String? {
+        if @erased.[i] { return "i192"; }
+        return @signature.params().[i].typ().dispatch_payload();
+    }
+    def result_ir() -> String {
+        if @erased_result { return erased_ir(); }
+        typ = @signature.result();
+        if typ is SpecializedTuple { return typ.native().ir_type(); }
+        return typ.ir_type();
+    }
+
+    def specialize(parameters : Array[Descriptor]) { @parameters = parameters; }
+
+    def append_types(code : Emitter, types : Array[i32]) {
+        params = @parameters;
+        if params is Nil { return; }
+        for param in params { types.append(param.emit(code)); }
+    }
+    def pack(code : Emitter, index : i32, value : i32) -> i32 {
+        typ = @signature.params().[index].typ();
+        if typ is SpecializedTuple { return tuple_convert(code, value, typ, typ.native()); }
+        if not @erased.[index] { return value; }
+        return pack_value(code, typ, value, self.argument_ir(index));
+    }
+    def unpack(code : Emitter, value : i32) -> i32 {
+        typ = @signature.result();
+        member = @boxed_member;
+        if member is TupleType { return tuple_result(code, value, member); }
+        if typ is SpecializedTuple { return tuple_convert(code, value, typ.native(), typ); }
+        if @erased_result { return unpack_value(code, typ, value, self.result_ir()); }
+        if typ is NamedType { return receiver_view(code, value, typ.symbol()); }
+        return value;
+    }
+}
+
+// Keep results in SSA form when the caller and the slot already agree on the layout.
+def unpack_value(code : Emitter, typ : ValueType, value : i32, from : String) -> i32 {
+    to = typ.ir_type();
+    if typ is NamedType and (from == erased_ir() or from == receiver_type()) {
+        return object_view(code, value, from, typ.symbol());
+    }
+    if to == from { return value; }
+    ptr = code.spill(value, from);
+    if typ is NamedType { code.out().set_offset("%v${ptr}", typ.symbol()); }
+    tagged = typ is NullableType or typ is UnionType;
+    if tagged and to != erased_ir() { ptr = unpack_union(code, ptr, typ); }
+    if not tagged and to != erased_ir() and to != receiver_type() {
+        ptr = unbox_value(code, ptr, typ, from);
+    }
+    return code.load(ptr, to);
+}
+
+def tuple_convert(code : Emitter, raw : i32, from : ValueType, to : ValueType) -> i32 {
+    if from.ir_type() == to.ir_type() { return raw; }
+    if to is TypeParameter { return pack_value(code, from, raw, to.ir_type()); }
+    if from is TypeParameter { return unpack_value(code, to, raw, from.ir_type()); }
+    if from is not TupleType or to is not TupleType { err.raise("Incompatible tuple layouts."); }
+    values = Array[Expr]{to.elements().size()};
+    for (i, item) in from.elements().enumerate() {
+        member = to.elements().[i];
+        field = tuple_element(code, raw, from, i);
+        values.append(Operand{member, tuple_convert(code, field, item, member)});
+    }
+    return TupleLiteral{values, to}.emit(code);
+}
+
+def unbox_value(code : Emitter, ptr : i32, typ : ValueType, from : String) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out << "%v${id} = \"mid.unbox\"(%v${ptr}) {from_typ = ${from}, to_typ = ${typ.ir_type()}, ";
+    out << "from_typ_name = \"any_typ\", to_typ_name = \"${typ.symbol()}\", ";
+    out << "to_typ_size = ${typ.payload_width()} : i32} : (!ptr) -> !ptr\n";
+    return id;
+}
+
+def pack_value(code : Emitter, typ : ValueType, value : i32, to : String) -> i32 {
+    return pack_in_region(code, typ, value, to, nil);
+}
+
+def pack_in_region(code : Emitter, typ : ValueType, raw : i32, to : String, region : i32?) -> i32 {
+    source = typ.ir_type();
+    if source == to { return raw; }
+    ptr = code.spill(raw, source);
+    out = code.out();
+    tagged = typ is NullableType or typ is UnionType;
+    if tagged { ptr = resize_union(code, ptr, source, to); }
+    if source != receiver_type() and not tagged {
+        box = code.next_value();
+        out << "%v${box} = \"mid.box\"(%v${ptr}";
+        if region is i32 { out << ", %v${region}"; }
+        out << ") {from_typ = ${source}, to_typ = ${to}, ";
+        out << "from_typ_name = \"${typ.symbol()}\", to_typ_name = \"any_typ\", ";
+        out << "from_typ_size = ${typ.payload_width()} : i32} : (!ptr";
+        if region is i32 { out << ", !ptr"; }
+        out << ") -> !ptr\n";
+        ptr = box;
+    }
+    return code.load(ptr, to);
+}
+
+class WidenedResult extends Expr {
+    @value : Expr
+    @typ : ValueType
+    getter @typ
+
+    def init(@value : Expr, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        return pack_value(code, @value.typ(), @value.emit(code), @typ.ir_type());
+    }
+}
+
+// Concrete overloads use the largest payload in each signature position.
+alias Layouts = Array[ArgumentLayout];
+
+class OverloadSlot extends GenericSlot {
+    @arguments : Layouts
+    @result : String
+
+    def init(@signature : Signature, @offset : i32, @arguments : Layouts, @result : String) {
+        @size = @offset + 1;
+        @erased = Array[bool]{@arguments.size()};
+        for (i, abi) in @arguments.enumerate() {
+            @erased.append(abi.ir() != @signature.params().[i].typ().ir_type());
+        }
+        @erased_result = @result != @signature.result().ir_type();
+    }
+
+    def argument_ir(index : i32) -> String { return @arguments.[index].ir(); }
+    def dispatch_payload(i : i32) -> String? { return @arguments.[i].payload(); }
+    def result_ir() -> String { return @result; }
+
+}
+
+def resize_union(code : Emitter, ptr : i32, from : String, to : String) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out << "%v${id} = \"mid.reunionize\"(%v${ptr}) {from_typ = ${from}, to_typ = ${to}, ";
+    out << "from_typ_name = \"union_typ\", to_typ_name = \"union_typ\"} ";
+    out << ": (!ptr) -> !ptr\n";
+    return id;
+}
+
+// A generic collection boxes a small union as a value in its own right.
+// A nullable generic method can also return the member's tag directly.
+def unpack_union(code : Emitter, ptr : i32, typ : ValueType) -> i32 {
+    out = code.out();
+    out.require_type("union_typ");
+    tag = code.next_value();
+    union = code.next_value();
+    boxed = code.next_value();
+    result = code.next_value();
+    out << "%v${tag} = llvm.load %v${ptr} : !ptr -> !ptr\n";
+    out << "%v${union} = llvm.mlir.addressof @union_typ : !ptr\n";
+    out << "%v${boxed} = llvm.icmp \"eq\" %v${tag}, %v${union} : !ptr\n";
+    out << "%v${result} = scf.if %v${boxed} -> (!ptr) {\n";
+    data = code.next_value();
+    out << "%v${data} = \"mid.unbox\"(%v${ptr}) {from_typ = ${erased_ir()}, ";
+    out << "to_typ = ${typ.ir_type()}, from_typ_name = \"any_typ\", to_typ_name = \"union_typ\", ";
+    out << "to_typ_size = ${typ.payload_width()} : i32} : (!ptr) -> !ptr\n";
+    out << "scf.yield %v${data} : !ptr\n} else {\n";
+    raw = member_union(code, ptr, tag, typ);
+    out << "scf.yield %v${raw} : !ptr\n}\n";
+    return result;
+}
+
+// An erased member and its concrete union can have different padding after
+// the tag. Read the payload at the source offset and insert it by field.
+def member_union(code : Emitter, ptr : i32, tag : i32, typ : ValueType) -> i32 {
+    shape = typ.ir_type();
+    // The erased payload immediately follows the eight-byte type pointer.
+    if member_storage(typ).[1] == 8 { return resize_union(code, ptr, erased_ir(), shape); }
+    payload = typ.dispatch_payload();
+    if payload is Nil { err.raise("Missing union payload type."); }
+    out = code.out();
+    id = code.next_value();
+    out << "%src${id} = llvm.getelementptr %v${ptr}[0, 1] : (!ptr) -> !ptr, ${erased_ir()}\n";
+    out << "%bits${id} = llvm.load %src${id} {alignment = 1 : i64} : !ptr -> ${payload}\n";
+    out << "%empty${id} = llvm.mlir.undef : ${shape}\n";
+    out << "%tagged${id} = llvm.insertvalue %v${tag}, %empty${id}[0] : ${shape}\n";
+    out << "%union${id} = llvm.insertvalue %bits${id}, %tagged${id}[1] : ${shape}\n";
+    out << "%v${id} = \"mid.wrap\"(%union${id}) : (${shape}) -> !ptr\n";
+    return id;
+}
+
+// An erased T? can carry Nil or a boxed T. A concrete tuple lives inline
+// in the nullable value, even when the erased argument points to its data.
+def tuple_result(code : Emitter, value : i32, member : TupleType) -> i32 {
+    typ = NullableType{member};
+    ptr = code.spill(value, erased_ir());
+    out = code.out();
+    out.require_type("tuple_typ");
+    empty = nil_value(code, ptr);
+    result = code.next_value();
+    shape = typ.ir_type();
+    out << "%v${result} = scf.if %v${empty} -> (${shape}) {\n";
+    absent = NullableValue{typ, nil}.emit(code);
+    out << "scf.yield %v${absent} : ${shape}\n} else {\n";
+    data = unbox_value(code, ptr, member, erased_ir());
+    tuple = Operand{member, code.load(data, member.ir_type())};
+    present = NullableValue{typ, tuple}.emit(code);
+    out << "scf.yield %v${present} : ${shape}\n}\n";
+    return result;
+}

@@ -1,0 +1,15 @@
+import monitor, queue_scheduler;
+
+class SearchQueue extends QueueScheduler {
+    def serve(monitor : Monitor) {
+        while self.run(1) > 0 { monitor.poll(); }
+    } ~> no_alias
+}
+
+def scan(data : Document, quantum : i32) {
+    cursor = 0;
+    while cursor < data.end() {
+        cursor = data.scan(cursor, quantum);
+        if cursor < data.end() { sched.yield(); }
+    }
+}

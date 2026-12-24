@@ -1,39 +1,77 @@
-import builtins;
-import iteration;
-import math;
+import builtins, iteration, math;
 
 no_export math, CollectionAdapter;
 
+// An unchanged collection yields exactly size() elements. The count must fit in i32.
 class Collection[T] extends Iterable[T] {
 
-    abstract def size() -> i32 ~> no_alias
+    abstract def size() -> i32
 
-    def is_empty() -> Bool {
+    def is_empty() -> bool {
         return self.size() == 0;
+    }
+
+    def count(f : (T) -> bool) -> i32 {
+        matches = 0;
+        for value in self { if f.call(value) { matches = matches + 1; } }
+        return matches;
     } ~> no_alias
 
-    def contains(target : T, eq : (T, T) -> Bool) -> Bool {
+    // Lexicographic order of the elements in iteration order.
+    def compare(other : Collection[T]) -> i32 where T <: Comparable[T] {
+        right = other.iterator();
+        for value in self {
+            next = right.next();
+            if next is Nil { return 1; }
+            order = value.compare(next);
+            if order != 0 { return order; }
+        }
+        if right.next() is not Nil { return -1; }
+        return 0;
+    } ~> no_alias
+
+    def corresponds[U](other : Collection[U], match : (T, U) -> bool) -> bool {
+        count = self.size();
+        if count != other.size() { return false; }
+        if count == 0 { return true; }
+        (left, right) = (self.iterator(), other.iterator());
+        while count > 0 {
+            a = left.next();
+            b = right.next();
+            if a is Nil or b is Nil or not match.call(a, b) { return false; }
+            count = count - 1;
+        }
+        return true;
+    } ~> no_alias
+
+    def contains(target : T, eq : (T, T) -> bool) -> bool {
         if self.is_empty() { return false; }
         for item in self {
             if eq.call(item, target) { return true; }
         }
         return false;
-    }
+    } ~> no_alias
+
+    def contains(value : T) -> bool where T <: Equatable[T] {
+        return self.index_of(value) is i32;
+    } ~> no_alias
 
     def at(index : i32) -> T? {
         if index < 0 or index >= self.size() { return nil; }
         for (first, second) in self.enumerate() {
             if first == index { return second; }
         }
-    }
-
-    def index_of(target : T, eq : (T, T) -> Bool) -> i32? {
-        if self.is_empty() { return nil; }
-        for (first, second) in self.enumerate() {
-            if eq.call(second, target) { return first; }
-        }
         return nil;
     }
+
+    // Return the first matching position at or after start, in iteration order.
+    def index_from(target : T, start : i32) -> i32? where T <: Equatable[T] {
+        if start < 0 or start >= self.size() { return nil; }
+        for (index, item) in self.enumerate() {
+            if index >= start and item == target { return index; }
+        }
+        return nil;
+    } ~> no_alias
 
     // Iterable.filter is *not* overridden because the size of a filtered collection cannot be known prior to iterating
 
@@ -52,30 +90,47 @@ class Collection[T] extends Iterable[T] {
     def chain(other : Collection[T]) -> Collection[T] {
         pair = Pair{self, other};
         chained = Chained{self, other};
-        size_fn = (pair : Pair[Collection[T], Collection[T]]) => { pair.first().size() + pair.second().size(); };
+        size_fn = (pair : Pair[Collection[T], Collection[T]]) => {
+            pair.first().size() + pair.second().size();
+        };
         return CollectionAdapter{pair, chained, size_fn};
     }
 
     def interleave(other : Collection[T]) -> Collection[T] {
         pair = Pair{self, other};
         interleaved = Interleaved{self, other};
-        size_fn = (pair : Pair[Collection[T], Collection[T]]) => { pair.first().size() + pair.second().size(); };
+        size_fn = (pair : Pair[Collection[T], Collection[T]]) => {
+            pair.first().size() + pair.second().size();
+        };
         return CollectionAdapter{pair, interleaved, size_fn};
     }
 
     def zip[U](other : Collection[U]) -> Collection[Pair[T, U]] {
         pair = Pair{self, other};
         zipped = Zipped{self, other};
-        size_fn = (pair : Pair[Collection[T], Collection[U]]) => { Math.min(pair.first().size(), pair.second().size()); };
+        size_fn = (pair : Pair[Collection[T], Collection[U]]) => {
+            Math.min(pair.first().size(), pair.second().size());
+        };
         return CollectionAdapter{pair, zipped, size_fn};
     }
 
     def product[U](other : Collection[U]) -> Collection[Pair[T, U]] {
         pair = Pair{self, other};
         products = Products{self, other};
-        size_fn = (pair : Pair[Collection[T], Collection[U]]) => { pair.first().size() * pair.second().size(); };
+        size_fn = (pair : Pair[Collection[T], Collection[U]]) => {
+            pair.first().size() * pair.second().size();
+        };
         return CollectionAdapter{pair, products, size_fn};
     }
+
+}
+
+// A live view that exposes only the collection interface, even to dynamic dispatch.
+class CollectionView[T] extends Collection[T] {
+    @source : Collection[T]
+    forwards @source
+
+    def init(@source : Collection[T])
 
 }
 

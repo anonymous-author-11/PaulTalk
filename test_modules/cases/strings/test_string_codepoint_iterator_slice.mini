@@ -1,0 +1,14 @@
+import std;
+
+text = "a电脑bc";
+it = text.codepoints().iterator();
+
+it.next();
+IO.print(it.byte_position());
+IO.print(it.codepoint_position());
+sub = it.slice(2);
+IO.print(it.byte_position());
+IO.print(it.codepoint_position());
+IO.print(sub.char_length());
+IO.print(sub.byte_length());
+IO.print(sub.to_string());

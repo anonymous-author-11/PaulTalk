@@ -1,0 +1,233 @@
+import routines.storage.movement;
+
+// Build a single graph for the routine. Each assignment changes the value
+// named by its slot. Paths through calls and field stores outlive a rebinding.
+class Lifetimes extends FlowAnalysis {
+    @plan : Destinations
+    @values : ValueFlow
+    @graph : Requirements
+    @loop : Definitions?
+    @handler : Definitions?
+    @scoped : Array[ScopedUse]?
+    @moves : Array[Checkpoint]?
+
+    def init(reader : RoutineReader, inputs : RoutineInputs) {
+        @plan = Destinations{reader};
+        @values = ValueFlow{@plan, inputs};
+        @graph = @plan.graph();
+    } ~> all_alias
+
+    def solve() {
+        @plan.prepare();
+        advice = @values.advice();
+        if advice is LoopAdvice { advice.report(@scoped); }
+        moves = @moves;
+        scoped = @scoped;
+        if moves is Array[Checkpoint] {
+            paths = @graph.dependencies();
+            for move in moves { move.place(@plan, paths, scoped); }
+        }
+        if scoped is Array[ScopedUse] {
+            for use in scoped { @graph.escape(use.id()); }
+        }
+        @plan.solve();
+    } ~> all_alias
+
+    def compact(step : CompactSite) {
+        definitions = @values.definitions();
+        id = definitions.read(step.target().slot());
+        moves = @moves;
+        if moves is Nil { moves = [] of Checkpoint; }
+        moves.append(Checkpoint{step, id, definitions.copy()});
+        @moves = moves;
+    }
+
+    def block(body : ResolvedBlock) {
+        parent = @plan.site();
+        points = body.schedule().points();
+        for (i, step) in body.steps().enumerate() {
+            @plan.step(body, i, parent);
+            points.[i] = @graph.point();
+            @values.site() = step.site();
+            step.check(self, false);
+        }
+        points.[body.steps().size()] = @graph.point() + 1;
+        @plan.site() = parent;
+    }
+
+    def nested(body : ResolvedBlock, init : bool) { self.block(body); }
+
+    def assign(write : LocalWrite) {
+        id = @values.input(write.input());
+        self.define(write, id);
+    }
+    def define(write : LocalWrite, id : i32) {
+        local = write.local();
+        if local.typ().is_value() { return; }
+        // A nil initial value can still name a reference carried around a loop.
+        if id < 0 { id = @graph.value(); }
+        handler = @handler;
+        if handler is Definitions { handler.expose(local.slot(), id); }
+        @values.definitions().write(local.slot(), id);
+        advice = @values.advice();
+        if advice is LoopAdvice { advice.binding(local, id); }
+        @plan.define(write, id);
+    }
+    def assign_field(write : FieldWrite) {
+        self.field(write, @values.input(write.input()));
+    }
+    def field(write : FieldWrite, id : i32) {
+        @graph.escape(id);
+        fields = @graph.fields();
+        if id <= 0 or fields is Nil { return; }
+        fields.store(id, FieldUse{write.target(), write.field().name(), true});
+    }
+
+    def mutate(write : FieldWrite) { self.assign_field(write); }
+
+    def unpack(write : TupleWrite) {
+        // Parallel assignments read the old values of every operand.
+        writes = write.writes();
+        ids = Array[i32]{writes.size()};
+        for store in writes { ids.append(@values.input(store.input())); }
+        for (i, store) in writes.enumerate() {
+            if store is LocalWrite { self.define(store, ids.[i]); }
+            if store is FieldWrite { self.field(store, ids.[i]); }
+        }
+    }
+
+    def mutate_tuple(binding : TupleBinding) { @values.opaque(); }
+    def assign_index(write : IndexedWrite) { @values.invoke(write.use(), -1, nil); }
+    def setter(write : SetterWrite) { @values.invoke(write.use(), -1, nil); }
+
+    def assign_buffer(write : BufferWrite) {
+        owner = @values.input(write.receiver());
+        for arg in write.args() { @values.input(arg); }
+        @graph.store(owner, @values.input(write.input()));
+    }
+    def returned(site : Tree, value : ValueSite) {
+        id = @values.input(value);
+        if value.value().typ().is_value() { return; }
+        @graph.escape(id);
+        @graph.forwards(0, id);
+    }
+    def evaluate(site : Tree, expr : Syntax, value : Expr?) {
+        @values.site() = expr;
+        if value is Nil {
+            @values.opaque();
+            return;
+        }
+        @values.read(value);
+        advice = @values.advice();
+        if advice is LoopAdvice { advice.statement(value, @values.definitions()); }
+    }
+    def conditional(branch : BranchSite, init : bool) {
+        self.test(branch.condition());
+        before = @values.definitions();
+        @values.definitions() = before.copy();
+        self.block(branch.yes());
+        yes = @values.definitions();
+        @values.definitions() = before;
+        self.block(branch.no());
+        if branch.yes().exits() { return; }
+        if branch.no().exits() { @values.definitions() = yes; }
+        else { before.merge(yes); }
+    }
+    def jump(site : Tree) {
+        target = @loop;
+        if target is Definitions { target.merge(@values.definitions()); }
+    }
+    def loop(loop : LoopSite, init : bool) {
+        advice = @values.advice();
+        if advice is LoopAdvice { advice.loop(loop); }
+        if loop is WhileSite { self.carry(loop.scope().carried()); }
+        if loop is ForSite { self.carry(loop.carried()); }
+        loop.prepare(self, false);
+        outer = @loop;
+        before = @values.definitions();
+        @loop = before;
+        @values.definitions() = before.copy();
+        self.block(loop.body());
+        @graph.step();
+        if loop is ForSite { self.end_iteration(loop, before); }
+        before.backedge(@values.definitions());
+        @values.definitions() = before;
+        @loop = outer;
+    }
+    def carry(scope : LoopInputs) {
+        inputs = scope.inputs();
+        if inputs is Nil { return; }
+        state = @values.definitions();
+        for local in inputs {
+            id = state.read(local.initial().slot());
+            // A scalar can enter a slot that carries a reference on the next iteration.
+            if id < 0 and not local.typ().is_value() { id = @graph.value(); }
+            state.write(local.slot(), id);
+        }
+    }
+    def iterate(loop : ForSite, init : bool) {
+        iterator = @values.input(loop.source());
+        self.keep(loop, iterator);
+        @values.definitions().write(loop.start().local().slot(), iterator);
+        for binding in loop.bindings() { self.define(binding, iterator); }
+    }
+    def end_iteration(loop : ForSite, before : Definitions) {
+        // The implicit next call reads the cursor on the loop's back edge.
+        slot = loop.start().local().slot();
+        before.read(slot);
+        before.write(slot, -1);
+        for binding in loop.bindings() { before.write(binding.local().slot(), -1); }
+    }
+
+    def loop_result(test : Syntax, body : Syntax) {}
+    def test(condition : ValueSite) { @values.input(condition); }
+
+    // Hidden references extend lifetimes. A checkpoint also needs to know
+    // which references still exist and which it can update.
+    def keep(site : BlockSite, id : i32) {
+        if id <= 0 { return; }
+        scoped = @scoped;
+        if scoped is Nil { scoped = [] of ScopedUse; }
+        scoped.append(ScopedUse{site, id});
+        @scoped = scoped;
+    }
+    def resource(resource : ResourceSite, init : bool) {
+        id = @values.input(resource.input());
+        self.keep(resource, id);
+        @values.definitions().write(resource.local().slot(), id);
+        advice = @values.advice();
+        if advice is LoopAdvice { advice.binding(resource.local(), id); }
+        self.block(resource.body());
+    }
+    def handled(handler : HandlerSite, init : bool) {
+        outer = @handler;
+        before = @values.definitions();
+        @handler = before;
+        @values.definitions() = before.copy();
+        parent = @graph.capture();
+        outside = @graph.handlers();
+        frame = @graph.value();
+        @graph.edge(frame, parent);
+        for binding in handler.scope().group() {
+            owner = @values.input(binding.input());
+            name = binding.effect().name();
+            @graph.handlers() = ActiveHandler{name, owner, @graph.handlers()};
+            @graph.edge(frame, owner);
+            // A saved continuation may still read operands from the handled
+            // block during a later resume or cancellation.
+            if binding.retains() { @graph.edge(owner, frame); }
+        }
+        @graph.capture() = frame;
+        for binding in handler.initial() {
+            self.assign(binding);
+            @graph.escape(@values.definitions().read(binding.local().slot()));
+        }
+        self.block(handler.body());
+        @graph.capture() = parent;
+        @graph.handlers() = outside;
+        before.merge(@values.definitions());
+        @values.definitions() = before;
+        @handler = outer;
+        if outer is Definitions { outer.merge(before); }
+    }
+}

@@ -1,0 +1,806 @@
+import routines.resolved, routines.assignments, routines.reader, routines.errors;
+import routines.returns, routines.loops;
+
+class BodyReader extends CallbackInference {
+    @reader : RoutineReader
+    @module : ModuleReader
+    @signature : Signature
+    @bindings : LocalBindings
+    @returns : RoutineResult
+    @locals : Locals
+    @names : LocalNames
+    @omitted : Set[i32]?
+
+    def Self.new(reader : RoutineReader) -> Self { return Self{reader, nil}; }
+
+    def init(@reader : RoutineReader, @omitted : Set[i32]?) {
+        @names = @reader.bindings().names();
+        (@module, @signature) = (@reader.module(), @reader.signature());
+        (@bindings, @returns, @locals) = (@reader.bindings(), @reader.returns(), @reader.locals());
+    }
+    ~> { @module == @reader.module, @signature == @reader.signature, @bindings == @reader.bindings,
+        @returns == @reader.returns, @locals == @reader.locals, @names == @bindings.names }
+
+    def program(root : Tree, nodes : Nodes) -> Routine {
+        program = self.resolve_program(root, nodes);
+        program.analyze();
+        return program.lower();
+    }
+    def resolve_program(root : Tree, nodes : Nodes) -> ResolvedRoutine {
+        @bindings.start(nil, self);
+        statements = self.remaining(nodes);
+        source = ProgramSource{@module, root, @signature, statements};
+        inputs = RoutineInputs{source};
+        // ProgramRoot already owns the enclosing lifetime, including any
+        // suspended cleanup that can resume after a handler returns.
+        inputs.region().capture(ResultRoot{});
+        @bindings.enter(inputs);
+        body = ResolvedBlock{root, statements.size()};
+        scope = RoutineScope{nil, inputs.region()};
+        self.sequence(statements, scope, body);
+        return ResolvedRoutine{@reader, scope, body};
+    }
+
+    def resolve(decl : Tree) -> ResolvedRoutine {
+        @bindings.start(@signature.handlers(), self);
+        literal = decl.label() == "function_literal";
+        if @signature.has_context() { @reader.assume_bounds(decl); }
+        source = RoutineSource{@module, decl, @signature};
+        inputs = self.inputs(source);
+        @bindings.enter(inputs);
+        stmts = source.statements();
+        @returns.prepare(source, @reader.enclosing_class());
+        sig = @signature;
+        result = sig.result();
+        @reader.isolated() = sig is AliasFreeFunction or sig is EffectFunction;
+        if sig is EffectFunction and RegionClause{@reader, decl.children().[9]}.all_alias() {
+            @reader.isolated() = false;
+        }
+        if sig is LiteralSignature and sig.independent() { @reader.isolated() = true; }
+        @reader.isolated() = @reader.isolated() or @returns.fields() is not Nil;
+        if @signature.has_context() {
+            @reader.isolated() = checks_no_alias(@module, @reader.owner(), @signature, decl);
+            term = self.effective_contract(decl);
+            init = sig.name() == "init" and RegionClause{@reader, term}.all_alias();
+            if init { @reader.place_in(ReceiverResult{}); }
+            explicit = term is Tree and term.label() == "contract";
+            checked = @reader.isolated() or explicit or @returns.declared_result();
+            checked = checked or result.region_type() is TypeParameter;
+            if checked { @bindings.allow(@reader.permissions(decl, term)); }
+            implicit = not @reader.isolated() and term is Tree and term.label() == "no_contract";
+            if implicit and sig.implicit_aliases() { @bindings.default_contract(); }
+        }
+        if not sig.has_context() and not literal and sig.implicit_aliases() {
+            clause = decl.children().[9];
+            implicit = clause is Tree and clause.label() == "no_contract";
+            if implicit { @bindings.default_contract(); }
+        }
+        if sig is EffectFunction or sig is AliasFreeFunction {
+            changed = inputs.references().changes();
+            rules = [] of RegionRelation;
+            if sig is EffectFunction { rules = sig.effects().copy(); }
+            capture_permissions(@module, sig, rules);
+            @bindings.allow(Permissions{rules, changed});
+            local = @returns.local();
+            if sig.allocates_buffer() and local is String { @bindings.bind_storage(local, "ret"); }
+        }
+        if @signature.is_self_factory() and @reader.owner().region_count() > 1 {
+            term = MethodDecl{decl}.term(@reader);
+            implicit = term is Tree and term.label() == "no_contract";
+            valid = implicit and has_object_input(@signature);
+            valid = valid or @signature.separate_factory();
+            reason = "Separate destinations required for factory locals.";
+            if not valid { @reader.fail(decl, reason); }
+        }
+        returns = not @signature.result().is_void();
+        if @reader.initializing() and returns {
+            @reader.fail(decl, "init must return void.");
+        }
+        scope = RoutineScope{nil, @bindings.routine_region()};
+        body = ResolvedBlock{decl, stmts.size()};
+        routine = ResolvedRoutine{@reader, scope, body};
+        for param in @signature.params() {
+            slot = @reader.slot(param.name(), param.slot(), param.typ());
+            shared = not @reader.isolated() or param.typ().is_value();
+            if slot is LocalSlot and not shared { slot.unknown(); }
+            @locals.append(slot);
+        }
+        @names.edit().extend(@signature.params());
+        // Return edges refer to the lexical scope even before we know
+        // whether any allocations need it. Only a used scope emits cleanup.
+        separate = @reader.isolated() and result_object(result) is NamedType;
+        private = private_routine(@signature) or (not literal and separate);
+        private = private or @signature is InferredLiteral;
+        if private or (literal and @reader.isolated() and scalar_result(result)) {
+            @reader.place_in(scope.storage());
+        }
+        if @signature.separate_factory() {
+            field = factory_field(@reader, @module, stmts);
+            if field is Destination { @reader.place_in(field); }
+            else { @reader.place_in(scope.storage()); }
+        }
+        for param in @signature.params() {
+            if not param.name().starts_with("@") { continue; }
+            if not sig.has_receiver() { @reader.fail(decl, "Field parameter needs a receiver."); }
+            routine.initialize(param);
+        }
+        stmts = self.remaining(stmts);
+        for (i, stmt) in stmts.enumerate() {
+            last = literal and not @returns.returned() and i == stmts.size() - 1;
+            last = last and stmt is Tree and stmt.label() == "expression_statement";
+            expr = stmt;
+            if last and stmt is Tree { expr = @reader.inner(stmt.children().[0]); }
+            if last and expr is Tree and expr.label() == "call" { last = not @reader.raises(expr); }
+            if last and returns { @returns.mark_return(); }
+            if last and stmt is Tree { body.append(self.final_expression(stmt, expr, result)); }
+            else { body.append(self.statement(stmt, scope)); }
+        }
+        if @omitted is Set[i32] { return routine; }
+        if returns and not body.exits() { self.missing_return(source, result); }
+        @reader.fields().require_all(@module, decl);
+        return routine;
+    }
+    def missing_return(source : RoutineSource, result : ValueType) {
+        if @returns.returned() {
+            last = source.statements().[-1];
+            reason = "This path can reach the end without returning ${result.display()}.";
+            tip = "Return a value on every path that can finish.";
+            err.raise(@reader.return_error(last, reason, tip));
+        }
+        site = source.result_type();
+        reason = "Expected a return statement with a value of type ${result.display()}.";
+        if site is Syntax { @reader.fail(site, reason); }
+        @reader.fail(source.decl(), reason);
+    }
+    def inputs(source : RoutineSource) -> RoutineInputs {
+        if not @reader.initializing() { return RoutineInputs{source}; }
+        storage = InitializerStorage{@module};
+        return InitializerInputs{source, storage};
+    }
+    def literal_signature(arg : CallbackArgument, node : Tree) -> Signature {
+        parts = node.children();
+        types = arg.types(@module);
+        params = types.parameters(parts.[1], false);
+        sig = InferredLiteral{"literal", arg.stem(), params, ValueType{0}, node};
+        sig.capture(arg.context());
+        sig.require(@module.handlers(parts.[4]), types.yield_type(parts.[3]));
+        (calls, entries) = (@module.calls().size(), @module.coro_entries().size());
+        reader = RoutineReader{@module, sig, @reader.enclosing_class()};
+        BodyReader{reader}.resolve(node).analyze();
+        // An initializer chosen inside a literal is a requirement on the
+        // enclosing method when a child inherits that method.
+        calls_in_literal = @module.initializers().get(sig.symbol());
+        if calls_in_literal is not Nil {
+            for args in calls_in_literal { @module.initializers().add(@signature.symbol(), args); }
+        }
+        sites = @reader.calls();
+        if sites is CallSites { reader.graph().record(sites); }
+        @module.discard_calls(calls, entries);
+        result = sig.inferred();
+        context = arg.context();
+        if context is TypeContext {
+            params = context.outer().parameters(params);
+            result = context.outer().apply(result);
+        }
+        inferred = Signature{sig.symbol(), sig.name(), params, result};
+        inferred.require(sig.handlers(), sig.yielded());
+        return inferred;
+    }
+
+    def effective_contract(decl : Tree) -> Syntax {
+        term = MethodDecl{decl}.term(@reader);
+        if term is Tree and term.label() == "no_contract" { return @reader.method_contract(term); }
+        return term;
+    }
+    def final_expression(stmt : Tree, expr : Syntax, result : ValueType) -> Operation {
+        if not result.is_void() {
+            return ReturnSite{stmt, nil, expr, ReturnChecker{@reader}.read(expr, result)};
+        }
+        action = self.evaluation(stmt, expr);
+        self.observe_callback(expr, action.result());
+        return action;
+    }
+    def statement(node : Syntax, scope : ControlScope?) -> Operation {
+        if node is Tree { return self.resolve_statement(node, scope); }
+        err.raise(@reader.error(node, "Expected a statement."));
+    }
+    def resolve_statement(node : Tree, scope : ControlScope?) -> Operation {
+        label = node.label();
+        if label == "block_statement" {
+            count = @names.variables().size();
+            block = self.read_block(node, node.children().[0], scope);
+            @names.edit().truncate(count);
+            return BlockSite{block};
+        }
+        if label == "if" { return self.conditional(node, scope); }
+        if label == "while" { return self.while_loop(node, scope); }
+        if label == "for" { return self.for_loop(node, scope); }
+        if resource_binding(label) { return self.taking(node, scope); }
+        if label == "handler_statement" { return self.handler_block(node, scope); }
+        if label == "break" or label == "continue" { return self.jump(node, scope); }
+        if label == "return" { return self.exit_statement(node, scope); }
+        if label == "compact" { return self.compaction(node); }
+        if label == "expression_statement" {
+            expr = node.children().[0];
+            return self.evaluation(node, expr);
+        }
+        if label == "declaration" { return Assignments{@reader}.declare_local(node); }
+        stmt = @reader.tree(node, "assignment").children();
+        target = @reader.inner(stmt.[0]);
+        return Assignments{@reader}.read(node, target, scope);
+    }
+    def compaction(node : Tree) -> CompactSite {
+        token = node.children().[1];
+        name = @reader.name(token);
+        local = @reader.local(name);
+        if local is Variable { return self.compaction(node, local); }
+        err.raise(@reader.error(token, "Expected a local variable named '${name}'."));
+    }
+    def compaction(node : Tree, local : Variable) -> CompactSite {
+        typ = local.typ();
+        if typ is not NamedType and typ is not BufferType {
+            @reader.fail(node.children().[1], "Compaction requires a local object or buffer.");
+        }
+        for fn in compaction_api() { @module.declare_external(fn); }
+        return CompactSite{node, local, @names.snapshot()};
+    }
+    def jump(node : Tree, scope : ControlScope?) -> JumpSite {
+        if scope is ControlScope and scope.in_loop() {
+            return JumpSite{node, scope, node.label() == "continue"};
+        }
+        err.raise(@reader.error(node, "${node.label()} outside a loop."));
+    }
+    def handler_block(node : Tree, outer : ControlScope?) -> HandlerSite {
+        parts = node.children();
+        clauses = @reader.handler_clauses(parts.[3]);
+        bindings = self.handler_bindings(clauses, parts.[1]);
+        outside = @bindings.handlers();
+        inside = effective_handlers(outside).copy();
+        for binding in bindings {
+            effect = binding.effect();
+            slot = handler_index(inside, effect.name());
+            if slot is i32 { inside.[slot] = effect; }
+            else { inside.append(effect); }
+        }
+        channel = self.continuation_channel(bindings, inside);
+        scope = HandlerScope{outer, bindings, inside, channel};
+        for fn in installation_api() { @module.declare_external(fn); }
+        handled = parts.[1];
+        uses = @reader.references(handled);
+        initial = [] of LocalWrite;
+        for write in uses.writes() {
+            if write is not Definition or not write.inside(handled) { continue; }
+            slot = self.handler_slot(node, write);
+            if slot is LocalWrite { initial.append(slot); }
+        }
+        // A handler can abort before a write, but never jumps back across it.
+        // Keep the slot so the write can supply the type of an initial nil.
+        Refinements{@reader}.widen(handled, nil);
+        assigned_locals = @names.assigned(uses.changes(handled));
+        locals = @names.variables();
+        for var in locals {
+            typ = var.typ();
+            if typ is not BufferType and typ is not NamedType { continue; }
+            if outer is ControlScope and outer.in_loop() { scope.observe(var); }
+            else { if self.live_after(uses, node, var) { scope.observe(var); } }
+        }
+        assigned = @reader.fields().save();
+        @names.rebind(locals.copy());
+        prior_start = @names.block_start();
+        @names.block_start() = @locals.size();
+        @bindings.use_handlers(scope.inside());
+        for binding in bindings { @names.shadow(binding.effect().name(), nil); }
+        body = ResolvedBlock{node, 1};
+        if handled is Tree and handled.label() == "handled_block" {
+            body = self.read_block(node, handled.children().[0], scope);
+        }
+        else {
+            single = @reader.tree(handled, "handled_expression");
+            expr = single.children().[0];
+            body.append(self.evaluation(single, expr));
+        }
+        @names.rebind(locals);
+        @names.block_start() = prior_start;
+        @bindings.use_handlers(outside);
+        @reader.fields().restore(assigned);
+        site = HandlerSite{body, scope, assigned_locals};
+        site.initial().extend(initial);
+        return site;
+    }
+    def live_after(uses : References, node : Tree, var : Variable) -> bool {
+        for use in uses.named(var.name()) {
+            if use.token().start() >= node.end() { return true; }
+        }
+        return false;
+    }
+    // An abort can expose either side of an assignment to the enclosing code.
+    // Establish the joined slot before installing the handlers.
+    def handler_slot(node : Tree, write : Definition) -> LocalWrite? {
+        name = write.token();
+        prior = @reader.local(name.text().to_string());
+        if prior is Nil { return nil; }
+        rhs = write.value();
+        typ : ValueType? = nil;
+        if rhs is Tree and rhs.label() == "string" { typ = @module.literal_class(rhs, "String"); }
+        if rhs is Token {
+            other = @reader.local(rhs.text().to_string());
+            if other is Variable { typ = other.typ(); }
+        }
+        if typ is Nil or prior.typ() is NilType { return nil; }
+        if accepts_value(@module.imports(), typ, prior.typ()) { return nil; }
+        joined = UnionType{prior.typ(), typ};
+        slot = @reader.slot(prior.name(), @locals.size(), joined);
+        @locals.append(slot);
+        @names.shadow(prior.name(), slot);
+        input = ValueSite{name, @reader.union_value(name, prior, joined)};
+        return LocalWrite{node, slot, input};
+    }
+    def handler_bindings(clauses : Array[Tree], body : Syntax) -> Array[HandlerBinding] {
+        bindings = Array[HandlerBinding]{clauses.size()};
+        names = SwissSet[String]{};
+        for clause in clauses {
+            parts = clause.children();
+            name = @reader.name(parts.[-2]);
+            if not names.insert(name) { @reader.fail(clause, "Duplicate handler '${name}'."); }
+            site = parts.[-1];
+            bindings.append(self.installation(name, site, body));
+        }
+        return bindings;
+    }
+    def continuation_channel(bindings : Array[HandlerBinding], inside : Handlers) -> String? {
+        name : String? = nil;
+        for binding in bindings {
+            if binding.owner() is Nil { continue; }
+            if name is String { return nil; }
+            name = binding.effect().name();
+        }
+        if name is Nil { return nil; }
+        for effect in inside {
+            if effect.name() == name { continue; }
+            typ = effect.typ();
+            if typ is NamedType and CaptureOwner{}.resumable(@module, typ) { return nil; }
+        }
+        return name;
+    }
+    def installation(name : String, site : Syntax, body : Syntax) -> HandlerBinding {
+        value = self.binding_value(name, site);
+        typ = value.typ();
+        if typ is not NamedType and typ.width() <= 0 {
+            @reader.fail(site, "Invalid handler type.");
+        }
+        path = @reader.region_name(site);
+        if value is PlacedResult {
+            dest = value.destination();
+            if dest is CallerResult or dest is ResultRoot { path = "ret"; }
+        }
+        effect = LocalHandler{@module, name, typ, path};
+        effect.body() = body;
+        outside = effective_handlers(@bindings.handlers());
+        parent = handler_index(outside, name);
+        if parent is i32 {
+            effect.parent() = outside.[parent];
+            self.check_parent(site, effect, outside.[parent]);
+        }
+        storage = @reader.private_handler_storage(value);
+        if storage is TrackedRegion {
+            effect.mark_private();
+            if value is Variable { effect.local() = value; }
+            @bindings.install(effect.region_name(), storage);
+        }
+        root = @reader.inner(site);
+        literal = root is Tree and root.label() == "function_literal";
+        if literal and value is PlacedResult and self.wraps_callback(value) {
+            effect.mark_private();
+            @bindings.install(effect.region_name(), value.destination());
+        }
+        owner : RegionSource? = nil;
+        retains = false;
+        if typ is NamedType {
+            capture = CaptureOwner{};
+            if parent is i32 { capture.channel() = name; }
+            capture.resumable(@module, typ);
+            if capture.unknown() { capture = self.capture_view(effect, body, capture); }
+            if capture.found() { owner = self.capture_source(typ, capture); }
+            retains = capture.retains();
+            if owner is StoredRegion and retains { effect.capture(capture.path()); }
+            if owner is ParentRegion and parent is i32 { effect.forward(); }
+        }
+        binding = HandlerBinding{effect, ValueSite{site, value}, owner, retains};
+        if typ is NamedType and @module.selectors(typ).region_start() == 0 { binding.fieldless(); }
+        return binding;
+    }
+    // When the whole block is a call without operands, the callee's handler
+    // row is the complete interface through which it can suspend.
+    def capture_view(effect : LocalHandler, body : Syntax, all : CaptureOwner) -> CaptureOwner {
+        if body is not Tree or body.label() != "handled_expression" { return all; }
+        call = @reader.inner(body.children().[0]);
+        if call is not Tree or call.label() != "call" { return all; }
+        if not @reader.argument_nodes(call.children().[2]).is_empty() { return all; }
+        head = @reader.inner(call.children().[0]);
+        if head is not Token or @reader.local(head.text().to_string()) is Variable { return all; }
+        fn = @module.find_function(head, head.text().to_string());
+        if fn is Nil { return all; }
+        row = effective_handlers(fn.handlers());
+        slot = handler_index(row, effect.name());
+        capture = CaptureOwner{};
+        if effect.parent() is HandlerType { capture.channel() = effect.name(); }
+        if slot is Nil { return capture; }
+        typ = row.[slot].typ();
+        if typ is NamedType { capture.view() = @module.selectors(typ); }
+        actual = effect.typ();
+        if actual is NamedType { capture.resumable(@module, actual); }
+        return capture;
+    }
+    def wraps_callback(value : PlacedResult) -> bool {
+        made = value.value();
+        if made is not Construction { return false; }
+        params = made.slot().signature().params();
+        return params.size() == 1 and params.[0].typ() is FunctionType;
+    }
+    def check_parent(site : Syntax, effect : LocalHandler, parent : HandlerType) {
+        if @reader.is_entry() or effect.typ().is_value() or parent.typ().is_value() { return; }
+        (child, previous) = (effect.region_name(), parent.region_name());
+        if not @reader.incoming_path(child) or not @reader.incoming_path(previous) { return; }
+        allowed = @bindings.permissions();
+        if allowed is Nil { return; }
+        if CallRelations{"self", allowed.rules()}.permits(child, previous, false) { return; }
+        @reader.fail(site, "Missing region relationship: ${child} holds ${previous}.");
+    }
+    def capture_source(typ : NamedType, capture : CaptureOwner) -> RegionSource {
+        bindings = @bindings;
+        if bindings is ProgramBindings and capture.retains() {
+            return EnclosingRegion{bindings.storage()};
+        }
+        return capture.storage(@module, typ);
+    }
+    def binding_value(name : String, site : Syntax) -> Expr {
+        row = effective_handlers(@bindings.handlers());
+        i = handler_index(row, name);
+        if i is i32 {
+            target = row.[i].typ();
+            if target is NamedType { return @reader.conversions().installed_value(site, target); }
+        }
+        return @reader.expression(site);
+    }
+    def taking(node : Tree, outer : ControlScope?) -> ResourceSite {
+        parts = node.children();
+        value = self.resource_expression(parts.[4]);
+        typ = value.typ();
+        annotation = parts.[2];
+        if annotation is Tree and annotation.label() == "annotation" {
+            typ = @reader.value_type(annotation.children().[1]);
+            value = @reader.coerce(parts.[4], value, typ);
+        }
+        methods = resource_methods(@module, parts.[4], self.resource_type(parts.[4], typ));
+        @reader.require_handlers(parts.[4], methods.acquire().signature().handlers());
+        @reader.require_handlers(parts.[4], methods.release().signature().handlers());
+        symbol = @signature.symbol();
+        stem = symbol.slice_bytes(2, symbol.byte_length() - 1);
+        name = @reader.name(parts.[1]);
+        prior = @reader.local(name);
+        local = @reader.slot(name, @locals.size(), typ);
+        scope = ResourceScope{outer, methods, "_release_${stem}_${local.slot()}"};
+        confined = false;
+        if value is PlacedResult and typ is NamedType {
+            confined = self.confined_resource(value, name, parts.[5]);
+        }
+        if value is PlacedResult and (confined or self.private_resource(value)) {
+            for api in local_region_api() { @module.declare_external(api); }
+            value = PlacedResult{value.value(), scope.storage()};
+        }
+        if value is PlacedResult {
+            local = self.resource_local(local, value, parts.[5]);
+        }
+        if local is ResourceLocal and value is PlacedResult {
+            if confined { local.allocation().confine(); }
+            value = PlacedResult{value.value(), local.allocation()};
+        }
+        @locals.append(local);
+        Assignments{@reader}.remember(local, value);
+        outer_count = @names.variables().size();
+        @names.shadow(name, local);
+        if local is not ResourceLocal and value is Field {
+            Assignments{@reader}.remember_value(local, value, parts.[4]);
+        }
+        if local is not ResourceLocal and value is PlacedResult {
+            @reader.replace(AllocatedLocal{name, local.slot(), typ, value.destination()});
+        }
+        uniform = @reader.uniform_storage(value);
+        if uniform is Destination {
+            @reader.replace(UniformLocal{name, local.slot(), typ, uniform});
+        }
+        if value is MethodCall and value.typ() is NamedType {
+            @reader.replace(MethodLocal{local, value, parts.[4]});
+        }
+        if value is MethodLocal {
+            @reader.replace(MethodLocal{local, value});
+        }
+        body = self.read_block(node, parts.[5], scope);
+        @names.shadow(name, prior);
+        @names.edit().truncate(outer_count);
+        return ResourceSite{body, scope, local, ValueSite{parts.[4], value}};
+    }
+    def resource_expression(node : Syntax) -> Expr {
+        if not @reader.isolated() or @reader.temporary() is Destination {
+            return @reader.expression(node);
+        }
+        return @reader.expression_in(node, @bindings.routine_region().select());
+    }
+    def confined_resource(value : PlacedResult, name : String, body : Syntax) -> bool {
+        ctor = value.value();
+        typ = value.typ();
+        if typ is not NamedType or ctor is not Construction { return false; }
+        if ctor.slot().signature().reference_inputs() != 0 { return false; }
+        uses = @reader.uses(@reader.references(body), typ, name);
+        return uses.confined(body, false);
+    }
+    def private_resource(value : PlacedResult) -> bool {
+        if value.destination() is not TrackedRegion { return false; }
+        made = value.value();
+        if made is not Construction { return false; }
+        if made.slot().signature().reference_inputs() != 0 { return false; }
+        for effect in effective_handlers(@bindings.handlers()) {
+            if effect is LocalHandler and effect.retains() { return true; }
+        }
+        return false;
+    }
+    def resource_local(v : Variable, value : PlacedResult, body : Syntax) -> Variable {
+        if @reader.references(body).assigns(body, v.name()) { return v; }
+        allocation = resource_scope(@module, value, @bindings.handlers());
+        if allocation is Nil { return v; }
+        return ResourceLocal{v.name(), v.slot(), v.typ(), allocation};
+    }
+    def resource_type(site : Syntax, typ : ValueType) -> NamedType {
+        if typ is TypeParameter { return @reader.bound_view(typ, MethodUse{site, "release", 0}); }
+        return nominal(@reader, site, typ);
+    }
+    def evaluation(site : Tree, node : Syntax) -> EffectSite {
+        call = @reader.inner(node);
+        if call is not Tree or call.label() != "call" {
+            return Discard{site, node, @reader.expression(node)};
+        }
+        if @reader.raises(call) {
+            return AbortSite{site, node, RaiseReader{@reader}.read(call.children().[2])};
+        }
+        member = @reader.inner(call.children().[0]);
+        if member is Tree and member.label() == "member" {
+            effect = @reader.handler(@reader.inner(member.children().[0]));
+            if effect is HandlerType { return self.effect(site, call, member, effect); }
+        }
+        return Discard{site, node, @reader.expression(node)};
+    }
+    def effect(site : Tree, call : Tree, member : Tree, effect : HandlerType) -> EffectSite {
+        name = @reader.name(member.children().[2]);
+        action = HandlerCalls{@reader}.statement(effect, name, call);
+        if action is Suspension { return Discard{site, call, action}; }
+        return AbortSite{site, call, action, @signature.native_result()};
+    }
+    def observe_callback(site : Syntax, result : ValueType) {
+        sig = @signature;
+        if sig is InferredLiteral {
+            sig.observe(result);
+            return;
+        }
+        if not result.is_void() { @reader.fail(site, "Expected a void callback result."); }
+    }
+    def exit_statement(node : Tree, scope : ControlScope?) -> ReturnSite {
+        self.record_return(node);
+        @reader.fields().require_all(@module, node);
+        result = node.children().[1];
+        observed = @signature;
+        if observed is InferredLiteral {
+            empty = result is Tree and result.label() == "no_expression";
+            if empty { observed.observe(ValueType{0}); }
+            if empty { return ReturnSite{node, nil, nil, nil}; }
+            value = @reader.tree(result, "optional_expression").children().[0];
+            observed.observe(@reader.expression(value).typ());
+            return ReturnSite{node, nil, nil, nil};
+        }
+        typ = @signature.result();
+        if typ.is_void() and result is Tree and result.label() == "optional_expression" {
+            reason = "This routine has no return type.";
+            hint = Advice{"Remove the value or declare a return type with '->'."};
+            @reader.explain(result, reason, hint);
+        }
+        if typ.is_void() { return ReturnSite{node, scope, nil, nil}; }
+        if result is Tree and result.label() == "no_expression" {
+            message = "Expected a return value of type ${typ.display()}.";
+            err.raise(@reader.return_error(node, message, nil));
+        }
+        value = @reader.tree(result, "optional_expression").children().[0];
+        @bindings.returning() = true;
+        expr = ReturnChecker{@reader}.read(value, typ);
+        @bindings.returning() = false;
+        fn = @signature;
+        native = fn.native_result();
+        if native.ir_type() != expr.typ().ir_type() { expr = WidenedResult{expr, native}; }
+        return ReturnSite{node, scope, value, expr};
+    }
+    def record_return(node : Tree) {
+        if @reader.is_entry() { @reader.fail(node, "Return outside a routine."); }
+        @returns.mark_return();
+    }
+    def conditional(node : Tree, scope : ControlScope?) -> BranchSite {
+        parts = node.children();
+        test = self.condition(parts.[1]);
+        outer = @names.variables();
+        before = @reader.fields().save();
+        body = self.guarded(parts.[2], node, scope, true);
+        positive = @names.variables();
+        @names.rebind(outer);
+        yes = @reader.fields().save();
+        then_stops = body.exits();
+        @reader.fields().restore(before);
+        other = ResolvedBlock{node, 0};
+        tail = parts.[3];
+        if tail is Tree and tail.label() == "otherwise" {
+            block = tail.children().[1];
+            other = self.guarded(block, node, scope, false);
+        }
+        else {
+            @names.rebind(outer.copy());
+            Refinements{@reader}.branch(parts.[1], false);
+        }
+        else_stops = other.exits();
+        both = not then_stops and not else_stops;
+        if both { @reader.fields().intersect(yes); }
+        if else_stops { @reader.fields().restore(yes); }
+        writes : Set[String]? = nil;
+        branch = BranchSite{ValueSite{parts.[1], test}, body, other};
+        for (i, local) in outer.enumerate() {
+            left = positive.[i];
+            right = @names.variables().[i];
+            separate = left.slot() != right.slot() and left.width() > 0 and right.width() > 0;
+            if both and separate { outer.[i] = self.merge_scalars(branch, local, left, right); }
+            if both and separate { continue; }
+            merged = left;
+            distinct = both and left.typ() != right.typ();
+            if distinct { merged = self.join_local(local, left, right); }
+            lost = both and merged is KnownLocal and not merged.agrees(left);
+            lost = lost or (both and merged is KnownLocal and not merged.agrees(right));
+            if then_stops { merged = right; }
+            outer.[i] = merged;
+            joined : Variable? = nil;
+            if both { joined = self.branch_binding(merged.typ(), left, right); }
+            owned = left is OwnedLocal or left is LocalAlternatives;
+            merge = both and left.typ() == right.typ() and owned;
+            if merge and writes is Nil { writes = @reader.references(node).changes(node); }
+            replace = merge and writes is Set[String] and writes.contains(local.name());
+            if replace { joined = LocalAlternatives.join(left, right); }
+            if joined is Variable { outer.[i] = joined; }
+            if joined is Variable { continue; }
+            if not lost { continue; }
+            if writes is Nil { writes = @reader.references(node).changes(node); }
+            outer.[i] = @locals.[local.slot()];
+            unchanged = left.typ() == local.typ() and right.typ() == local.typ();
+            if unchanged and not writes.contains(local.name()) { outer.[i] = local; }
+        }
+        @names.rebind(outer);
+        return branch;
+    }
+    def merge_scalars(branch : BranchSite, old : Variable, a : Variable, b : Variable) -> Variable {
+        typ = @reader.union_type(branch.test(), a.typ(), b.typ());
+        dest = old;
+        if old.typ() != typ {
+            dest = Variable{old.name(), @locals.size(), typ};
+            @locals.append(dest);
+        }
+        self.move(branch.yes(), a, dest);
+        self.move(branch.no(), b, dest);
+        return dest;
+    }
+    def move(block : ResolvedBlock, src : Variable, dest : Variable) {
+        if src.slot() == dest.slot() { return; }
+        site = block.owner();
+        input = @reader.coerce(site, src, dest.typ());
+        block.append(LocalWrite{site, dest, ValueSite{site, input}});
+    }
+    def branch_binding(typ : ValueType, left : Variable, right : Variable) -> Variable? {
+        constructed = left is ConstructedLocal or right is ConstructedLocal;
+        if not constructed and left is not NarrowedLocal { return nil; }
+        storage = @locals.[left.slot()];
+        pair = self.join_origins(storage, left.binding(), right.binding());
+        if pair is Nil or pair.typ() == typ { return pair; }
+        return NarrowedLocal{pair, typ, storage};
+    }
+    def join_origins(local : Variable, left : Variable, right : Variable) -> JoinedLocal? {
+        if right is ConstructedLocal and left is not ConstructedLocal {
+            return self.join_origins(local, right, left);
+        }
+        if left is not ConstructedLocal { return nil; }
+        if right is not RegionLocal and right is not RetainedLocal { return nil; }
+        return JoinedLocal{local, right, left};
+    }
+    // Joining branches can keep an earlier non-nil refinement.
+    def join_local(before : Variable, left : Variable, right : Variable) -> Variable {
+        imports = @module.imports();
+        if accepts_value(imports, left.typ(), right.typ()) { return right; }
+        if accepts_value(imports, right.typ(), left.typ()) { return left; }
+        storage = @locals.[before.slot()];
+        if storage.typ() == before.typ() { return storage; }
+        if not accepts_value(imports, left.typ(), before.typ()) { return storage; }
+        if accepts_value(imports, right.typ(), before.typ()) { return before; }
+        return storage;
+    }
+    def for_loop(node : Tree, outer : ControlScope?) -> ForSite {
+        target = LoopTarget{node.start(), node.end()};
+        scope = ForScope{target, outer, @locals.size(), @reader.enclosing_storage()};
+        loop = ForLoop{@reader, node, scope};
+        (previous, isolated) = (@reader.temporary(), @reader.isolated());
+        site = loop.resolve();
+        self.read_loop_body(self.remaining(loop.statements()), scope, site);
+        // A scalar loop can introduce the routine's first private allocation.
+        if loop.scalar() and not isolated and previous is Nil { previous = @reader.temporary(); }
+        @reader.isolated() = isolated;
+        @reader.place_in(previous);
+        return site;
+    }
+    def read_loop_body(nodes : Nodes, loop : ForScope, site : ForSite) {
+        // The iteration variables now have their element types. Widen before
+        // reading any statement that can execute on a later iteration.
+        types = Refinements{@reader};
+        for node in nodes { types.widen(node, site.carried()); }
+        outside = Locals{@names.variables().size()};
+        for var in @names.variables() {
+            prior = var;
+            if var is LoopLocal { prior = var.initial(); }
+            if loop.protects(prior.slot()) { outside.append(var); }
+        }
+        saved = @reader.fields().save();
+        prior_start = @names.block_start();
+        @names.block_start() = @locals.size();
+        self.sequence(nodes, loop, site.body());
+        @names.rebind(outside);
+        @names.block_start() = prior_start;
+        @reader.fields().restore(saved);
+    }
+    def sequence(nodes : Nodes, outer : ControlScope?, body : ResolvedBlock) {
+        for node in nodes { body.append(self.statement(node, outer)); }
+    }
+    def while_loop(node : Tree, outer : ControlScope?) -> WhileSite {
+        parts = node.children();
+        scope = WhileScope{LoopTarget{node.start(), node.end()}, outer, parts.[2]};
+        types = Refinements{@reader};
+        types.widen(scope.body(), scope.carried());
+        types.visit(parts.[1], true, scope);
+        test = self.condition(parts.[1]);
+        saved = @reader.fields().save();
+        locals = @names.variables();
+        body = self.guarded(scope.body(), node, scope, true);
+        @names.rebind(locals);
+        @reader.fields().restore(saved);
+        return WhileSite{body, ValueSite{parts.[1], test}, scope};
+    }
+    def condition(node : Syntax) -> Expr {
+        return @reader.scalar_value(node, ValueType{1});
+    }
+    def guarded(node : Syntax, test : Tree, ctx : ControlScope?, yes : bool) -> ResolvedBlock {
+        before = @names.variables();
+        @names.rebind(before.copy());
+        Refinements{@reader}.branch(test.children().[1], yes);
+        if yes and test.label() == "if" {
+            check_reachable(@reader, test, before, @names.variables());
+        }
+        prior_start = @names.block_start();
+        @names.block_start() = @locals.size();
+        prior_branch = @names.branch();
+        @names.branch() = test.label() == "if" and (ctx is Nil or not ctx.in_loop());
+        body = self.read_block(test, node, ctx);
+        @names.branch() = prior_branch;
+        @names.block_start() = prior_start;
+        return body;
+    }
+    def read_block(owner : Tree, node : Syntax, ctx : ControlScope?) -> ResolvedBlock {
+        stmts = self.remaining(@reader.statements(node));
+        body = ResolvedBlock{owner, stmts.size()};
+        for stmt in stmts { body.append(self.statement(stmt, ctx)); }
+        return body;
+    }
+    def remaining(nodes : Nodes) -> Nodes {
+        omitted = @omitted;
+        if omitted is Nil { return nodes; }
+        kept = Nodes{nodes.size()};
+        for node in nodes { if not omitted.contains(node.start()) { kept.append(node); } }
+        return kept;
+    }
+}

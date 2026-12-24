@@ -1,0 +1,8 @@
+import api;
+
+class Consumer {
+    @api : Api
+
+    def init(@api : Api)
+
+}

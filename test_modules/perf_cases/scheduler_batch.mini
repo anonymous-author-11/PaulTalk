@@ -1,0 +1,23 @@
+import io, array, queue_scheduler;
+
+class Counter {
+    @count : i64
+    getter @count
+
+    def init() { @count = 0; }
+    def add() { @count = @count + 1; }
+}
+
+def work(counter : Counter) {
+    sched.yield();
+    counter.add();
+}
+
+queue = QueueScheduler{};
+counter = Counter{};
+inputs = [] of Counter;
+for i in 0..32 { inputs.append(counter); }
+submitted = 0;
+for group in 0..16000 { submitted = submitted + queue.run(work, inputs, 8); }
+IO.print(submitted);
+IO.print(counter.count());

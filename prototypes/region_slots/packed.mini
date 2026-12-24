@@ -1,0 +1,49 @@
+import index;
+import io.chunk_writer.bytes_at;
+
+no_export memcmp;
+extern def memcmp(left : Buffer[u8], right : Buffer[u8], size : i64) -> i32 ~> no_alias
+
+// Offsets delimit sorted UTF-8 spellings in one allocation. A trailing dot
+// asks for the first descendant, which is adjacent to the insertion point.
+class PackedLookup extends Lookup {
+    @bytes : Buffer[u8]
+    @offsets : Buffer[i32]
+    @count : i32
+
+    def init(paths : Indexed[String]) {
+        @count = paths.size();
+        if @count == i32.max() { err.raise("Too many region paths."); }
+        @offsets = Buffer.new(@count + 1);
+        size = 0;
+        for (i, path) in paths.enumerate() {
+            width = path.byte_length();
+            if width > i32.max() - size { err.raise("Region names are too large."); }
+            size = size + width;
+            @offsets.[i + 1] = size;
+        }
+        @bytes = Buffer.new(Math.max(1, size));
+        for (i, path) in paths.enumerate() {
+            @bytes.copy_from(path.c_string(), 0, @offsets.[i], path.byte_length());
+        }
+    }
+    def get(path : String) -> i32? {
+        (bytes, size) = (path.c_string(), path.byte_length());
+        (first, last) = (0, @count);
+        while first < last {
+            mid = first + (last - first) / 2;
+            start = @offsets.[mid];
+            width = @offsets.[mid + 1] - start;
+            order = memcmp(bytes_at(@bytes, start), bytes, Math.min(width, size) as i64);
+            if order < 0 or (order == 0 and width < size) { first = mid + 1; }
+            else { last = mid; }
+        }
+        if first == @count { return nil; }
+        start = @offsets.[first];
+        width = @offsets.[first + 1] - start;
+        if width < size { return nil; }
+        if width != size and (size == 0 or bytes.[size - 1] != 46) { return nil; }
+        if memcmp(bytes_at(@bytes, start), bytes, size as i64) != 0 { return nil; }
+        return first;
+    }
+}

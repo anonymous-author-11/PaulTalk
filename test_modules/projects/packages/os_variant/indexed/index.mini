@@ -1,0 +1,1 @@
+def index_value() -> i32 { return 12; }

@@ -1,0 +1,69 @@
+class Seq[T] { def init() {} }
+class Item { def init() {} }
+class First extends Item, Seq[Item] { def init() {} }
+class Second extends Seq[Item], Item { def init() {} }
+class Node extends Seq[Node] { def init() {} }
+
+class Picker[T] {
+    def init() {}
+    def pick(value : T) -> i32 { return 1; } ~> no_alias
+    def pick(value : Seq[T]) -> i32 { return 2; } ~> no_alias
+    def Self.select(value : T) -> i32 { return 1; }
+    def Self.select(value : Seq[T]) -> i32 { return 2; }
+}
+
+class Derived[A, B] extends Picker[B] {}
+class Inferred[T] {
+    def init() {}
+    def pick[U](value : U) -> i32 { return 3; } ~> no_alias
+    def pick(value : Seq[T]) -> i32 { return 4; } ~> no_alias
+}
+class Nested[T] {
+    def init() {}
+    def pick[U](value : Seq[U]) -> i32 { return 5; } ~> no_alias
+    def pick(value : T) -> i32 { return 6; } ~> no_alias
+}
+class PairPick {
+    def init() {}
+    def pick(left : Item, right : Seq[Item]) -> i32 { return 7; } ~> no_alias
+    def pick(left : Seq[Item], right : Item) -> i32 { return 8; } ~> no_alias
+}
+def broad(value : Object) -> i32 { return Picker[Object]{}.pick(value); }
+
+print(Picker[i8]{}.pick(Seq[i8]{}));
+print(Picker[Seq[i8]]{}.pick(Seq[i8]{}));
+print(Picker[Seq[i8]]{}.pick(Seq[Seq[i8]]{}));
+print(Picker[Item]{}.pick(First{}));
+print(Picker[Item]{}.pick(Second{}));
+print(Picker[Node]{}.pick(Node{}));
+print(Picker[i8].select(Seq[i8]{}));
+print(Derived[i64, i8]{}.pick(Seq[i8]{}));
+print(Derived[i64, i8].select(Seq[i8]{}));
+print(Inferred[i8]{}.pick(1 as i8));
+print(Inferred[i8]{}.pick(Seq[i8]{}));
+print(Nested[i8]{}.pick(Seq[i64]{}));
+print(Nested[Seq[i8]]{}.pick(Seq[i8]{}));
+print(PairPick{}.pick(First{}, First{}));
+print(PairPick{}.pick(Second{}, First{}));
+print(broad(Seq[i8]{}));
+print(broad(Seq[Object]{}));
+
+class Covariant[+T] { def init() {} }
+class CovariantPick {
+    def init() {}
+    def pick(value : Covariant[Item]) -> i32 { return 9; } ~> no_alias
+    def pick(value : Covariant[First]) -> i32 { return 10; } ~> no_alias
+}
+def covariant(value : Covariant[Item]) -> i32 { return CovariantPick{}.pick(value); }
+
+print(covariant(Covariant[First]{}));
+print(covariant(Covariant[Item]{}));
+
+class Many[T] extends Seq[T] {}
+class Values extends Many[i32] {}
+class GenericPick {
+    def init() {}
+    def pick[T](value : Seq[T]) -> i32 { return 11; }
+    def pick[T](value : Many[T]) -> i32 { return 12; }
+}
+print(GenericPick{}.pick(Values{}));

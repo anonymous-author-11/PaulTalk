@@ -1,0 +1,82 @@
+--- a/coro_runtime.ll
++++ b/coro_runtime.ll
+@@ -1191,7 +1191,17 @@
+   br i1 %fresh, label %create, label %reuse
+ create:
+   %size = ptrtoint ptr getelementptr (%effect_body, ptr null, i32 1) to i64
+-  %created = call noalias ptr @Allocate(ptr %region, i64 %size)
++  %extent = add i64 %size, 32
++  %ref = call noalias ptr @Allocate(ptr %region, i64 %extent)
++  %created = getelementptr i8, ptr %ref, i64 32
++  store ptr @coro_typ, ptr %ref
++  %address = getelementptr i8, ptr %ref, i32 8
++  store ptr %created, ptr %address
++  %region_id = call i32 @RegionId(ptr %region)
++  %slot_id = getelementptr i8, ptr %ref, i32 28
++  store i32 %region_id, ptr %slot_id
++  %start_offset = getelementptr i8, ptr %ref, i32 24
++  store i32 10, ptr %start_offset
+   call void @effect_bind_body(ptr %created, ptr %binding, ptr %region)
+   ret ptr %created
+ reuse:
+@@ -1251,7 +1261,17 @@
+ define hidden noalias ptr @EffectNewBound(ptr %region, ptr %function, ptr %start, i64 %arguments_size) alwaysinline {
+   %header_size = ptrtoint ptr getelementptr (%effect_job, ptr null, i32 1) to i64
+   %size = add i64 %header_size, %arguments_size
+-  %job = call noalias ptr @Allocate(ptr %region, i64 %size)
++  %extent = add i64 %size, 32
++  %ref = call noalias ptr @Allocate(ptr %region, i64 %extent)
++  %job = getelementptr i8, ptr %ref, i64 32
++  store ptr @coro_typ, ptr %ref
++  %address = getelementptr i8, ptr %ref, i32 8
++  store ptr %job, ptr %address
++  %region_id = call i32 @RegionId(ptr %region)
++  %slot_id = getelementptr i8, ptr %ref, i32 28
++  store i32 %region_id, ptr %slot_id
++  %start_offset = getelementptr i8, ptr %ref, i32 24
++  store i32 10, ptr %start_offset
+   ; Ordinary suspensions have even progress; -1 denotes completion, -3 an unstarted function.
+   store i64 -3, ptr %job, !tbaa !32
+   %entry = getelementptr %effect_job, ptr %job, i32 0, i32 1
+@@ -3672,3 +3692,6 @@
+ !905 = !{!904, !904, i64 0}
+ !906 = !{!"tail dispatch", !1, i64 0}
+ !907 = !{!906, !906, i64 0}
++
++@coro_typ = external constant i8
++declare i32 @RegionId(ptr)
+--- a/compaction.ll
++++ b/compaction.ll
+@@ -318,7 +318,8 @@
+ read:
+   %data = getelementptr ptr, ptr %value, i32 1
+   %p = load ptr, ptr %data, align 1
+-  %block = call ptr @segment_for(ptr %pass, ptr %p)
++  %base = getelementptr i8, ptr %p, i64 -32
++  %block = call ptr @segment_for(ptr %pass, ptr %base)
+   %local = icmp ne ptr %block, null
+   br i1 %local, label %copy, label %exit
+ copy:
+@@ -326,7 +327,10 @@
+   %unknown = icmp eq ptr %layout, null
+   br i1 %unknown, label %fail, label %forward
+ forward:
+-  %moved = call ptr @forward(ptr %pass, ptr %p, ptr %layout, ptr null)
++  %copy_base = call ptr @forward(ptr %pass, ptr %base, ptr %layout, ptr null)
++  %moved = getelementptr i8, ptr %copy_base, i64 32
++  %self = getelementptr ptr, ptr %copy_base, i32 1
++  store ptr %moved, ptr %self, align 8
+   br i1 %publish, label %update, label %exit
+ update:
+   store ptr %moved, ptr %data, align 1
+@@ -428,7 +432,9 @@
+   %prefix = load i32, ptr %layout
+   %start = zext i32 %prefix to i64
+   %first = getelementptr i32, ptr %layout, i32 1
+-  %done = call i1 @trace_fields(ptr %pass, ptr %data, i64 %size, i64 %start, ptr %first, ptr %data)
++  %record = getelementptr i8, ptr %data, i64 32
++  %fields_size = sub i64 %size, 32
++  %done = call i1 @trace_fields(ptr %pass, ptr %record, i64 %fields_size, i64 %start, ptr %first, ptr %record)
+   ret i1 %done
+ buffer:
+   %ok = call i1 @trace_elements(ptr %pass, ptr %data, i64 %size, ptr %layout, ptr %params)

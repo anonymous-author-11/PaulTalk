@@ -1,0 +1,238 @@
+import classes.member_signature;
+
+// These descriptions keep class arguments separate from declaration syntax.
+// Context-sensitive operators still use the ordinary type reader when bound.
+class TypeRecipe {
+
+    abstract def resolve(view : ClassScope) -> ValueType
+
+}
+
+class FixedType extends TypeRecipe {
+    @type : ValueType
+
+    def init(@type : ValueType) {}
+    def resolve(view : ClassScope) -> ValueType { return @type; }
+
+}
+
+class ArgumentType extends TypeRecipe {
+    @index : i32
+
+    def init(@index : i32) {}
+
+    def resolve(view : ClassScope) -> ValueType {
+        owner = view.typ();
+        if owner is AppliedType { return owner.argument(@index); }
+        err.raise("Missing class type arguments.");
+    }
+}
+
+class CurrentType extends TypeRecipe {
+
+    def init() {}
+    def resolve(view : ClassScope) -> ValueType { return view.typ(); }
+
+}
+
+class ContextType extends TypeRecipe {
+    @site : Syntax
+
+    def init(@site : Syntax) {}
+    def resolve(view : ClassScope) -> ValueType { return view.value_type(@site); }
+
+}
+
+class TypeRecipes extends Array[TypeRecipe] {
+    def resolve(view : ClassScope) -> TypeArgs {
+        result = TypeArgs{self.size()};
+        for recipe in self { result.append(recipe.resolve(view)); }
+        return result;
+    }
+}
+
+class AppliedRecipe extends TypeRecipe {
+    @head : NamedType
+    @arguments : TypeRecipes
+
+    def init(@head : NamedType, @arguments : TypeRecipes) {}
+
+    def resolve(view : ClassScope) -> ValueType {
+        return bound_application(@head, @arguments.resolve(view));
+    }
+}
+
+class BufferRecipe extends TypeRecipe {
+    @element : TypeRecipe
+
+    def init(@element : TypeRecipe) {}
+    def resolve(view : ClassScope) -> ValueType { return BufferType{@element.resolve(view)}; }
+
+}
+
+class TupleRecipe extends TypeRecipe {
+    @elements : TypeRecipes
+
+    def init(@elements : TypeRecipes) {}
+    def resolve(view : ClassScope) -> ValueType { return TupleType{@elements.resolve(view)}; }
+
+}
+
+class NullableRecipe extends TypeRecipe {
+    @site : Syntax
+    @element : TypeRecipe
+
+    def init(@site : Syntax, @element : TypeRecipe) {}
+
+    def resolve(view : ClassScope) -> ValueType {
+        return view.nullable_type(@site, @element.resolve(view));
+    }
+}
+
+class UnionRecipe extends TypeRecipe {
+    @site : Syntax
+    @left : TypeRecipe
+    @right : TypeRecipe
+
+    def init(@site : Syntax, @left : TypeRecipe, @right : TypeRecipe) {}
+
+    def resolve(view : ClassScope) -> ValueType {
+        return view.union_type(@site, @left.resolve(view), @right.resolve(view));
+    }
+}
+
+class ParameterTemplate {
+    @name : String
+    @abi : String
+    @site : Syntax
+    @type : TypeRecipe
+    getters @name, @abi, @site, @type
+
+    def init(@name : String, @abi : String, @site : Syntax, @type : TypeRecipe) {}
+
+}
+
+class MemberTemplate {
+    @node : Tree
+    @parameters : Array[ParameterTemplate]
+    @result : TypeRecipe
+    getters @node, @parameters, @result
+
+    def init(@node : Tree, @parameters : Array[ParameterTemplate], @result : TypeRecipe) {}
+
+    def site() -> Syntax {
+        node = @node.children().[8];
+        if node is Tree and node.label() == "result" { return node.children().[1]; }
+        return node;
+    }
+}
+
+class RecipeReader {
+    @view : ClassScope
+    @parameters : Array[String]
+    getter @view
+
+    def init(@view : ClassScope) { @parameters = formal_names(@view, @view.node()); }
+
+    def signature(method : MethodDecl) -> MemberTemplate {
+        nodes = @view.parameter_nodes(method.params(), true);
+        parameters = Array[ParameterTemplate]{nodes.size()};
+        for node in nodes { parameters.append(self.parameter(node)); }
+        result = method.result();
+        if result is Tree and result.label() == "no_result" {
+            return MemberTemplate{method.node(), parameters, FixedType{ValueType{0}}};
+        }
+        site = @view.tree(result, "result").children().[1];
+        return MemberTemplate{method.node(), parameters, self.read(site)};
+    }
+    def parameter(node : Syntax) -> ParameterTemplate {
+        if node is Tree and node.label() == "ordinary_parameter" { node = node.children().[0]; }
+        field = node is Tree and node.label() == "field_parameter";
+        label = "parameter";
+        if field { label = "field_parameter"; }
+        parts = @view.tree(node, label).children();
+        name = @view.spelling(parts.[0]);
+        if field { name = @view.field_token(parts.[0]); }
+        site = parts.[2];
+        abi = parameter_spelling(@view, site);
+        return ParameterTemplate{name, abi, site, self.read(site)};
+    }
+    def receiver(node : Syntax) -> Bool {
+        root = @view.inner(node);
+        return root is Token and root.text() == "Self";
+    }
+    def depends(node : Syntax) -> Bool {
+        if node is Token {
+            if node.text() == "Self" { return true; }
+            for name in @parameters { if node.text() == name { return true; } }
+            return false;
+        }
+        if node is Tree { for child in node.children() { if self.depends(child) { return true; } } }
+        return false;
+    }
+    def read(node : Syntax) -> TypeRecipe {
+        root = @view.inner(node);
+        if not self.depends(root) { return FixedType{@view.value_type(root)}; }
+        if root is Token { return self.argument(root); }
+        if root is not Tree { err.raise("Missing type expression."); }
+        if root.label() == "nullable" {
+            return NullableRecipe{root, self.read(root.children().[0])};
+        }
+        if root.label() == "union" {
+            parts = root.children();
+            return UnionRecipe{root, self.read(parts.[0]), self.read(parts.[2])};
+        }
+        if root.label() != "generic_type" { return ContextType{root}; }
+        return self.application(root);
+    }
+    def argument(node : Token) -> TypeRecipe {
+        name = node.text().to_string();
+        if name == "Self" { return CurrentType{}; }
+        index = @parameters.index_of(name);
+        if index is i32 { return ArgumentType{index}; }
+        return FixedType{@view.value_type(node)};
+    }
+    def application(node : Tree) -> TypeRecipe {
+        name = @view.name(node.children().[0]);
+        if name == "Coroutine" or name == "Coro" { return ContextType{node}; }
+        items = type_arguments(@view, node);
+        if name == "Tuple" { return TupleRecipe{self.arguments(items)}; }
+        if name == "Buffer" {
+            if items.size() != 1 { @view.fail(node, "Buffer takes one type argument."); }
+            return BufferRecipe{self.read(items.[0])};
+        }
+        head = @view.named_type(node.children().[0], name, items.size(), [] of String);
+        return AppliedRecipe{nominal(@view, node, head), self.arguments(items)};
+    }
+    def arguments(items : Array[Syntax]) -> TypeRecipes {
+        recipes = TypeRecipes{items.size()};
+        for item in items { recipes.append(self.read(item)); }
+        return recipes;
+    }
+}
+
+class FreeParameters extends TypeVisitor {
+    @present : Bool
+    getter @present
+
+    def init() { @present = false; }
+
+    def visit(typ : ValueType) {
+        if @present { return; }
+        if typ is TypeParameter {
+            @present = true;
+            return;
+        }
+        if typ is ReceiverType {
+            self.visit(typ.bound());
+            return;
+        }
+        if typ is CoroutineType {
+            for arg in typ.arguments() { self.visit(arg); }
+            self.visit(typ.exchange());
+            self.visit(typ.result());
+            return;
+        }
+        typ.visit_children(self);
+    }
+}

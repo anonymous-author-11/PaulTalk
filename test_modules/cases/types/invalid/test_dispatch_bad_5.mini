@@ -1,0 +1,12 @@
+class A {}
+class B extends A {}
+class Parent {
+
+    def pick(left : A, right : B) -> A { return left; }
+
+}
+class Child extends Parent {
+
+    def pick(left : B, right : A) -> i32 { return 1; }
+
+}

@@ -1,18 +1,32 @@
 import keyed;
 
-class Set[T] extends KeyedStore[T, T, T] {
+// A key selects its stored representative. A set cannot assign it a different value.
+class Set[T] extends Keyed[T, T, T] {
+
+    def keys() -> Collection[T] { return self; } ~> { ret == self }
+
+    def values() -> Collection[T] { return self; } ~> { ret == self }
+
+    def contains(value : T) -> bool { return self.has_key(value); }
 
     abstract def remove(key : T) -> T? ~> { ret holds $values }
 
-    def put(value : T) -> Bool {
-        return self.put(value, value);
-    } ~> { $values holds value }
+    abstract def put(value : T) -> bool ~> { $values holds value }
 
-    def insert(value : T) -> Bool {
-        return self.put(value);
+    // True only when this adds a member; inserting an equal value returns false.
+    def insert(value : T) -> bool {
+        size = self.size();
+        self.put(value);
+        return self.size() != size;
     } ~> { $values holds value }
 
     def clear() {
         for elem in self { self.remove(elem); }
-    } ~> no_alias
+    }
+
+    def insert(value : Iterable[T]) -> bool {
+        size = self.size();
+        for item in value { self.put(item); }
+        return self.size() != size;
+    } ~> { $values holds value$elems }
 }

@@ -1,0 +1,40 @@
+import std;
+
+class Base {
+    def Self.make() -> Base {
+        return Child{};
+    }
+
+    abstract def value() -> i32 {}
+
+}
+
+class Child extends Base {
+
+    def init() {}
+
+    def value() -> i32 {
+        return 7;
+    }
+}
+
+item = Base.make();
+IO.print(item.value());
+
+class Factory[T] {
+    def Self.new(f : (T) -> i32) -> Factory[T] {
+        return Item[T]{f};
+    } ~> { ret holds f }
+
+    abstract def value(x : T) -> i32
+
+}
+class Item[T] extends Factory[T] {
+    @f : (T) -> i32
+
+    def init(@f : (T) -> i32) {}
+    def value(x : T) -> i32 { return @f.call(x); }
+
+}
+item = Factory[i32]{(x : i32) => { x + 1; }};
+IO.print(item.value(41));

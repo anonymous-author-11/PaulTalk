@@ -1,0 +1,68 @@
+import ir.buffer;
+import ir.tuple;
+
+def vector_type(element : ValueType, lanes : i32) -> TupleType {
+    return TupleType{Array[ValueType].filled(lanes, element)};
+}
+
+class VectorLiteral extends Expr {
+    @value : Expr
+    @typ : TupleType
+    getters @value, @typ
+
+    def init(@value : Expr, @typ : TupleType) {}
+    def width() -> i32 { return 0; }
+
+    abstract def instruction() -> String
+    def attributes(out : TextWriter) {}
+
+    def emit(code : Emitter) -> i32 {
+        element = @value.typ().ir_type();
+        vector = @typ.ir_type();
+        ptr = wrap_operand(code, @value.emit(code), element);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"mid.${self.instruction()}\"(%v${ptr}) {val_typ = ${element}, ";
+        out << "tup_typ = ${vector}, lanes = ${@typ.elements().size()} : i32";
+        self.attributes(out);
+        out << "} : (!ptr) -> !ptr\n";
+        return unwrap_operand(code, id, vector);
+    }
+}
+
+class Splat extends VectorLiteral {
+
+    def instruction() -> String { return "splat"; }
+
+}
+
+class Ramp extends VectorLiteral {
+
+    def instruction() -> String { return "ramp"; }
+
+    def attributes(out : TextWriter) {
+        out << ", step_vec = dense<[";
+        out.separated(@typ.elements().indices(), ", ", emit_index);
+        out << "]> : " << @typ.ir_type();
+    }
+}
+
+def emit_index(index : i32, out : TextWriter) { out.number(index); }
+
+class ClearLowestBit extends Expr {
+    @value : Expr
+    @typ : TupleType
+    getter @typ
+
+    def init(@value : Expr, @typ : TupleType) {}
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        vec = @typ.ir_type();
+        ptr = wrap_operand(code, @value.emit(code), vec);
+        id = code.next_value();
+        code.out() << "%v${id} = \"mid.blsr\"(%v${ptr}) {tupl_type = ${vec}, ";
+        code.out() << "int_type = i${@typ.elements().size()}} : (!ptr) -> !ptr\n";
+        return unwrap_operand(code, id, vec);
+    }
+}

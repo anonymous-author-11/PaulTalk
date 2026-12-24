@@ -1,0 +1,16 @@
+import array;
+
+class Group {
+    @names : Array[String]
+
+    def init(name : String) { @names = [name]; }
+
+}
+
+class Groups {
+    @entries : Array[Group]
+
+    def init() { @entries = []; }
+    def save(name : String) { @entries.append(Group{name}); } ~> no_alias
+
+}

@@ -1,0 +1,531 @@
+import routines.compaction, routines.storage.iteration, routines.storage.lifetimes;
+import handlers.installation, calls.handler, calls.method, ir.buffer;
+
+// Each block owns its operations. Proofs and lowering traverse the same edges,
+// including fallthrough, nested scopes and the two successors of a branch.
+class ResolvedBlock {
+    @owner : Tree
+    @steps : Array[Operation]
+    @exits : bool
+    @schedule : RegionSchedule?
+    getters @owner, @steps, @exits
+
+    def init(@owner : Tree, count : i32) {
+        @steps = Array{count};
+        @exits = false;
+    }
+    def append(step : Operation) {
+        @steps.append(step);
+        @exits = @exits or step.exits();
+    }
+    def breaks_loop() -> bool {
+        for step in @steps {
+            if step.breaks_loop() { return true; }
+            if step.exits() { break; }
+        }
+        return false;
+    }
+    def check(analysis : FlowAnalysis, init : bool) {
+        for step in @steps { step.check(analysis, init); }
+    }
+    def mutations(analysis : FlowAnalysis) {
+        for step in @steps { step.mutations(analysis); }
+    }
+    def schedule() -> RegionSchedule {
+        plan = @schedule;
+        if plan is RegionSchedule { return plan; }
+        plan = RegionSchedule{@steps.size()};
+        @schedule = plan;
+        return plan;
+    }
+    def lower() -> Array[Statement] {
+        body = Array[Statement]{@steps.size()};
+        plan = @schedule;
+        for (i, step) in @steps.enumerate() {
+            if plan is RegionSchedule { plan.append_to(body, i); }
+            stmt = step.lower();
+            stmt.position() = step.position();
+            body.append(stmt);
+        }
+        if plan is RegionSchedule { plan.append_to(body, @steps.size()); }
+        return body;
+    }
+}
+
+class FlowAnalysis {
+
+    def nested(body : ResolvedBlock, init : bool) { body.check(self, init); }
+    def compact(step : CompactSite) {}
+
+    abstract def assign(write : LocalWrite)
+    abstract def assign_field(write : FieldWrite)
+    abstract def mutate(write : FieldWrite)
+    abstract def unpack(write : TupleWrite)
+    abstract def mutate_tuple(binding : TupleBinding)
+    abstract def assign_index(write : IndexedWrite)
+    abstract def assign_buffer(write : BufferWrite)
+    abstract def setter(write : SetterWrite)
+    abstract def returned(site : Tree, value : ValueSite)
+    abstract def evaluate(site : Tree, expr : Syntax, value : Expr?)
+    abstract def jump(site : Tree)
+    abstract def conditional(branch : BranchSite, init : bool)
+    abstract def loop(loop : LoopSite, init : bool)
+    abstract def test(condition : ValueSite)
+    abstract def iterate(loop : ForSite, init : bool)
+    abstract def loop_result(test : Syntax, body : Syntax)
+    abstract def resource(resource : ResourceSite, init : bool)
+    abstract def handled(handler : HandlerSite, init : bool)
+
+}
+
+class Operation {
+    @site : Tree
+    getter @site
+
+    def position() -> i32 { return @site.start(); }
+    def exits() -> bool { return false; }
+    def breaks_loop() -> bool { return false; }
+    def mutations(analysis : FlowAnalysis) {}
+
+    abstract def check(analysis : FlowAnalysis, init : bool)
+    abstract def lower() -> Statement
+
+}
+
+class BindingWrite extends Operation {
+    @input : ValueSite
+    getter @input
+
+    abstract def store() -> Store
+
+    def lower() -> Statement { return self.store(); }
+
+}
+
+class LocalWrite extends BindingWrite {
+    @local : Variable
+    getter @local
+
+    def init(@site : Tree, @local : Variable, @input : ValueSite) {}
+    def check(analysis : FlowAnalysis, init : bool) { analysis.assign(self); }
+
+    def lower() -> Statement {
+        local = @local;
+        value = @input.value();
+        if local is NilLocal and value is NilLiteral { return SetNil{local}; }
+        return self.store();
+    }
+
+    def store() -> Store { return self.assignment(); }
+
+    def assignment() -> Assignment {
+        local = @local;
+        if local is LoopLocal { return local.store(@input.value()); }
+        return Assignment{local.slot(), @input.value()};
+    }
+
+}
+
+class FieldWrite extends BindingWrite {
+    @target : Syntax
+    @field : Field
+    getters @target, @field
+
+    def init(@site : Tree, @target : Syntax, @field : Field, @input : ValueSite) {}
+    def check(analysis : FlowAnalysis, init : bool) { analysis.assign_field(self); }
+    def mutations(analysis : FlowAnalysis) { analysis.mutate(self); }
+
+    def store() -> Store { return FieldStore{@field, @input.value()}; }
+
+}
+
+class TupleWrite extends Operation {
+    @binding : TupleBinding
+    @writes : Array[BindingWrite]
+    @tuple : SavedOperand?
+    getters @binding, @writes
+
+    def init(@site : Tree, @binding : TupleBinding, @tuple : SavedOperand?) {
+        @writes = Array{@binding.targets().size()};
+    }
+
+    def input(index : i32) -> ValueSite { return @writes.[index].input(); }
+    def append(write : BindingWrite) { @writes.append(write); }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.unpack(self); }
+    def mutations(analysis : FlowAnalysis) { analysis.mutate_tuple(@binding); }
+
+    def lower() -> Statement {
+        stores = Array[Store]{@writes.size()};
+        for write in @writes { stores.append(write.store()); }
+        return ParallelAssignment{stores, @tuple};
+    }
+}
+
+class BufferWrite extends Operation {
+    @access : BufferAccess
+    @receiver : ValueSite
+    @args : Array[ValueSite]
+    @input : ValueSite
+    getters @receiver, @args, @input
+
+    def init(@site : Tree, @access : BufferAccess, @args : Array[ValueSite], @input : ValueSite) {
+        @receiver = ValueSite{@site.children().[0], @access.source()};
+    }
+
+    def check(analysis : FlowAnalysis, init : bool) { analysis.assign_buffer(self); }
+    def lower() -> Statement { return BufferStore{@access, @input.value()}; }
+
+}
+
+// A setter is both a statement and a call. Its selected signature and
+// operands are shared by lifetime analysis, contract checking and lowering.
+class MemberWrite extends Operation, BodyCall {
+    @base : Syntax
+    @use : Invocation
+    @arguments : CallArgs?
+    @output : ResultBinding?
+    @action : Statement?
+    getter @use
+
+    def receiver() -> ValueSite { return ValueSite{@base, @use.receiver()}; }
+    def record(sites : CallSites) { sites.record(@use); }
+
+    def bind(args : CallArgs, output : ResultBinding?) {
+        (@arguments, @output) = (args, output);
+    }
+    def lower(module : ModuleReader) {
+        args = @arguments;
+        if args is Nil { err.raise("Unresolved store."); }
+        slot = @use.call().member().slot();
+        output = @output;
+        if output is ResultBinding {
+            @action = SetterCall{@use.receiver(), slot, args.[0], output.lower(module)};
+            return;
+        }
+        method = MethodCall{@use.receiver(), slot, args, nil};
+        method.lower(module);
+        @action = Evaluation{method};
+    }
+    def lower() -> Statement {
+        action = @action;
+        if action is Statement { return action; }
+        err.raise("Store emitted before lowering.");
+    }
+}
+
+class IndexedWrite extends MemberWrite {
+
+    def init(@site : Tree, @base : Syntax, @use : Invocation) {}
+    def check(analysis : FlowAnalysis, init : bool) { analysis.assign_index(self); }
+
+}
+
+class SetterWrite extends MemberWrite {
+    @field : String
+    getter @field
+
+    def init(@site : Tree, @base : Syntax, @use : Invocation, @field : String) {}
+    def check(analysis : FlowAnalysis, init : bool) { analysis.setter(self); }
+
+}
+
+class ReturnSite extends Operation {
+    @scope : ControlScope?
+    @source : Syntax?
+    @value : Expr?
+    @cleanup : Array[BlockStorage]?
+    getters @source, @value
+
+    def init(@site : Tree, @scope : ControlScope?, @source : Syntax?, @value : Expr?) {}
+    def exits() -> bool { return true; }
+
+    def release(storage : BlockStorage) {
+        cleanup = @cleanup;
+        if cleanup is Nil { cleanup = [] of BlockStorage; }
+        cleanup.append(storage);
+        @cleanup = cleanup;
+    }
+    def check(analysis : FlowAnalysis, init : bool) {
+        source = @source;
+        value = @value;
+        if source is Syntax and value is Expr {
+            analysis.returned(@site, ValueSite{source, value});
+        }
+    }
+    def lower() -> Statement {
+        scope = @scope;
+        (value, cleanup) = (@value, @cleanup);
+        if value is Expr and cleanup is Array[BlockStorage] {
+            value = LastRead{value, cleanup};
+        }
+        if scope is ControlScope { return ScopedReturn{scope, value}; }
+        return Exit{value};
+    }
+}
+
+class EffectSite extends Operation {
+    @source : Syntax
+
+    abstract def result() -> ValueType
+
+}
+
+class Discard extends EffectSite {
+    @value : Expr
+
+    def init(@site : Tree, @source : Syntax, @value : Expr) {}
+    def result() -> ValueType { return @value.typ(); }
+    def lower() -> Statement { return Evaluation{@value}; }
+
+    def check(analysis : FlowAnalysis, init : bool) {
+        analysis.evaluate(@site, @source, @value);
+    }
+}
+
+// An abort transfers control to a handler. Only a returning native entry
+// needs to supply the enclosing routine's result type on fallthrough.
+class AbortSite extends EffectSite {
+    @call : HandlerAbort
+    @fallback : ValueType?
+
+    def init(@site : Tree, @source : Syntax, @call : HandlerAbort) {}
+    def init(@site : Tree, @source : Syntax, @call : HandlerAbort, @fallback : ValueType) {}
+    def result() -> ValueType { return ValueType{0}; }
+    def exits() -> bool { return true; }
+
+    def check(analysis : FlowAnalysis, init : bool) {
+        analysis.evaluate(@site, @source, nil);
+    }
+    def lower() -> Statement {
+        fallback = @fallback;
+        if fallback is ValueType { return HandlerExit{@call, fallback}; }
+        return Raise{@call};
+    }
+}
+
+class CompactSite extends Operation {
+    @target : Variable
+    @visible : Locals
+    @action : Compaction
+    getters @target, @visible, @action
+
+    def init(@site : Tree, @target : Variable, @visible : Locals) {
+        @action = Compaction{@visible.size()};
+    }
+
+    def check(analysis : FlowAnalysis, init : bool) { analysis.compact(self); }
+    def lower() -> Statement { return @action; }
+
+}
+
+class JumpSite extends Operation {
+    @scope : ControlScope
+    @restart : bool
+
+    def init(@site : Tree, @scope : ControlScope, @restart : bool) {}
+    def exits() -> bool { return true; }
+    def breaks_loop() -> bool { return not @restart; }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.jump(@site); }
+    def lower() -> Statement { return @scope.jump(@restart); }
+
+}
+
+class BranchSite extends Operation {
+    @condition : ValueSite
+    @yes : ResolvedBlock
+    @no : ResolvedBlock
+    getters @condition, @yes, @no
+
+    def init(@condition : ValueSite, @yes : ResolvedBlock, @no : ResolvedBlock) {
+        @site = @yes.owner();
+    } ~> { @site == @yes.owner }
+
+    def test() -> Syntax { return @condition.site(); }
+    def position() -> i32 { return @condition.site().start(); }
+    def exits() -> bool { return @yes.exits() and @no.exits(); }
+    def breaks_loop() -> bool { return @yes.breaks_loop() or @no.breaks_loop(); }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.conditional(self, init); }
+
+    def mutations(analysis : FlowAnalysis) {
+        @yes.mutations(analysis);
+        @no.mutations(analysis);
+    }
+    def lower() -> Statement {
+        return Conditional{@condition.value(), @yes.lower(), @no.lower()};
+    }
+}
+
+class BlockSite extends Operation {
+    @body : ResolvedBlock
+    getter @body
+
+    def init(@body : ResolvedBlock) { @site = @body.owner(); } ~> { @site == @body.owner }
+    def exits() -> bool { return @body.exits(); }
+    def breaks_loop() -> bool { return @body.breaks_loop(); }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.nested(@body, init); }
+    def mutations(analysis : FlowAnalysis) { @body.mutations(analysis); }
+    def lower() -> Statement { return Block{@body.lower()}; }
+
+}
+
+class LoopSite extends BlockSite {
+
+    def exits() -> bool { return false; }
+    def breaks_loop() -> bool { return false; }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.loop(self, init); }
+
+    abstract def prepare(analysis : FlowAnalysis, init : bool)
+    abstract def finish(analysis : FlowAnalysis)
+
+}
+
+class LoopInputs {
+    @inputs : Array[LoopLocal]?
+    getter @inputs
+
+    def init() {}
+
+    def carry(local : Variable, index : i32) -> LoopLocal? {
+        inputs = @inputs;
+        if inputs is Nil { inputs = [] of LoopLocal; }
+        for input in inputs { if input.slot() == local.slot() { return nil; } }
+        slot = LoopLocal{local, index};
+        inputs.append(slot);
+        @inputs = inputs;
+        return slot;
+    }
+    def before(loop : Statement) -> Statement {
+        inputs = @inputs;
+        if inputs is Nil { return loop; }
+        steps = Array[Statement]{inputs.size() + 1};
+        for input in inputs { steps.append(input.store(input.initial())); }
+        steps.append(loop);
+        return Block{steps};
+    }
+}
+
+class WhileScope extends LoopScope {
+    @body : Syntax
+    @carried : LoopInputs
+    getters @body, @carried
+
+    def init(@target : LoopTarget, @outer : ControlScope?, @body : Syntax) {
+        @carried = LoopInputs{};
+    }
+}
+
+class WhileSite extends LoopSite {
+    @test : ValueSite
+    @scope : WhileScope
+    getter @scope
+
+    def init(@body : ResolvedBlock, @test : ValueSite, @scope : WhileScope) {
+        @site = @body.owner();
+    } ~> { @site == @body.owner }
+
+    def position() -> i32 { return @test.site().start(); }
+    def finish(analysis : FlowAnalysis) { analysis.loop_result(@test.site(), @site); }
+
+    def exits() -> bool {
+        test = @test.value();
+        return test is Truth and test.value() and not @body.breaks_loop();
+    }
+    def lower() -> Statement {
+        loop = Loop{@test.value(), @body.lower(), @scope.target(), self.exits()};
+        return @scope.carried().before(loop);
+    }
+
+    def prepare(analysis : FlowAnalysis, init : bool) {
+        if not init { analysis.test(@test); }
+    }
+}
+
+class ForSite extends LoopSite {
+    @scope : ForScope
+    @start : LocalWrite
+    @next : NextItem
+    @bindings : Array[LocalWrite]
+    @items : IterationStorage?
+    @elements : LocalPlacement?
+    @carried : LoopInputs
+    getters @bindings, @items, @elements, @start, @carried
+
+    def init(@body : ResolvedBlock, @scope : ForScope, @start : LocalWrite, @next : NextItem) {
+        @site = @body.owner();
+        @bindings = Array{2};
+        @carried = LoopInputs{};
+    } ~> { @site == @body.owner }
+
+    def track(items : IterationStorage?, elements : Destination?) {
+        @items = items;
+        if elements is LocalPlacement { @elements = elements; }
+    }
+
+    def finish(analysis : FlowAnalysis) {}
+
+    def prepare(analysis : FlowAnalysis, init : bool) {
+        analysis.iterate(self, init);
+    }
+    // The generated call with an explicit element destination borrows
+    // from its receiver. Other calls carry a resolved invocation.
+    def source() -> ValueSite {
+        input = @start.input();
+        call = input.value();
+        if call is MethodCall and call.invocation() is Nil {
+            return ValueSite{input.site(), call.receiver()};
+        }
+        return input;
+    }
+    def lower() -> Statement {
+        items = @items;
+        if items is IterationStorage { items.validate(); }
+        steps = @body.lower();
+        body = Array[Statement]{@bindings.size() + steps.size()};
+        for binding in @bindings { body.append(binding.lower()); }
+        loop = Iteration{@scope, @start.assignment(), @next, body.extend(steps)};
+        return @carried.before(loop);
+    }
+}
+
+class ResourceSite extends BlockSite {
+    @scope : ResourceScope
+    @local : Variable
+    @input : ValueSite
+    getters @local, @input, @scope
+
+    def init(@body : ResolvedBlock, @scope : ResourceScope, @local : Variable, @input : ValueSite) {
+        @site = @body.owner();
+    } ~> { @site == @body.owner }
+
+    def source() -> Syntax { return @input.site(); }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.resource(self, init); }
+
+    def lower() -> Statement {
+        return ResourceBlock{@scope, @local, @input.value(), @body.lower()};
+    }
+
+}
+
+class HandlerSite extends BlockSite {
+    @scope : HandlerScope
+    @assigned : Locals
+    @initial : Array[LocalWrite]
+    getters @initial, @scope
+
+    def init(@body : ResolvedBlock, @scope : HandlerScope, @assigned : Locals) {
+        @site = @body.owner();
+        @initial = [];
+    } ~> { @site == @body.owner }
+
+    def handled() -> Syntax { return @site.children().[1]; }
+    def exits() -> bool { return false; }
+    def check(analysis : FlowAnalysis, init : bool) { analysis.handled(self, init); }
+
+    def lower() -> Statement {
+        block = HandledBlock{@scope, @body.lower(), @assigned};
+        if @initial.is_empty() { return block; }
+        body = Array[Statement]{@initial.size() + 1};
+        for binding in @initial { body.append(binding.lower()); }
+        return Block{body.append(block)};
+    }
+}

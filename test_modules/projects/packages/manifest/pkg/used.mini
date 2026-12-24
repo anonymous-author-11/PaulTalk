@@ -1,0 +1,1 @@
+def used() -> i32 { return 1; }

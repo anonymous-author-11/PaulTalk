@@ -7,9 +7,21 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
 
     abstract def remove(key : K) -> V? ~> { ret holds $values }
 
+    abstract def empty_copy() -> Map[K, V] ~> { ret holds self }
+
+    def copy() -> Map[K, V] {
+        result = self.empty_copy();
+        result.insert(self);
+        return result;
+    } ~> { ret holds self, ret$elems holds $elems }
+
     def insert(key : K, value : V) {
         self.put(key, value);
     } ~> { $values holds value, $keys holds key }
+
+    def insert(other : Map[K, V]) {
+        for (key, value) in other { self.insert(key, value); }
+    } ~> { $elems holds other$elems }
 
     def keys() -> Collection[K] {
         return self.map((pair : Pair[K, V]) => { pair.first(); });
@@ -21,31 +33,24 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
 
     def clear() {
         for key in self.keys() { self.remove(key); }
-    } ~> no_alias
-
-    def contains(pair : Pair[K, V], eq : (Pair[K, V], Pair[K, V]) -> Bool) -> Bool {
-        key = pair.first();
-        value = self.get(key);
-        if value is Nil { return false; }
-        return eq.call(pair, Pair{key, value});
-    } ~> no_alias
+    }
 
     def get_or(key : K, fallback : V) -> V {
         value = self.get(key);
-        if value is V { return value; }
+        if value is not Nil { return value; }
         return fallback;
     }
 
     def get_or_insert(key : K, fallback : V) -> V {
         value = self.get(key);
-        if value is V { return value; }
+        if value is not Nil { return value; }
         self.insert(key, fallback);
         return fallback;
     }
 
     def get_or_insert_with(key : K, fallback_fn : (K) -> V) -> V {
         value = self.get(key);
-        if value is V { return value; }
+        if value is not Nil { return value; }
         fallback = fallback_fn.call(key);
         self.insert(key, fallback);
         return fallback;
@@ -53,11 +58,11 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
 
     def remove_or(key : K, fallback : V) -> V {
         value = self.remove(key);
-        if value is V { return value; }
+        if value is not Nil { return value; }
         return fallback;
     }
 
-    def update(key : K, f : (V) -> V) -> Bool {
+    def update(key : K, f : (V) -> V) -> bool {
         value = self.get(key);
         if value is Nil { return false; }
         self.insert(key, f.call(value));
@@ -66,7 +71,7 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
 
     def update_or_insert(key : K, update_fn : (V) -> V, fallback_fn : (K) -> V) -> V {
         value = self.get(key);
-        if value is V {
+        if value is not Nil {
             updated = update_fn.call(value);
             self.insert(key, updated);
             return updated;

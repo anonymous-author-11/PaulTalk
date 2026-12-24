@@ -1,35 +1,95 @@
-import error;
-import path;
-import info;
-import unicode.wide;
+import error, path, info, unicode.wide;
 
 no_export error, path, info, unicode.wide;
-no_export GetFileAttributesW, GetLastError, info_from_attributes;
+no_export GetFileAttributesW, GetLastError, entry_from_attributes;
+no_export CreateFileW, GetFileInformationByHandle, CloseHandle, file_timestamp;
 
-extern def GetFileAttributesW(path : Buffer[i8]) -> u32 ~> no_alias
-extern def GetLastError() -> i32 ~> no_alias
+extern def GetFileAttributesW(path : Buffer[u8]) -> u32
+extern def GetLastError() -> i32
+extern def CreateFileW(
+    name : Buffer[u8], access : u32, share : u32, security : i64,
+    creation : u32, flags : u32, template : i64
+) -> i64
+extern def GetFileInformationByHandle(handle : i64, info : Buffer[u32]) -> i32
+extern def CloseHandle(handle : i64) -> i32
 
-def info_from_attributes(path : Path, attributes : u32) -> PathInfo {
-    if (attributes bit_and (0x400 as u32)) != (0 as u32) { return LinkInfo{path}; }
-    if (attributes bit_and (0x10 as u32)) != (0 as u32) { return DirectoryInfo{path}; }
-    return FileInfo{path};
+def entry_from_attributes(path : Path, attributes : u32) -> Entry {
+    if (attributes bit_and (0x400)) != 0 { return LinkEntry{path}; }
+    if (attributes bit_and (0x10)) != 0 { return DirEntry{path}; }
+    return FileEntry{path};
 } ~> { ret.path == path }
 
-def query_path(path : Path) -> PathInfo? {
+def query_entry(path : Path) -> Entry? {
     text = path.to_string();
     attributes = GetFileAttributesW(wide_c_string(text));
     if attributes == u32.max() {
         code = GetLastError();
         if code == 2 or code == 3 { return nil; }
-        yield(FileSystemError.native("inspect", text, code));
+        err.raise(FSErr{"inspect", text, code});
     }
-    return info_from_attributes(path, attributes);
+    return entry_from_attributes(path, attributes);
 } ~> { ret.path == path }
 
-def entry_name(data : Buffer[i8]) -> String { return from_wide(data, 44, 520); } ~> no_alias
+def file_timestamp(low : u32, high : u32) -> Timestamp {
+    // Divide unsigned FILETIME ticks without overflowing a signed i64.
+    remainder = (high as i64) * 4_967_296 + low as i64;
+    seconds = (high as i64) * 429 + remainder / 10_000_000 - 11_644_473_600;
+    nanos = (remainder % 10_000_000) * 100;
+    return Timestamp{seconds, nanos as i32};
+}
 
-def entry_info(path : Path, data : Buffer[i8]) -> PathInfo? {
-    low = (data.[0] as i32) bit_and 0xFF;
-    high = ((data.[1] as i32) bit_and 0xFF) << 8;
-    return info_from_attributes(path, (low bit_or high) as u32);
+def query_info(path : Path) -> PathInfo? {
+    text = path.to_string();
+    status = Buffer[u32]{13};
+    name = wide_c_string(text);
+    // BACKUP_SEMANTICS permits directories; OPEN_REPARSE_POINT inspects the link itself.
+    handle = CreateFileW(name, 0x80, 7, 0, 3, 0x02200000, 0);
+    if handle == -1 {
+        code = GetLastError();
+        if code == 2 or code == 3 { return nil; }
+        err.raise(FSErr{"inspect", text, code});
+    }
+    // No allocating or suspending PaulTalk calls occur while the handle is open.
+    result = GetFileInformationByHandle(handle, status);
+    code = GetLastError();
+    closed = CloseHandle(handle);
+    close_code = GetLastError();
+    if result == 0 { err.raise(FSErr{"inspect", text, code}); }
+    if closed == 0 { err.raise(FSErr{"close metadata handle", text, close_code}); }
+    length = ((status.[8] as i64) << 32) bit_or (status.[9] as i64);
+    entry = entry_from_attributes(path, status.[0]);
+    modified = file_timestamp(status.[5], status.[6]);
+    return PathInfo{entry, length, modified};
+} ~> { ret.entry.path == path }
+
+def entry_name(data : Buffer[u8]) -> String {
+    // WIN32_FIND_DATAW stores up to 260 UTF-16 code units at byte 44.
+    size = 0;
+    while size < 260 {
+        offset = 44 + size * 2;
+        if data.[offset + 1] != 0 or data.[offset] >= 128 { return from_wide(data, 44, 520); }
+        if data.[offset] == 0 { break; }
+        size = size + 1;
+    }
+    bytes = Buffer[u8]{size};
+    for i in 0..size { bytes.[i] = data.[44 + 2 * i]; }
+    return String{bytes, size, size, size};
+} ~> no_alias
+
+def dot_entry(data : Buffer[u8]) -> bool {
+    if data.[44] != 46 or data.[45] != 0 or data.[47] != 0 { return false; }
+    if data.[46] == 0 { return true; }
+    return data.[46] == 46 and data.[48] == 0 and data.[49] == 0;
+} ~> no_alias
+
+def directory_item(data : Buffer[u8]) -> DirItem {
+    link = (data.[1] bit_and 0x04) != 0;
+    folder = (data.[0] bit_and 0x10) != 0;
+    return DirItem{entry_name(data), not link and not folder, not link and folder};
+} ~> no_alias
+
+def entry_info(path : Path, data : Buffer[u8]) -> Entry? {
+    low = data.[0] as i32;
+    high = (data.[1] as i32) << 8;
+    return entry_from_attributes(path, (low bit_or high) as u32);
 } ~> { ret.path == path }

@@ -1,0 +1,59 @@
+import calls.construction, ir.routine;
+
+class DefaultHandler {
+    @value : Construction
+    @terminal : bool
+
+    def init(@value : Construction, @terminal : bool) {}
+
+    def emit(out : IRWriter, index : i32, next : String) {
+        fat = receiver_type();
+        inline = "attributes {passthrough = [\"alwaysinline\"]}";
+        out << "func.func private @program_handler_${index}(%v0: !ptr) ";
+        out << "-> ${fat} ${inline} {\n";
+        code = Emitter{out, 0, 1};
+        group = code.next_value();
+        out << "%v${group} = \"mid.region_uniform\"(%v0) : (!ptr) -> !ptr\n";
+        code.receive_output(group);
+        value = @value.emit(code);
+        out << "func.return %v${value} : ${fat}\n}\n";
+        out << "func.func private @program_scope_${index}() ${inline} {\n";
+        out << "%factory = llvm.mlir.addressof @program_handler_${index} : !ptr\n";
+        out << "%next = llvm.mlir.addressof ${next} : !ptr\n";
+        out << "%index = arith.constant ${index} : i32\n";
+        out.flag("%terminal", @terminal);
+        out << "llvm.call @ProgramHandler(%factory, %next, %index, %terminal) : ";
+        out << "(!ptr, !ptr, i32, i1) -> ()\nfunc.return\n}\n";
+    }
+}
+
+class ProgramEntry {
+    @symbol : String
+    @handlers : Array[DefaultHandler]
+    @body : Routine
+
+    def init(@symbol : String, @handlers : Array[DefaultHandler], @body : Routine) {}
+
+    def emit(out : IRWriter) {
+        @body.emit_program(out);
+        out << "llvm.func @ProgramHandler(!ptr, !ptr, i32, i1)\n";
+        out << "llvm.func @ProgramRoot(!ptr)\n";
+        for (i, handler) in @handlers.enumerate() {
+            next = "@program_body";
+            if i + 1 < @handlers.size() { next = "@program_scope_${i + 1}"; }
+            handler.emit(out, i, next);
+        }
+        out << "func.func @\"${@symbol}\"(%argc: i32, %argv: !ptr) -> i32 ";
+        out << "attributes {ptalk.entry} {\n";
+        out << "\"mid.setup_exception\"(%argc, %argv) : (i32, !ptr) -> ()\n";
+        out << "%entry = llvm.mlir.addressof @program_scope_0 : !ptr\n";
+        // ProgramRoot and the handler scopes inline into main in release builds.
+        // LLVM needs a call site for the inlined module body's line table.
+        lines = out.lines();
+        if lines is LineTable { lines.mark(0); }
+        out << "llvm.call @ProgramRoot(%entry) : (!ptr) -> ()\n";
+        if lines is LineTable { lines.mark(nil); }
+        out << "%ok = arith.constant 0 : i32\nfunc.return %ok : i32\n}";
+        out.end_function("@\"${@symbol}\"", "main", 0);
+    }
+}

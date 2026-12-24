@@ -1,0 +1,65 @@
+import index;
+import lr.codec;
+import program_args;
+import file_system;
+import time;
+
+class Layout {
+    @paths : Array[String]
+    @names : Array[String]
+    @answers : Array[i32]
+    getter @paths
+
+    def init(@paths : Array[String], @names : Array[String], @answers : Array[i32]) {}
+
+    def Self.read(input : Decoder) -> Self {
+        count = input.count();
+        paths = Array[String]{count};
+        for i in 0..count { paths.append(input.text().to_string()); }
+        count = input.count();
+        names = Array[String]{count};
+        answers = Array[i32]{count};
+        for i in 0..count {
+            names.append(input.text().to_string());
+            answers.append(input.count() - 1);
+        }
+        return Self{paths, names, answers};
+    }
+    def check(slots : PathIndex) {
+        for (i, name) in @names.enumerate() {
+            result = slots.get(name);
+            expected = @answers.[i];
+            if result is i32 and result == expected { continue; }
+            if result is Nil and expected == -1 { continue; }
+            err.raise("Wrong slot for '${name}'.");
+        }
+    } ~> no_alias
+    def sum(slots : PathIndex) -> i64 {
+        total = 0 as i64;
+        for name in @names {
+            value = slots.get(name);
+            if value is i32 { total = total + (value as i64) + 1; }
+        }
+        return total;
+    } ~> no_alias
+}
+
+args = ProgramArgs{} into Array;
+input = Decoder{FileSystem.read(args.[0])};
+count = input.count();
+layouts = Array[Layout]{count};
+for i in 0..count { layouts.append(Layout.read(input)); }
+if not input.done() { err.raise("Trailing slot trace data."); }
+for layout in layouts { layout.check(PathIndex{layout.paths()}); }
+for trial in 0..5 {
+    (build, read, total) = (0 as i64, 0 as i64, 0 as i64);
+    for layout in layouts {
+        start = Clock.nanoseconds();
+        slots = PathIndex{layout.paths()};
+        ready = Clock.nanoseconds();
+        total = total + layout.sum(slots);
+        build = build + (ready - start);
+        read = read + (Clock.nanoseconds() - ready);
+    }
+    IO.print("${count} ${build} ${read} ${total}");
+}

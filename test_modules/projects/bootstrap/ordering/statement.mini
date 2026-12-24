@@ -1,0 +1,21 @@
+import ir.expression;
+
+class Evaluation extends Statement {
+    @call : Expr
+
+    def init(@call : Expr)
+
+    def emit(code : Emitter) -> bool {
+        @call.emit(code);
+        return false;
+    }
+}
+
+def visit(s : Statement, c : Emitter) -> bool { return s.evaluate(c); }
+
+class Statement {
+
+    def evaluate(code : Emitter) -> bool { return self.emit(code); }
+    abstract def emit(code : Emitter) -> bool
+
+}

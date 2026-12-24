@@ -1,0 +1,27 @@
+import array, io;
+
+class Word {
+    @text : Text
+    getter @text
+
+    def init(@text : Text) {}
+
+}
+
+class Line {
+    @label : Word
+    @value : Word
+    getters @label, @value
+
+    def init(text : String) {
+        @label = Word{"value"};
+        @value = Word{text.copy()};
+    } ~> no_alias
+}
+
+lines = Array[Line]{8};
+for i in 0..8 { lines.append(Line{"${i}"}); }
+for line in lines {
+    IO.print(line.label().text());
+    IO.print(line.value().text());
+}

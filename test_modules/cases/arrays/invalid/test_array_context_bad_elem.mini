@@ -1,0 +1,7 @@
+import array;
+
+class Operation { def init() {} }
+class Addition extends Operation { def init() {} }
+class Multiplication extends Operation { def init() {} }
+
+bad = [Addition{}] as Array[Multiplication];

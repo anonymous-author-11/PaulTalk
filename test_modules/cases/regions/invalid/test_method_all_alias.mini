@@ -1,0 +1,17 @@
+class Item {
+
+    def init() {}
+
+}
+
+class Box {
+    @item : Item
+
+    def init(@item : Item) {}
+    def inspect() -> i32 { return 1; } ~> all_alias
+
+}
+
+def inspect(box : Box) -> i32 {
+    return box.inspect();
+} ~> no_alias

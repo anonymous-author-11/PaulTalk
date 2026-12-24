@@ -1,0 +1,7 @@
+import std;
+
+text = "电脑abc电脑";
+view = StringBytes{text, 6, 9};
+valid = view.validate();
+IO.print(view.size());
+IO.print(valid.size());

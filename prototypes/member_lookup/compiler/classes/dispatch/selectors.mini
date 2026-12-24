@@ -1,0 +1,227 @@
+import classes.dispatch.views;
+import swiss.swiss_map;
+import declarations.imports.spellings;
+
+// The last declaration of each name and arity in inheritance order fixes its slot.
+class Selectors extends ClassViews {
+    @fields : Map[String, FieldPosition]
+    @data_fields : i32
+    @group_names : Spellings
+    @groups : Array[MemberIndex]
+    @offsets : Map[String, i32]
+    @generic_results : Set[String]?
+    @module : Declarations
+    @declaration : Tree
+    getters @module, @declaration
+
+    def init(@module : Declarations, @declaration : Tree) {
+        @fields = SwissMap{};
+        @data_fields = 0;
+        @parameters = SwissSet{};
+        @open = SwissSet{};
+        @closed = [];
+        @seen = SwissMap{};
+        @orders = SwissMap{};
+        @group_names = Spellings{};
+        @groups = [];
+        @offsets = SwissMap{};
+    }
+    def infer(expected : AppliedType) -> TypeArgs? {
+        return self.infer(formal_names(@module, @declaration), expected);
+    }
+    def Self.new(imports : Imports, owner : NamedType) -> Self {
+        module = class_source(imports, owner);
+        cls = module.class_node(owner.name());
+        if cls is Nil { err.raise("Missing declaration for '${owner.symbol()}'."); }
+        prefix = Self{module, cls};
+        order = prefix.read(imports, owner, formal_names(module, cls));
+        prefix.assign(order);
+        return prefix;
+    }
+    def method_slot(method : MethodDecl, params : Locals, result : ValueType) -> MethodSlot {
+        offset = self.slot(method.name(@module), params.size());
+        owner = @module.name(@declaration.children().[1]);
+        sig = method.bind(@module, method_owner(@module.module(), owner), params, result);
+        return MethodSlot{sig, offset, offset + 1};
+    }
+    def slot(name : String, arity : i32) -> i32 {
+        offset = @offsets.get("${name}/${arity}");
+        if offset is i32 { return offset; }
+        err.raise("No selector for '${name}/${arity}'.");
+    }
+
+    def has(name : String, arity : i32) -> Bool { return @offsets.has_key("${name}/${arity}"); }
+
+    def infers_result(name : String) -> Bool {
+        names = @generic_results;
+        return names is Set[String] and names.contains(name);
+    }
+
+    def family(symbol : String, key : String) -> Array[Tree]? {
+        return self.group(symbol).get(key);
+    }
+
+    def group(symbol : String) -> MemberIndex {
+        id = @group_names.find(symbol);
+        if id < 0 { err.raise("Missing member declarations for '${symbol}'."); }
+        return @groups.[id];
+    }
+
+    def names(prefix : String, arity : i32) -> Array[String] {
+        suffix = "/${arity}";
+        names = [] of String;
+        for key in @offsets.keys() {
+            if not key.starts_with(prefix) or not key.ends_with(suffix) { continue; }
+            names.append(key.slice_bytes(0, key.byte_length() - suffix.byte_length()).to_string());
+        }
+        return names;
+    }
+
+    def region_start() -> i32 { return @parameters.size() + @data_fields; }
+
+    def scalar_fields(views : Map[String, ClassScope]) -> Bool {
+        if not @parameters.is_empty() or @fields.size() != @data_fields { return false; }
+        for field in @fields.values() {
+            view = views.[field.owner()];
+            typ = view.value_type(field.node().children().[3]);
+            if typ.width() == 0 or typ is NullableType { return false; }
+        }
+        return true;
+    }
+
+    def field(name : String) -> FieldPosition {
+        field = @fields.get(name);
+        if field is Nil { err.raise("Missing field '${name}'."); }
+        if field.ambiguous() { err.raise("Unsupported field refinement: ${name}."); }
+        return field;
+    }
+
+    def has_field(name : String) -> Bool { return @fields.has_key(name); }
+
+    def assign(order : Array[String]) {
+        groups = [] of String;
+        seen = SwissSet[String]{};
+        for symbol in order.reversed() {
+            keys = self.group(symbol).order();
+            for group in keys { if seen.insert(group) { groups.append(group); } }
+        }
+        start = @fields.size() + @parameters.size();
+        for (i, key) in groups.reversed().enumerate() { @offsets.[key] = start + i; }
+    }
+    def visit(symbol : String, module : Declarations, cls : Tree) {
+        self.index_fields(symbol, module, cls.children().[6]);
+        index = MemberIndex{};
+        node = cls.children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            member = node;
+            node = member.children().[0];
+            for key in member_keys(module, member) { index.add(key, member); }
+            if member.label() == "method" { self.index_result(module, MethodDecl{member}); }
+        }
+        id = @group_names.intern(symbol);
+        if id == @groups.size() { @groups.append(index); }
+        else { @groups.[id] = index; }
+    }
+    def index_result(module : Declarations, method : MethodDecl) {
+        if not method.generic() or not module.parameter_nodes(method.params(), true).is_empty() {
+            return;
+        }
+        names = @generic_results;
+        if names is Nil {
+            names = SwissSet[String]{};
+            @generic_results = names;
+        }
+        names.insert(method.name(module));
+    }
+    def index_fields(owner : String, module : Declarations, node : Syntax) {
+        fields = [] of Tree;
+        while node is Tree and node.label() != "no_fields" {
+            fields.append(node);
+            node = node.children().[0];
+        }
+        data = 0;
+        regions = 0;
+        for field in fields.reversed() {
+            slot = regions;
+            physical = field.label() == "field";
+            if physical { slot = data; }
+            name = module.spelling(field.children().[1]);
+            self.add_field(name, FieldPosition{owner, field, slot}, physical);
+            if physical { data = data + 1; }
+            else { regions = regions + 1; }
+        }
+    }
+    def add_field(name : String, field : FieldPosition, physical : Bool) {
+        prior = @fields.get(name);
+        if prior is FieldPosition {
+            prior.also_in(field.owner());
+            return;
+        }
+        @fields.[name] = field;
+        if physical { @data_fields = @data_fields + 1; }
+    }
+}
+
+class MemberIndex {
+    @order : Array[String]
+    @names : Spellings
+    @members : Array[Array[Tree]]
+    getter @order
+
+    def init() {
+        @order = [];
+        @names = Spellings{};
+        @members = [];
+    }
+    def add(key : String, member : Tree) {
+        id = @names.intern(key);
+        if id == @members.size() { @members.append([member]); }
+        else { @members.[id].append(member); }
+        @order.append(key);
+    }
+
+    def get(key : String) -> Array[Tree]? {
+        id = @names.find(key);
+        if id < 0 { return nil; }
+        return @members.[id];
+    }
+
+}
+
+class FieldPosition {
+    @owner : String
+    @node : Tree
+    @index : i32
+    @ambiguous : Bool
+    getters @owner, @node, @index, @ambiguous
+
+    def init(@owner : String, @node : Tree, @index : i32) { @ambiguous = false; }
+
+    def also_in(owner : String) {
+        if @owner != owner { @ambiguous = true; }
+    }
+}
+
+def member_keys(module : Declarations, member : Tree) -> Array[String] {
+    if member.label() == "method" {
+        method = MethodDecl{member};
+        name = method.name(module);
+        if method.is_static() { name = "Self.${name}"; }
+        arity = module.parameter_nodes(method.params(), true).size();
+        return ["${name}/${arity}"];
+    }
+    writes = member.label() == "setter" or member.label() == "setters";
+    single = member.label() == "setter" or member.label() == "getter";
+    fields = [] of Syntax;
+    if single { fields.append(member.children().[2]); }
+    else {
+        fields = module.comma_list(member.children().[2], "one_field", "more_fields").reverse();
+    }
+    keys = Array[String]{fields.size()};
+    for field in fields {
+        name = module.field_token(field);
+        if writes { keys.append("_set_${field_spelling(name)}/1"); }
+        else { keys.append("${field_spelling(name)}/0"); }
+    }
+    return keys;
+}

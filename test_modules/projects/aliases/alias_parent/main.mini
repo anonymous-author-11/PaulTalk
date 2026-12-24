@@ -1,0 +1,2 @@
+import pkg.types;
+class Child extends pkg.types.Num { def init() {} }

@@ -1,0 +1,183 @@
+import classes.definition, classes.layout.frame_mapping;
+
+def bind_method_frames(types : ModuleTypes, cls : ClassDef) {
+    if cls.bases().is_empty() {
+        needed = false;
+        for fn in cls.table().methods() {
+            if fn.returns_self() and not fn.is_abstract() { needed = true; }
+            if fn is MethodSignature and fn.contract() is Syntax { needed = true; }
+        }
+        if not needed {
+            cls.finish_layout(nil);
+            return;
+        }
+    }
+    owner = types.specialization(cls.typ());
+    layouts = SwissMap[String, Specialization]{};
+    for view in owner.views().values() {
+        typ = view.typ();
+        layouts.[typ.symbol()] = types.specialization(typ);
+    }
+    receiver = FrameReceiver{cls.typ().symbol(), parameter_slots(cls.fields())};
+    frames = MethodFrames{types, layouts, receiver};
+    cls.finish_layout(frames);
+    FrameLayout{types, frames}.bind(cls);
+}
+
+class FrameLayout {
+    @types : ModuleTypes
+    @frames : MethodFrames
+
+    def init(@types : ModuleTypes, @frames : MethodFrames) {}
+
+    def bind(cls : ClassDef) {
+        for method in cls.table().methods() {
+            if method is not MethodSignature { continue; }
+            if method.has_receiver() or method.is_abstract() { continue; }
+            typ = @frames.owner().views().[method.owner_symbol()].typ();
+            if typ is not AppliedType or @frames.remaps(method) { continue; }
+            called = cls.typ();
+            args_match = called is AppliedType and called.arguments() == typ.arguments();
+            if args_match { continue; }
+            args = Array[Descriptor]{typ.arguments().size()};
+            for arg in typ.arguments() { args.append(describe(@types, arg)); }
+            @frames.bind(typ.symbol(), args);
+        }
+        if cls.bases().is_empty() { return; }
+        self.inputs(cls.table());
+        for table in cls.bases() {
+            self.results(table);
+            self.inputs(table);
+        }
+    }
+    def results(table : MethodTable) {
+        for (i, method) in table.methods().enumerate() {
+            if method is not MethodSignature or method.is_abstract() { continue; }
+            if not method.has_receiver() or method.returns_self() { continue; }
+            if method is GetterOverride { continue; }
+            declared = table.declarations().[i];
+            actual = method.result();
+            base = declared.result();
+            if actual is not NamedType or base is not NamedType { continue; }
+            if actual == base { continue; }
+            source = @types.specialization(base).shape();
+            target = @types.specialization(actual);
+            if source.matches(target.shape()) { continue; }
+            check_result_abi(method, declared);
+            slots = FrameMapping{@types, source, target.shape()}.output(target);
+            @frames.result(table.symbol(), method, slots);
+        }
+    }
+    def inputs(table : MethodTable) {
+        views = @frames.owner().views();
+        source = @types.specialization(views.[table.symbol()].typ()).shape();
+        for fn in table.methods() {
+            if fn is not MethodSignature or not fn.has_receiver() or fn.is_abstract() { continue; }
+            if fn.name() == "init" or fn.owner_symbol() == table.symbol() { continue; }
+            generic = fn.result().region_type() is TypeParameter;
+            simple = generic or scalar_result(fn.result());
+            if not simple and not self.mapped(table, fn) { continue; }
+            declared = views.get(fn.owner_symbol());
+            if declared is Nil { continue; }
+            actual = declared.typ();
+            raw = actual;
+            if actual is AppliedType { raw = generic_class(declared, declared.node(), actual); }
+            native = @types.specialization(raw);
+            if not native.shape().receiver_inputs() { continue; }
+            if generic and not self.reads_inputs(native, fn) { continue; }
+            target = @types.specialization(actual).shape();
+            if source.matches_inputs(target) { continue; }
+            adapt = target.typed_inputs() and source.input_end() != 0;
+            clear = not adapt and self.input_arguments(fn.params()).is_empty();
+            if clear { @frames.adapt(table.symbol(), fn).clear() = true; }
+            if not adapt { continue; }
+            if grouped_method(fn) { continue; }
+            cells : ReceiverInputs? = nil;
+            fixed = source.fixed() and target.fixed();
+            if fixed { cells = self.receiver_inputs(actual, source, fn); }
+            else { cells = self.expanded(actual, source, fn); }
+            if cells is ReceiverInputs { @frames.adapt(table.symbol(), fn).inputs() = cells; }
+        }
+    }
+    def mapped(table : MethodTable, fn : MethodSignature) -> bool {
+        frame = @frames.adapter(table.symbol(), fn);
+        return frame is FrameAdapter and frame.maps_result();
+    }
+    // A region supplied as a result destination is omitted from the input table.
+    def reads_inputs(native : Specialization, fn : MethodSignature) -> bool {
+        inputs = native.shape().input_paths();
+        if inputs is Nil { return false; }
+        layout = @types.selectors(native.typ());
+        key = fn.selector_key();
+        for (view, nodes) in native.declarations(layout, key) {
+            if nodes.size() != 1 { return true; }
+            decl = MethodDecl{nodes.[0]};
+            if decl.regions(view).omitted() { continue; }
+            source = decl.regions(view).source();
+            if source is Nil { return true; }
+            return self.other_inputs(native, inputs, source);
+        }
+        return true;
+    }
+    def other_inputs(native : Specialization, inputs : Paths, source : String) -> bool {
+        for name in inputs {
+            if name != source and not self.same_input(native, name, source) { return true; }
+        }
+        return false;
+    }
+    def same_input(native : Specialization, a : String, b : String) -> bool {
+        groups = native.groups();
+        indices = groups.indices();
+        (left, right) = (indices.get(".${a}"), indices.get(".${b}"));
+        return left is i32 and right is i32 and groups.root(left) == groups.root(right);
+    }
+    def expanded(owner : NamedType, source : RegionShape, fn : Signature) -> ReceiverInputs? {
+        target = @types.specialization(owner).shape();
+        mapping = FrameMapping{@types, source, target};
+        return mapping.inputs(owner, self.input_arguments(fn.params()));
+    }
+    def receiver_inputs(owner : NamedType, from : RegionShape, fn : Signature) -> ReceiverInputs? {
+        instance = @types.specialization(owner);
+        to = instance.shape();
+        paths = to.paths();
+        storage = @types.storage(owner, paths);
+        preferred = storage.preferred();
+        count = to.input_end();
+        slots = Array[i32]{count};
+        backing = Slots[InputBacking]{count};
+        for i in 0..count {
+            path = paths.[i];
+            slot = from.paths().index_of(path);
+            if slot is i32 and slot < from.input_end() { slots.append(slot); }
+            else { slots.append(-1); }
+            field = input_backing(@types, owner, path);
+            pick = preferred.[i];
+            backing.append(field);
+            if field is Nil or field.guarded() or pick < 0 { continue; }
+            shared = storage.sources().get(pick);
+            if shared is StoredRegion { backing.[i] = InputBacking{paths.[pick], shared}; }
+        }
+        return FixedInputs{slots, backing, self.input_arguments(fn.params())};
+    }
+
+    def input_arguments(params : Locals) -> Array[i32] {
+        args = [] of i32;
+        for (i, param) in params.enumerate() {
+            typ = result_object(param.typ());
+            if typ is not NamedType { continue; }
+            if @types.specialization(typ).shape().typed_inputs() { args.append(i + 1); }
+        }
+        return args;
+    }
+}
+
+def check_result_abi(method : Signature, declared : Signature) {
+    if method.native_result().ir_type() != declared.native_result().ir_type() {
+        err.raise("Covariant return needs a native result conversion.");
+    }
+    for i in 0..method.params().size() {
+        if method.argument_abi(i) != declared.argument_abi(i) {
+            err.raise("Covariant method input ABI.");
+        }
+    }
+}

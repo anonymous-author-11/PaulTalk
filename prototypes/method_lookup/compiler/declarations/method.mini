@@ -1,0 +1,107 @@
+import syntax.relations;
+import signature;
+
+class MethodDecl {
+    @node : Tree
+    getter @node
+
+    def init(@node : Tree) {}
+    def params() -> Syntax { return @node.children().[6]; }
+    def result() -> Syntax { return @node.children().[8]; }
+    def body() -> Syntax { return @node.children().[12]; }
+
+    def contract() -> Syntax { return @node.children().[13]; }
+    def term(r : SyntaxReader) -> Syntax { return contract_term(r, self.contract()); }
+    def regions(r : SyntaxReader) -> RegionClause { return RegionClause{r, self.term(r)}; }
+
+    def is_static() -> Bool {
+        target = @node.children().[3];
+        return target is Tree and target.label() == "class_method";
+    }
+    def generic() -> Bool {
+        types = @node.children().[4];
+        return types is Tree and types.label() == "method_types";
+    }
+    def name(syntax : SyntaxReader) -> String {
+        target = @node.children().[3];
+        if self.is_static() {
+            return syntax.name(syntax.tree(target, "class_method").children().[2]);
+        }
+        if target is Tree and target.label() == "setter_name" {
+            name = syntax.spelling(target);
+            return "_set_${name.slice_bytes(0, name.byte_length() - 1)}";
+        }
+        return syntax.spelling(target);
+    }
+    def check_header(syntax : SyntaxReader) {
+        self.check_parameters(syntax);
+        syntax.tree(@node.children().[11], "no_bounds");
+    }
+    def check_parameters(syntax : SyntaxReader) {
+        parts = @node.children();
+        syntax.tree(parts.[4], "no_method_types");
+        syntax.tree(parts.[9], "no_yields");
+    }
+    def bind(r : SyntaxReader, base : String, params : Locals, result : ValueType) -> Signature {
+        sig = self.signature(r, base, params, result);
+        clause = self.contract();
+        if sig is MethodSignature and mentions(clause, "ret") { sig.bind_contract(clause); }
+        return sig;
+    }
+    def signature(r : SyntaxReader, base : String, params : Locals, ret : ValueType) -> Signature {
+        name = self.name(r);
+        suffix = "_${name}";
+        target = @node.children().[3];
+        if target is Tree and target.label() == "setter_name" { suffix = name; }
+        if target is Tree and target.label() == "operator_name" {
+            suffix = "_${operator_symbol(name)}";
+        }
+        if self.is_static() { suffix = "_Self_${name}"; }
+        for param in params {
+            arg = field_spelling(param.name());
+            suffix = "${suffix}_${arg}${param.abi_name()}";
+        }
+        suffix = "${suffix}\"";
+        mode = @node.children().[1];
+        if mode is Tree and mode.label() == "abstract" {
+            check_abstract_body(r, self.body());
+            if self.is_static() { return AbstractClassMethod{base, suffix, name, params, ret}; }
+            return AbstractSignature{base, suffix, name, params, ret};
+        }
+        if self.is_static() and ret is ReceiverType {
+            term = self.term(r);
+            separate = is_independent(term) or mentions(term, "ret");
+            values = term is Tree and term.label() == "no_contract";
+            for p in params { values = values and p.typ().is_value(); }
+            if separate or values { return SeparateFactory{base, suffix, name, params, ret}; }
+        }
+        if self.is_static() { return MethodSignature{base, suffix, name, params, ret}; }
+        if name == "init" { return InitSignature{base, suffix, name, params, ret}; }
+        return InstanceSignature{base, suffix, name, params, ret};
+    }
+}
+
+def check_abstract_body(reader : SyntaxReader, node : Syntax) {
+    if node is Tree and node.label() == "no_body" { return; }
+    block = reader.tree(node, "body").children().[0];
+    statements = reader.tree(block, "block").children().[1];
+    reader.tree(statements, "no_statements");
+}
+
+def operator_symbol(name : String) -> String {
+    if name == "==" { return "EQ"; }
+    if name == "!=" { return "NEQ"; }
+    if name == "<" { return "LT"; }
+    if name == "<=" { return "LE"; }
+    if name == ">" { return "GT"; }
+    if name == ">=" { return "GE"; }
+    if name == "[]" { return "index"; }
+    if name == "[]=" { return "set_index"; }
+    if name == "+" { return "ADD"; }
+    if name == "-" { return "SUB"; }
+    if name == "*" { return "MUL"; }
+    if name == "/" { return "DIV"; }
+    if name == "<<" { return "LSHIFT"; }
+    if name == ">>" { return "RSHIFT"; }
+    err.raise("Unknown operator '${name}'.");
+}

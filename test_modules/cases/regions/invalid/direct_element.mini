@@ -1,0 +1,3 @@
+import array;
+
+def names(input : String) -> Array[String] { return ["two", input]; } ~> no_alias

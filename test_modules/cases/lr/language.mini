@@ -1,0 +1,50 @@
+import lr.generator, lr.paultalk, file_system, program_args, io;
+import io.buffered_writer;
+
+extern def exit(status : i32)
+
+def check_tokens(tree : Syntax, source : String) {
+    if tree is Token {
+        text = tree.text().to_string();
+        expected = source.slice_bytes(tree.start(), tree.end()).to_string();
+        if text != expected or text.size() != expected.size() { err.raise("Wrong token text."); }
+    }
+    if tree is Tree {
+        for child in tree.children() { check_tokens(child, source); }
+    }
+}
+
+def check(path : String, parser : Parser, lexicon : Lexicon) {
+    source = FileSystem.read(path);
+    tree = parser.parse(PaulTalkLexer{Source{path, source}, lexicon});
+    check_tokens(tree, source);
+    IO.print("parsed ${path}: ${tree.start()}..${tree.end()}");
+}
+
+def main() {
+    args = ProgramArgs{};
+    machine = Automaton{FileSystem.read(args.[0])};
+    report = Report{machine, FileSystem.read(args.[1])};
+    IO.print("${machine.size()} states");
+    taking file = File{args.[2], "wb"}, output = file.writer() into BufferedWriter {
+        report.emit(TextWriter{output});
+    }
+    taking file = File{"${args.[2]}.errors", "wb"}, output = file.writer() into BufferedWriter {
+        report.diagnostics(TextWriter{output});
+    }
+    parser = report.parser();
+    lexicon = Lexicon{parser.grammar()};
+    for i in 3..args.size() {
+        path = args.[i];
+        IO.print("checking ${path}");
+        begin check(path, parser, lexicon) with err (e : Exception) => {
+            IO.print("rejected: ${e.message()}");
+            if e is SourceError { IO.print("source span: ${e.start()}..${e.end()}"); }
+        };
+    }
+}
+
+begin main() with err (e : Exception) => {
+    IO.print(e.message());
+    exit(1);
+};

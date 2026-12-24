@@ -1,0 +1,12 @@
+class Item { def init() {} }
+class Holder {
+    @item : Item?
+
+    def init(@item : Item?) {}
+
+    def get(other : Item) -> Item {
+        value = @item;
+        if value is Nil { value = other; }
+        return value;
+    } ~> { ret == @item }
+}

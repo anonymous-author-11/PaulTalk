@@ -1,0 +1,23 @@
+import array;
+
+class Leaf {
+    @values : Array[i32]
+    getter @values
+
+    def init(@values : Array[i32]) {}
+
+}
+
+class Outer {
+    @leaf : Leaf
+    getter @leaf
+
+    def init(input : Array[i32]?) {
+        values = [71];
+        if input is Array[i32] { values = input; }
+        @leaf = Leaf{values};
+    }
+}
+
+print(Outer{nil}.leaf().values().[0]);
+print(Outer{[43]}.leaf().values().[0]);

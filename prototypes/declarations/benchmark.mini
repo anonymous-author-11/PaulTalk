@@ -1,0 +1,63 @@
+import reference;
+import scalar_tables;
+import utf8_file;
+import program_args;
+import time;
+
+def mix(hash : u64, value : i32) -> u64 {
+    return (hash bit_xor (value as u32 as u64)) * (16777619 as u64);
+}
+
+def checksum(hash : u64, node : Syntax) -> u64 {
+    hash = mix(mix(hash, node.start()), node.end());
+    if node is Token { return mix(hash, -1 - node.symbol()); }
+    if node is not ParsedTree { return mix(hash, i32.min()); }
+    children = node.children();
+    i = children.size();
+    hash = mix(mix(hash, node.rule()), i);
+    while i > 0 {
+        i = i - 1;
+        hash = checksum(hash, children.[i]);
+    }
+    return hash;
+}
+
+class OutlineTiming {
+    @table : Tables
+    @packed : Bool
+    @elapsed : i64
+    @walk : i64
+    getters @elapsed, @walk
+
+    def init(@table : Tables, @packed : Bool) {
+        (@elapsed, @walk) = (0 as i64, 0 as i64);
+    }
+    def check(source : Source, data : String) {
+        decoder = InterfaceDecoder{data, @table, source};
+        if not @packed { decoder = ReferenceDecoder{data, @table, source}; }
+        start = Clock.nanoseconds();
+        tree = decoder.tree();
+        built = Clock.nanoseconds();
+        check = checksum(2166136261 as u64, tree);
+        ended = Clock.nanoseconds();
+        @elapsed = @elapsed + (built - start);
+        @walk = @walk + (ended - built);
+        IO.print(check as i64);
+    }
+    def run(path : Path) {
+        parts = read_utf8(path).split("\0").iterator();
+        name = parts.next();
+        while name is Text {
+            data = parts.next();
+            if data is Nil { err.raise("Missing declaration data."); }
+            file = name.to_string();
+            self.check(Source{file, FileSystem.read(file)}, data.to_string());
+            name = parts.next();
+        }
+    }
+}
+
+args = ProgramArgs{} into Array;
+timing = OutlineTiming{Tables{make_parser()}, args.[1] == "packed"};
+timing.run(Path{args.[0]});
+IO.print("times ${timing.elapsed()} ${timing.walk()}");

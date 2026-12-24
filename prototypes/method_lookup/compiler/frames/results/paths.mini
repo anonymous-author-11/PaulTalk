@@ -1,0 +1,101 @@
+import frames.path;
+import frames.results.frame;
+import frames.cells;
+
+// Slots are ordered by their public paths. Several paths can address the
+// same cell, for example String's byte region and its backing buffer.
+class CellPath {
+    @key : String
+    @input : i32?
+    @steps : Array[FieldAccess]
+    getter @key
+
+    def init(@key : String, @input : i32?, @steps : Array[FieldAccess]) {}
+
+    def emit(code : Emitter, inputs : Indexed[i32], spec : i32) -> i32 {
+        input = @input;
+        if input is Nil { return private_cell(code, spec); }
+        object = inputs.[input];
+        buffer = false;
+        for step in @steps {
+            object = step.load(code, object);
+            buffer = step.payload() is BufferType;
+        }
+        id = code.next_value();
+        op = "mid.region_of";
+        if buffer { op = "mid.region_of_buffer"; }
+        code.out() << "%v${id} = \"${op}\"(%v${object}) : (!ptr) -> !ptr\n";
+        return region_cell(code, id);
+    }
+}
+
+class ProjectedFrame {
+    @slots : Array[CellPath]
+
+    def init(@slots : Array[CellPath]) {}
+
+    def install(code : Emitter, inputs : Indexed[i32]) -> i32 {
+        spec = borrow_spec(code);
+        seen = SwissMap[String, i32]{};
+        cells = Array[i32]{@slots.size()};
+        for slot in @slots {
+            cell = seen.get(slot.key());
+            if cell is Nil { cell = slot.emit(code, inputs, spec); }
+            seen.[slot.key()] = cell;
+            cells.append(cell);
+        }
+        return install_cells(code, cells);
+    }
+}
+
+class ResultPaths {
+    @scope : ModuleReader
+    @result : NamedType
+    @records : Map[String, RecordFields]
+    @sources : Map[String, i32]
+
+    def init(@scope : ModuleReader, @result : NamedType) {
+        @records = SwissMap{};
+        @sources = SwissMap{};
+    }
+    def record(typ : NamedType) -> RecordFields {
+        saved = @records.get(typ.symbol());
+        if saved is RecordFields { return saved; }
+        fields = RecordFields{};
+        fields.read(@scope, typ);
+        @records.[typ.symbol()] = fields;
+        return fields;
+    }
+    def bind(field : String, index : i32, from : NamedType) {
+        target = self.record(@result).field(field).payload();
+        if target != from {
+            err.raise("Incompatible projected result field '${field}'.");
+        }
+        if @sources.has_key(field) { err.raise("Repeated projected result field '${field}'."); }
+        @sources.[field] = index;
+    }
+    def frame() -> ProjectedFrame {
+        names = @scope.output_paths(@result);
+        slots = Array[CellPath]{names.size()};
+        for name in names { slots.append(self.path(@result, name)); }
+        return ProjectedFrame{slots};
+    }
+    def path(result : NamedType, name : String) -> CellPath {
+        steps = [] of FieldAccess;
+        input : i32? = nil;
+        key = "";
+        typ : ValueType = result;
+        for piece in name.split(".") {
+            if piece.byte_length() == 0 { continue; }
+            if typ is not NamedType { err.raise("Projection into a non-object field."); }
+            field = self.record(typ).field(piece.to_string());
+            typ = field.payload();
+            first = key.is_empty();
+            if first { input = @sources.get(field.name()); }
+            if not first and input is i32 and field.nullable() { err.raise("Nullable input."); }
+            if not first { steps.append(field); }
+            key = "${key}.${field.name()}";
+        }
+        return CellPath{key, input, steps};
+    }
+}

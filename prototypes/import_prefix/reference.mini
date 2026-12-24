@@ -1,0 +1,33 @@
+import syntax.prefix;
+
+// Keep the LR state while consuming directives so that qualified names use the
+// same contextual token choices as the full parser, including across comments.
+class ReferenceSection extends ImportSection {
+    def Self.new(source : Source, language : Language) -> Self {
+        names = [] of String;
+        declared : String? = nil;
+        parser = language.tables().parser();
+        lexer = PaulTalkLexer{source, language.vocabulary()};
+        machine = Machine{parser};
+        symbols = language.statements();
+        (module, imported) = (symbols.module_token(), symbols.import_token());
+        semi = symbols.semicolon();
+        token = lexer.next(machine);
+        directive = -1;
+        name = "";
+        while token is Token {
+            symbol = token.symbol();
+            if directive < 0 and symbol != imported and symbol != module { break; }
+            if not machine.feed(symbol) { parser.fail(machine.state(), token, source); }
+            if directive < 0 { directive = symbol; }
+            else { if symbol != semi { name.extend(token.text()); } }
+            token = lexer.next(machine);
+            if symbol != semi { continue; }
+            if directive == module { declared = name; }
+            else { names.append(name); }
+            name = "";
+            directive = -1;
+        }
+        return Self{names, declared};
+    }
+}

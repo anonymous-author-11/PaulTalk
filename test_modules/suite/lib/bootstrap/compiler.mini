@@ -1,0 +1,65 @@
+import runner.cases, runner.candidate;
+
+class Bootstrap extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        images = self.images(project);
+        parser = project.run(images.generator(project), 120000);
+        parser.success("Generating the compiler's parser");
+        first = project.invoke(images.first());
+        first.success("Compiling the compiler");
+        // Paths inside a compiler cache can contain two 64-digit keys.
+        // Give the second build a short, independent root on Windows.
+        taking cache = TempDir{FileSystem.current_dir()} {
+            second = project.invoke(images.second(cache.path()));
+            second.success("Rebuilding with an empty cache");
+            images.verify();
+            checks = project.run(images.checks(cache.path()), 0);
+            if checks.code() != 0 { err.raise("${checks.text()}\n${checks.diagnostics()}"); }
+        }
+    }
+    def images(project : Project) -> CompilerImages {
+        return CompilerImages{project};
+    } ~> all_alias
+}
+
+// A compiler built from source and the compiler it builds in a separate cache.
+class CompilerImages {
+    @root : Path
+    @tool : Compiler
+    @build : CompilerBuild
+    @boot : Path
+    @stage : Path
+
+    def init(project : Project) {
+        (@root, @tool) = (project.directory(), project.compiler());
+        @build = CompilerBuild{@root / "tables", project.debug(), @tool.backend()};
+        @boot = @root / "bootstrap.exe";
+        @stage = @root / "reproduced.exe";
+    } ~> all_alias
+    def generator(project : Project) -> Command {
+        return @build.generate(project.command());
+    }
+    def first() -> Command {
+        return @build.build(@tool.executable(), @tool.cache(), @boot);
+    }
+    def second(cache : Path) -> Command {
+        return @build.build(@boot.to_string(), cache.to_string(), @stage);
+    }
+    def verify() {
+        if host_system() != "windows" { return; }
+        if SHA256.digest(@boot) != SHA256.digest(@stage) {
+            err.raise("The second generation did not reproduce the first executable.");
+        }
+    }
+    def checks(cache : Path) -> Command {
+        cmd = Command{Process.current_executable().to_string()};
+        cmd.env("PTALK_TEST_HOST_CACHE", @tool.cache());
+        cmd.arg("--stage-checks").arg("--compiler").arg(@stage).arg("--reference").arg(@boot);
+        cmd.arg("--build-dir").arg(cache).arg("--report-dir").arg(@root / "evidence");
+        return cmd.arg("--backend").arg(@tool.backend()).arg("-j").arg("2");
+    }
+}

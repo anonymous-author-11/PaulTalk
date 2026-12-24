@@ -1,0 +1,152 @@
+import calls.site, ir.operators, calls.generic_slot;
+
+class BoxedAny extends Expr {
+    @value : Expr
+    @dest : Destination?
+    getter @value
+
+    def init(@value : Expr, @dest : Destination?) {}
+    def typ() -> AnyType { return AnyType{}; }
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        source = @value.typ();
+        if source.ir_type() == receiver_type() { return raw; }
+        place = @dest;
+        region : i32? = nil;
+        if place is Destination { region = place.region(code); }
+        tagged = pack_in_region(code, source, raw, erased_ir(), region);
+        return code.load(code.spill(tagged, erased_ir()), receiver_type());
+    }
+}
+
+class UnboxedLocal extends Variable {
+
+    def emit(code : Emitter) -> i32 {
+        value = code.load_local(@slot, receiver_type());
+        return unpack_value(code, @typ, value, receiver_type());
+    }
+}
+
+class UnboxedValue extends Expr {
+    @value : Expr
+    @typ : ValueType
+    getter @typ
+
+    def init(@value : Expr, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        return unpack_value(code, @typ, raw, @value.typ().ir_type());
+    }
+}
+
+class Membership extends Expr {
+    @value : Expr
+    getter @value
+
+    def width() -> i32 { return 1; }
+
+}
+
+class AppliedTypeTest extends Membership {
+    @pattern : Descriptor
+
+    def init(@value : Expr, @pattern : Descriptor) {}
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        source = code.spill(raw, @value.typ().ir_type());
+        pattern = @pattern.emit(code);
+        result = code.next_value();
+        out = code.out();
+        out << "%v${result} = \"mid.type_value_match\"(%v${source}, %v${pattern}) ";
+        out << ": (!ptr, !ptr) -> i1\n";
+        return result;
+    }
+}
+
+// Every non-nil member of T? already has type T. Only Nil needs the descriptor.
+class ParameterTest extends AppliedTypeTest {
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        operand = Operand{@value.typ(), raw};
+        empty = TypeTest{operand, NilType{}};
+        match = AppliedTypeTest{operand, @pattern};
+        return Choice{empty, match, Truth{true}}.emit(code);
+    }
+}
+
+class TypeTest extends Membership {
+    @target : ValueType
+
+    def init(@value : Expr, @target : ValueType) {}
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        if @target is AnyType or @value.width() > 0 { return Truth{true}.emit(code); }
+        source = code.next_value();
+        flag = code.next_value();
+        result = code.next_value();
+        if @value.typ() is BufferType {
+            out = code.out();
+            predicate = "eq";
+            if @target is BufferType { predicate = "ne"; }
+            out << "%v${source} = llvm.extractvalue %v${raw}[0] : !llvm.struct<(ptr)>\n";
+            out << "%v${flag} = llvm.mlir.zero : !ptr\n";
+            out << "%v${result} = llvm.icmp \"${predicate}\" %v${source}, %v${flag} : !ptr\n";
+            return result;
+        }
+        out = code.out();
+        shape = @value.typ().ir_type();
+        out << "%v${source} = \"mid.wrap\"(%v${raw}) : (${shape}) -> !ptr\n";
+        if @target is NilType { return nil_value(code, source); }
+        symbol = @target.symbol();
+        target = code.next_value();
+        out << "%v${target} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+        out << "%v${flag} = llvm.load %v${source} : !ptr -> !ptr\n";
+        out << "%v${result} = llvm.icmp \"eq\" %v${flag}, %v${target} : !ptr\n";
+        return result;
+    }
+}
+
+class ObjectView extends Expr {
+    @value : Expr
+    @typ : NamedType
+    getters @value, @typ
+
+    def init(@value : Expr, @typ : NamedType) {}
+    def width() -> i32 { return 0; }
+    def region_path() -> String? { return @value.region_path(); }
+    def retained_path() -> String? { return @value.retained_path(); }
+    def underlying() -> Expr { return @value.underlying(); }
+
+    def emit(code : Emitter) -> i32 {
+        return object_view(code, @value.emit(code), @value.typ().ir_type(), @typ.symbol());
+    }
+}
+
+class BoxedValue extends Expr {
+    @value : Expr
+    @typ : NamedType
+    getter @typ
+
+    def init(@value : Expr, @typ : NamedType) {}
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        value = @value.emit(code);
+        source = @value.typ();
+        ptr = code.spill(value, source.ir_type());
+        boxed = code.next_value();
+        fat = receiver_type();
+        out = code.out();
+        out << "%v${boxed} = \"mid.box\"(%v${ptr}) {from_typ = ${source.ir_type()}, ";
+        out << "to_typ = ${fat}, from_typ_name = \"${source.symbol()}\", ";
+        out << "to_typ_name = \"${@typ.symbol()}\", from_typ_size = ${source.width()} : i32} ";
+        out << ": (!ptr) -> !ptr\n";
+        return code.load(boxed, fat);
+    }
+}

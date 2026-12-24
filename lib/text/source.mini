@@ -1,0 +1,156 @@
+import string, array, output, exception, stacktrace;
+import unicode;
+
+no_export stacktrace, unicode;
+
+// The text must remain unchanged while its locations or line index are in use.
+class Source {
+    @name : String
+    @text : String
+    @starts : Array[i32]
+    @ends : Array[i32]
+    getters @name, @text
+
+    def Self.new(text : String) -> Self { return Self{"<input>", text}; }
+    ~> { ret.text == text }
+
+    def init(@name : String, @text : String) {
+        @starts = [];
+        @ends = [];
+    }
+
+    def index() {
+        if not @starts.is_empty() { return; }
+        for line in @text.lines() {
+            @starts.append(line.start());
+            @ends.append(line.end_exclusive());
+        }
+        end = @text.byte_length();
+        if @ends.is_empty() or @ends.[-1] != end {
+            @starts.append(end);
+            @ends.append(end);
+        }
+    }
+
+    def line_number(offset : i32) -> i32 {
+        if offset < 0 or offset > @text.byte_length() { err.raise("Invalid source offset."); }
+        self.index();
+        low = 0;
+        high = @starts.size();
+        while low + 1 < high {
+            middle = (low + high) / 2;
+            if @starts.[middle] <= offset { low = middle; }
+            else { high = middle; }
+        }
+        return low + 1;
+    }
+
+    def line(number : i32) -> StringView {
+        self.index();
+        return @text.slice_bytes(@starts.[number - 1], @ends.[number - 1]);
+    } ~> { ret.str == @text }
+
+    def location(start : i32, end : i32) -> Location { return Location{self, start, end}; }
+    ~> { ret.source == self }
+    def location(offset : i32) -> Location { return self.location(offset, offset); }
+    ~> { ret.source == self }
+
+    def error(start : i32, end : i32, message : String) -> SourceError {
+        return SourceError{self, start, end, message};
+    } ~> { ret.source == self, ret.message == message }
+    def error(offset : i32, message : String) -> SourceError {
+        return self.error(offset, offset, message);
+    } ~> { ret.source == self, ret.message == message }
+}
+
+class Location {
+    @source : Source
+    @start : i32
+    @end : i32
+    getters @source, @start, @end
+
+    def init(@source : Source, @start : i32, @end : i32) {
+        if @start < 0 or @end < @start or @end > @source.text().byte_length() {
+            err.raise("Invalid source range.");
+        }
+    }
+
+    def line() -> i32 { return @source.line_number(@start); }
+
+    def column() -> i32 {
+        number = self.line();
+        text = @source.line(number);
+        end = @start;
+        if end > text.end_exclusive() { end = text.end_exclusive(); }
+        return @source.text().slice_bytes(text.start(), end).char_length() + 1;
+    }
+
+    def message(detail : Text) -> String {
+        result = "";
+        self.write(TextWriter{result}, detail);
+        return result;
+    } ~> no_alias
+
+    def write(output : TextWriter, detail : Text) {
+        number = self.line();
+        output << @source.name() << ":";
+        output.number(number) << ":";
+        output.number(self.column()) << ": " << detail << "\n";
+        gutter = "${number} | ";
+        output << gutter;
+        text = @source.line(number);
+        offset = text.start();
+        column = 0;
+        first = 0;
+        last = 0;
+        for codepoint in text.codepoints() {
+            column = self.write_character(output, codepoint, column);
+            if offset < @start { first = column; }
+            if offset < @end { last = column; }
+            offset = offset + UTF8.encoded_width(codepoint);
+        }
+        output << "\n";
+        for i in 0..(gutter.size() + first) { output << ' '; }
+        output << '^';
+        for i in (first + 1)..last { output << '~'; }
+        if @end > text.end_exclusive() { output << " ..."; }
+    } ~> no_alias
+
+    def write_character(output : TextWriter, codepoint : i32, column : i32) -> i32 {
+        if codepoint == 9 {
+            width = 4 - column % 4;
+            for i in 0..width { output << ' '; }
+            return column + width;
+        }
+        if codepoint < 32 or (codepoint >= 127 and codepoint < 160) { output << '?'; }
+        else { output << Character{codepoint}; }
+        return column + 1;
+    } ~> no_alias
+}
+
+class SourceError extends Exception {
+    @source : Source?
+    @start : i32
+    @end : i32
+    getters @source, @start, @end
+
+    def init(@source : Source?, @start : i32, @end : i32, @message : String) {
+        @line_number = 0;
+        @file_name = "";
+        @stacktrace = Stacktrace{};
+    }
+
+    def detail() -> Text { return @message; } ~> { ret == @message }
+
+    def location() -> Location? {
+        source = @source;
+        if source is Nil { return nil; }
+        return source.location(@start, @end);
+    } ~> { ret.source == @source }
+
+    def message() -> String {
+        location = self.location();
+        if location is Location { return location.message(self.detail()); }
+        return "At byte ${@start}: ${self.detail()}";
+    } ~> no_alias
+}

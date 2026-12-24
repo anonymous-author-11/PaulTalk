@@ -1,0 +1,8 @@
+import array;
+class Bar[T] { def init() {} }
+class Foo {
+    @field : Bar[i32]
+
+    def init() { @field = Bar[String]{}; }
+
+}

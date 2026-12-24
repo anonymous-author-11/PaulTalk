@@ -1,0 +1,57 @@
+import routines.storage.locals, ir.iteration;
+
+class LoopElements extends LocalPlacement {
+    @loop : ForScope
+    @body : Syntax
+    getters @loop, @body
+
+    def init(@chosen : Destination, @loop : ForScope, @body : Syntax) {}
+
+    def available(refs : References, local : Variable) -> bool {
+        return @loop.protects(local.slot()) and not refs.assigns(@body, local.name());
+    }
+}
+
+class IterationStorage extends LoopElements {
+    @source : Expr
+    @backing : String?
+    @owners : Array[Destination]?
+    getters @source, @backing
+    setter @backing
+
+    def init(@chosen : Destination, @source : Expr, @loop : ForScope, @body : Syntax) {}
+
+    // A loop can distribute values among several collections. If their
+    // elements share storage, recheck that constraint after escape analysis
+    // has placed every collection in its final destination.
+    def keep(name : String, storage : Destination) -> bool {
+        if self.use(name, storage) { return true; }
+        if not self.shares(storage) { return false; }
+        owners = @owners;
+        if owners is Nil { owners = [] of Destination; }
+        owners.append(storage);
+        @owners = owners;
+        return true;
+    }
+    def shares(storage : Destination) -> bool {
+        current = storage;
+        while current is LocalPlacement { current = current.chosen(); }
+        return @chosen.same_root(current);
+    } ~> no_alias
+    def validate() {
+        owners = @owners;
+        if owners is Nil { return; }
+        for storage in owners {
+            if not self.shares(storage) { err.raise("Incompatible loop element destinations."); }
+        }
+    }
+}
+
+class IteratedLocal extends Variable {
+    @items : IterationStorage
+    getter @items
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @items : IterationStorage) {}
+
+}
+

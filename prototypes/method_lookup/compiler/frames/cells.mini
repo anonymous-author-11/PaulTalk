@@ -1,0 +1,181 @@
+import frames.destination;
+
+class TrackedRegion extends Destination {
+    @cell : i32
+    @spec : i32
+    @handle : i32?
+    @owner : Destination?
+    @parent : Destination?
+
+    def init() {
+        @cell = 0;
+        @spec = 0;
+    }
+
+    def owned() -> Bool { return @owner is Nil; }
+
+    def within(outer : Destination) -> Bool {
+        if self.same_root(outer) { return true; }
+        parent = @parent;
+        return parent is Destination and parent.within(outer);
+    }
+
+    def enter(code : Emitter, spec : i32) {
+        @handle = nil;
+        owner = @owner;
+        if owner is Destination {
+            @cell = region_cell(code, owner.region(code));
+            return;
+        }
+        @spec = spec;
+        @cell = private_cell(code, spec);
+    }
+    // When the scope starts with an allocation, the owner is already known.
+    // Keep its cleanup slot private when handing the result cell to other calls.
+    def allocate(code : Emitter, spec : i32) {
+        if not self.owned() {
+            self.enter(code, spec);
+            return;
+        }
+        @spec = spec;
+        @cell = code.next_value();
+        bucket = code.next_value();
+        handle = code.next_value();
+        out = code.out();
+        out << "%cleanup${@cell} = \"mid.alloc\"() {typ = !ptr} : () -> !ptr\n";
+        zero = null_binding(code);
+        out << "llvm.store %v${zero}, %cleanup${@cell} : !ptr, !ptr\n";
+        out << "%v${bucket} = llvm.load %v${spec} : !ptr -> !ptr\n";
+        out << "%v${handle} = func.call @CreateTrackedRegion(%v${bucket}, %cleanup${@cell}) ";
+        out << ": (!ptr, !ptr) -> !ptr\n";
+        out << "%v${@cell} = \"mid.alloc\"() {typ = !llvm.struct<(ptr, ptr)>} : () -> !ptr\n";
+        out << "llvm.call @InitRegionCell(%v${@cell}, %v${handle}) : (!ptr, !ptr) -> ()\n";
+        @handle = handle;
+    }
+    def region(code : Emitter) -> i32 {
+        handle = @handle;
+        if handle is i32 { return handle; }
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"mid.materialize_region\"(%v${@cell}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+    def group(code : Emitter) -> i32? {
+        // Once acquired, the handle is fixed. A callee can receive its own
+        // cell instead of aliasing storage from an earlier invocation.
+        handle = @handle;
+        if handle is i32 { return uniform_group(code, handle); }
+        id = code.next_value();
+        code.out() << "%v${id} = \"mid.region_uniform\"(%v${@cell}) : (!ptr) -> !ptr\n";
+        return id;
+    }
+
+    def release(code : Emitter) {
+        if @owner is Nil { release_cell(code, @cell, @spec); }
+    }
+    def allocated_handle(code : Emitter) -> i32 {
+        handle = code.next_value();
+        code.out() << "%v${handle} = llvm.load %cleanup${@cell} : !ptr -> !ptr\n";
+        return handle;
+    }
+
+}
+
+def release_cell(code : Emitter, cell : i32, spec : i32) {
+    handle = code.next_value();
+    zero = code.next_value();
+    out = code.out();
+    out << "%v${handle} = llvm.load %cleanup${cell} : !ptr -> !ptr\n";
+    out << "func.call @RemoveBorrowedRegion(%v${handle}, %v${spec}) ";
+    out << ": (!ptr, !ptr) -> ()\n";
+    out << "%v${zero} = llvm.mlir.zero : !ptr\n";
+    out << "llvm.store %v${zero}, %v${cell} : !ptr, !ptr\n";
+    out << "llvm.store %v${zero}, %cleanup${cell} : !ptr, !ptr\n";
+}
+
+def borrow_spec(code : Emitter) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out << "%v${id} = \"mid.alloc\"() {typ = !llvm.struct<(ptr, ptr, i64, i64)>} ";
+    out << ": () -> !ptr\n";
+    // The runtime takes the cleanup bucket from the current execution boundary.
+    out << "%bindings${id} = llvm.mlir.zero : !ptr\n%len${id} = arith.constant 0 : i64\n";
+    out << "func.call @InitBorrowSpec(%v${id}, %bindings${id}, %len${id}) ";
+    out << ": (!ptr, !ptr, i64) -> ()\n";
+    return id;
+}
+
+// A call with an erased result receives an allocation destination even when
+// its caller knows the result is a scalar and can release it immediately.
+class TemporaryValue extends Expr {
+    @value : Expr
+    @storage : TrackedRegion
+
+    def init(@value : Expr, @storage : TrackedRegion) {}
+    def width() -> i32 { return @value.width(); }
+    def typ() -> ValueType { return @value.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        @storage.enter(code, borrow_spec(code));
+        raw = @value.emit(code);
+        @storage.release(code);
+        return raw;
+    }
+}
+
+class ExpressionRegion extends TrackedRegion {
+    @used : Bool
+    @site : i32?
+    getters @used, @site
+
+    def init() {
+        @cell = 0;
+        @spec = 0;
+        @used = false;
+    }
+    def init(site : i32, @parent : Destination?) {
+        @cell = 0;
+        @spec = 0;
+        @used = false;
+        @site = site;
+    }
+    def same_root(other : Destination) -> Bool {
+        site = @site;
+        if site is Nil or other is not ExpressionRegion { return false; }
+        place = other.site();
+        return place is i32 and site == place;
+    }
+
+    def select() -> Self {
+        @used = true;
+        return self;
+    }
+}
+
+class BlockStorage extends ExpressionRegion {
+    @start : i32
+    getter @start
+
+    def capture(owner : Destination) { @owner = owner; }
+
+    def init(@start : i32) {
+        @cell = 0;
+        @spec = 0;
+        @used = false;
+    }
+    def same_root(other : Destination) -> Bool {
+        return other is BlockStorage and other.start() == @start;
+    }
+}
+
+def private_cell(code : Emitter, spec : i32) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out << "%v${id} = \"mid.alloc\"() {typ = !llvm.struct<(ptr, ptr, ptr, ptr)>} ";
+    out << ": () -> !ptr\n";
+    out << "%zero${id} = llvm.mlir.zero : !ptr\n";
+    out << "llvm.call @InitRegionCell(%v${id}, %zero${id}) : (!ptr, !ptr) -> ()\n";
+    out << "%cleanup${id} = func.call @TrackRegionCell(%v${id}, %v${spec}) ";
+    out << ": (!ptr, !ptr) -> !ptr\n";
+    return id;
+}

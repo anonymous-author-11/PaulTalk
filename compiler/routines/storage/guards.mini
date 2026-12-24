@@ -1,0 +1,20 @@
+import routines.storage.destinations;
+
+def retains_region(paths : Reachability, source : i32, owner : i32) -> bool {
+    if source < 0 { return false; }
+    return paths.reaches(source, owner) or paths.reaches(source, owner + 1);
+}
+
+class ScopedUse {
+    @site : BlockSite
+    @id : i32
+    getters @site, @id
+
+    def init(@site : BlockSite, @id : i32) {}
+
+    def iterating(offset : i32) -> bool {
+        if @site is not ForSite { return false; }
+        body = @site.body().owner();
+        return body.start() <= offset and offset < body.end();
+    }
+}

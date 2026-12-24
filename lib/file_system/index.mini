@@ -1,71 +1,148 @@
-import buffered;
-import directory;
-import file;
-import native;
-import entry;
-import path;
-import info;
+import directory, file, native, entry, path;
+import info, resource, temp, tree, glob;
 
-no_export path_remove, path_error_code, dir_create, dir_remove, path_rename;
+no_export path_remove, dir_create, dir_remove, path_rename, path_publish, temp;
 no_export current_dir_text, dir_change;
-no_export query_path, directory_entries, entry_name, entry_info;
+no_export query_entry, query_info, entry_name, entry_info, directory_item, dot_entry;
+no_export DirListing, DirIterator, TreeScan;
 
 class FileSystem {
 
-	def Self.info(path : Path) -> PathInfo? {
-		return query_path(path);
+	def Self.get_entry(path : Path) -> Entry? {
+		return query_entry(path);
 	} ~> { ret.path == path }
-	def Self.info(path : String) -> PathInfo? {
+
+	def Self.get_entry(path : String) -> Entry? { return Self.get_entry(Path{path}); }
+
+	def Self.entry(path : Path) -> Entry {
+		entry = Self.get_entry(path);
+		if entry is Entry { return entry; }
+		err.raise("Path does not exist: ${path}." into FSErr);
+	}
+
+	def Self.entry(path : String) -> Entry { return Self.entry(Path{path}); }
+
+	def Self.get_info(path : Path) -> PathInfo? {
+		return query_info(path);
+	} ~> { ret.entry.path == path }
+
+	def Self.get_info(path : String) -> PathInfo? { return Self.get_info(Path{path}); }
+
+	def Self.info(path : Path) -> PathInfo {
+		info = Self.get_info(path);
+		if info is PathInfo { return info; }
+		err.raise("Path does not exist: ${path}." into FSErr);
+	}
+	def Self.info(path : String) -> PathInfo {
 		return Self.info(Path{path});
 	}
 
+    def Self.names(path : Path) -> DirNames { return DirNames{path}; } ~> { ret.path == path }
+    def Self.names(path : String) -> DirNames { return Self.names(Path{path}); }
+
 	def Self.entries(path : Path) -> DirEntries {
-		return directory_entries(path);
+		return DirListing{path};
 	} ~> { ret.path == path }
+
 	def Self.entries(path : String) -> DirEntries {
 		return Self.entries(Path{path});
 	}
 
+    def Self.walk(path : Path) -> DirTree { return DirTree{path}; } ~> { ret.path == path }
+    def Self.walk(path : String) -> DirTree { return Self.walk(Path{path}); }
+
+    def Self.glob(path : Path, pattern : String) -> Glob { return Glob{path, pattern}; }
+    ~> { ret.path == path }
+
+    def Self.glob(path : String, pattern : String) -> Glob {
+        return Self.glob(Path{path}, pattern);
+    } ~> { all_alias(ret.path, path) }
+
+    // Success moves the staged file. A losing publisher still owns its staged file.
+    def Self.publish_if_absent(staged : Path, destination : Path) -> bool {
+        name = destination.to_string();
+        if path_publish(staged.to_string(), name) { return true; }
+        if Self.get_entry(name) is FileEntry { return false; }
+        err.raise("Expected a published file at '${destination}'." into FSErr);
+    } ~> no_alias
+
+    def Self.publish(path : Path, contents : FileContents) {
+        taking stage = TempDir{path.dirname()} {
+            entry = stage.path().join("entry");
+            taking file = File{entry, "wb"} { contents.write_to(file.writer()); }
+            Self.rename(entry, path);
+        }
+    }
+
 	def Self.current_dir() -> Path {
 		return Path{current_dir_text()};
-	}
+	} ~> all_alias
 
 	def Self.create_dir(path : Path) {
 		Self.create_dir(path.to_string());
-	} ~> no_alias
+	}
 	def Self.create_dir(path : String) {
 		code = dir_create(path);
-		if code != 0 { yield(FileSystemError.native("create directory", path, code)); }
-	} ~> no_alias
+		if code != 0 { err.raise(FSErr{"create directory", path, code}); }
+	}
+
+    def Self.create_dirs(path : Path) {
+        parent = path.dirname();
+        name = path.to_string();
+        if parent.to_string() != name and not Self.exists(parent) { Self.create_dirs(parent); }
+        code = dir_create(name);
+        if code == 0 or Self.get_entry(path) is DirEntry { return; }
+        err.raise(FSErr{"create directory", name, code});
+    } ~> { all_alias(path) }
+
+    def Self.create_dirs(path : String) { Self.create_dirs(Path{path}); }
+    ~> { all_alias(path) }
 	
 	def Self.remove_dir(path : Path) {
 		Self.remove_dir(path.to_string());
-	} ~> no_alias
+	}
 	def Self.remove_dir(path : String) {
 		code = dir_remove(path);
-		if code != 0 { yield(FileSystemError.native("remove directory", path, code)); }
-	} ~> no_alias
+		if code != 0 { err.raise(FSErr{"remove directory", path, code}); }
+	}
+
+	def Self.remove_tree(path : Path) {
+		entry = Self.get_entry(path);
+		if entry is Nil { return; }
+		if entry is not DirEntry {
+			Self.remove(path);
+			return;
+		}
+		taking entries = Self.entries(path).iterator() {
+			for child in entries { Self.remove_tree(child.path()); }
+		}
+		Self.remove_dir(path);
+	} ~> all_alias
+
+	def Self.remove_tree(path : String) { Self.remove_tree(Path{path}); }
+	~> all_alias
 
 	def Self.rename(source : Path, destination : Path) {
 		Self.rename(source.to_string(), destination.to_string());
 	} ~> no_alias
 	def Self.rename(source : String, destination : String) {
 		code = path_rename(source, destination);
-		if code != 0 { yield(FileSystemError.native("rename", source, destination, code)); }
+		if code != 0 { err.raise(FSErr{"rename", source, destination, code}); }
 	} ~> no_alias
 
-	def Self.change_dir(path : Path) { Self.change_dir(path.to_string()); } ~> no_alias
+	def Self.change_dir(path : Path) { Self.change_dir(path.to_string()); }
+
 	def Self.change_dir(path : String) {
 		code = dir_change(path);
-		if code != 0 { yield(FileSystemError.native("change directory to", path, code)); }
-	} ~> no_alias
-
-	def Self.exists(name : Path) -> Bool {
-		return Self.info(name) is PathInfo;
+		if code != 0 { err.raise(FSErr{"change directory to", path, code}); }
 	}
+
+	def Self.exists(name : Path) -> bool {
+		return Self.get_entry(name) is Entry;
+	} ~> all_alias
 	def Self.read(name : Path) -> String {
 		return Self.read(name into String);
-	}
+	} ~> no_alias
 	def Self.write(name : Path, text : String) {
 		Self.write(name into String, text);
 	}
@@ -76,28 +153,58 @@ class FileSystem {
 		Self.remove(name into String);
 	}
 
-	def Self.exists(name : String) -> Bool {
+	def Self.exists(name : String) -> bool {
 		return Self.exists(Path{name});
-	}
+	} ~> all_alias
+
+    def Self.read_text(name : Path) -> String { return Self.read_text(name.to_string()); }
+    ~> no_alias
+
+    def Self.read_text(name : String) -> String {
+        taking file = File{name, "rb"} { return file.read_text(); }
+    } ~> no_alias
+
 	def Self.read(name : String) -> String {
-		file = BufferedFile{name, "rb"};
-		str = file.read();
-		file.close();
-		return str;
-	}
+		taking file = File{name, "rb"} { return file.read(); }
+	} ~> no_alias
 	def Self.write(name : String, text : String) {
-		file = BufferedFile{name, "wb"};
-		file.write(text);
-		file.close();
+		taking file = File{name, "wb"} { file.write(text); }
 	}
 	def Self.append(name : String, text : String) {
-		file = BufferedFile{name, "ab"};
-		file.write(text);
-		file.close();
+		taking file = File{name, "ab"} { file.write(text); }
 	}
 	def Self.remove(name : String) {
 		status = path_remove(name);
-		if status != 0 { yield(FileSystemError.native("remove", name, path_error_code())); }
+		if status != 0 { err.raise(FSErr{"remove", name, status}); }
 	}
 
+}
+
+class FileContents {
+
+    abstract def write_to(out : Writer[u8])
+
+}
+
+class TempDir extends Resource {
+    @path : Path
+    @closed : bool
+
+    regions { all_alias(@path) }
+
+    getter @path
+
+    def Self.new(parent : String) -> Self { return Self{Path{parent}}; }
+
+    def init(parent : Path) {
+        if not parent.is_absolute() { parent = FileSystem.current_dir().join(parent); }
+        @path = Path{temp_dir(parent.to_string())};
+        @closed = false;
+    } ~> { all_alias(parent) }
+
+    def release() {
+        if @closed { return; }
+        FileSystem.remove_tree(@path);
+        @closed = true;
+    }
 }

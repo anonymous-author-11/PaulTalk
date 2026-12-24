@@ -1,0 +1,130 @@
+import exception, array, stacktrace;
+
+class Subtest {
+    @name : String
+    @failures : i32
+    @skipped : bool
+    getters @name, @failures, @skipped
+
+    def init(name : String, @failures : i32, @skipped : bool) { @name = name.copy(); }
+    ~> no_alias
+
+    def failed() -> bool { return @failures > 0; }
+
+}
+
+// On a mismatch, find the first frame outside the assertion library.
+class AssertionSite extends NativeFrame {
+    def describe(error : Exception) -> String {
+        trace = error.stacktrace();
+        for i in 0..trace.size() {
+            location = self.caller(trace, i);
+            if location is String { return "${error.message()}\n  at ${location}"; }
+        }
+        return error.message().copy();
+    }
+    def caller(trace : Stacktrace, index : i32) -> String? {
+        depth = 0;
+        while self.lookup(trace, index, depth) {
+            depth = depth + 1;
+            if @line <= 0 { continue; }
+            file = String.from_c_string(@file).replace("\\", "/");
+            if not file.ends_with(".mini") { continue; }
+            if file.ends_with("/testing/assertions.mini") { continue; }
+            if file.ends_with("/exception.mini") or file.ends_with("/stacktrace.mini") { continue; }
+            return "${file}:${@line}";
+        }
+        return nil;
+    }
+}
+
+class Test {
+    @issues : Array[String]
+    @reason : String?
+    @subtests : Array[Subtest]
+    regions { all_alias(@reason) }
+    getters @issues, @reason, @subtests
+
+    def init() {
+        @issues = [];
+        @subtests = [];
+    }
+
+    def skip(reason : String) {
+        @reason = reason.copy();
+        err.raise(reason);
+    } ~> no_alias
+    def require(condition : bool, message : String) {
+        if not condition { err.raise(message); }
+    } ~> no_alias
+    def equal(actual : Text, expected : Text) {
+        if actual == expected { return; }
+        wanted = expected.lines().iterator();
+        got = actual.lines().iterator();
+        number = 1;
+        while true {
+            (left, right) = (wanted.next(), got.next());
+            if left is Nil and right is Nil { break; }
+            self.compare_line(left, right, number);
+            number = number + 1;
+        }
+        err.raise("Different line endings or trailing newline.");
+    } ~> no_alias
+    def compare_line(left : Text?, right : Text?, number : i32) {
+        if left is Nil and right is Text { err.raise("Extra output at line ${number}: ${right}"); }
+        if left is Text and right is Nil { err.raise("Missing line ${number}: ${left}"); }
+        if left is Text and right is Text and left != right {
+            err.raise("Line ${number}\nExpected: ${left}\nGot:      ${right}");
+        }
+    } ~> no_alias
+    def equal[T](actual : T, expected : T, message : String) where T <: Equatable[T] {
+        if not (actual == expected) { err.raise(message); }
+    } ~> no_alias
+    def equal(actual : i32, expected : i32) {
+        if actual != expected { err.raise("Expected ${expected}, got ${actual}."); }
+    } ~> no_alias
+    def equal(actual : i64, expected : i64) {
+        if actual != expected { err.raise("Expected ${expected}, got ${actual}."); }
+    } ~> no_alias
+    def equal(actual : bool, expected : bool) {
+        if actual != expected { err.raise("Expected ${expected}, got ${actual}."); }
+    } ~> no_alias
+    def near(actual : f64, expected : f64, tolerance : f64) {
+        delta = actual - expected;
+        if delta >= -tolerance and delta <= tolerance { return; }
+        err.raise("Expected ${expected} +/- ${tolerance}, got ${actual}.");
+    } ~> no_alias
+    def at_most(actual : i32, limit : i32) {
+        if actual > limit { err.raise("Expected at most ${limit}, got ${actual}."); }
+    } ~> no_alias
+    def at_most(actual : i64, limit : i64) {
+        if actual > limit { err.raise("Expected at most ${limit}, got ${actual}."); }
+    } ~> no_alias
+    def contains(text : Text, part : Text) {
+        if not text.contains(part) { err.raise("Missing '${part}' in\n${text}"); }
+    } ~> no_alias
+    def excludes(text : Text, part : Text) {
+        if text.contains(part) { err.raise("Unexpected '${part}' in\n${text}"); }
+    } ~> no_alias
+    def raises(message : Text, action : ()) {
+        failure = ErrorCapture{};
+        begin action.call() with err failure;
+        caught = failure.error();
+        if caught is Nil { err.raise("Expected an exception containing '${message}'."); }
+        self.contains(caught.message(), message);
+    } ~> no_alias
+    def subtest(name : String, action : (Test)) {
+        failure = ErrorCapture{};
+        child = Test{};
+        begin action.call(child) with err failure;
+        for issue in child.issues() { @issues.append("${name}: ${issue}"); }
+        skipped = child.reason() is String;
+        count = child.issues().size();
+        caught = failure.error();
+        if not skipped and caught is Exception {
+            @issues.append("${name}: ${AssertionSite{}.describe(caught)}");
+            count = count + 1;
+        }
+        @subtests.append(Subtest{name, count, skipped and count == 0});
+    } ~> no_alias
+}

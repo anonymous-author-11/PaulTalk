@@ -1,0 +1,44 @@
+import runner.cases;
+
+class Metadata extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        self.prepare_file(project);
+        expected = self.expected(project);
+        child = project.run(self.command(project));
+        child.success("File metadata");
+        test.equal(project.normalized(child.text()), expected.trim());
+    }
+    def root(project : Project) -> Path {
+        return FileSystem.current_dir() / project.directory() / "metadata space é";
+    }
+    def prepare_file(project : Project) {
+        directory = self.root(project);
+        FileSystem.create_dirs(directory);
+        name = directory / "file.txt";
+        FileSystem.write(name, "abc");
+        set_modified(name, Timestamp{-1, 499999900});
+        test_link(directory / "link.txt", name);
+    } ~> all_alias
+    def expected(project : Project) -> String {
+        text = "file\ntrue\ntrue\n-1\n499999900\ntrue\nsnapshot\n";
+        text.extend("true\n".repeat(8)).extend("time\n").extend("true\n".repeat(5));
+        link = FileSystem.get_info(self.root(project) / "link.txt");
+        if link is Nil { return text; }
+        time = link.modified();
+        return text.extend("link\ntrue\ntrue\n${time.seconds()}\n${time.nanoseconds()}\n");
+    } ~> all_alias
+    def command(project : Project) -> Command {
+        directory = self.root(project);
+        link = directory / "link.txt";
+        target = "";
+        if FileSystem.exists(link) { target = link.to_string(); }
+        bad = "x".repeat(300);
+        if host_system() == "windows" { bad = "bad<name"; }
+        command = project.command().arg(directory / "file.txt").arg(directory);
+        return command.arg(directory / bad).arg(target);
+    } ~> all_alias
+}

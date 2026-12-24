@@ -1,0 +1,21 @@
+import array, io;
+
+class Cursor[T] extends Iterator[T] {
+    @source : Iterator[T]
+    forwards @source
+
+    def init(@source : Iterator[T])
+
+}
+
+def first(items : Iterator[String]) -> String? { return items.next(); } ~> { ret == items$nxt }
+
+source = ["one", "two", "three"].iterator();
+cursor = Cursor[String]{source};
+a = first(cursor);
+b = source.next();
+c = cursor.next();
+if a is String { IO.print(a); }
+if b is String { IO.print(b); }
+if c is String { IO.print(c); }
+IO.print(cursor.next() is Nil);

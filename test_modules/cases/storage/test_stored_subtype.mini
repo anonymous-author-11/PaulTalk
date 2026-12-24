@@ -1,0 +1,39 @@
+import string;
+
+class Parent {
+
+    def init()
+
+}
+
+class Child extends Parent {
+    @data : Buffer[i32]
+
+    def init() {
+        @data = Buffer{1};
+        @data.[0] = 42;
+    }
+
+    def value() -> i32 { return @data.[0]; }
+
+}
+
+class Holder {
+    @item : Parent?
+    @label : Text?
+    getters @item, @label
+
+    def init()
+
+    def save(value : Parent, label : Text) {
+        (@item, @label) = (value, label);
+    } ~> { @item == value, @label == label }
+}
+
+def assign(holder : Holder) { holder.save(Child{}, "value"); }
+
+holder = Holder{};
+assign(holder);
+(item, label) = (holder.item(), holder.label());
+if label is Text { print(label.to_string()); }
+if item is Child { print(item.value()); }

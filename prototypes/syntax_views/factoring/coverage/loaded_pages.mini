@@ -1,0 +1,27 @@
+import exception;
+import math;
+
+class PageLoader {
+
+    abstract def load(first : i32, end : i32)
+
+}
+
+// A loader owns the data. This index records which ranges it has filled.
+class LoadedPages {
+    @size : i32
+    @loaded : Buffer[Bool]
+
+    def init(@size : i32) {
+        if @size < 0 { err.raise("Negative sequence size."); }
+        @loaded = Buffer.new((@size >> 5) + 1);
+    }
+    def ensure(index : i32, loader : PageLoader) {
+        if index < 0 or index >= @size { err.raise(OutOfBounds{@size, index}); }
+        page = index >> 5;
+        if @loaded.[page] { return; }
+        first = page << 5;
+        loader.load(first, first + Math.min(32, @size - first));
+        @loaded.[page] = true;
+    } ~> no_alias
+}

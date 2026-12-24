@@ -1,0 +1,10 @@
+import core;
+import io;
+import array;
+
+dash = "-";
+words = ["paul", "talk", "lang"];
+IO.print(dash.join(words));
+IO.print("na".repeat(4));
+IO.print("x".repeat(0));
+IO.print("".join(words));

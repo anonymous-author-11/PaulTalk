@@ -1,0 +1,6 @@
+class Check[T] {
+
+    def bounded(a : T) -> i32 where T <: Hashable { return a.hash(); }
+    def unbounded(a : T) -> i32 { return a.hash(); }
+
+}

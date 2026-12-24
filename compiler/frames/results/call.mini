@@ -1,0 +1,204 @@
+import frames.class_regions, frames.overlay, calls.method, ir.type_test;
+
+class ResultStorage {
+    @root : Destination
+    @values : Destination
+    @path : String?
+    getters @root, @values, @path
+
+    def init(@root : Destination, @values : Destination) {}
+    def init(@root : Destination, @values : Destination, @path : String) {}
+
+    def project(m : ModuleReader, fn : SelectedMember, path : String) -> ResultBinding {
+        typ = nominal(m, fn.source(), fn.slot().signature().result());
+        decl = MethodDecl{m.tree(fn.source(), "method")};
+        rules = decl.regions(m).rules();
+        if rules is Nil { return CallerOutput{@root}; }
+        plan = ResultProjection{m, typ};
+        plan.borrow(fn.owner(), rules);
+        return plan.build(self, path);
+    }
+}
+
+class ProjectedOutput extends ResultBinding {
+    @plan : ResultProjection
+    @binding : String
+    @storage : ResultStorage
+    getters @binding, @storage
+
+    def init(@plan : ResultProjection, @binding : String, @storage : ResultStorage) {}
+    def borrows(region : String) -> bool { return @plan.borrows(region); }
+    def supplies(path : String) -> bool { return true; }
+    def root_destination() -> Destination? { return @storage.root(); }
+
+    def lower(module : ModuleReader) -> ResultFrame {
+        return @plan.overlay(@storage.root(), @storage.values(), @binding);
+    }
+
+}
+
+// Split a returned object's frame according to its declared subregions.
+// The consumer supplies storage for a particular subtree. Every other
+// caller-owned part retains its position in the original result frame.
+class SplitOutput extends ResultBinding {
+    @type : NamedType
+    @root : Destination?
+    @nested : Destination
+    @path : String
+
+    def init(@type : NamedType, @root : Destination?, @nested : Destination, @path : String) {}
+
+    def lower(module : ModuleReader) -> ResultFrame {
+        return ResultProjection{module, @type}.overlay(@root, @nested, @path);
+    }
+}
+
+class ResultProjection {
+    @scope : ModuleReader
+    @type : NamedType
+    @shape : RegionShape
+    @fields : Map[String, StoredRegion]
+
+    def init(@scope : ModuleReader, @type : NamedType) {
+        @shape = @scope.specialization(@type).shape();
+        @fields = SwissMap{};
+    } ~> all_alias
+    def borrows(region : String) -> bool {
+        return @fields.has_key(".${field_spelling(region)}");
+    }
+    def borrow(owner : NamedType, rules : RegionRules) {
+        for edge in rules {
+            if edge is not Equality { continue; }
+            self.bind(owner, edge.left(), edge.right());
+            self.bind(owner, edge.right(), edge.left());
+        }
+    }
+    def bind(owner : NamedType, target : String, source : String) {
+        if not target.starts_with("ret.") or not receiver_region(source) { return; }
+        key = target.remove_prefix("ret").to_string();
+        @fields.[key] = stored_region(@scope, owner, ".${field_spelling(source)}");
+    }
+    def build(storage : ResultStorage, binding : String) -> ProjectedOutput {
+        return ProjectedOutput{self, binding, storage};
+    }
+    def overlay(base : Destination?, values : Destination, binding : String) -> Overlay {
+        selected : Destination? = nil;
+        if not binding.is_empty() { selected = values; }
+        if @shape.fixed() { return self.fixed(base, selected, binding); }
+        keys = @shape.parts();
+        views = @scope.specialization(@type).views();
+        groups = region_groups(views, keys);
+        slots = groups.subtree(binding);
+        frame = ExpandedOverlay{base, selected, @scope.types().region_width(@shape, nil)};
+        first = groups.indices().get(binding);
+        fields = self.field_groups(groups);
+        for (i, slot) in slots.enumerate() {
+            key = keys.[i];
+            end = keys.get(i + 1);
+            field = fields.get(groups.root(i));
+            if field is String { self.borrow_span(frame, key, field, end); }
+            if field is String or slot < 0 or first is Nil { continue; }
+            origin = keys.[first + slot];
+            span = self.copy_span(key, origin, end);
+            if span is Nil { continue; }
+            frame.copy(span, @scope.types().region_width(@shape, origin, binding));
+        }
+        return frame;
+    }
+    def field_groups(groups : RegionGroups) -> Map[i32, String] {
+        fields = SwissMap[i32, String]{};
+        for key in @fields.keys() {
+            slot = groups.indices().get(key);
+            if slot is i32 { fields.[groups.root(slot)] = key; }
+        }
+        return fields;
+    }
+    def borrow_span(frame : ExpandedOverlay, key : String, field : String, end : String?) {
+        span = self.copy_span(key, field, end);
+        if span is RegionSpan { frame.borrow(span, @fields.[field]); }
+    }
+    def fixed(base : Destination?, values : Destination?, binding : String) -> FixedOverlay {
+        groups = @scope.specialization(@type).groups();
+        frame = FixedOverlay{base, values, groups.subtree(binding)};
+        indices = groups.indices();
+        for (key, field) in @fields {
+            index = indices.get(key);
+            if index is i32 { frame.borrow(groups, index, field); }
+        }
+        return frame;
+    }
+    def span(key : String, end : String?) -> RegionSpan {
+        types = @scope.types();
+        return RegionSpan{types.region_width(@shape, key), types.region_width(@shape, end, key)};
+    }
+    def copy_span(key : String, from : String, end : String?) -> RegionSpan? {
+        source = @shape.parameter(from);
+        target = @shape.parameter(key);
+        if source is Nil and target is Nil { return self.span(key, end); }
+        if source is ValueType and target is ValueType and source == target {
+            return self.span(key, end);
+        }
+        if not @shape.paths().contains(key) or not @shape.paths().contains(from) { return nil; }
+        one = RegionWidth{RegionCount{1, [] of i32}, [] of Descriptor};
+        return RegionSpan{@scope.types().region_width(@shape, key), one};
+    }
+}
+
+def receiver_region(path : String) -> bool {
+    return path.starts_with("$") or path.starts_with("@");
+}
+
+def returned_region(m : ModuleReader, fn : SelectedMember) -> String? {
+    site = fn.source();
+    if site is not Tree { return nil; }
+    rules = MethodDecl{site}.regions(m).rules();
+    if rules is Nil { return nil; }
+    for edge in rules {
+        if edge is not Equality { continue; }
+        name = edge.other("ret");
+        if name is String and name.starts_with("$") { return name; }
+    }
+    return nil;
+}
+
+// Find the independent result region which can retain the borrowed subregion.
+// Ambiguous layouts keep their ordinary, separately supplied destinations.
+def retained_subtree(m : ModuleReader, typ : NamedType, borrowed : String) -> String? {
+    rules = object_relations(m, typ, "ret");
+    found : String? = nil;
+    for rule in rules {
+        if rule is not Retention or rule.right() != "ret.${borrowed}" { continue; }
+        path = rule.left().remove_prefix("ret").to_string();
+        if found is String and found != path { return nil; }
+        found = path;
+    }
+    return found;
+}
+
+def borrowed_output(m : ModuleReader, fn : SelectedMember, dest : ResultStorage) -> ResultBinding? {
+    node = fn.source();
+    typ = result_object(fn.slot().signature().result());
+    if node is not Tree or typ is Nil { return nil; }
+    decl = MethodDecl{node};
+    rules = decl.regions(m).rules();
+    if rules is Nil { return nil; }
+    binding : String? = nil;
+    borrowed = false;
+    for edge in rules {
+        source = edge.right();
+        receiver = source == "self" or receiver_region(source) or source.starts_with("self.");
+        if edge is Retention and edge.left() == "ret" and receiver { continue; }
+        if edge is not Equality { return nil; }
+        view = method_projection(edge);
+        if view is Nil or view.source().is_empty() { return nil; }
+        borrowed = true;
+        path = retained_subtree(m, typ, view.result());
+        if binding is String and path is String and binding != path { return nil; }
+        if path is String { binding = path; }
+    }
+    if not borrowed { return nil; }
+    plan = ResultProjection{m, typ};
+    plan.borrow(fn.owner(), rules);
+    if binding is Nil { return plan.build(dest, ""); }
+    return plan.build(dest, binding);
+}

@@ -1,0 +1,3 @@
+import visible;
+import sub.deep;
+export deep;

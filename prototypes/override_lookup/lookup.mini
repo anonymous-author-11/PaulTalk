@@ -1,0 +1,15 @@
+import classes.slots;
+import swiss.multimap.MultiMap;
+
+class SelectorIndex extends MultiMap[String, Signature] {
+
+    def include(methods : Methods) {
+        for method in methods { self.add(method.name(), method); }
+    }
+    def contains(candidate : Signature) -> Bool {
+        methods = self.get(candidate.name());
+        if methods is Nil { return false; }
+        for fn in methods { if fn.same_selector(candidate) { return true; } }
+        return false;
+    }
+}

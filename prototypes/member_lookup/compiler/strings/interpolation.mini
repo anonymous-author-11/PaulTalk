@@ -1,0 +1,188 @@
+import strings.format_args;
+import syntax.escapes;
+import strings.value;
+import routines.expressions;
+
+class FormatSpec {
+    @text : String
+    @args : Array[FormatArg]
+    @bytes : i32
+    @chars : i32
+    @copies : i32
+    @last : i32
+    @storage : ExpressionRegion
+    getters @text, @args, @bytes, @chars, @copies, @last, @storage
+
+    def init(capacity : i32, site : Syntax) {
+        @text = String{};
+        @storage = ExpressionRegion{site.start(), nil};
+        @args = Array{capacity};
+        @bytes = 0;
+        @chars = 0;
+        @copies = 0;
+        @last = -1;
+    }
+    def literal(body : ExpressionReader, token : Token) {
+        value = String{};
+        EscapeReader{body, token}.decode(value);
+        if value.byte_length() >= i32.max() - @bytes { body.fail(token, "Format is too large."); }
+        @bytes = @bytes + value.byte_length();
+        @chars = @chars + value.char_length();
+        @text.extend(value.replace("%", "%%").replace("\0", "%c"));
+        for byte in value.bytes() { if byte == 0 { @args.append(NulArg{}); } }
+    }
+    def substitute(body : ExpressionReader, target : NamedType, part : Syntax) {
+        @last = @args.size();
+        node = body.tree(part, "string_interpolation").children().[2];
+        value = body.expression_in(node, @storage);
+        if value is NilLiteral {
+            @bytes = @bytes + 3;
+            @chars = @chars + 3;
+            @text.extend("nil");
+            return;
+        }
+        if value.width() > 1 {
+            self.number(body.module(), value);
+            return;
+        }
+        if value.typ() != target {
+            value = body.convert_to(node, value, target, @storage.select());
+        }
+        source = SavedOperand{value};
+        bytes = body.applied(node, source, "byte_length", [] of Expr);
+        chars = body.applied(node, source, "char_length", [] of Expr);
+        buffer = OperandSlot{BufferType{UnsignedInteger{8}}};
+        offset = OperandSlot{ValueType{32}};
+        copy = body.applied(node, source, "copy_into", [buffer, offset] of Expr);
+        if bytes.typ() != offset.typ() or chars.typ() != offset.typ() {
+            body.fail(node, "Text lengths must be i32.");
+        }
+        if not copy.typ().is_void() { body.fail(node, "Expected void copy_into."); }
+        @args.append(StringArg{source, bytes, chars, CopyCall{copy, buffer, offset}, @bytes});
+        @copies = @copies + 1;
+        @text.extend("%*s");
+    }
+    def number(scope : ModuleReader, value : Expr) {
+        if value.width() < 32 { value = Cast{value, ValueType{32}}; }
+        format = "%";
+        if value.width() == 64 { format = "%ll"; }
+        if value.typ() is UnsignedInteger { format = "${format}u"; }
+        else { format = "${format}d"; }
+        if value.typ() is FloatType {
+            format = "%f";
+            if value.width() == 32 { value = Cast{value, FloatType{64}}; }
+        }
+        @args.append(DecimalArg{value, scope.strings().intern(format)});
+        @text.extend(format);
+    }
+}
+
+class Interpolation extends StringContents {
+    @format : i32
+    @empty_text : i32
+    @spec : FormatSpec
+
+    def init(@format : i32, @empty_text : i32, @spec : FormatSpec) {}
+
+    def storage(code : Emitter, bytes : i32) -> StringStorage {
+        storage = @spec.storage();
+        if storage.used() { storage.enter(code, borrow_spec(code)); }
+        fmt = format_pointer(code, @format);
+        state = FormatState{code, fmt, @empty_text, @spec.copies()};
+        for (i, arg) in @spec.args().enumerate() { arg.prepare(code, state, i == @spec.last()); }
+        size = 0;
+        chars = 0;
+        if @spec.copies() == 0 {
+            size = state.call().measure(code);
+            delta = IntegerLiteral{@spec.chars() - @spec.bytes()}.emit(code);
+            chars = add_sizes(code, size, delta);
+        }
+        else {
+            size = add_sizes(code, state.bytes(), IntegerLiteral{@spec.bytes()}.emit(code));
+            chars = add_sizes(code, state.chars(), IntegerLiteral{@spec.chars()}.emit(code));
+        }
+        cap = add_sizes(code, size, IntegerLiteral{1}.emit(code));
+        wide = code.next_value();
+        code.out() << "%v${wide} = arith.extui %v${cap} : i32 to i64\n";
+        buf = allocate_bytes(code, bytes, wide);
+        raw = code.next_value();
+        data = code.next_value();
+        code.out() << "%v${raw} = \"mid.unwrap\"(%v${buf}) : (!ptr) -> !llvm.struct<(ptr)>\n";
+        code.out() << "%v${data} = llvm.extractvalue %v${raw}[0] : !llvm.struct<(ptr)>\n";
+        state.call().emit(code, data, wide);
+        if @spec.copies() > 0 {
+            for copy in state.copies() { copy.emit(code, raw); }
+        }
+        state.temps().release(code);
+        if storage.used() { storage.release(code); }
+        return StringStorage{raw, size, chars, cap};
+    }
+}
+
+def string_parts(node : Tree) -> Array[Syntax] {
+    parts = node.children().[1];
+    items = [] of Syntax;
+    while parts is Tree and parts.label() != "no_string_parts" {
+        if parts.label() == "string_interpolation" { items.append(parts); }
+        else { items.append(parts.children().[1]); }
+        parts = parts.children().[0];
+    }
+    return items.reverse();
+}
+
+def read_string(body : ExpressionReader, scope : ModuleReader, node : Tree) -> StringLiteral {
+    typ = scope.literal_class(node, "String");
+    parts = string_parts(node);
+    for part in parts {
+        if part is Token { continue; }
+        spec = FormatSpec{parts.size(), node};
+        for item in parts {
+            if item is Token { spec.literal(body, item); }
+            else { spec.substitute(body, typ, item); }
+        }
+        bound = spec.bytes() as i64;
+        for arg in spec.args() { if arg is DecimalArg { bound = bound + arg.max_length(); } }
+        if bound >= i32.max() { body.fail(node, "Interpolated string may be too large."); }
+        index = scope.strings().intern(spec.text());
+        empty_text = -1;
+        if spec.copies() > 0 { empty_text = scope.strings().intern(""); }
+        if spec.copies() > 0 or spec.storage().used() {
+            for fn in temporary_api() { scope.declare_external(fn); }
+        }
+        return body.text_literal(node, typ, Interpolation{index, empty_text, spec});
+    }
+    text = String{};
+    for part in parts { if part is Token { EscapeReader{body, part}.decode(text); } }
+    global : i32? = nil;
+    if text.byte_length() >= 4096 { global = scope.strings().intern(text); }
+    return body.text_literal(node, typ, LiteralText{text, global});
+}
+
+def read_cast(body : ExpressionReader, scope : ModuleReader, node : Tree) -> Expr {
+    target = body.inner(node.children().[2]);
+    if target is not Token or target.text() != "String" { return body.cast(node); }
+    typ = body.value_type(target);
+    if typ is not NamedType or not standard_string(typ) { return body.cast(node); }
+    value = body.expression(node.children().[0]);
+    if value.typ() == typ { return value; }
+    if value.width() <= 1 or value.width() > 64 {
+        body.fail(node, "Expected a number of up to 64 bits for decimal formatting.");
+    }
+    return body.place(node, formatted_number(body, node, value));
+}
+
+def formatted_number(body : ExpressionReader, site : Syntax, value : Expr) -> StringLiteral {
+    scope = body.module();
+    typ = scope.literal_class(site, "String");
+    spec = FormatSpec{1, site};
+    spec.number(scope, value);
+    index = scope.strings().intern(spec.text());
+    return body.text_literal(site, typ, Interpolation{index, -1, spec});
+}
+
+def temporary_argument(scope : ModuleReader, site : Syntax, value : Result) -> TemporaryArgument {
+    typ = nominal(scope, site, value.typ());
+    scope.check_visible(site, typ);
+    for fn in temporary_api() { scope.declare_external(fn); }
+    return TemporaryArgument{value, scope.descriptor(typ)};
+}

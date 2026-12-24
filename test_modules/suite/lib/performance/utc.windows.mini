@@ -1,0 +1,5 @@
+no_export _gmtime64;
+
+extern def _gmtime64(time : Buffer[i64]) -> Buffer[u8]
+
+def utc_time(time : Buffer[i64]) -> Buffer[u8] { return _gmtime64(time); }

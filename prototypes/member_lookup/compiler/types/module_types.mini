@@ -1,0 +1,318 @@
+import types.specialization;
+import classes.dispatch.selectors;
+import types.function;
+import types.environment;
+import ir.symbols;
+
+class ModuleTypes {
+    @known : KnownSymbols
+    @vtables : Array[String]
+    @layouts : ModuleEnvironment
+    @uses_handlers : Bool
+    @constants : StaticTypes
+    getters @vtables, @uses_handlers, @constants, @layouts
+
+    def init(@layouts : ModuleEnvironment) {
+        @uses_handlers = false;
+        @known = KnownSymbols{};
+        @vtables = [];
+        @constants = StaticTypes{};
+    }
+
+    def use_handlers() { @uses_handlers = true; }
+
+    def selectors(typ : NamedType) -> Selectors {
+        if typ is ReceiverType { typ = typ.bound(); }
+        return @layouts.selectors(typ);
+    }
+    def specialization(typ : NamedType) -> Specialization {
+        if typ is ReceiverType { typ = typ.bound(); }
+        return @layouts.get(typ);
+    }
+    def output_paths(typ : ValueType) -> Indexed[String] {
+        if typ is NamedType { return self.specialization(typ).paths(); }
+        if typ is TupleType { return [""]; }
+        if typ is CoroutineType {
+            count = self.stored_regions(typ.result());
+            paths = Array[String]{count + 1};
+            paths.append("");
+            for i in 0..count { paths.append(".$ret${i}"); }
+            return paths;
+        }
+        if typ.is_value() or typ is TypeParameter or typ is BufferType or typ is FunctionType {
+            return [""];
+        }
+        if typ is not UnionType { err.raise("Expected an object result."); }
+        left = self.output_paths(typ.left());
+        right = self.output_paths(typ.right());
+        paths = Array[String]{left.size()};
+        for path in left { if right.contains(path) { paths.append(path); } }
+        return paths;
+    }
+    def storage(typ : NamedType, paths : Indexed[String]) -> StorageGroups {
+        instance = self.specialization(typ);
+        canonical = instance.shape().paths();
+        if paths.size() != canonical.size() { return field_groups(self, typ, paths); }
+        saved = instance.storage();
+        if saved is StorageGroups {
+            for symbol in saved.owners() { self.require_vtable(symbol); }
+            return saved;
+        }
+        storage = field_groups(self, typ, paths);
+        instance.bind_storage(storage);
+        return storage;
+    }
+
+    def require_vtable(symbol : String) {
+        if @known.insert(symbol) { @vtables.append(symbol); }
+    }
+
+    def region(typ : NamedType, name : String) -> RegionGetter {
+        field = self.selectors(typ).field(name);
+        if field.node().label() != "region" { err.raise("Missing region '${name}'."); }
+        view = self.specialization(typ).views().[field.owner()];
+        offset = self.selectors(view.typ()).region_start();
+        self.require_vtable(field.owner());
+        return RegionGetter{field.owner(), name, offset + field.index()};
+    }
+
+    def field(typ : NamedType, name : String) -> FieldAccess {
+        field = @layouts.field(typ, name);
+        self.require_vtable(field.owner().symbol());
+        return field;
+    }
+
+    def region_width(shape : RegionShape, before : String?) -> RegionWidth {
+        return self.region_width(shape, before, nil);
+    }
+    def region_element_type(owner : NamedType, path : String) -> ValueType? {
+        path = path.remove_prefix(".").to_string();
+        dot = path.index_of(".");
+        name = path;
+        if dot is i32 { name = path.slice_bytes(0, dot).to_string(); }
+        if not name.starts_with("$") { name = "@${name}"; }
+        layout = self.selectors(owner);
+        if not layout.has_field(name) { return nil; }
+        field = layout.field(name);
+        view = self.specialization(owner).views().[field.owner()];
+        site = field.node();
+        if dot is Nil { return region_element(view, site); }
+        nested : ValueType? = nil;
+        if name.starts_with("$") { nested = region_element(view, site); }
+        else { nested = view.value_type(site.children().[3]); }
+        if nested is not NamedType { return nil; }
+        rest = path.slice_bytes_from(dot).to_string();
+        return self.region_element_type(nested, rest);
+    }
+    def region_width(shape : RegionShape, before : String?, from : String?) -> RegionWidth {
+        types = [] of ValueType;
+        if before is String { types = shape.parameters_before(before); }
+        else {
+            params = shape.parameters();
+            if params is RegionParameters { for param in params.values() { types.append(param); } }
+        }
+        descriptors = Descriptors{types.size()};
+        for typ in types { descriptors.append(describe(self, typ)); }
+        return RegionWidth{shape.width(types, before, from), descriptors};
+    }
+    def stored_regions(typ : ValueType) -> i32 {
+        if typ is TupleType and not typ.is_value() { return 1; }
+        if typ is CoroutineType { return 1 + self.stored_regions(typ.result()); }
+        if typ is UnionType and not typ.is_value() { return self.output_paths(typ).size(); }
+        if typ is NullableType {
+            self.require_vtable("nil_typ");
+            return self.stored_regions(typ.element());
+        }
+        if typ is BufferType or typ is AnyType or typ is FunctionType { return 1; }
+        if typ is CoroType {
+            input = typ.input_type();
+            if input is ValueType { return 1 + self.stored_regions(input); }
+            return 1;
+        }
+        if typ is not NamedType { return 0; }
+        return self.output_paths(typ).size();
+    }
+
+    def register(typ : NamedType) {
+        @known.insert(typ.symbol());
+        @layouts.refresh(typ);
+    }
+
+    def require_constant(typ : ValueType) {
+        info = describe(self, typ);
+        if info is not ConstantDescriptor { err.raise("Expected a constant type."); }
+        @constants.declare(info.constant());
+    }
+    def open_regions(typ : AppliedType) -> RegionCount {
+        module = class_source(@layouts.imports(), typ);
+        decl = module.class_node(typ.name());
+        if decl is Nil { err.raise("Unknown generic class '${typ.name()}'."); }
+        head = generic_class(module, decl, typ);
+        return self.specialization(head).shape().width(head.arguments(), nil);
+    }
+}
+
+class DescriptorBuilder extends TypeNameBuilder {
+    @scope : ModuleTypes
+    @children : Array[Descriptor]
+    getter @children
+
+    def init(@scope : ModuleTypes, @name : String, count : i32) {
+        @children = Array{count};
+    }
+    def visit(typ : ValueType) {
+        child = describe(@scope, typ);
+        @children.append(child);
+        self.append(child.name());
+    }
+}
+
+def field_groups(types : ModuleTypes, typ : NamedType, paths : Indexed[String]) -> StorageGroups {
+    groups = region_groups(types.specialization(typ).views(), paths);
+    owners = [] of String;
+    sources = Array[StoredRegion?]{paths.size()};
+    indices = groups.indices();
+    for path in paths {
+        split = path.last_index_of(".");
+        if split is Nil {
+            sources.append(StoredRegion{[] of FieldAccess, nil, false});
+            continue;
+        }
+        parent = indices.get(path.slice_bytes(0, split).to_string());
+        source : StoredRegion? = nil;
+        if parent is i32 { source = sources.get_unchecked(parent); }
+        owner : ValueType = typ;
+        if source is StoredRegion and not source.steps().is_empty() {
+            owner = source.steps().[-1].payload();
+        }
+        if source is Nil or source.region() is RegionGetter or owner is not NamedType {
+            sources.append(nil);
+            continue;
+        }
+        steps = source.steps();
+        name = path.slice_bytes_from(split + 1).to_string();
+        if name.starts_with("$") and not types.selectors(owner).has_field(name) {
+            sources.append(nil);
+            continue;
+        }
+        if name.byte_at(0) == '$' as u8 {
+            region = types.region(owner, name);
+            if not owners.contains(region.owner()) { owners.append(region.owner()); }
+            sources.append(StoredRegion{steps, region, false});
+            continue;
+        }
+        field = types.field(owner, "@${name}");
+        symbol = field.owner().symbol();
+        if not owners.contains(symbol) { owners.append(symbol); }
+        child = field.payload();
+        if child is NamedType { groups.include(types.specialization(child).views(), path); }
+        if child is not NamedType and child is not BufferType and child is not CoroType {
+            sources.append(nil);
+            continue;
+        }
+        sources.append(StoredRegion{steps.copy().append(field), nil, child is BufferType});
+    }
+    return StorageGroups{groups, owners, sources};
+}
+
+def function_descriptor(scope : ModuleTypes, formal : FunctionType) -> Descriptor {
+    uses = effective_handlers(formal.handlers());
+    children = Array[Descriptor]{formal.inputs().size() + uses.size() + 1};
+    result = formal.result();
+    name = "function_typ_";
+    if result.is_void() {
+        scope.require_vtable("nothing_typ");
+        children.append(closed_type("nothing_typ", "Nothing", 0, [] of Descriptor));
+        name.extend("Nothing");
+    }
+    else {
+        child = describe(scope, result);
+        children.append(child);
+        name.extend(child.name());
+    }
+    for param in formal.inputs() {
+        child = describe(scope, param.typ());
+        children.append(child);
+        name.extend("_").extend(child.name());
+    }
+    scope.require_vtable("function_typ");
+    if not uses.is_empty() { name.extend("_uses"); }
+    for handler in uses {
+        child = describe(scope, handler.typ());
+        children.append(child);
+        name.extend("_").extend(handler.name()).extend("_").extend(child.name());
+    }
+    for child in children {
+        if child is ConstantDescriptor { continue; }
+        return RecordDescriptor{"function_typ", name, RegionCount{1, [] of i32}, children};
+    }
+    return closed_type("function_typ", name, 1, children);
+}
+
+def method_descriptor(scope : ModuleTypes, descriptor : Descriptor) -> Descriptor {
+    if descriptor is NestedDescriptor {
+        return NestedDescriptor{method_descriptor(scope, descriptor.root()), descriptor.indices()};
+    }
+    if descriptor is ArgumentDescriptor {
+        view = descriptor.view();
+        scope.require_vtable(view.symbol());
+        slot = scope.selectors(view).parameter_slot(view.symbol(), descriptor.slot());
+        if slot != descriptor.slot() { return descriptor.at(slot); }
+    }
+    return descriptor;
+}
+
+def describe(scope : ModuleTypes, typ : ValueType) -> Descriptor {
+    if typ is CoroType {
+        scope.require_vtable("coro_typ");
+        param = typ.input_type();
+        if param is Nil {
+            scope.require_vtable("nothing_typ");
+            input = closed_type("nothing_typ", "Nothing", 0, [] of Descriptor);
+            return closed_type("coro_typ", "Coro", 1, [input] of Descriptor);
+        }
+        input = describe(scope, param);
+        children = [input] of Descriptor;
+        name = "Coro${input.name()}";
+        if input is ConstantDescriptor {
+            return closed_type("coro_typ", name, scope.stored_regions(typ), children);
+        }
+        // The continuation owns one cell before the resumed value's cells.
+        return RecordDescriptor{"coro_typ", name, RegionCount{1, [0]}, children};
+    }
+    if typ is FunctionType { return function_descriptor(scope, typ); }
+    if typ is MethodParameter {
+        descriptor = typ.descriptor();
+        if descriptor is Nil { err.raise("Missing method type argument."); }
+        return method_descriptor(scope, descriptor);
+    }
+    if typ is ClassParameter { return ParameterDescriptor{typ.descriptor_base(), typ.index()}; }
+    regions = scope.stored_regions(typ);
+    size = typ.child_count();
+    name = typ.descriptor_base();
+    if size == 0 {
+        scope.require_vtable(typ.symbol());
+        return closed_type(typ.symbol(), name, regions, [] of Descriptor);
+    }
+    builder = DescriptorBuilder{scope, name, size};
+    typ.visit_children(builder);
+    scope.require_vtable(typ.symbol());
+    children = builder.children();
+    for child in children {
+        if child is ConstantDescriptor { continue; }
+        if typ is NullableType and children.size() == 2 {
+            // Nil contributes no storage. The payload descriptor carries the
+            // complete width, including regions of its runtime type arguments.
+            layout = RegionCount{0, [0]};
+            return RecordDescriptor{typ.symbol(), builder.name(), layout, children};
+        }
+        if typ is BufferType or typ is TupleType {
+            layout = RegionCount{regions, [] of i32};
+            return RecordDescriptor{typ.symbol(), builder.name(), layout, children};
+        }
+        if typ is not AppliedType { err.raise("Unsupported open type descriptor."); }
+        layout = scope.open_regions(typ);
+        return RecordDescriptor{typ.symbol(), builder.name(), layout, children};
+    }
+    return closed_type(typ.symbol(), builder.name(), regions, children);
+}

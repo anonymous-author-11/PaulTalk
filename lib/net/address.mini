@@ -1,0 +1,40 @@
+import native, string, io.error;
+
+class Address extends Representable {
+    @data : Buffer[u16]
+
+    def Self.new(host : String, port : i32) -> Self {
+        return Self{host, port, 0};
+    } ~> no_alias
+
+    def init(host : String, port : i32, scope : u32) {
+        if port < 0 or port > 65535 { err.raise("Port must be between 0 and 65535." into IOError); }
+        @data = Buffer{64};
+        address_parse(host.c_string(), @data, port as u16, scope);
+    }
+
+    def init(@data : Buffer[u16]) {}
+
+    def host() -> String { return address_host(@data); } ~> no_alias
+    def port() -> i32 { return address_port(@data); }
+    def scope_id() -> u32 { return address_scope(@data); }
+    def ipv6() -> bool { return address_kind(@data) != 2; }
+    def native_family() -> i32 { return address_kind(@data); }
+
+    def connect(handle : i64) -> bool { return socket_connect(handle, @data); }
+    def begin_connect(handle : i64) -> i32 { return socket_begin_connect(handle, @data); }
+    def listen(backlog : i32) -> i64 { return socket_listen(@data, backlog); }
+    def bind(handle : i64) { socket_bind(handle, @data); }
+
+    def send(handle : i64, source : Buffer[u8], count : i32) -> i32? {
+        return socket_send_to(handle, source, count, @data);
+    } ~> no_alias
+
+    def repr() -> String {
+        (host, port) = (self.host(), self.port());
+        if not self.ipv6() { return "${host}:${port}"; }
+        scope = self.scope_id();
+        if scope != 0 { host = "${host}%${scope}"; }
+        return "[${host}]:${port}";
+    } ~> no_alias
+}

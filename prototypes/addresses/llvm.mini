@@ -1,0 +1,105 @@
+// A standalone bitcode experiment. All LLVM handles belong to one context per input file.
+extern def LLVMContextCreate() -> i64
+extern def LLVMContextDispose(context : i64)
+extern def LLVMCreateMemoryBufferWithContentsOfFile(
+    path : Buffer[u8], memory : Buffer[i64], message : Buffer[Buffer[u8]]
+) -> i32
+extern def LLVMParseIRInContext(
+    context : i64, memory : i64, program : Buffer[i64], message : Buffer[Buffer[u8]]
+) -> i32
+extern def LLVMWriteBitcodeToFile(program : i64, path : Buffer[u8]) -> i32
+extern def LLVMDisposeModule(program : i64)
+extern def LLVMDisposeMessage(message : Buffer[u8])
+extern def LLVMVerifyModule(program : i64, action : i32, message : Buffer[Buffer[u8]]) -> i32
+
+extern def LLVMPointerTypeInContext(context : i64, space : i32) -> i64
+extern def LLVMInt32TypeInContext(context : i64) -> i64
+extern def LLVMInt64TypeInContext(context : i64) -> i64
+extern def LLVMVoidTypeInContext(context : i64) -> i64
+extern def LLVMStructTypeInContext(
+    context : i64, fields : Buffer[i64], count : i32, packed : i32
+) -> i64
+extern def LLVMFunctionType(result : i64, args : Buffer[i64], count : i32, variadic : i32) -> i64
+extern def LLVMGetReturnType(signature : i64) -> i64
+extern def LLVMCountParamTypes(signature : i64) -> i32
+extern def LLVMGetParamTypes(signature : i64, types : Buffer[i64])
+extern def LLVMIsFunctionVarArg(signature : i64) -> i32
+extern def LLVMGlobalGetValueType(value : i64) -> i64
+extern def LLVMTypeOf(value : i64) -> i64
+extern def LLVMGetValueName2(value : i64, length : Buffer[i64]) -> Buffer[u8]
+extern def LLVMSetValueName2(value : i64, name : Buffer[u8], length : i64)
+
+extern def LLVMGetFirstFunction(module : i64) -> i64
+extern def LLVMGetNextFunction(fn : i64) -> i64
+extern def LLVMAddFunction(module : i64, name : Buffer[u8], signature : i64) -> i64
+extern def LLVMDeleteFunction(fn : i64)
+extern def LLVMGetParam(fn : i64, index : i32) -> i64
+extern def LLVMGetLinkage(fn : i64) -> i32
+extern def LLVMSetLinkage(fn : i64, linkage : i32)
+extern def LLVMGetVisibility(fn : i64) -> i32
+extern def LLVMSetVisibility(fn : i64, visibility : i32)
+extern def LLVMGetSubprogram(fn : i64) -> i64
+extern def LLVMSetSubprogram(fn : i64, info : i64)
+extern def LLVMGetAttributeCountAtIndex(fn : i64, index : i32) -> i32
+extern def LLVMGetAttributesAtIndex(fn : i64, index : i32, attrs : Buffer[i64])
+extern def LLVMAddAttributeAtIndex(fn : i64, index : i32, attr : i64)
+extern def LLVMGetEnumAttributeKindForName(name : Buffer[u8], length : i64) -> i32
+extern def LLVMCreateEnumAttribute(context : i64, kind : i32, value : i64) -> i64
+
+extern def LLVMGetFirstBasicBlock(fn : i64) -> i64
+extern def LLVMGetNextBasicBlock(block : i64) -> i64
+extern def LLVMRemoveBasicBlockFromParent(block : i64)
+extern def LLVMAppendExistingBasicBlock(fn : i64, block : i64)
+extern def LLVMGetFirstInstruction(block : i64) -> i64
+extern def LLVMGetNextInstruction(inst : i64) -> i64
+extern def LLVMGetInstructionParent(inst : i64) -> i64
+extern def LLVMGetOperand(inst : i64, index : i32) -> i64
+extern def LLVMGetFirstUse(value : i64) -> i64
+extern def LLVMGetNextUse(use : i64) -> i64
+extern def LLVMGetUser(use : i64) -> i64
+extern def LLVMReplaceAllUsesWith(old : i64, replacement : i64)
+extern def LLVMInstructionEraseFromParent(inst : i64)
+extern def LLVMGetCalledFunctionType(call : i64) -> i64
+extern def LLVMGetCalledValue(call : i64) -> i64
+extern def LLVMGetIndices(inst : i64) -> Buffer[i32]
+extern def LLVMGetNumIndices(inst : i64) -> i32
+extern def LLVMGetNumOperands(inst : i64) -> i32
+extern def LLVMGetGEPSourceElementType(gep : i64) -> i64
+extern def LLVMGetAllocatedType(slot : i64) -> i64
+extern def LLVMStructGetTypeAtIndex(typ : i64, index : i32) -> i64
+extern def LLVMConstInt(typ : i64, value : i64, signed : i32) -> i64
+extern def LLVMConstIntGetZExtValue(value : i64) -> i64
+extern def LLVMIsAConstantInt(value : i64) -> i64
+extern def LLVMIsAAllocaInst(value : i64) -> i64
+extern def LLVMIsAGetElementPtrInst(value : i64) -> i64
+extern def LLVMIsALoadInst(value : i64) -> i64
+extern def LLVMIsAStoreInst(value : i64) -> i64
+extern def LLVMIsAExtractValueInst(value : i64) -> i64
+extern def LLVMIsAInsertValueInst(value : i64) -> i64
+extern def LLVMIsAReturnInst(value : i64) -> i64
+extern def LLVMIsACallInst(value : i64) -> i64
+extern def LLVMIsAInstruction(value : i64) -> i64
+
+extern def LLVMCreateBuilderInContext(context : i64) -> i64
+extern def LLVMDisposeBuilder(builder : i64)
+extern def LLVMPositionBuilderBefore(builder : i64, inst : i64)
+extern def LLVMInstructionGetDebugLoc(inst : i64) -> i64
+extern def LLVMSetCurrentDebugLocation2(builder : i64, loc : i64)
+extern def LLVMBuildAlloca(builder : i64, typ : i64, name : Buffer[u8]) -> i64
+extern def LLVMBuildLoad2(builder : i64, typ : i64, address : i64, name : Buffer[u8]) -> i64
+extern def LLVMBuildStore(builder : i64, value : i64, address : i64) -> i64
+extern def LLVMBuildMemCpy(
+    builder : i64, dest : i64, dest_align : i32, source : i64, source_align : i32, size : i64
+) -> i64
+extern def LLVMBuildStructGEP2(
+    builder : i64, typ : i64, address : i64, index : i32, name : Buffer[u8]
+) -> i64
+extern def LLVMBuildInsertValue(
+    builder : i64, value : i64, part : i64, index : i32, name : Buffer[u8]
+) -> i64
+extern def LLVMBuildExtractValue(builder : i64, value : i64, index : i32, name : Buffer[u8]) -> i64
+extern def LLVMBuildCall2(
+    builder : i64, typ : i64, fn : i64, args : Buffer[i64], count : i32, name : Buffer[u8]
+) -> i64
+extern def LLVMBuildRetVoid(builder : i64) -> i64
+extern def LLVMGetUndef(typ : i64) -> i64

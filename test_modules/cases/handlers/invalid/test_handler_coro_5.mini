@@ -1,0 +1,1 @@
+def bad(c : Coro[i32]) { c.call(true); } ~> no_alias

@@ -1,0 +1,23 @@
+class Empty { def init() { ready = self; } }
+class Parent {
+    @value : i32
+    getter @value
+    def init(first : bool) {
+        if first { @value = 41; }
+        else { @value = 42; }
+        ready = self;
+        ready.show();
+    }
+
+    def show() { print(@value); }
+
+}
+class Child extends Parent {
+    @extra : i32?
+
+    def show() { if @extra is Nil { print(self.value() + 1); } }
+
+}
+Empty{};
+Parent{true};
+Child{false};

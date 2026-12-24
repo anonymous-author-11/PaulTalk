@@ -1,0 +1,26 @@
+import io;
+
+class Stepper {
+
+    def init()
+
+    def step(continuation : Coro) {
+        continuation.call();
+        IO.print(999);
+    } ~> no_alias
+}
+
+def helper() uses also (step : Stepper) { step.step(); } ~> no_alias
+
+def work(kept : Buffer[i32]) uses also (step : Stepper) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = kept.[0] - 25;
+    helper();
+    IO.print(buffer.[0]);
+} ~> no_alias
+
+kept = Buffer[i32]{1};
+kept.[0] = 42;
+stepper = Stepper{};
+begin work(kept) with step stepper;
+IO.print(kept.[0]);

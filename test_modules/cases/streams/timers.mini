@@ -1,0 +1,139 @@
+import io, io.loop, io.pipe, resources, io.timed.Timeout;
+import time;
+
+class State extends Resource {
+    @finished : bool
+    @closed : bool
+    getters @finished, @closed
+
+    def init() {
+        @finished = false;
+        @closed = false;
+    }
+
+    def finish() { @finished = true; }
+    def release() {
+        sched.yield();
+        @closed = true;
+    }
+}
+
+class Broken extends State {
+    def release() {
+        @closed = true;
+        err.raise("cleanup");
+    }
+}
+
+def sleep(state : State) {
+    taking held = state {
+        Clock.sleep(60000);
+        held.finish();
+    }
+}
+
+def pause(state : State) {
+    taking held = state {
+        sched.yield();
+        held.finish();
+    }
+}
+
+def spin(state : State) {
+    taking held = state {
+        while not held.finished() { sched.yield(); }
+    }
+}
+
+def read(pipe : Pipe) { IO.print(pipe.input().next()); }
+
+def write(pipe : Pipe) {
+    Clock.sleep(10);
+    pipe.output().write(42);
+    pipe.output().close();
+}
+
+IO.print(Timer{0}.ready());
+IO.print(Timer{-1}.ready());
+IO.print(Timer{i64.max()}.poll_timeout() == i32.max());
+Clock.sleep(0);
+Clock.sleep(-1);
+before = Clock.nanoseconds();
+Clock.sleep(1);
+IO.print(Clock.nanoseconds() - before >= 1_000_000);
+
+taking loop = EventLoop{} {
+    timer = Timer{10};
+    begin timer.await() with sched loop;
+    begin timer.await() with sched loop;
+    loop.run();
+    IO.print(timer.ready());
+    // With no native IO registered, the port must sleep rather than spin until expiry.
+    IO.print(loop.polls() <= 8);
+}
+
+taking resources = Resources{} {
+    pipe = Pipe{};
+    resources.add(pipe);
+    loop = EventLoop{};
+    resources.add(loop);
+    begin read(pipe) with sched loop;
+    begin write(pipe) with sched loop;
+    loop.run();
+    IO.print(loop.is_empty());
+}
+
+state = State{};
+taking loop = EventLoop{} {
+    begin sleep(state) with sched loop;
+    IO.print(not state.finished() and not state.closed());
+}
+IO.print(not state.finished() and state.closed());
+
+state = State{};
+taking loop = EventLoop{} {
+    begin spin(state) with sched loop;
+    begin loop.run_until(Timer{1}) with err (e : Exception) => { IO.print(e is Timeout); };
+    IO.print(not state.finished());
+}
+IO.print(state.closed());
+
+for closing in [false, true] {
+    first = State{};
+    second = State{};
+    taking loop = EventLoop{} {
+        begin sleep(first) with sched loop;
+        begin pause(second) with sched loop;
+        begin {
+            if closing { loop.close(); }
+            else { loop.cancel(); }
+        } with sched loop;
+        IO.print(not first.closed() and not second.closed());
+        loop.run();
+        IO.print(first.closed() and second.closed());
+        IO.print(not first.finished() and not second.finished());
+    }
+}
+
+first = State{};
+second = Broken{};
+taking loop = EventLoop{} {
+    begin sleep(first) with sched loop;
+    begin sleep(second) with sched loop;
+    begin loop.close() with err (e : Exception) => { IO.print(e.message() == "cleanup"); };
+    IO.print(first.closed() and second.closed());
+    IO.print(not first.finished() and not second.finished());
+    begin loop.run() with err (e : Exception) => { IO.print(e is IOError); };
+}
+
+first = State{};
+second = State{};
+taking queue = QueueScheduler{} {
+    begin pause(first) with sched queue;
+    begin pause(second) with sched queue;
+    begin queue.cancel() with sched queue;
+    IO.print(not first.closed() and not second.closed());
+    queue.run();
+    IO.print(first.closed() and second.closed());
+    IO.print(not first.finished() and not second.finished());
+}

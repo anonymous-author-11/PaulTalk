@@ -1,0 +1,250 @@
+import routines.flow, frames.reachability, routines.storage.initializer;
+
+class ActiveHandler {
+    @name : String
+    @owner : i32
+    @outer : ActiveHandler?
+    getters @name, @owner, @outer
+
+    def init(@name : String, @owner : i32, @outer : ActiveHandler?) {}
+
+}
+
+// Each definition has two vertices. The first tracks the object's users,
+// the second tracks how long a write through its references can survive.
+// Zero is the caller's lifetime. A negative ID carries no references.
+class Requirements {
+    @uses : Array[i32]
+    @reads : Array[Tuple[i32, i32]]
+    @edges : Array[Tuple[i32, i32]]
+    @copies : Array[FieldLink]?
+    @point : i32
+    @fields : InitializerStorage?
+    @capture : i32
+    @handlers : ActiveHandler?
+    @results : Array[Tuple[i32, i32]]?
+    getters @point, @fields, @capture, @handlers
+    setters @capture, @handlers
+
+    def init(size : i32, @fields : InitializerStorage?, declared : bool) {
+        @uses = Array{size * 2 + 1};
+        @reads = Array{size};
+        @edges = Array{size * 3};
+        @point = 0;
+        @capture = -1;
+        if declared { @results = [] of Tuple[i32, i32]; }
+        @uses.append(0);
+    }
+
+    def step() { @point = @point + 1; }
+
+    def handler(path : String) -> i32 {
+        binding = @handlers;
+        while binding is ActiveHandler {
+            name = binding.name();
+            if path == name or contains_path(name, path) { return binding.owner(); }
+            binding = binding.outer();
+        }
+        return 0;
+    }
+
+    def value() -> i32 { return self.read(self.vertex()); }
+
+    def vertex() -> i32 {
+        id = @uses.size();
+        @uses.append(0).append(0);
+        self.edge(id, id + 1);
+        return id;
+    }
+    def read(id : i32) -> i32 {
+        if id <= 0 or @uses.get_unchecked(id) == @point { return id; }
+        if @capture > 0 { self.edge(@capture, id); }
+        @uses.put_unchecked(id, @point);
+        @reads.append((@point, id));
+        return id;
+    }
+    def copy(owner : i32, name : String?, input : i32) {
+        if input < 0 { return; }
+        copies = @copies;
+        if copies is Nil { copies = [] of FieldLink; }
+        copies.append(FieldLink{owner, input, name});
+        @copies = copies;
+    }
+    // A copied field has the storage of its input. Writes through the
+    // object can also reach that field, even after the original assignment.
+    def field(owner : i32, name : Text) -> i32 {
+        copies = @copies;
+        if copies is Nil or owner <= 0 { return owner; }
+        // Definitions precede their uses. Follow a returned field through
+        // earlier projections to the constructor that supplied its storage.
+        source = owner;
+        for link in copies.reversed() {
+            if link.owner() != source { continue; }
+            path = link.field();
+            if path is Nil { source = link.input(); }
+            if path is not String or path != name { continue; }
+            self.edge(link.input(), self.contents(owner));
+            return link.input();
+        }
+        return owner;
+    }
+    def getter(owner : i32, name : Text, result : i32) {
+        if result <= 0 { return; }
+        source = self.field(owner, name);
+        self.share(source, result);
+        if source != owner { self.copy(result, nil, source); }
+    }
+    def edge(owner : i32, held : i32) {
+        if owner < 0 or held <= 0 or owner == held { return; }
+        @edges.append((owner, held));
+    }
+    def contents(id : i32) -> i32 {
+        if id > 0 { return id + 1; }
+        return id;
+    }
+    // A local wrapper can borrow a longer-lived object. Its use keeps the
+    // object alive, while writes through the wrapper can outlive the wrapper.
+    def hold(owner : i32, held : i32) {
+        self.edge(owner, held);
+        self.edge(self.contents(held), self.contents(owner));
+    }
+    def store(owner : i32, held : i32) {
+        self.hold(owner, held);
+        self.edge(self.contents(owner), held);
+    }
+    def share(left : i32, right : i32) {
+        self.hold(left, right);
+        self.hold(right, left);
+    }
+
+    def escape(value : i32) { self.edge(0, value); }
+    def collapse(value : i32) { self.edge(self.contents(value), value); }
+
+    // A write through the joined reference can affect either predecessor.
+    // Both directions matter, even if a predecessor is never read again.
+    def join(left : i32, right : i32) -> i32 {
+        if left == right or right < 0 { return left; }
+        if left < 0 { return right; }
+        // Joining paths does not itself read either value.
+        joined = self.vertex();
+        self.share(joined, left);
+        self.share(joined, right);
+        self.forwards(joined, left);
+        self.forwards(joined, right);
+        fields = @fields;
+        if fields is InitializerStorage {
+            fields.link(joined, left, nil);
+            fields.link(joined, right, nil);
+        }
+        return joined;
+    }
+    // A copy or join can return the value itself. An object merely kept
+    // alive through a field of the result can have a different destination.
+    def forwards(target : i32, source : i32) {
+        edges = @results;
+        if source > 0 and edges is Array[Tuple[i32, i32]] { edges.append((target, source)); }
+    }
+    def dependencies(size : i32) -> Reachability {
+        graph = Reachability{size, @edges.size()};
+        for edge in @edges { graph.add(edge.[0], edge.[1]); }
+        return graph;
+    }
+
+    def dependencies() -> Reachability { return self.dependencies(@uses.size()); }
+
+    def solve() -> RegionUses {
+        outside = @point + 1;
+        size = Math.max(@uses.size(), outside + 1);
+        ends = Buffer[i32]{size};
+        for (i, last) in @uses.enumerate() { ends.[i] = last; }
+        ends.[0] = outside;
+        graph = self.dependencies(size);
+        graph.last_uses(ends);
+        uses = RegionUses{ends, graph, @reads};
+        edges = @results;
+        if edges is Array[Tuple[i32, i32]] { uses.trace_results(edges, size); }
+        return uses;
+    }
+}
+
+// The global last use is enough on straight paths. When a lifetime ends
+// inside a branch, each arm needs the last use reachable on that arm.
+class RegionUses {
+    @ends : Buffer[i32]
+    @graph : Reachability
+    @reads : Array[Tuple[i32, i32]]
+    @results : Buffer[bool]?
+
+    def init(@ends : Buffer[i32], @graph : Reachability, @reads : Array[Tuple[i32, i32]]) {}
+    def last(id : i32) -> i32 { return @ends.[id]; }
+    def reaches(owner : i32, input : i32) -> bool { return @graph.reaches(owner, input); }
+
+    def trace_results(edges : Array[Tuple[i32, i32]], size : i32) {
+        if edges.is_empty() { return; }
+        flags = Buffer[bool]{size};
+        flags.[0] = true;
+        // Every input precedes its join, so a single reverse walk suffices.
+        for edge in edges.reversed() {
+            (target, source) = edge;
+            if flags.[target] { flags.[source] = true; }
+        }
+        @results = flags;
+    }
+    def returned(id : i32) -> bool {
+        flags = @results;
+        return flags is Buffer[bool] and flags.[id];
+    }
+    def last(id : i32, block : RegionSchedule) -> i32 {
+        (first, past) = (block.first(), block.past());
+        last = @ends.[id];
+        if last < past { return last; }
+        for read in @reads.reversed() {
+            (point, source) = read;
+            if point >= past { continue; }
+            if point < first { break; }
+            if @graph.reaches(source, id) { return point; }
+        }
+        return first - 1;
+    }
+}
+
+// A branch forks the reaching definitions. A loop also has a path back
+// from its last assignment to its first use.
+class Definitions {
+    @values : Buffer[i32]
+    @size : i32
+    @graph : Requirements
+
+    def init(@graph : Requirements, @size : i32) {
+        @values = Buffer{@size};
+        for i in 0..@size { @values.[i] = -1; }
+    }
+    def copy() -> Definitions {
+        other = Definitions{@graph, @size};
+        other.load(@values);
+        return other;
+    }
+
+    def load(values : Buffer[i32]) { @values.copy_from(values, 0, 0, @size); }
+
+    def at(i : i32) -> i32 { return @values.[i]; }
+    def read(i : i32) -> i32 { return @graph.read(@values.[i]); }
+    def write(i : i32, id : i32) { @values.[i] = id; }
+
+    // An abort can expose any assignment to a slot visible on entry,
+    // including one overwritten before the normal exit.
+    def expose(i : i32, id : i32) {
+        if @values.[i] >= 0 { @values.[i] = @graph.join(@values.[i], id); }
+    }
+    def merge(other : Definitions) {
+        for i in 0..@size { @values.[i] = @graph.join(@values.[i], other.at(i)); }
+    }
+    def backedge(other : Definitions) {
+        for i in 0..@size {
+            current = other.at(i);
+            if current == @values.[i] or @values.[i] < 0 { continue; }
+            @values.[i] = @graph.join(@values.[i], current);
+            @graph.read(current);
+        }
+    }
+}

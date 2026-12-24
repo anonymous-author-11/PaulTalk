@@ -1,0 +1,8 @@
+import ir.statement, ir.expression;
+
+class Child extends Statement {
+
+    def init()
+    def emit(code : Expr) -> bool { return false; }
+
+}

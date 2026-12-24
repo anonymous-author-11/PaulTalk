@@ -1,0 +1,96 @@
+import array;
+
+class ReleasePasses {
+    @program : String
+    @local : String
+    @count : i32
+    getters @program, @local, @count
+
+    def init(@program : String, @local : String, @count : i32) {}
+
+    // In a partitioned build the last whole-program visit is the final
+    // opportunity to inline a target discovered by forwarding a stored vtable.
+    def finish_calls() -> String {
+        clean = "instcombine<no-verify-fixpoint>,simplifycfg";
+        if @count > 1 { clean = "early-cse<memssa>,${clean}"; }
+        return "cgscc(devirt<200>(inline,function(${clean})))";
+    }
+}
+
+// The number of objects depends on which definitions survive the first
+// inlining and cleanup. Split the O3 pipeline only when that size is known.
+class ReleasePipeline {
+    @prefix : String
+    @calls : PassGroup
+    getter @prefix
+
+    def init(pipeline : String) {
+        parts = pipeline.split_once(",attributor,");
+        if parts is Nil { err.raise("LLVM's O3 pipeline contains no module Attributor pass."); }
+        (prefix, suffix) = (parts.first().to_string(), parts.second());
+        @prefix = prefix;
+        @calls = PassGroup{"${prefix},${suffix}", "cgscc"};
+    }
+    def schedule(count : i32) -> ReleasePasses {
+        // Keep speculative hoists out of the inliner's scalar pipeline. The
+        // vectorizer's later loop passes still see the combined caller and callee.
+        body = @calls.body().replace("licm<allowspeculation>", "licm<no-allowspeculation>");
+        if count > 1 { return self.distribute(body, count); }
+        cleanup = "sroa,early-cse<memssa>,gvn,instcombine<no-verify-fixpoint>,simplifycfg,dse,adce";
+        return ReleasePasses{@calls.replace(body), "function(${cleanup}),globaldce", 1};
+    }
+    def Self.simplify_calls() -> String {
+        combine = "instcombine<max-iterations=1;no-verify-fixpoint>";
+        return "sroa,early-cse,simplifycfg,${combine},gvn<no-pre>,adce,coro-elide";
+    }
+    def distribute(body : String, count : i32) -> ReleasePasses {
+        // The inliner can revisit a caller many times. Simplify exposed
+        // values here and search for their stores in the final inliner.
+        functions = PassGroup{body, "function<eager-inv;no-rerun>"};
+        early = functions.replace("sroa,early-cse,simplifycfg,instsimplify,adce,coro-elide");
+        stages = @calls.replace(early).split_once(",recompute-globalsaa,");
+        if stages is Nil { err.raise("Missing O3 module optimization passes."); }
+        // Fold constant queries before the last inlining pass. The full O3
+        // scalar and loop pipelines can then run in the object workers.
+        fold = "function(lower-constant-intrinsics,simplifycfg),globaldce,constmerge,verify";
+        tail = stages.second().to_string().replace("lower-constant-intrinsics,", "");
+        early = "${stages.first()},${fold}";
+        return ReleasePasses{early, "function(${functions.body()}),${tail}", count};
+    }
+}
+
+// The SDK supplies the O3 pipeline. Keep each nested pass manager intact when
+// assigning work to the link or to individual objects.
+class PassGroup {
+    @pipeline : String
+    @start : i32
+    @first : i32
+    @end : i32
+
+    def init(@pipeline : String, name : String) {
+        start = @pipeline.index_of("${name}(");
+        if start is Nil { err.raise("LLVM's pipeline contains no ${name} group."); }
+        @start = start;
+        @first = start + name.byte_length() + 1;
+        @end = @first;
+        depth = 1;
+        for byte in @pipeline.bytes().slice_from(@first) {
+            @end = @end + 1;
+            if byte == 40 { depth = depth + 1; }
+            if byte == 41 { depth = depth - 1; }
+            if depth == 0 { return; }
+        }
+        err.raise("Malformed LLVM pass pipeline.");
+    }
+
+    def body() -> String { return @pipeline.slice_bytes(@first, @end - 1).to_string(); }
+
+    def replace(body : String) -> String {
+        return "${@pipeline.slice_bytes(0, @first)}${body}${@pipeline.slice_bytes_from(@end - 1)}";
+    }
+    def parts() -> Array[String] {
+        prefix = @pipeline.slice_bytes(0, @start - 1).to_string();
+        group = @pipeline.slice_bytes(@start, @end).to_string();
+        return [prefix, group, @pipeline.slice_bytes_from(@end + 1).to_string()];
+    }
+}

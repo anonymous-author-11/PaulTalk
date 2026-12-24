@@ -1,0 +1,148 @@
+import string, peek, unicode, iteration, exception;
+import ascii;
+
+// JSON string values over codepoints; callers choose byte encoding and stream lifetime.
+class JSONErr extends Exception {
+    def Self.new(message : String, offset : i64) -> Self {
+        return Self{"JSON error after ${offset} codepoints: ${message}"};
+    } ~> no_alias
+}
+
+class JSONReader {
+    @source : Peeker[i32]
+    @offset : i64
+
+    getter @offset
+
+    def init(source : Iterator[i32]) {
+        @source = source into Peeker;
+        @offset = 0;
+    } ~> { @source == source }
+
+    def take() -> i32 {
+        value = @source.next();
+        if value is Nil { err.raise(JSONErr{"Unexpected end of input.", @offset}); }
+        @offset = @offset + 1;
+        return value;
+    }
+
+    def space() {
+        while true {
+            value = @source.peek();
+            if value is Nil { return; }
+            if value != 32 and value != 9 and value != 10 and value != 13 { return; }
+            self.take();
+        }
+    }
+
+    def expect(expected : i32) {
+        if self.take() != expected {
+            err.raise(JSONErr{"Expected '${expected into Character}'.", @offset});
+        }
+    }
+
+    def hex_digit() -> i32 {
+        digit = ASCII.digit_value(self.take(), 16);
+        if digit >= 0 { return digit; }
+        err.raise(JSONErr{"Expected a hexadecimal digit.", @offset});
+    }
+
+    def hex_unit() -> i32 {
+        value = 0;
+        for i in 0..4 { value = value * 16 + self.hex_digit(); }
+        return value;
+    }
+
+    def escape() -> i32 {
+        value = self.take();
+        if value == 34 or value == 92 or value == 47 { return value; }
+        if value == 98 { return 8; }
+        if value == 102 { return 12; }
+        if value == 110 { return 10; }
+        if value == 114 { return 13; }
+        if value == 116 { return 9; }
+        if value != 117 { err.raise(JSONErr{"Invalid string escape.", @offset}); }
+        first = self.hex_unit();
+        if first >= 0xDC00 and first <= 0xDFFF {
+            err.raise(JSONErr{"Unpaired low surrogate.", @offset});
+        }
+        if first < 0xD800 or first > 0xDBFF { return first; }
+        self.expect(92);
+        self.expect(117);
+        second = self.hex_unit();
+        if second < 0xDC00 or second > 0xDFFF {
+            err.raise(JSONErr{"Expected a low surrogate.", @offset});
+        }
+        return 0x10000 + (first - 0xD800) * 1024 + second - 0xDC00;
+    }
+
+    def string() -> String {
+        self.space();
+        self.expect(34);
+        result = String{};
+        output = result.codepoints().writer();
+        while true {
+            value = self.take();
+            if value == 34 { return result; }
+            if value < 32 { err.raise(JSONErr{"Unescaped control character.", @offset}); }
+            if value == 92 { value = self.escape(); }
+            valid = Unicode.is_valid_scalar(value);
+            if not valid { err.raise(JSONErr{"Invalid Unicode scalar.", @offset}); }
+            output.write(value);
+        }
+    } ~> no_alias
+
+    // For a complete document, consume trailing JSON whitespace and require EOF.
+    def finish() {
+        self.space();
+        if @source.peek() is i32 { err.raise(JSONErr{"Trailing input.", @offset}); }
+    }
+}
+
+class JSONWriter {
+    @output : Writer[i32]
+
+    def init(@output : Writer[i32]) {}
+
+    def hex_digit(value : i32) {
+        offset = 48;
+        if value >= 10 { offset = 87; }
+        @output.write(value + offset);
+    }
+
+    def codepoint(value : i32) {
+        if not Unicode.is_valid_scalar(value) { err.raise("Invalid scalar." into JSONErr); }
+        if value >= 32 and value != 34 and value != 92 {
+            @output.write(value);
+            return;
+        }
+        @output.write(92);
+        escaped = value;
+        if value == 8 { escaped = 98; }
+        if value == 12 { escaped = 102; }
+        if value == 10 { escaped = 110; }
+        if value == 13 { escaped = 114; }
+        if value == 9 { escaped = 116; }
+        if escaped >= 32 {
+            @output.write(escaped);
+            return;
+        }
+        @output.write_from("u00".codepoints());
+        self.hex_digit(value / 16);
+        self.hex_digit(value % 16);
+    }
+
+    def string(source : Iterator[i32]) {
+        @output.write(34);
+        while true {
+            codepoint = source.next();
+            if codepoint is Nil { break; }
+            self.codepoint(codepoint);
+        }
+        @output.write(34);
+    } ~> no_alias
+
+    def write(value : Text) {
+        self.string(value.codepoints().iterator());
+    } ~> no_alias
+}

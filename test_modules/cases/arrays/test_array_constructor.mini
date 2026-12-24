@@ -1,0 +1,14 @@
+import array, io;
+
+class Box[T] {
+    @value : T
+    getter @value
+
+    def init(@value : T) {}
+
+}
+
+def boxes() -> Array[Box[i32]] { return [1, 2] of Box[i32]; } ~> no_alias
+
+for box in boxes() { IO.print(box.value()); }
+for view in ["abc", "def"] of StringView { IO.print(view); }

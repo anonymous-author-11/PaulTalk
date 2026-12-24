@@ -1,0 +1,10 @@
+import string;
+
+def maybe() -> String? { return "fresh"; } ~> no_alias
+
+def bad(input : String?, replace : bool) -> String {
+    value = maybe();
+    if replace { value = input; }
+    if value is String { return value; }
+    return "missing";
+} ~> no_alias

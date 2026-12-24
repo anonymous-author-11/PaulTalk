@@ -1,0 +1,167 @@
+import routines.reader;
+
+// The raised argument belongs to the continuation handling the error. Its
+// fresh storage travels with it across the call to the handler.
+class RaiseReader {
+    @reader : RoutineReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+
+    def init(@reader : RoutineReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+    } ~> { @module == @reader.module, @bindings == @reader.bindings }
+
+    def read(site : Syntax) -> HandlerAbort {
+        args = @reader.argument_nodes(site);
+        if args.size() != 1 { @reader.fail(site, argument_count("err.raise", ["1"], args.size())); }
+        arg = args.[0];
+        value = self.argument(arg);
+        effects = effective_handlers(@bindings.handlers());
+        index = handler_index(effects, "err");
+        if index is not i32 { err.raise("Missing err handler."); }
+        effect = effects.[index];
+        typ = nominal(@reader, site, effect.typ());
+        lookup = CallLookup{@module, typ, [value]};
+        lookup.under(@bindings.facts());
+        call = lookup.resolve(@module.selectors(typ), "raise", true);
+        @bindings.record(site, "raise", call);
+        slot = call.member().slot();
+        if not slot.signature().result().is_void() { @reader.fail(site, "Expected void raise."); }
+        values = @reader.arguments(slot.signature(), [arg] of Syntax, call.arguments());
+        @module.require_vtable(typ.symbol());
+        for fn in abort_api() { @module.declare_external(fn); }
+        return HandlerAbort{HandlerValue{effect}, slot, values, @reader.signature()};
+    }
+    def argument(arg : Syntax) -> Expr {
+        node = @reader.inner(arg);
+        if node is Tree and node.label() == "call" { return self.call(node); }
+        if node is Tree and node.label() == "string" {
+            storage = TrackedRegion{};
+            text = read_string(@reader, node);
+            return RaisedValue{PlacedResult{text, storage}, storage};
+        }
+        if node is Tree and (node.label() == "into" or constructs_object(node)) {
+            storage = TrackedRegion{};
+            saved = @reader.temporary();
+            @reader.place_in(storage);
+            value = self.construct(node, storage);
+            @reader.place_in(saved);
+            return RaisedValue{value, storage};
+        }
+        if node is Token { return self.borrow(node); }
+        if @reader.isolated() and @reader.temporary() is TrackedRegion {
+            @reader.fail(arg, "Private error argument.");
+        }
+        if node is Tree and node.label() == "index" {
+            storage = TrackedRegion{};
+            parts = node.children();
+            receiver = self.operand(parts.[0]);
+            value = @reader.member_call(receiver, "[]", parts.[3], storage);
+            return RaisedValue{value, storage};
+        }
+        err.raise(@reader.error(arg, "err.raise expects an Exception or a message string."));
+    }
+    def construct(node : Tree, storage : TrackedRegion) -> Expr {
+        parts = node.children();
+        if node.label() == "into" {
+            @reader.tree(@reader.inner(parts.[0]), "string");
+            placed = @reader.conversions().into_value(node, storage);
+            if placed is PlacedResult { return placed; }
+            @reader.fail(node, "Expected a freshly constructed exception.");
+        }
+        inputs = @reader.call_inputs(parts.[2]);
+        typ = infer_class(@module, @reader.constructor_head(parts.[0]), inputs);
+        factory = @reader.class_calls();
+        for arg in inputs.values() {
+            if arg.width() > 0 or arg is StringLiteral { continue; }
+            call = factory.factory_result(typ, inputs, false);
+            if call is Nil { break; }
+            factory.check_inputs(typ, "new", inputs);
+            return PlacedResult{call, storage};
+        }
+        return PlacedResult{factory.instance(inputs, typ, false), storage};
+    }
+    def call(node : Tree) -> Expr {
+        parts = node.children();
+        target = @reader.inner(parts.[0]);
+        if target is not Tree or target.label() != "member" {
+            title = "Cannot raise the result of a function call directly.";
+            err.raise(@reader.error(node, title));
+        }
+        head = target.children();
+        list = parts.[2];
+        items = @reader.argument_nodes(list);
+        name = @reader.name(head.[2]);
+        if items.is_empty() { return self.nullary(head.[0], name, list); }
+        receiver = self.borrow(head.[0]);
+        storage = TrackedRegion{};
+        values = Array[Expr]{items.size()};
+        for item in items { values.append(self.input(item, storage)); }
+        inputs = CallInputs{list, items, values};
+        return RaisedValue{@reader.apply(receiver, name, inputs, storage), storage};
+    }
+    def input(item : Syntax, storage : TrackedRegion) -> Expr {
+        arg = @reader.inner(item);
+        if arg is not Tree { return self.borrow(item); }
+        if arg.label() == "string" { return @reader.expression_in(arg, storage); }
+        // An exception factory can retain the result of a nested call. Give
+        // that call the same storage as the exception. In a private scope,
+        // require the usual proof before lending anything to the handler.
+        private = @reader.isolated() and @reader.temporary() is TrackedRegion;
+        if arg.label() == "call" and not private { return @reader.expression_in(arg, storage); }
+        return self.borrow(item);
+    }
+    def nullary(source : Syntax, name : String, list : Syntax) -> Expr {
+        receiver = self.operand(source);
+        inputs = CallInputs{list};
+        storage = TrackedRegion{};
+        value = @reader.apply(receiver, name, inputs, storage);
+        member = inputs.selected().member();
+        if member.source() is Token { return value; }
+        check_no_alias(@module, source, member.source());
+        return RaisedValue{value, storage};
+    }
+    def borrow(site : Syntax) -> Expr {
+        node = @reader.inner(site);
+        if node is Tree and node.label() != "call" {
+            operand = @reader.expression(node);
+            if operand.typ().is_value() { return operand; }
+            @reader.fail(site, "Expected a scalar expression or a borrowed exception input.");
+        }
+        value = self.operand(site);
+        if not @reader.isolated() or @reader.temporary() is not TrackedRegion { return value; }
+        if value.typ().is_value() { return value; }
+        path = value.region_path();
+        if path is String and receiver_path(path) { return value; }
+        if value is GetterCall and path is String and @reader.incoming_path(path) {
+            return value;
+        }
+        if path is String and self.incoming(node) { return value; }
+        err.raise(@reader.error(site, "Private error argument."));
+    }
+    def operand(node : Syntax) -> Expr {
+        root = @reader.inner(node);
+        if root is Token { return @reader.expression(root); }
+        call = @reader.tree(root, "call").children();
+        member = @reader.tree(@reader.inner(call.[0]), "member").children();
+        @reader.tree(call.[2], "no_expressions");
+        if @reader.inner(member.[0]) is not Token {
+            @reader.fail(node, "Expected a stored receiver.");
+        }
+        receiver = @reader.expression(member.[0]);
+        inputs = CallInputs{call.[2]};
+        value = @reader.apply(receiver, @reader.name(member.[2]), inputs, nil);
+        if inputs.selected().member().source() is Token { return value; }
+        err.raise(@reader.error(node, "Expected a declared field getter."));
+    }
+    def incoming(node : Syntax) -> bool {
+        if node is not Token { return false; }
+        value = @reader.local(node.text().to_string());
+        fn = @reader.signature();
+        if value is Nil or value.slot() >= fn.params().size() { return false; }
+        if fn is LiteralSignature {
+            return @reader.references(fn.literal()).writes(value.name()) == 0;
+        }
+        return @reader.original_input(value);
+    }
+}

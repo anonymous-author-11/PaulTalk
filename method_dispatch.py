@@ -8,6 +8,19 @@ import functools
 from itertools import chain
 from hi import FatPtr
 
+def types_overlap(env, left, right):
+    return env.subtype(left, right) or env.subtype(right, left) or not disjoint_types(env, left, right)
+
+def disjoint_types(env, left, right):
+    left = env.bound(left)
+    right = env.bound(right)
+    if env.subtype(left, right) or env.subtype(right, left): return False
+    if isinstance(left, Union): return all(disjoint_types(env, typ, right) for typ in left.types.data)
+    if isinstance(right, Union): return all(disjoint_types(env, left, typ) for typ in right.types.data)
+    if isinstance(left, Intersection): return any(disjoint_types(env, typ, right) for typ in left.types.data)
+    if isinstance(right, Intersection): return any(disjoint_types(env, left, typ) for typ in right.types.data)
+    return is_builtin(left) or is_builtin(right) or not ClassMock([left, right]).c3_linearization_possible(env)
+
 @dataclass(frozen=True)
 class DispatchBlock:
     name: str
@@ -26,6 +39,26 @@ class TestBlock(DispatchBlock):
     typ: TypeAttribute
     arg_position: int
 
+    @classmethod
+    def expand(cls, name, success, failure, typ, position):
+        if isinstance(typ, Intersection):
+            names = [name, *(random_letters(10) for _ in typ.types.data[1:]), success]
+            blocks = (cls.expand(names[i], names[i + 1], failure, member, position) for i, member in enumerate(typ.types))
+            return list(chain.from_iterable(blocks))
+        if not isinstance(typ, Union): return [cls(name, success, failure, typ, position)]
+        # Test nil before class RTTI, since a nil value can have a null vptr.
+        members = sorted(typ.types.data, key=lambda member: member != Nil())
+        names = [name, *(random_letters(10) for _ in members[1:]), failure]
+        blocks = (cls.expand(names[i], success, names[i + 1], member, position) for i, member in enumerate(members))
+        return [*chain.from_iterable(blocks)]
+
+    @classmethod
+    def sequence(cls, name, success, failure, types, position):
+        names = [name, *(random_letters(10) for _ in types[1:]), success]
+        checks = enumerate(types)
+        blocks = (cls.expand(names[i], names[i + 1], failure, typ, position + i) for i, typ in checks)
+        return list(chain.from_iterable(blocks))
+
     def __repr__(self):
         return f"block {self.name}: if subtype of {self.typ} goto block {self.first_succ_name} else goto {self.second_succ_name}"
 
@@ -36,28 +69,29 @@ class Transition:
     # Type that the runtime type must be a subtype of
     name: str
     primary_type: TypeAttribute
-    # Types that the runtime type must not be a subtype of
-    forbidden_supertypes: List[TypeAttribute]
+    # A competing method excludes this transition only if all its remaining arguments match.
+    exclusions: list[tuple[TypeAttribute, ...]]
     success_state: "State"
     arg_position: int
 
     def __repr__(self) -> str:
         req = str(self.primary_type)
-        forb = ", ".join(str(t) for t in self.forbidden_supertypes)
+        forb = ", ".join(str(signature) for signature in self.exclusions)
         return f"<: {{{req}}} ∉ {{{forb}}}"
 
     def blocks(self, next_transition_name=None) -> Sequence[DispatchBlock]:
 
-        success_block_name = self.success_state.id
-        default_transition_name = next_transition_name if next_transition_name else success_block_name
+        success = self.success_state.id
+        failure = next_transition_name if next_transition_name else success
 
-        if len(self.forbidden_supertypes) == 0:
-            return [TestBlock(self.name, success_block_name, default_transition_name, self.primary_type, self.arg_position)]
+        if not self.exclusions:
+            return TestBlock.expand(self.name, success, failure, self.primary_type, self.arg_position)
 
-        block_names = [*[random_letters(10) for t in self.forbidden_supertypes], success_block_name]
-        first_block = TestBlock(self.name, block_names[0], default_transition_name, self.primary_type, self.arg_position)
-        rest = [TestBlock(block_names[i], default_transition_name, block_names[i + 1], t, self.arg_position) for (i, t) in enumerate(self.forbidden_supertypes)]
-        return [first_block, *rest]
+        names = [*[random_letters(10) for _ in self.exclusions], success]
+        first = TestBlock.expand(self.name, names[0], failure, self.primary_type, self.arg_position)
+        checks = enumerate(self.exclusions)
+        rest = (TestBlock.sequence(names[i], failure, names[i + 1], types, self.arg_position) for i, types in checks)
+        return [*first, *chain.from_iterable(rest)]
 
 @dataclass(frozen=True)
 class State:
@@ -127,10 +161,16 @@ class _AutomatonBuilder:
     
     def __init__(self, methods: Set["Method"], scope: Scope):
         self._methods = methods
+        self.scope = scope
+        self._parameters = {method: [self.dispatch_type(method, typ) for typ in method.param_types()] for method in methods}
         self._states: Dict[str, State] = {}
         # Cache of (methods, position) -> state_id
         self._state_cache: Dict[Tuple[FrozenSet["Method"], int], str] = {}
-        self.scope = scope
+
+    def dispatch_type(self, method, typ):
+        # The automaton's class scope does not contain method-local bounds.
+        bound = method.type_env.bound(typ)
+        return typ if bound == self.scope.type_env.bound(typ) else bound
         
     def build(self) -> Automaton:
         """Build the automaton"""
@@ -186,9 +226,9 @@ class _AutomatonBuilder:
         # Group methods by their required supertypes at this position
         methods_by_type: Dict[TypeAttribute, Set["Method"]] = {}
         for method in active_methods:
-            if arg_position < len(method.param_types()):
-                param_type = method.param_types()[arg_position]
-                methods_by_type.setdefault(param_type, set()).add(method)
+            if arg_position >= len(self._parameters[method]): continue
+            param_type = self._parameters[method][arg_position]
+            methods_by_type.setdefault(param_type, set()).add(method)
 
         def cmp_key1(a, b): return -1 if isinstance(b[0], FatPtr) and not isinstance(a[0], FatPtr) else 0
         def cmp_key2(a, b): return -1 if self.scope.subtype(a[0], b[0]) else 0
@@ -200,70 +240,42 @@ class _AutomatonBuilder:
         names = [random_letters(10) for k in methods_by_type]
         names[0] = state_id
         for (i, (primary_type, methods)) in enumerate(sorted_methods_by_type):
-            # Compute types that must be forbidden to ensure disjointness
-            forbidden = self._compute_forbidden_types(primary_type, methods_by_type)
+            excluded = self._exclusions(primary_type, methods_by_type, arg_position)
             
             success_state = self._get_or_create_state(
                 frozenset(methods),
                 arg_position + 1
             )
             
-            transitions.append(Transition(
-                name=names[i],
-                primary_type=primary_type,
-                forbidden_supertypes=list(forbidden),
-                success_state=success_state,
-                arg_position=arg_position
-            ))
+            guard = self.scope.type_env.bound(primary_type)
+            transitions.append(Transition(names[i], guard, excluded, success_state, arg_position))
             
         return transitions
     
-    def _compute_forbidden_types(self,
-                               primary_type: TypeAttribute,
-                               methods_by_type: Dict[TypeAttribute, Set["Method"]]) -> FrozenSet[TypeAttribute]:
-        """Compute minimized set of types that must be forbidden to ensure disjointness"""
-        # First compute the complete set as before
-        forbidden = set()
-        for other_required in methods_by_type.keys():
-            if other_required != primary_type:
-                if self._may_share_subtype(other_required, primary_type):
-                    forbidden.add(other_required)
-        
-        # Now optimize it
-        return self._minimize_forbidden_types(forbidden, primary_type)
+    def _exclusions(self, primary, groups, position):
+        others = (typ for typ in groups if typ != primary and not self.scope.subtype(primary, typ))
+        overlapping = (typ for typ in others if not disjoint_types(self.scope.type_env, typ, primary))
+        methods = chain.from_iterable(groups[typ] for typ in overlapping)
+        signatures = (self._parameters[method][position:] for method in methods)
+        required = [self._parameters[method][position:] for method in groups[primary]]
+        guards = list(dict.fromkeys(tuple(self._guard(signature, required)) for signature in signatures))
+        return self._minimize_exclusions(guards)
 
-    def _minimize_forbidden_types(self,
-                                forbidden: Set[TypeAttribute],
-                                primary_type: TypeAttribute) -> FrozenSet[TypeAttribute]:
-        """Remove redundant types from forbidden set while maintaining correctness"""
-        result = set(forbidden)
-        
-        # Remove types that are provably independent
-        result = {t for t in result if not self.scope.subtype(primary_type, t) and (not self._provably_disjoint(t, primary_type))}
-        
-        # Remove redundant supertypes
-        minimal = set()
-        def cmp_key(a, b): return -1 if self.scope.subtype(a, b) else 0
-        for t1 in sorted(result, key=functools.cmp_to_key(cmp_key)):
-            # Only keep t1 if it's not made redundant by an already-kept more specific type
-            if not any(self.scope.subtype(t2, t1) for t2 in minimal):
-                minimal.add(t1)
-        
-        return frozenset(minimal)
-    
-    def _may_share_subtype(self, t1: TypeAttribute, t2: TypeAttribute) -> bool:
-        """Test if t1 could ever share a subtype with t2"""
-        if self.scope.subtype(t1, t2): return True
-        # Conservative: assume it could be unless we can prove otherwise
-        return not self._provably_disjoint(t1, t2)
-    
-    def _provably_disjoint(self, t1: TypeAttribute, t2: TypeAttribute) -> bool:
-        """Check if types are provably disjoint"""
-        # Conservative approximation - could be more precise
-        supertype_list = [t if not isinstance(t, TypeParameter) else t.bound for t in [t1, t2] ]
-        if isinstance(supertype_list[0], Union): return all(self._provably_disjoint(t, supertype_list[1]) for t in supertype_list[0].types.data)
-        if isinstance(supertype_list[1], Union): return all(self._provably_disjoint(t, supertype_list[0]) for t in supertype_list[1].types.data)
-        return any(is_builtin(t) for t in supertype_list) or (not ClassMock(supertype_list).c3_linearization_possible(self.scope))
+    def _guard(self, signature, required):
+        end = len(signature)
+        # Shared trailing requirements cannot distinguish these candidates.
+        while end > 1 and all(self.scope.subtype(params[end - 1], signature[end - 1]) for params in required):
+            end -= 1
+        return [self.scope.type_env.bound(typ) for typ in signature[:end]]
+
+    def _minimize_exclusions(self, guards):
+        def compare(left, right): return -1 if self.scope.subtype(left[0], right[0]) else 0
+        minimal = []
+        for guard in sorted(guards, key=functools.cmp_to_key(compare)):
+            # Preserve the existing exclusion ordering only when the tails agree.
+            covered = any(other[1:] == guard[1:] and self.scope.subtype(other[0], guard[0]) for other in minimal)
+            if not covered: minimal.append(guard)
+        return minimal
 
 @dataclass
 class ClassMock:

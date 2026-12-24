@@ -1,0 +1,2 @@
+import pkg.types;
+value : pkg.types.Num[i64] = 1;

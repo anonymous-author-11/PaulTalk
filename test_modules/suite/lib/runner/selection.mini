@@ -1,0 +1,211 @@
+import options.{Options, Arguments}, swiss, environment, program_args, io;
+import runner.events;
+
+def setting(name : String, fallback : String) -> String {
+    value = Environment.get(name);
+    if value is String { return value; }
+    return fallback;
+}
+
+def timeout_ms(name : String, fallback : String) -> String {
+    value = Environment.get(name);
+    if value is Nil { return fallback; }
+    duration = value into f64;
+    if duration <= 0.0 { err.raise("${name} must be positive."); }
+    return "${Math.max(1.0, duration * 1000.0 + 0.5) as i64}";
+}
+
+def runner_options(mode : String) -> Options {
+    flags = Options{};
+    flags.value("compiler").describe("PaulTalk compiler under test.");
+    flags.flag("installed").describe("Use the installed compiler without building from source.");
+    flags.flag("python").describe("Use the Python host for shared cases.");
+    flags.value("build-dir", setting("PTALK_TEST_BUILD_DIR", "temp_build"));
+    flags.value("subject").describe("Restrict to fixture folders, e.g. arrays,collections.");
+    flags.value("backend", "region").describe("region, bump or gc");
+    flags.value("mode", mode).describe("debug, release or both. Fixed modes stay fixed.");
+    flags.value("jobs", 'j', "4").describe("Maximum number of concurrent checks.");
+    flags.value("report-dir").describe("Save events, streams, sources and failure artifacts.");
+    flags.value("failed").describe("Run failures from the last run in this report directory.");
+    flags.value("slowest", "0").describe("Show N slowest tests by cumulative time.");
+    flags.value("timeout", timeout_ms("PTALK_TEST_TIMEOUT", "60000"));
+    flags.value("compile-timeout", timeout_ms("PTALK_TEST_COMPILE_TIMEOUT", "0"));
+    flags.flag("time-compiler").describe("Measure clean and warm debug self-builds with perf.");
+    flags.value("warmups", setting("PTALK_PERF_WARMUPS", "1"));
+    flags.value("runs", setting("PTALK_PERF_RUNS", "3"));
+    flags.flag("list").flag("list-checks").flag("verbose", 'v').flag("no-batch");
+    flags.flag("fresh-codegen").describe("Force full optimization for IR checks.");
+    flags.flag("stage-checks").describe("Run the clients of a self-built compiler.");
+    flags.value("reference").describe("Reference compiler for --stage-checks.");
+    flags.flag("help", 'h');
+    return flags;
+}
+
+// Collect repeated suite switches before Options checks the other switches.
+class Request {
+    @groups : SwissSet[String]
+    @args : Arguments
+    getters @args, @groups
+
+    def init(@groups : SwissSet[String], @args : Arguments)
+
+    def Self.new(words : ProgramArgs) -> Self {
+        groups = SwissSet[String]{};
+        options = Self.collect(words.iterator(), groups);
+        mode = "both";
+        if groups.size() == 1 and groups.contains("fast") { mode = "debug"; }
+        args = runner_options(mode).parse(options);
+        if groups.remove("native-codegen") is String {
+            if args.has("python") { err.raise("--python conflicts with --suite native-codegen."); }
+            groups.put("codegen");
+        }
+        if groups.is_empty() { groups.put("full"); }
+        return Self{groups, args};
+    }
+    def Self.collect(words : Iterator[String], groups : Set[String]) -> Array[String] {
+        rest = [] of String;
+        for word in words {
+            if word == "--" { return rest.append(word).extend(words); }
+            if not Self.suite(word, words, groups) { rest.append(word); }
+        }
+        return rest;
+    } ~> all_alias
+    def Self.suite(word : String, words : Iterator[String], groups : Set[String]) -> bool {
+        if word.starts_with("--suite=") {
+            Self.include(groups, word.slice_bytes_from(8).to_string());
+            return true;
+        }
+        if word != "--suite" { return false; }
+        value = words.next();
+        if value is Nil { err.raise("Missing --suite value."); }
+        Self.include(groups, value);
+        return true;
+    } ~> all_alias
+    def Self.include(groups : Set[String], name : String) {
+        if name == "native-codegen" {
+            groups.put(name);
+            return;
+        }
+        names = ["fast", "full", "frontend", "codegen", "handlers", "regression", "io", "stress"];
+        names.extend(["tools", "bootstrap", "interop"]);
+        if name != "perf" and name != "all" and not names.contains(name) {
+            err.raise("Unknown test suite '${name}'.");
+        }
+        groups.put(name);
+    }
+    def validate() {
+        if @groups.contains("interop") and (@groups.size() > 1 or @args.has("python")) {
+            err.raise("Use --suite interop alone with a PaulTalk compiler.");
+        }
+        measures = @groups.contains("perf") or @groups.contains("all");
+        if @args.has("time-compiler") and not measures {
+            err.raise("Include --suite perf to measure the compiler.");
+        }
+        if @args.has("installed") and @args.has("compiler") {
+            err.raise("Select either --installed or --compiler PATH.");
+        }
+        if @args.has("python") and (@args.has("compiler") or @args.has("stage-checks")) {
+            err.raise("Select either --python or a PaulTalk compiler.");
+        }
+        if @args.["jobs"] into i32 <= 0 { err.raise("--jobs must be positive."); }
+        if @args.has("failed") and not @args.positionals().is_empty() {
+            err.raise("Use either --failed REPORT_DIR or individual test names.");
+        }
+        if @args.["slowest"] into i32 < 0 { err.raise("--slowest must be nonnegative."); }
+        backend = @args.["backend"];
+        if backend != "region" and backend != "bump" and backend != "gc" {
+            err.raise("Unknown backend '${backend}'.");
+        }
+        for name in ["timeout", "compile-timeout", "warmups"] {
+            if @args.[name] into i64 < 0 { err.raise("--${name} must be nonnegative."); }
+        }
+        if @args.["runs"] into i32 < 1 { err.raise("--runs must be positive."); }
+    }
+    def help() {
+        IO.print("Usage: suite [--suite GROUP]... [options] [TEST]...");
+        IO.print("Suites: fast, frontend, codegen, handlers, io, regression, stress, full,");
+        IO.print("tools, bootstrap, interop, perf and all. The default suite is full.");
+        IO.print("Fast uses debug by default. Use --mode both for both builds.");
+        IO.print("Timeouts use milliseconds.");
+        IO.print(runner_options("both").help());
+    }
+}
+
+class TestFilter {
+    @groups : SwissSet[String]
+    @named : SwissSet[String]
+    @smoke : SwissSet[String]
+    @subjects : Array[String]
+    @filtered : bool
+    @rerun : bool
+    regions { all_alias(@groups, @named, @smoke) }
+
+    def init(request : Request) {
+        @groups = request.groups();
+        @named = SwissSet{};
+        @smoke = SwissSet{};
+        @subjects = [];
+        @filtered = false;
+        @rerun = request.args().has("failed");
+        if request.args().has("subject") { self.subjects(request.args().["subject"]); }
+        if @rerun {
+            log = EventLog.read(Path{request.args().["failed"]});
+            for name in log.failures() { self.select(name); }
+        }
+        for id in request.args().positionals() { self.select(id); }
+        if @groups.contains("fast") { self.smoke_tests(); }
+    } ~> all_alias
+    def subjects(names : String) {
+        for part in names.split(",") {
+            name = part.trim();
+            if name.is_empty() { err.raise("Expected subject folder name."); }
+            @subjects.append("/${name}/");
+        }
+    }
+    def includes(path : String) -> bool {
+        if @subjects.is_empty() { return true; }
+        for name in @subjects { if path.contains(name) { return true; } }
+        return false;
+    } ~> no_alias
+    def select(id : String) {
+        name = id.remove_prefix("tests.").remove_prefix("CompilerTests.");
+        @named.put(name.to_string());
+    } ~> no_alias
+    def smoke_tests() {
+        names = ["flow_typing_break", "generic_method_branch_return_codegen", "iterable"];
+        names.extend(["handler_jumps", "small_union_array", "handler_assign", "borrow_scope"]);
+        for name in names { @smoke.put("test_${name}"); }
+        group = "test_modules.codegen_quality.CompilerCodegenQualityTests";
+        for name in ["helloworld", "optimization", "hash", "resource", "native_elements"] {
+            @smoke.put("${group}.test_${name}");
+        }
+    } ~> all_alias
+    def benchmarks() -> bool {
+        if @groups.contains("all") or @groups.contains("perf") { return true; }
+        for name in @named { if name.starts_with("test_modules.performance.") { return true; } }
+        return false;
+    }
+    def enter(group : String) -> bool {
+        @filtered = false;
+        if group == "perf" { return self.benchmarks(); }
+        if group == "bootstrap" and @groups.contains("regression") { return true; }
+        if group == "tools" and @groups.contains("frontend") { return true; }
+        if @groups.contains("all") or @groups.contains("full") or @groups.contains(group) {
+            return true;
+        }
+        if group == "costs" { return @groups.contains("handlers") or @groups.contains("codegen"); }
+        if not @groups.contains("fast") { return false; }
+        @filtered = group != "frontend";
+        return group != "io" and group != "stress" and group != "tools" and group != "bootstrap";
+    }
+    def accepts(name : String) -> bool {
+        if @rerun or not @named.is_empty() { return @named.contains(name); }
+        return not @filtered or @smoke.contains(name);
+    }
+    def validate(names : Set[String]) {
+        for name in @named {
+            if not names.contains(name) { err.raise("Unknown test '${name}'."); }
+        }
+        if names.is_empty() and not @rerun { err.raise("No tests selected."); }
+    }
+}

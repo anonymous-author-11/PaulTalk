@@ -1,0 +1,90 @@
+import calls.class_method;
+
+class InitializerLayout {
+
+    abstract def frame(code : Emitter, dest : Destination, args : Operands, descriptor : i32) -> i32
+
+}
+
+// The allocating class owns its storage layout, including type slots and nullable fields.
+class Construction extends Result {
+    @typ : ValueType
+    @owner : CalledClass
+    @slot : MethodSlot
+    @args : Array[Argument]
+    @layout : InitializerLayout?
+    getters @typ, @slot, @args
+    setter @layout
+
+    def init(@typ : ValueType, @owner : CalledClass, @slot : MethodSlot, @args : Array[Argument]) {}
+    def width() -> i32 { return 0; }
+    def allocates() -> Bool { return true; }
+
+    def object(code : Emitter, dest : Destination) -> i32? { return nil; }
+
+    def inputs() -> Array[Expr]? {
+        values = Array[Expr]{@args.size()};
+        for arg in @args {
+            if arg is not TypedArgument { return nil; }
+            values.append(arg.value());
+        }
+        return values;
+    }
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        args = Operands{code, @slot, @args};
+        descriptor = @owner.for_allocation(code);
+        group = self.frame(code, destination, args, descriptor);
+        allocated = self.object(code, destination);
+        if allocated is Nil { allocated = self.allocate_from_prefix(code, descriptor, group); }
+        // The caller may release a temporary destination after this call returns.
+        call = begin_call(code, @typ);
+        previous = install_output(code, group.emit(code));
+        raw = 0;
+        if allocated is i32 { raw = allocated; }
+        else { raw = @owner.allocate(code, descriptor); }
+        receiver = receiver_view(code, raw, @owner.bound());
+        site = CallSite{code, receiver, descriptor_array(code, args.types())};
+        site.call(@slot, args, false);
+        restore_output(code, previous);
+        finish_call(code, @typ, receiver, group.dynamic());
+        args.temps().release(code);
+        return call;
+    }
+    def allocate_from_prefix(code : Emitter, descriptor : i32, group : FrameTable) -> i32? {
+        if @owner is not NamedClass { return nil; }
+        prefix = group.allocation_prefix();
+        if prefix is Nil { return nil; }
+        previous = install_output(code, prefix);
+        object = @owner.allocate(code, descriptor);
+        restore_output(code, previous);
+        return object;
+    }
+    def frame(code : Emitter, dest : Destination, args : Operands, descriptor : i32) -> FrameTable {
+        layout = @layout;
+        if layout is InitializerLayout {
+            return FrameTable{layout.frame(code, dest, args, descriptor)};
+        }
+        group = dest.prepare(code, args.values());
+        if group is FrameTable { return group; }
+        return FrameTable{caller_group(code, 0)};
+    }
+}
+
+// No type slots, hidden region handles, or nullable fields need initialization.
+// The constructor writes ordinary scalar fields in the supplied storage.
+class DirectConstruction extends Construction {
+
+    def object(code : Emitter, dest : Destination) -> i32? {
+        root = dest.region(code);
+        id = code.next_value();
+        new_object(code.out(), "%v${id}", @owner.bound(), "%v${root}", [] of String);
+        return id;
+    }
+
+}
+
+def construction_group(code : Emitter, dest : Destination, args : Operands) -> i32 {
+    group = dest.with_inputs(code, args.values());
+    if group is i32 { return group; }
+    return caller_group(code, 0);
+}

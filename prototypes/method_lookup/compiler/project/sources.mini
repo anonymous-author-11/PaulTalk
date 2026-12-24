@@ -1,0 +1,143 @@
+import directories;
+
+
+def logical_source(path : Path) -> Path {
+    stem = path.stem();
+    parts = stem.rsplit_once(".");
+    if parts is Nil { return path; }
+    suffix = parts.second();
+    if suffix == "windows" or suffix == "linux" or suffix == "darwin" or suffix == "posix" {
+        return path.dirname().join("${parts.first()}.mini");
+    }
+    return path;
+}
+
+class ImportTarget {
+    @path : Path
+    @sources : Array[ModuleSources]
+    @entity : String?
+    getters @path, @sources, @entity
+
+    def init(@path : Path, @sources : Array[ModuleSources], @entity : String?) {}
+
+    def check(other : ImportTarget, source : Path, name : String) {
+        if @path == other.path() { return; }
+        err.raise("${source}: ambiguous import '${name}' in ${@path} and ${other.path()}.");
+    }
+
+}
+
+class SourceSearch {
+    @library : Path
+    @roots : Array[Path]
+    @sources : Map[Path, ModuleSources]
+    @directories : Map[Path, Bool]
+    @imports : Map[Path, SwissMap[String, ImportTarget]]
+    @folders : Map[Path, Array[Path]]
+    @listings : Map[Path, DirectoryListing]
+
+    getters @library, @roots, @directories, @folders
+
+    def init(@library : Path) {
+        @roots = [@library];
+        @sources = SwissMap{};
+        @directories = SwissMap{};
+        @imports = SwissMap{};
+        @folders = SwissMap{};
+        @listings = SwissMap{};
+    }
+    def add(directory : Path) {
+        if not self.directory(directory) { err.raise("Missing source directory: ${directory}"); }
+        if @roots.contains(directory) { return; }
+        @roots.append(directory);
+        @imports.clear();
+    }
+    def sources(path : Path) -> ModuleSources {
+        saved = @sources.get(path);
+        if saved is ModuleSources { return saved; }
+        result = self.listing(path.dirname()).sources(path);
+        @sources.[path] = result;
+        return result;
+    }
+    def listing(path : Path) -> DirectoryListing {
+        saved = @listings.get(path);
+        if saved is DirectoryListing { return saved; }
+        listing = DirectoryListing{path};
+        listing.read();
+        @listings.[path] = listing;
+        return listing;
+    }
+
+    def families() -> Collection[ModuleSources] { return @sources.values(); }
+
+    def directory(path : Path) -> Bool {
+        saved = @directories.get(path);
+        if saved is Bool { return saved; }
+        present = FileSystem.get_entry(path) is DirEntry;
+        @directories.[path] = present;
+        return present;
+    }
+    def find(source : Path, name : String) -> ImportTarget {
+        local = source.dirname();
+        empty = (p : Path) => { SwissMap[String, ImportTarget]{}; };
+        entries = @imports.get_or_insert_with(local, empty);
+        known = entries.get(name);
+        if known is ImportTarget { return known; }
+        target = self.resolve(source, name, local);
+        entries.[name] = target;
+        return target;
+    }
+    def resolve(source : Path, name : String, local : Path) -> ImportTarget {
+        parts = name.split(".") into Array;
+        nearby = self.search(local, parts);
+        if nearby is ImportTarget { return nearby; }
+        match : ImportTarget? = nil;
+        for root in @roots {
+            if root == local { continue; }
+            candidate = self.search(root, parts);
+            if candidate is Nil { continue; }
+            if match is ImportTarget { match.check(candidate, source, name); }
+            match = candidate;
+        }
+        if match is ImportTarget { return match; }
+        err.raise("${source}: could not find import '${name}'.");
+    }
+    def search(root : Path, parts : Array[TextView]) -> ImportTarget? {
+        for (i, name) in parts.enumerate() {
+            family = self.sources(root.join("${name}.mini"));
+            root = root / name;
+            folder = self.directory(root);
+            both = folder and not family.variants().is_empty();
+            if both { err.raise("File and folder both named ${root}."); }
+            if folder { continue; }
+            if family.variants().is_empty() { return nil; }
+            entity : String? = nil;
+            if i + 2 == parts.size() { entity = parts.[-1].to_string(); }
+            if i + 2 < parts.size() { err.raise("Too many names following module ${root}."); }
+            return ImportTarget{family.path(), [family], entity};
+        }
+        return self.folder(root);
+    }
+    def folder(root : Path) -> ImportTarget {
+        index = self.sources(root.join("index.mini"));
+        if not index.variants().is_empty() { return ImportTarget{root, [index], nil}; }
+        sorted = self.members(root);
+        @folders.[root] = sorted;
+        modules = Array[ModuleSources]{sorted.size()};
+        for path in sorted { modules.append(self.sources(path)); }
+        return ImportTarget{root, modules, nil};
+    }
+    def members(root : Path) -> Array[Path] {
+        paths = SwissSet[Path]{};
+        taking entries = FileSystem.entries(root).iterator() {
+            for entry in entries { self.include(paths, entry); }
+        }
+        sorted = paths into Array;
+        return sorted.sort();
+    }
+    def include(paths : Set[Path], entry : Entry) {
+        if entry is not FileEntry { return; }
+        path = entry.path();
+        if path.basename().ends_with(".mini") { paths.insert(logical_source(path)); }
+    }
+}

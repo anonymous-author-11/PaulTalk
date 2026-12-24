@@ -1,0 +1,40 @@
+class Term {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+class Expression {
+    @left : Term
+    getter @left
+
+    abstract def evaluate() -> i32
+
+}
+
+class Sum extends Expression {
+    @right : Term
+
+    def init(@left : Term, @right : Term) {}
+    def evaluate() -> i32 { return @left.value() + @right.value(); }
+
+}
+
+class Factory { abstract def make() -> Expression }
+
+class Adder extends Factory {
+    @a : Term
+    @b : Term
+
+    def init(@a : Term, @b : Term) {}
+    def make() -> Expression { return Sum{@a, @b}; }
+
+}
+
+def build(factory : Factory) -> Expression { return factory.make(); }
+
+result = build(Adder{Term{17}, Term{25}});
+print(result.left().value());
+print(result.evaluate());

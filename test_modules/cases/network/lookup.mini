@@ -1,0 +1,51 @@
+import std, net.lookup, io.loop, io.timed.Timeout;
+
+def lookup() {
+    taking query = HostLookup{"localhost", 443} {
+        addresses = query.addresses();
+        query.close();
+        ipv4 = false;
+        ipv6 = false;
+        for address in addresses {
+            if address.port() != 443 { err.raise("Incorrect resolved port."); }
+            ipv4 = ipv4 or address.host() == "127.0.0.1";
+            ipv6 = ipv6 or address.host() == "::1";
+        }
+        IO.print(ipv4 and ipv6);
+        begin query.addresses() with err (e : Exception) => { IO.print(e is IOError); };
+    }
+}
+
+lookup();
+taking loop = EventLoop{} {
+    begin lookup() with sched loop;
+    loop.run();
+    IO.print(loop.is_empty());
+}
+
+// If lookup already finished, yield still lets us cancel the live resource scope.
+taking loop = EventLoop{} {
+    begin {
+        taking query = HostLookup{"localhost", 80} {
+            query.await();
+            sched.yield();
+            query.addresses();
+            IO.print(false);
+        }
+    } with sched loop;
+    IO.print(not loop.is_empty());
+    loop.cancel();
+    IO.print(loop.is_empty());
+}
+begin HostLookup{"localhost", -1} with err (e : Exception) => { IO.print(e is IOError); };
+begin {
+    taking query = HostLookup{"::not-an-address", 80} {
+        query.addresses();
+        IO.print(false);
+    }
+} with err (e : Exception) => { IO.print(e is IOError); };
+
+taking query = HostLookup{"localhost", 443} {
+    begin query.addresses(Timer{0}) with err (e : Exception) => { IO.print(e is Timeout); };
+    IO.print(not query.addresses(Timer{5000}).is_empty());
+}

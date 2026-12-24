@@ -1,0 +1,6 @@
+class Box[T] {
+    @value : T
+
+    def init(@value : T)
+
+}

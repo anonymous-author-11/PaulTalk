@@ -1,0 +1,20 @@
+import cached_pages;
+import reader;
+
+class PagedDocument extends SyntaxDocument, PageSource[Syntax] {
+    @pages : CachedPages[Syntax]
+    @reader : NodeReader
+    regions { @pages$elems == $elems == self, $elems holds @reader }
+
+    def init(@source : Source, @table : Tables, @tree : SyntaxBuffer) {
+        @pages = CachedPages{@tree.edges()};
+        @reader = NodeReader{@source.text(), @tree, @table};
+    }
+
+    def child(edge : i32) -> Syntax { return @pages.get_or_load(edge, self); }
+
+    def read(indices : Range, output : Writer[Syntax]) {
+        (reader, edges) = (@reader, @tree.children());
+        for i in indices { output.write(reader.read(self, edges.[i])); }
+    }
+}

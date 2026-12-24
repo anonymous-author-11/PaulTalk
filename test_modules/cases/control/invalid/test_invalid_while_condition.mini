@@ -1,0 +1,4 @@
+import io;
+
+x = 5;
+while x { IO.print(7); }

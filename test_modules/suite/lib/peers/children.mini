@@ -1,0 +1,118 @@
+import peers.frontend, peers.echo, peers.build;
+import io, io.output.Output, io.native, time, file_system, program_args, runner.system;
+
+def peer_request(args : ProgramArgs) -> bool {
+    if args.size() == 0 { return false; }
+    if external_module(args) { return true; }
+    mode = args.[0];
+    if mode == "--echo" {
+        EchoServer{args}.serve();
+        return true;
+    }
+    if mode == "--deadline-peer" {
+        deadline_peer();
+        return true;
+    }
+    if mode == "--parallel-peer" {
+        parallel_peer();
+        return true;
+    }
+    if mode == "--tcp-peer" {
+        tcp_peer(args.[2], args.[1] into i32);
+        return true;
+    }
+    if mode == "--udp-peer" {
+        udp_peer(args.[2], args.[1] into i32);
+        return true;
+    }
+    return false;
+}
+
+// Keep a loopback listener open solely for the lifetime of the test child.
+// A successful connection after the parent has returned means the child leaked.
+def expect_closed(host : String, port : i32) {
+    refused = 111;
+    if host_system() == "windows" { refused = 10061; }
+    if host_system() == "darwin" { refused = 61; }
+    error = ErrorCapture{};
+    begin {
+        taking socket = TcpSocket{host, port, Timer{5000}} {}
+    } with err error;
+    failure = error.error();
+    if failure is Nil { err.raise("Test listener on ${host}:${port} remained open."); }
+    if not failure.message().contains("native error ${refused})") { err.raise(failure); }
+}
+
+// Each mode leaves a different phase of Command.run pending at the deadline.
+def deadline_peer() {
+    args = ProgramArgs{};
+    (mode, marker) = (args.[1], Path{args.[2]});
+    taking live = TcpListener{"127.0.0.1", 0} {
+        if mode != "input" { check_input("I"); }
+        if mode == "budget" { Clock.sleep(600); }
+        if mode == "output" { IO.stdout().write('O' as u8); }
+        else { Output{stdout_handle()}.close(); }
+        Output{stderr_handle()}.close();
+        phase = mode;
+        if mode == "budget" { phase = "exit"; }
+        FileSystem.write(marker, "${live.local_port()}\n${phase}\n");
+        delay = 10000;
+        if mode == "budget" { delay = 1400; }
+        Clock.sleep(delay);
+        FileSystem.write(marker, "${live.local_port()}\nfinished\n");
+    }
+} ~> all_alias
+
+def parallel_peer() {
+    args = ProgramArgs{};
+    (root, index, mode) = (Path{args.[1]}, args.[2] into i32, args.[3]);
+    taking live = TcpListener{"127.0.0.1", 0} {
+        FileSystem.write(root / "start-${index}", "${live.local_port()}");
+        if mode == "parallel" { wait_partner(args.[1], index); }
+        if mode != "parallel" and mode != "single" {
+            IO.stdout().write('O' as u8);
+            Clock.sleep(20000);
+            err.raise("Child was never cancelled.");
+        }
+        IO.stderr().write_from("E".repeat(131072).bytes());
+        IO.stdout().write_from("O".repeat(131072).bytes());
+        check_input("input");
+        FileSystem.write(root / "done-${index}", "");
+    }
+} ~> all_alias
+
+def tcp_peer(host : String, port : i32) {
+    Clock.sleep(50);
+    a = TcpSocket{host, port, Timer{5000}};
+    taking first = Stream{a}, second = Stream{TcpSocket{host, port, Timer{5000}}} {
+        first.deadline(Timer{5000});
+        second.deadline(Timer{5000});
+        first.write('A' as u8);
+        second.write('C' as u8);
+        check_byte(first, 'B' as u8);
+        check_byte(second, 'D' as u8);
+        expect_closed(host, port);
+    }
+}
+
+def udp_peer(host : String, port : i32) {
+    Clock.sleep(50);
+    address = Address{host, port};
+    taking socket = UdpSocket{host, 0} {
+        for text in ["", "A", "BC"] { packet(socket, address, text, text); }
+        packet(socket, address, "x".repeat(64), "limit");
+        packet(socket, address, "ok", "ok");
+    }
+}
+
+def packet(socket : UdpSocket, address : Address, request : String, expected : String) {
+    socket.send(request.bytes(), address);
+    taking watch = Selector{1} {
+        watch.set(0, socket, false);
+        if watch.wait(5000) == 0 { err.raise("Missing datagram."); }
+    }
+    response = socket.receive(64);
+    text = String.from_bytes(response.data());
+    if response.peer().port() != address.port() { err.raise("Unexpected reply address."); }
+    if text != expected { err.raise("Wrong UDP echo: ${text}"); }
+}

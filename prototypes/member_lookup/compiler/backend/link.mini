@@ -1,0 +1,255 @@
+import tools;
+import optimization;
+import objects;
+import partitions;
+import release_modules;
+import project.request;
+import project.link_inputs;
+import digest.sha256;
+import text.output;
+
+class NativeLink {
+    @tools : Toolchain
+    @target : Target
+    @work : Path
+    @request : BuildRequest
+    @cpu : Array[String]
+
+    def init(@tools : Toolchain, @target : Target, @work : Path, @request : BuildRequest) {
+        @cpu = [];
+        if @request.native_release() { @cpu = host_cpu_flags(); }
+    }
+
+    def build(inputs : LinkInputs) {
+        files = self.runtime();
+        if @request.debug() and not @request.object() {
+            directory = @request.directory() / "debug" / self.cache_key(files).hex();
+            ObjectFiles{@tools, @target, @request, directory}.build(inputs.files(), files, @work);
+            return;
+        }
+        self.publish(self.binary(inputs, files));
+    }
+    def binary(inputs : LinkInputs, files : Array[Path]) -> Path {
+        object = self.object_path(inputs, files);
+        archive = object.with_extension(".a");
+        if @request.intermediates() is Nil {
+            if FileSystem.exists(object) { return object; }
+            if not @request.object() and FileSystem.exists(archive) { return archive; }
+        }
+        input = self.linked(inputs.files(), files, inputs.entry());
+        if not @request.debug() { return self.release(input, object); }
+        final = @work / "final.bc";
+        @tools.hoist(input, final);
+        self.cache_object(final, object);
+        return object;
+    }
+    def write_parts(program : LLVMModule, compiler : ParallelCodegen, stage : Path) -> i32 {
+        final = @work / "final.bc";
+        ptalkHoistAllocas(program.handle());
+        // Folding LLVM's late constant queries exposes direct calls. Propagate
+        // their stores before removing the now-unused handler installations.
+        combine = "instcombine<no-verify-fixpoint>";
+        calls = "cgscc(devirt<200>(inline,function(${combine},simplifycfg)))";
+        cleanup = "sroa,early-cse<memssa>,gvn,${combine},simplifycfg,dse,adce";
+        program.run("${calls},function(${cleanup}),globaldce");
+        saved = @request.intermediates() is String or @request.object();
+        if saved { program.save(final); }
+        if @request.object() { return 0; }
+        count = compiler.split(program, stage);
+        if count == 0 and not saved { program.save(final); }
+        return count;
+    }
+    def release(input : Path, object : Path) -> Path {
+        size = FileSystem.info(input).byte_length();
+        compiler = ParallelCodegen{@tools, self.object_flags(), @request.jobs(), size};
+        archive = object.with_extension(".a");
+        count = 0;
+        taking stage = TempDir{object.dirname()} {
+            count = self.prepare_release(input, compiler, stage.path());
+            if count > 0 { compiler.archive(stage.path(), count, archive); }
+        }
+        if count > 0 { return archive; }
+        self.cache_object(@work / "final.bc", object);
+        return object;
+    }
+    def cache_object(input : Path, object : Path) {
+        taking stage = TempDir{object.dirname()} {
+            saved = stage.path() / "program.o";
+            self.object(input, saved);
+            FileSystem.publish_if_absent(saved, object);
+        }
+    }
+    def runtime() -> Array[Path] {
+        data = @tools.home() / "data_files";
+        files = [] of Path;
+        for name in @target.runtime(@request.allocator()) { files.append(data / "${name}.ll"); }
+        return files;
+    }
+    def cache_key(files : Array[Path]) -> SHA256 {
+        hash = SHA256{};
+        out = TextWriter{hash};
+        out << @target.triple() << "\0" << @target.layout() << "\0" << @request.allocator() << "\0";
+        for flag in @cpu { out << flag << "\0"; }
+        hash << @tools.identity();
+        hash << @tools.mlir_digest();
+        for file in files { hash << SHA256.digest(file); }
+        programs = ["opt", "llc", "llvm-link", "llvm-extract"];
+        if not @request.debug() { programs.extend(["ptalk-lto", "llvm-ar"]); }
+        for name in programs { hash << SHA256.digest(@tools.path(name)); }
+        return hash;
+    }
+    def object_path(inputs : LinkInputs, files : Array[Path]) -> Path {
+        hash = self.cache_key(files);
+        TextWriter{hash} << inputs.checksum();
+        directory = @request.directory() / "objects";
+        FileSystem.create_dirs(directory);
+        return directory.join("${hash.hex()}.o");
+    }
+    def linked(inputs : Indexed[String], files : Array[Path], entry : Path) -> Path {
+        header = @work / "entry.ll";
+        text = "target triple = \"${@target.triple()}\"\n";
+        text.extend("target datalayout = \"${@target.layout()}\"\n");
+        FileSystem.write(header, text.extend(@target.runtime_header()));
+        if not @request.debug() { return self.release_input(inputs, files, entry); }
+        all = @work / "program.bc";
+        args = Array[String]{inputs.size() + files.size() + 3};
+        args.append(header.to_string()).extend(inputs);
+        for file in files { args.append(file.to_string()); }
+        args.append("-o").append(all.to_string());
+        self.link_modules(args);
+        return self.optimize(all);
+    }
+    def release_input(inputs : Indexed[String], files : Array[Path], entry : Path) -> Path {
+        modules = ReleaseModules{@tools, @target, @request.directory()};
+        modules.compile(inputs, @request.jobs(), @work);
+        optimizer = Optimizer{@tools, @work};
+        main = optimizer.runtime(
+            self.prepare_entry(@work / "entry.ll", files, modules.entry(entry)));
+        libraries = Array[String]{inputs.size()};
+        name = entry.to_string();
+        for input in inputs {
+            if input != name { libraries.append(modules.entry(Path{input}).to_string()); }
+        }
+        archive = @work / "dependencies.a";
+        list = @work / "archive.rsp";
+        write_arguments(list, libraries);
+        @tools.run("llvm-ar", ["cr", archive.to_string(), "@${list}"]);
+        combined = @work / "program.bc";
+        args = [main.to_string(), archive.to_string(), "--only-needed", "-o", combined.to_string()];
+        self.link_modules(args);
+        return combined;
+    }
+    def prepare_entry(header : Path, files : Array[Path], entry : Path) -> Path {
+        source = @work / "entry.bc";
+        args = Array[String]{files.size() + 4};
+        args.append(header.to_string());
+        for file in files { args.append(file.to_string()); }
+        args.append(entry.to_string());
+        self.link_modules(args.append("-o").append(source.to_string()));
+        return source;
+    }
+    def publish(object : Path) {
+        output = @request.output();
+        if @request.object() {
+            FileSystem.publish(output, ObjectFile{object});
+            return;
+        }
+        command = @target.linker(@tools, object.to_string(), output, @request.allocator());
+        command.args(@request.libraries()).status().check();
+    }
+    def link_modules(args : Array[String]) {
+        // Windows limits process command lines to 32K UTF-16 code units.
+        list = @work / "link.rsp";
+        write_arguments(list, args);
+        @tools.run("llvm-link", ["@${list}"]);
+    }
+    def optimize(input : Path) -> Path {
+        optimized = @work / "optimized.bc";
+        args = @target.ir_flags().append("--disable-tail-calls");
+        args.append("-passes=always-inline,function(sroa,early-cse,simplifycfg),globaldce");
+        args.append(input.to_string()).append("-o").append(optimized.to_string());
+        @tools.run("opt", args);
+        optimized = self.reachable(optimized);
+        if @request.debug() {
+            folded = @work / "addresses.bc";
+            passes = "-passes=function(instcombine<max-iterations=2;no-verify-fixpoint>)";
+            @tools.run("opt", [passes, optimized.to_string(), "-o", folded.to_string()]);
+            optimized = folded;
+        }
+        return optimized;
+    }
+    def roots() -> Path {
+        // LLVM follows references from main, including through globals and aliases.
+        roots = @work / "roots.ll";
+        root = "@llvm.compiler.used = appending global [1 x ptr] [ptr @main],";
+        text = "source_filename = \"llvm-link\"\n${root} section \"llvm.metadata\"\n";
+        FileSystem.write(roots, text.extend("declare i32 @main(i32, ptr)\n"));
+        return roots;
+    }
+    def resolve(ctx : LLVMContext, input : Path, destination : LLVMModule) {
+        taking module = ctx.open(input) {
+            module.strip_constant_invariants();
+            module.resolve_into(destination);
+        }
+    }
+    def reachable(input : Path) -> Path {
+        live = @work / "live.bc";
+        taking ctx = LLVMContext{}, program = ctx.open(self.roots()) {
+            self.resolve(ctx, input, program);
+            program.save(live);
+        }
+        return live;
+    }
+    def prepare_release(input : Path, compiler : ParallelCodegen, stage : Path) -> i32 {
+        optimizer = Optimizer{@tools, @work};
+        library = @work / "definitions.bc";
+        selected = optimizer.import_calls(input, @work / "entry-optimized.bc", library);
+        passes = optimizer.release_passes();
+        if selected is Path {
+            data = @work / "globals.bc";
+            args = [library.to_string(), "--rfunc=.*", "--delete", "-o", data.to_string()];
+            @tools.run("llvm-extract", args);
+            current = self.restore(selected, data, "imported");
+            attributed = optimizer.attributes(current, passes);
+            input = self.reachable(self.restore(attributed, library, "restored"));
+        }
+        else { input = optimizer.attributes(self.reachable(optimizer.prelink(input)), passes); }
+        entry = optimizer.finish(input, passes);
+        taking ctx = LLVMContext{}, live = ctx.open(self.roots()) {
+            self.resolve(ctx, entry, live);
+            return self.write_parts(live, compiler, stage);
+        }
+    }
+    def restore(entry : Path, library : Path, name : String) -> Path {
+        restored = @work / "${name}.bc";
+        // An imported method can be reachable only through a library vtable.
+        // Resolve that vtable before pruning so it refers to the method LLVM
+        // already optimized during import.
+        taking ctx = LLVMContext{}, program = ctx.open(entry) {
+            program.strip_constant_invariants();
+            taking definitions = ctx.open(library) { definitions.resolve_into(program); }
+            program.save(restored);
+        }
+        return restored;
+    }
+    def object_flags() -> Array[String] {
+        args = @target.codegen_flags();
+        if @request.debug() { args.append("-O=0").append("--optimize-regalloc"); }
+        else { args.extend(["-O=3", "-fp-contract=fast"]).extend(@cpu); }
+        return args.extend(["-filetype=obj", "-mtriple=${@target.triple()}"]);
+    }
+    def object(input : Path, output : Path) {
+        args = self.object_flags().extend([input.to_string(), "-o", output.to_string()]);
+        @tools.run("llc", args);
+    }
+}
+
+class ObjectFile extends FileContents {
+    @path : Path
+
+    def init(@path : Path) {}
+
+    def write_to(out : Writer[u8]) {
+        taking file = File{@path, "rb"} { out << file; }
+    }
+}

@@ -1,0 +1,25 @@
+import text.codec, io;
+
+out = Encoder{};
+out.number(i32.min());
+out.number(i32.max());
+out.text("a\0λ");
+input = Decoder{out.data()};
+IO.print(input.number() == i32.min() and input.number() == i32.max());
+IO.print(input.text() == "a\0λ" and input.done());
+
+records = Encoder{};
+records.text("_");
+records.text("?");
+stream = Decoder{records.data()};
+first = stream.record();
+begin first.number() with err (e : Exception) => { IO.print("short integer"); };
+IO.print(stream.record().number() == 0 and stream.done());
+
+payload = Encoder{};
+payload.text("value");
+whole = Decoder{payload.data()};
+field = whole.take(3);
+begin field.text() with err (e : Exception) => { IO.print("short text"); };
+whole.skip(3);
+IO.print(whole.done());

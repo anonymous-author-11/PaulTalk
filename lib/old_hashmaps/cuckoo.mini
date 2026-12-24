@@ -22,7 +22,7 @@ class CuckooMap[K,V] extends HashMap[K, V] {
     @table_len : i32
     @size : i32
     @hasher : (K) -> i32 // Primary user-provided hash function
-    @eq : (K, K) -> Bool
+    @eq : (K, K) -> bool
 
     regions { $elems == @table1 == @table2 }
 
@@ -30,11 +30,11 @@ class CuckooMap[K,V] extends HashMap[K, V] {
         return 100;
     }
 
-    def init(@hasher : (K) -> i32, @eq : (K, K) -> Bool) {
+    def init(@hasher : (K) -> i32, @eq : (K, K) -> bool) {
         tbl_capacity = 8;
         @table_len = tbl_capacity; // Start small, total capacity 16
-        @table1 = Buffer[Entry[K,V]?].new(tbl_capacity);
-        @table2 = Buffer[Entry[K,V]?].new(tbl_capacity);
+        @table1 = Buffer{tbl_capacity};
+        @table2 = Buffer{tbl_capacity};
         @size = 0;
     }
 
@@ -132,15 +132,15 @@ class CuckooMap[K,V] extends HashMap[K, V] {
 
         // Create new tables and reset state
         @table_len = new_capacity_per_table;
-        @table1 = Buffer[Entry[K,V]?].new(new_capacity_per_table);
-        @table2 = Buffer[Entry[K,V]?].new(new_capacity_per_table);
+        @table1 = Buffer{new_capacity_per_table};
+        @table2 = Buffer{new_capacity_per_table};
         @size = 0; // Reset size, place_entry_or_get_failed will increment it
 
         self.move_entries(old_table1, old_capacity_per_table);
         self.move_entries(old_table2, old_capacity_per_table);
     }
 
-    def replace_in_table(key : K, value : V, h1 : i32, idx : i32, table : Buffer[Entry[K,V]?]) -> Bool {
+    def replace_in_table(key : K, value : V, h1 : i32, idx : i32, table : Buffer[Entry[K,V]?]) -> bool {
         entry = table.[idx];
         if entry is Entry[K,V] {
             // Check primary hash first (quick), then key equality (potentially slow)
@@ -277,8 +277,8 @@ class CuckooMap[K,V] extends HashMap[K, V] {
     def clear() {
         tbl_capacity = 8;
         @table_len = tbl_capacity;
-        @table1 = Buffer[Entry[K,V]?].new(tbl_capacity);
-        @table2 = Buffer[Entry[K,V]?].new(tbl_capacity);
+        @table1 = Buffer{tbl_capacity};
+        @table2 = Buffer{tbl_capacity};
         @size = 0;
     }
 
@@ -299,7 +299,7 @@ class CuckooMapIterator[K,V] extends Iterator[Pair[K,V]] {
     @map_table2: Buffer[Entry[K,V]?]
     @table_len : i32
     @index: i32       // Index within the current table
-    @on_second : Bool // whether on second table
+    @on_second : bool // whether on second table
 
     regions {
         $elems holds (@map_table1, @map_table2),

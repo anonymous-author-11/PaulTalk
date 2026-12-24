@@ -1,0 +1,9 @@
+import std;
+import paultalk_parser;
+
+src = "class Box { @x : i32 def Self.make(v : i32) -> Box { return Box{v}; } ";
+src.extend("def value=(v : i32) { @x = v; } }");
+tree = parse_paultalk(src);
+IO.print(tree is Program);
+IO.print(tree.children().size());
+IO.print(tree.children().[0] is ClassDef);

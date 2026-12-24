@@ -1,0 +1,1 @@
+def f(n : i32) -> i32 { for i in 0..n { return i; } }

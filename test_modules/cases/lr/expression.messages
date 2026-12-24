@@ -1,0 +1,8 @@
+IDENT EQUAL SEMI
+Expected an expression after '='.
+
+IDENT EQUAL INT PLUS SEMI
+Expected an expression after '+'.
+
+IDENT EQUAL IDENT LPAREN INT COMMA RPAREN
+Expected an argument after ','.

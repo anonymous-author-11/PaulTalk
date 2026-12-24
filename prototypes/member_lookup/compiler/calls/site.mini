@@ -1,0 +1,263 @@
+import classes.slots;
+import frames.results.frame;
+import calls.arguments;
+import ir.buffer.wrap_operand;
+
+// MLIR captures the values used by these operations when it outlines the call.
+def begin_call(code : Emitter, result : ValueType) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    if result.is_void() { out << "scf.execute_region {\n"; }
+    else { out << "%v${id} = scf.execute_region -> " << result.ir_type() << " {\n"; }
+    return id;
+}
+
+def end_call(code : Emitter, result : ValueType, value : i32) {
+    finish_call(code, result, value, false);
+}
+
+def finish_call(code : Emitter, result : ValueType, value : i32, dynamic : Bool) {
+    out = code.out();
+    if result.is_void() { out << "scf.yield\n"; }
+    else { out << "scf.yield %v${value} : " << result.ir_type() << "\n"; }
+    if dynamic { out << "} {ptalk.call, ptalk.frame}\n"; }
+    else { out << "} {ptalk.call}\n"; }
+    out.mark_call();
+}
+
+def scalar_descriptor(code : Emitter, typ : ValueType) -> i32 {
+    if typ.width() == 0 { err.raise("Missing argument type descriptor."); }
+    id = code.next_value();
+    out = code.out();
+    constant = StaticType{typ.name(), typ.symbol(), 0};
+    out.constants().declare(constant);
+    constant.address(out, "%v${id}");
+    return id;
+}
+
+def descriptor_array(code : Emitter, ids : Indexed[i32]) -> i32 {
+    value = code.next_value();
+    out = code.out();
+    if ids.is_empty() {
+        out << "%v${value} = llvm.mlir.zero : !ptr\n";
+        return value;
+    }
+    out << "%v${value} = \"mid.parameterizations_array\"(";
+    out.separated(ids, ", ", emit_operand);
+    out << ") : (";
+    out.pointer_types(ids.size());
+    out << ") -> !ptr\n";
+    return value;
+}
+
+class Operands {
+    @values : Array[i32]
+    @types : Array[i32]
+    @temps : Temporaries
+    @inputs : Array[i32]?
+    getters @values, @types, @temps, @inputs
+
+    def init(@values : Array[i32], @types : Array[i32], @temps : Temporaries) {}
+
+    def Self.new(code : Emitter, slot : MethodSlot, args : Array[Argument]) -> Self {
+        values = Array[i32]{args.size()};
+        types = Array[i32]{args.size()};
+        temps = Temporaries{};
+        result = Self{values, types, temps};
+        arity = slot.signature().params().size();
+        for arg in args {
+            value = 0;
+            if arg is TemporaryArgument { value = arg.emit(code, temps); }
+            else { value = arg.emit(code); }
+            if arg is ProjectedArgument { result.collect(code, arg, value, arity); }
+            formal = slot.signature().params().[values.size()].typ();
+            if formal is NamedType { value = receiver_view(code, value, formal.symbol()); }
+            types.append(operand_type(code, arg));
+            values.append(slot.pack(code, values.size(), value));
+        }
+        slot.append_types(code, types);
+        return result;
+    }
+    def collect(code : Emitter, arg : ProjectedArgument, raw : i32, arity : i32) {
+        groups = input_groups(code, @inputs, arity);
+        groups.[@values.size() + 1] = arg.cells().emit(code, raw);
+        @inputs = groups;
+    }
+    def receiver(code : Emitter, table : i32, arity : i32) {
+        groups = input_groups(code, @inputs, arity);
+        groups.[0] = table;
+        @inputs = groups;
+    }
+}
+
+def input_groups(code : Emitter, groups : Array[i32]?, arity : i32) -> Array[i32] {
+    if groups is Array[i32] { return groups; }
+    zero = code.next_value();
+    code.out() << "%v${zero} = llvm.mlir.zero : !ptr\n";
+    return Array[i32].filled(arity + 1, zero);
+}
+
+def operand_type(code : Emitter, arg : Argument) -> i32 {
+    if arg is TemporaryArgument { return arg.descriptor().emit(code); }
+    if arg is TypedArgument { return arg.descriptor().emit(code); }
+    return scalar_descriptor(code, arg.typ());
+}
+
+class DispatchSite {
+    @code : Emitter
+    @context : i32
+
+    def call(slot : MethodSlot, args : Operands, relay : Bool) -> i32 {
+        groups = args.inputs();
+        if groups is Nil { return self.invoke(slot, args.values(), relay); }
+        inputs = cell_table(@code, groups);
+        outputs = 0;
+        out = @code.out();
+        if relay { outputs = null_binding(@code); }
+        else { outputs = @code.current_output(); }
+        continuation = @code.next_value();
+        old = @code.next_value();
+        out << "%v${continuation} = \"mid.region_continuation\"() : () -> !ptr\n";
+        out << "%v${old} = \"mid.region_install\"(%v${outputs}, %v${inputs}, %v${continuation}) ";
+        out << ": (!ptr, !ptr, !ptr) -> !ptr\n";
+        result = self.invoke(slot, args.values(), false);
+        restore_output(@code, old);
+        return result;
+    }
+
+    abstract def lookup(slot : MethodSlot, args : Collection[i32]) -> i32
+    abstract def receiver() -> i32?
+    
+    def invoke(slot : MethodSlot, args : Collection[i32], relay : Bool) -> i32 {
+        code = @code;
+        signature = slot.signature();
+        params = signature.params();
+        if args.size() != params.size() {
+            err.raise("Wrong argument count for '${signature.name()}'.");
+        }
+        frame = 0;
+        if relay { frame = forward_continuation(code); }
+        previous = pass_handlers(code, signature.handlers());
+        callee = self.lookup(slot, args);
+        count = args.size() + 3;
+        values = Array[i32]{count};
+        types = Array[String]{count};
+        receiver = self.receiver();
+        if receiver is i32 {
+            values.append(receiver).append(receiver);
+            types.append(receiver_type()).append(receiver_type());
+        }
+        values.append(@context);
+        values.extend(args);
+        types.append("!ptr");
+        for i in 0..args.size() { types.append(slot.argument_ir(i)); }
+        result = signature.result();
+        typ = "()";
+        if not result.is_void() { typ = slot.result_ir(); }
+        value = call_ptr(code, callee, values, types, typ);
+        if relay { restore_output(code, frame); }
+        restore_handlers(code, previous);
+        if result.is_void() { return value; }
+        return slot.unpack(code, wrap_operand(code, value, typ));
+    }
+    def record(slot : MethodSlot, args : Collection[i32]) -> i32 {
+        n = args.size();
+        cells = Array[i32].filled(2 * n + 1, @context);
+        for (i, arg) in args.enumerate() { self.store_argument(slot, i, arg, cells); }
+        return descriptor_array(@code, cells);
+    }
+    def store_argument(slot : MethodSlot, i : i32, arg : i32, cells : Array[i32]) {
+        out = @code.out();
+        tag = @code.next_value();
+        data = @code.next_value();
+        payload = slot.dispatch_payload(i);
+        if payload is String {
+            abi = slot.argument_ir(i);
+            out << "%v${tag} = llvm.extractvalue %v${arg}[0] : ${abi}\n";
+            out << "%v${data} = llvm.extractvalue %v${arg}[1] : ${abi}\n";
+            data = self.payload_pointer(data, payload);
+            data = descriptor_array(@code, [tag, data]);
+        }
+        else {
+            symbol = slot.signature().params().[i].typ().symbol();
+            out << "%v${tag} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+            out << "%v${data} = llvm.mlir.zero : !ptr\n";
+        }
+        cells.[i] = tag;
+        cells.[slot.signature().params().size() + i] = data;
+    }
+    def payload_pointer(value : i32, typ : String) -> i32 {
+        if typ == "!ptr" { return value; }
+        id = @code.next_value();
+        @code.out() << "%v${id} = llvm.inttoptr %v${value} : ${typ} to !ptr\n";
+        return id;
+    }
+    def selector(slot : MethodSlot, vt : i32, adjustment : i32) -> i32 {
+        id = @code.next_value();
+        out = @code.out();
+        bytes = slot.size() * 8;
+        out << "%v${id} = \"layout.selector\"(%v${vt}, %v${adjustment}) ";
+        out << "{slot = array<i32: ${slot.offset()}>, vtable_bytes = ${bytes} : i64} ";
+        out << ": (!ptr, i32) -> !ptr\n";
+        return id;
+    }
+}
+
+class CallSite extends DispatchSite {
+    @receiver : i32
+
+    def init(@code : Emitter, @receiver : i32, @context : i32) {}
+    def receiver() -> i32? { return @receiver; }
+
+    def lookup(slot : MethodSlot, args : Collection[i32]) -> i32 {
+        vt = @code.next_value();
+        adj = @code.next_value();
+        fat = receiver_type();
+        out = @code.out();
+        out << "%v${vt} = llvm.extractvalue %v${@receiver}[0] : ${fat}\n";
+        out << "%v${adj} = llvm.extractvalue %v${@receiver}[3] : ${fat}\n";
+        fn = self.selector(slot, vt, adj);
+        if args.is_empty() { return fn; }
+        record = self.record(slot, args);
+        id = @code.next_value();
+        out << "%v${id} = llvm.call @behavior_wrapper(%v${fn}, %v${@receiver}, %v${record}) ";
+        out << ": (!ptr, ${fat}, !ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+class ClassSite extends DispatchSite {
+    @descriptor : i32
+    @bound : String
+
+    def init(@code : Emitter, @descriptor : i32, @context : i32, @bound : String) {}
+    def receiver() -> i32? { return nil; }
+
+    def lookup(slot : MethodSlot, args : Collection[i32]) -> i32 {
+        vt = @code.next_value();
+        adj = @code.next_value();
+        out = @code.out();
+        out << "%v${vt} = llvm.load %v${@descriptor} : !ptr -> !ptr\n";
+        out << "%bound${adj} = llvm.mlir.addressof @\"${@bound}\" : !ptr\n";
+        out << "%v${adj} = llvm.call @get_offset(%v${vt}, %bound${adj}) ";
+        out << ": (!ptr, !ptr) -> i32\n";
+        fn = self.selector(slot, vt, adj);
+        record = self.record(slot, args);
+        id = @code.next_value();
+        out << "%v${id} = llvm.call @class_behavior_wrapper(%v${fn}, %v${record}) ";
+        out << ": (!ptr, !ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+def receiver_view(code : Emitter, raw : i32, symbol : String) -> i32 {
+    return object_view(code, raw, receiver_type(), symbol);
+}
+
+def object_view(code : Emitter, raw : i32, source : String, symbol : String) -> i32 {
+    out = code.out();
+    out.require_type(symbol);
+    result = code.next_value();
+    write_view(out, "%v${result}", "%v${raw}", source, symbol);
+    return result;
+}

@@ -1,0 +1,2 @@
+import graph;
+graph = Digraph[f64]{};

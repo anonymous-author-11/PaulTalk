@@ -1,0 +1,681 @@
+import routines.reader, routines.storage.iteration, frames.results.bindings;
+
+class LoopCursor {
+    @input : Expr
+    @adapter : ResolvedCall?
+    @next : ResolvedCall
+    @binding : String?
+    getters @input, @adapter, @next, @binding
+
+    def init(@input : Expr, @adapter : ResolvedCall?, @next : ResolvedCall, @binding : String?) {}
+
+    def typ() -> NamedType { return @next.member().owner(); }
+    def item() -> ValueType { return @next.signature().result().region_type(); }
+    def adapted() -> bool { return @adapter is ResolvedCall; }
+
+    def backing(m : ModuleReader) -> String? {
+        adapter = @adapter;
+        binding = @binding;
+        if adapter is Nil or binding is Nil { return nil; }
+        site = adapter.member().source();
+        if site is not Tree { return nil; }
+        rules = MethodDecl{site}.regions(m).rules();
+        if rules is Nil { return nil; }
+        yielded = "ret.${binding}";
+        laws = object_relations(m, self.typ(), "ret");
+        found : String? = nil;
+        for edge in rules {
+            if edge is not Equality { continue; }
+            view = method_projection(edge);
+            if view is Nil or view.source().is_empty() { continue; }
+            if not regions_permit(laws, yielded, "ret.${view.result()}", false) { continue; }
+            if found is String and found != view.source() { return nil; }
+            found = view.source();
+        }
+        return found;
+    }
+    // The loop may own a temporary view while its elements are borrowed from
+    // a longer-lived value. Follow the declared binding of the yielded region.
+    def producer(m : ModuleReader) -> Expr {
+        source = @input.underlying();
+        if source is not MethodCall { return source; }
+        region = self.backing(m);
+        if region is Nil { return source; }
+        frame = source.output();
+        if frame is ProjectedOutput and frame.borrows(region) { return source.receiver(); }
+        use = source.invocation();
+        if use is Nil { return source; }
+        for method in use.call().contracts(m) {
+            if not forwards_region(m, method, region) { return source; }
+        }
+        return source.receiver();
+    }
+    def item_storage(reader : RoutineReader, dest : Destination) -> Destination {
+        binding = @binding;
+        if binding is Nil or dest is CallerResult { return dest; }
+        m = reader.module();
+        item = self.item();
+        if self.adapted() or not object_payload(item) or m.output_paths(item).size() <= 1 {
+            return dest;
+        }
+        source = @input.underlying();
+        if source is MethodLocal { source = source.call(); }
+        projected = reader.input_region(source, @next.member(), binding);
+        if projected is Destination { return projected; }
+        if source is not MethodCall { err.raise("Existing iterator needs its result table."); }
+        typ = source.typ();
+        table = source.save_table(".${binding}");
+        if typ is not NamedType or table is Nil { err.raise("Missing iterator result table."); }
+        field = field_region(m, typ, ".${binding}", 0);
+        field.relative_to(table);
+        return field;
+    }
+}
+
+// The loop's next call gets its output frame before the loop body executes.
+// Its destination can be chosen after the body reveals who keeps the element.
+// An iterable produced from several collections can expose elements of any
+// input. A destination for those elements must be allowed to retain them all.
+class ElementSources {
+    @module : ModuleReader
+    @region : String
+    @paths : Set[String]
+
+    def init(@module : ModuleReader, @region : String) { @paths = SwissSet{}; }
+
+    def read(call : MethodCall) -> bool {
+        typ = call.receiver().typ();
+        if typ is not NamedType { return false; }
+        use = call.invocation();
+        if use is Nil { return false; }
+        for fn in use.call().contracts(@module) {
+            if not self.method(call, fn) { return false; }
+        }
+        return not @paths.is_empty();
+    }
+    def method(call : MethodCall, fn : MemberSignature) -> bool {
+        site = fn.source();
+        if site is not Tree { return false; }
+        rules = MethodDecl{site}.regions(@module).rules();
+        if rules is Nil { return false; }
+        found = false;
+        for rule in rules {
+            if rule is not Retention { return false; }
+            if rule.left() == "ret" { continue; }
+            if rule.left() != "ret.${@region}" { return false; }
+            if not self.input(rule.right(), call, fn) { return false; }
+            found = true;
+        }
+        return found;
+    }
+    def input(path : String, call : MethodCall, fn : MemberSignature) -> bool {
+        receiver = call.receiver().underlying();
+        if receiver_region(path) { return self.add(receiver, path); }
+        if path == "self" { return self.add(receiver, ""); }
+        for (i, p) in fn.params().enumerate() {
+            if path != p.name() and not path.starts_with("${p.name()}.") { continue; }
+            arg = call.input(i);
+            if arg is Nil { return false; }
+            suffix = path.remove_prefix(p.name()).remove_prefix(".").to_string();
+            return self.add(arg.underlying(), suffix);
+        }
+        return false;
+    }
+    def add(value : Expr, region : String) -> bool {
+        owner = value.typ();
+        if owner is not NamedType { return false; }
+        view = RegionUse{@module, owner, [] of Variable, ValueType{0}};
+        if not region.is_empty() and not view.carries(region) { return true; }
+        path = value.region_path();
+        if path is Nil { return false; }
+        if not region.is_empty() { path = projected_path(path, ".${field_spelling(region)}"); }
+        @paths.insert(path);
+        return true;
+    }
+    def owner(allowed : RegionRules) -> String? {
+        proof = CallRelations{"self", allowed};
+        for edge in allowed {
+            if edge is not Retention or not @paths.contains(edge.right()) { continue; }
+            name = edge.left();
+            if self.covered(proof, name) { return name; }
+        }
+        return nil;
+    }
+    def covered(proof : CallRelations, name : String) -> bool {
+        for path in @paths { if not proof.permits(name, path, false) { return false; } }
+        return true;
+    }
+}
+
+class ForLoop {
+    @reader : RoutineReader
+    @node : Tree
+    @scope : ForScope
+    @holder : String?
+    @returned : String?
+    @uniform : Destination?
+    @items : IterationStorage?
+    @statements : Nodes
+    @scalar : bool
+    getters @statements, @scalar
+
+    def init(@reader : RoutineReader, @node : Tree, @scope : ForScope) {
+        @statements = @reader.statements(@node.children().[4]);
+        @scalar = false;
+    } ~> all_alias
+
+    def resolve() -> ForSite {
+        results = @reader.results();
+        m = @reader.module();
+        sig = @reader.signature();
+        previous = @reader.temporary();
+        isolated = @reader.isolated();
+        local = not sig.has_receiver() and can_isolate_locals(sig);
+        // A builder returning void can store the yielded object in its output argument.
+        if sig.result().is_void() and sig.reference_inputs() > 0 { local = false; }
+        if local { @reader.isolated() = true; }
+        if @reader.isolated() { @reader.place_in(@scope.storage()); }
+        cursor = self.cursor();
+        (source, item) = (cursor.input(), cursor.item());
+        if source is PlacedResult and source.value().allocates() {
+            @scope.allocates() = @scope.storage().same_root(source.destination());
+        }
+        private_items = @reader.initializing() and object_payload(item);
+        if private_items {
+            @reader.isolated() = true;
+            @reader.place_in(@scope.storage());
+        }
+        storage : Destination = @scope.storage();
+        if object_payload(item) { storage = self.yielded_storage(); }
+        path = cursor.binding();
+        if path is String and cursor.adapted() and not item.is_value() {
+            retained = self.loop_storage(cursor, results);
+            if retained is Destination { storage = retained; }
+            storage = self.item_destination(cursor, storage);
+        }
+        if path is String and not cursor.adapted() and results.returns_region(source, item, path) {
+            chosen = self.output(item, item, storage);
+            if chosen is Destination { storage = chosen; }
+        }
+        start_value = self.open(cursor, storage);
+        storage = cursor.item_storage(@reader, storage);
+        names = @reader.bindings().names();
+        names.rebind(names.variables().copy());
+        iterator = self.hidden(cursor.typ());
+        owner = start_value.region_path();
+        if path is Nil and owner is String {
+            iterator = RegionLocal{"", iterator.slot(), iterator.typ(), owner};
+        }
+        step = NextItem{self.advance(cursor, iterator, storage), self.hidden(item)};
+        self.yield_origin(step, cursor, storage);
+        // The body sees only the scalar. Its ordinary inputs can still be
+        // passed to calls under the enclosing routine's contract.
+        @scalar = item.width() > 0;
+        if @scalar and not isolated {
+            @reader.place_in(previous);
+            @reader.isolated() = isolated;
+        }
+        start = LocalWrite{@node, iterator, ValueSite{@node.children().[3], start_value}};
+        body = ResolvedBlock{@node, @statements.size()};
+        site = ForSite{body, @scope, start, step};
+        self.bind(site, step, storage);
+        for fn in abort_api() { m.declare_external(fn); }
+        return site;
+    }
+
+    // Only a named result region needs a separate destination inside the
+    // cursor. Otherwise both implicit calls use the ordinary method contract.
+    def open(cursor : LoopCursor, items : Destination) -> Expr {
+        adapter = cursor.adapter();
+        if adapter is Nil { return cursor.input(); }
+        binding = cursor.binding();
+        root = @scope.storage();
+        if binding is Nil {
+            inputs = CallInputs{@node.children().[3]};
+            inputs.selection() = adapter;
+            return @reader.apply(cursor.input(), "iterator", inputs, root);
+        }
+        member = adapter.member();
+        frame = ResultStorage{root, items}.project(@reader.module(), member, ".${binding}");
+        start = MethodCall{cursor.input(), member.slot(), [] of Argument, frame};
+        return @reader.graph().bind(start);
+    }
+    def advance(cursor : LoopCursor, iterator : Variable, storage : Destination) -> Expr {
+        binding = cursor.binding();
+        if binding is Nil or scalar_result(cursor.next().signature().result()) {
+            inputs = CallInputs{@node.children().[1]};
+            inputs.selection() = cursor.next();
+            return @reader.apply(iterator, "next", inputs, storage);
+        }
+        member = cursor.next().member();
+        plan = ReturnBinding.new(@reader.module(), member, binding);
+        out = BoundOutput{plan, storage, nil, cursor.typ()};
+        return @reader.graph().bind(MethodCall{iterator, member.slot(), [] of Argument, out});
+    }
+
+    def yielded_storage() -> Destination {
+        sig = @reader.signature();
+        if @reader.isolated() { return @scope.storage(); }
+        if sig.result() is NamedType {
+            dest = @reader.result_destination(@node);
+            if dest is CallerResult and not sig.has_context() { return ResultRoot{}; }
+            if dest is CallerResult { return self.shared_storage(); }
+            return dest;
+        }
+        owner = @reader.enclosing_class();
+        if owner is ClassDef and sig.overrides() {
+            private = scalar_result(sig.result()) and sig.reference_inputs() == 0;
+            if private { return ReceiverResult{}; }
+            if shares_receiver(sig) { return ReceiverResult{}; }
+            if shared_result(@reader.module(), owner, sig) { return ReceiverResult{}; }
+            @reader.fail(@node, "Cannot place a yielded reference in an overridden method.");
+        }
+        if sig.has_receiver() { return ReceiverResult{}; }
+        return @reader.result_destination(@node);
+    }
+    def shared_storage() -> Destination {
+        sig = @reader.signature();
+        owner = @reader.owner();
+        if sig.overrides() {
+            require_shared_result(@reader.module(), owner, sig);
+            return ResultRoot{};
+        }
+        if sig.has_receiver() { return @reader.method_destination(@node); }
+        err.raise(@reader.error(@node, "No shared return contract."));
+    }
+    def hidden(typ : ValueType) -> Variable {
+        value = @reader.slot("", @reader.locals().size(), typ);
+        @reader.locals().append(value);
+        return value;
+    }
+
+    def loop_storage(cursor : LoopCursor, results : CallResults) -> Destination? {
+        permissions = @reader.bindings().permissions();
+        if permissions is Nil and not @reader.signature().allocates_buffer() {
+            if @reader.signature().result().region_type() is not TypeParameter { return nil; }
+        }
+        region = cursor.backing(@reader.module());
+        if region is Nil { return nil; }
+        path = self.element_source(cursor, region);
+        if path is String and not path.starts_with("#") {
+            dest = self.returned_items(cursor.item(), path);
+            if dest is Destination { return dest; }
+        }
+        if path is String {
+            local = cursor.input().underlying();
+            if local is MethodCall { local = local.receiver().underlying(); }
+            storage = results.local_backing(local, region);
+            if storage is ArrayElements { return storage; }
+        }
+        if permissions is Nil { return nil; }
+        source = cursor.input();
+        root = source.region_path();
+        if root is String {
+            path = projected_path(root, ".${field_spelling(region)}");
+            dest = self.retained_items(path, permissions);
+            if dest is Destination { return dest; }
+        }
+        return self.produced_items(source, region);
+    }
+
+    def retained_items(path : String, permissions : Permissions) -> Destination? {
+        if not permissions.stable(path) { return nil; }
+        owner = retained_owner(permissions.rules(), path);
+        if owner is Nil { return nil; }
+        dest = @reader.named_storage(owner, permissions);
+        if dest is Destination { self.retain(owner); }
+        return dest;
+    }
+    def produced_items(source : Expr, region : String) -> Destination? {
+        source = source.underlying();
+        if source is MethodLocal { source = source.call(); }
+        if source is not MethodCall { return nil; }
+        typ = source.typ();
+        allowed = @reader.bindings().permissions();
+        if typ is not NamedType or allowed is Nil { return nil; }
+        sources = ElementSources{@reader.module(), region};
+        if not sources.read(source) { return nil; }
+        owner = sources.owner(allowed.rules());
+        if owner is Nil { return nil; }
+        backing = @reader.named_storage(owner, allowed);
+        if backing is Nil { return nil; }
+        frame = source.output();
+        if frame is not CallerOutput and frame is not ReceiverOutput { return nil; }
+        path = ".${field_spelling(region)}";
+        binding = SplitOutput{typ, source.root_destination(), backing, path};
+        source.replace_output(binding);
+        self.retain(owner);
+        return backing;
+    }
+    def returned_items(item : ValueType, path : String) -> Destination? {
+        sig = @reader.signature();
+        typ = sig.result();
+        shared = typ.region_type() is TypeParameter and sig.has_receiver();
+        returned = @reader.returns().local();
+        buffer = sig is EffectFunction and sig.allocates_buffer() and returned is String;
+        if not shared and not buffer {
+            permissions = @reader.bindings().permissions();
+            if permissions is Nil { return nil; }
+            return self.retained_items(path, permissions);
+        }
+        if shared and shared_result(@reader.module(), @reader.owner(), sig) {
+            self.retain("self");
+            return ReceiverResult{};
+        }
+        rules = @reader.bindings().permissions();
+        if shared and rules is Permissions {
+            proof = @reader.effect_context("self", rules.rules());
+            result = typ.region_type();
+            local = @scope.storage();
+            if proof.permits("ret", path, false) { return self.output(item, result, local); }
+        }
+        if not buffer or sig is not EffectFunction { return nil; }
+        proof = @reader.effect_context("", sig.effects());
+        if not proof.permits("ret", path, false) { return nil; }
+        self.retain("ret");
+        return ResultRoot{};
+    }
+
+    def retain(name : String) {
+        @holder = name;
+        calls = @reader.calls();
+        if calls is CallSites { calls.at(@node.children().[1]).retain(name); }
+    }
+    def item_destination(cursor : LoopCursor, storage : Destination) -> Destination {
+        literal = @uniform;
+        if @holder is Nil and literal is Destination and storage.same_root(@scope.storage()) {
+            return literal;
+        }
+        if @holder is String { return storage; }
+        if @reader.inner(@node.children().[1]) is not Token { return storage; }
+        source = cursor.input();
+        items = IterationStorage{storage, source, @scope, @node.children().[4]};
+        if source is Variable and @reader.original_input(source) {
+            items.backing() = cursor.backing(@reader.module());
+        }
+        @items = items;
+        return items;
+    }
+
+    def output(item : ValueType, want : ValueType, local : Destination) -> Destination? {
+        pattern = @reader.inner(@node.children().[1]);
+        if pattern is Token and item == want and self.returned(pattern) { return CallerResult{}; }
+        if pattern is not Tree or item is not AppliedType or item.symbol() != "lib.pair.Pair" {
+            return nil;
+        }
+        for (i, target) in @reader.tuple_items(pattern).enumerate() {
+            name = @reader.inner(target);
+            if name is not Token or item.arguments().[i] != want { continue; }
+            if self.returned(name) { return self.field_output(item, i, local); }
+        }
+        return nil;
+    }
+    def returned(name : Token) -> bool {
+        word = name.text().to_string();
+        body = @node.children().[4];
+        if not @reader.references(body).returns_name(body, word) { return false; }
+        @returned = word;
+        @holder = "ret";
+        return true;
+    }
+    def field_output(item : AppliedType, index : i32, local : Destination) -> Destination {
+        name = "first";
+        if index == 1 { name = "second"; }
+        return ReturnedFieldFrame{@reader.module(), item, name, local};
+    }
+
+    def yield_origin(step : NextItem, cursor : LoopCursor, storage : Destination) {
+        (item, call) = (step.item(), step.call());
+        if item is not LocalSlot { return; }
+        if call is MethodCall and call.output() is IndependentOutput {
+            item.define(call);
+            return;
+        }
+        if not storage.outlives_loop() {
+            item.unknown();
+            return;
+        }
+        source = cursor.producer(@reader.module());
+        if source is Variable {
+            item.borrows(source);
+            return;
+        }
+        if source is Field or source is Receiver { return; }
+        // A complete result binding supplies every destination from the
+        // call's inputs. Trace those inputs even when no frame was passed.
+        if source is MethodCall and (source.derived() or source.uses_receiver_storage()) {
+            @reader.origin(item, source);
+            return;
+        }
+        item.unknown();
+    }
+    def element_source(cursor : LoopCursor, region : String) -> String? {
+        origin = cursor.producer(@reader.module());
+        if origin is MethodCall { return nil; }
+        path = origin.region_path();
+        if path is Nil { return nil; }
+        if origin is BufferLocal { path = @reader.bindings().storage(path); }
+        if origin is Variable and path == origin.name() and not @reader.original_input(origin) {
+            path = origin_key(@node.children().[3]);
+        }
+        return projected_path(path, ".${field_spelling(region)}");
+    }
+
+    def source() -> Expr {
+        node = @node.children().[3];
+        source = self.cursor_source(node, @scope.storage());
+        if source is ConstructedLocal { self.use_elements(source.construction()); }
+        if source is BufferedResult and source.elements() is Destination {
+            source.place(self.element_storage(self.yielded_storage()));
+            return source;
+        }
+        if source is not PlacedResult { return source; }
+        value = source.value();
+        if value is DirectCall and value.callee() is AliasFreeFunction {
+            source.place(self.element_storage(source.destination()));
+        }
+        return source;
+    }
+    def use_elements(source : PlacedResult) {
+        if source is not BufferedResult { return; }
+        storage = source.elements();
+        while storage is LocalPlacement { storage = storage.chosen(); }
+        if storage is not ResultRegion { return; }
+        if @scope.storage().share(storage.result()) { @uniform = @scope.storage(); }
+    }
+    def element_storage(fallback : Destination) -> Destination {
+        dest = LoopElements{fallback, @scope, @node.children().[4]};
+        @uniform = dest;
+        return dest;
+    }
+    def cursor() -> LoopCursor {
+        m = @reader.module();
+        node = @node;
+        source = self.source();
+        site = node.children().[3];
+        if source.typ() is not NamedType and source.typ() is not NullableType {
+            self.cannot_iterate(site, source.typ());
+        }
+        typ = nominal(@reader, site, source.typ());
+        lookup = ImplicitLookup{m, typ, [] of Expr};
+        lookup.site() = site;
+        lookup.under(@reader.bindings().facts());
+        adapter = lookup.find("iterator");
+        if adapter is ResolvedCall {
+            typ = nominal(@reader, site, adapter.signature().result());
+        }
+        else { if not m.selectors(typ).has("next", 0) { self.cannot_iterate(site, typ); } }
+        m.require_vtable(source.typ().symbol());
+        m.require_vtable(typ.symbol());
+        next = @reader.resolve_zero(typ, "next", site);
+        result = next.signature().result();
+        if result is not NullableType {
+            title = "'${typ.display()}.next' returns ${result.display()}.";
+            tip = "Return a nullable type so nil can signal the end of iteration.";
+            @reader.explain(node.children().[3], title, Advice{tip});
+        }
+        iterator = LoopCursor{source, adapter, next, returned_region(m, next.member())};
+        item = iterator.item();
+        m.check_visible(node, item);
+        m.require_vtable("nil_typ");
+        sites = @reader.calls();
+        if sites is CallSites {
+            region : String? = nil;
+            if not iterator.adapted() { region = iterator.binding(); }
+            sites.at(node.children().[1]).iterate(item, region);
+        }
+        return iterator;
+    }
+    def cannot_iterate(site : Syntax, typ : ValueType) {
+        hint = "A for loop calls iterator() on its source, or next() directly on an iterator.";
+        @reader.explain(site, "Cannot iterate over ${typ.display()}.", Advice{hint});
+    }
+    def cursor_source(node : Syntax, storage : Destination) -> Expr {
+        root = @reader.inner(node);
+        if root is Tree and (root.label() == "range" or root.label() == "inclusive_range") {
+            return @reader.literals().range_value(root, storage);
+        }
+        if root is Tree and root.label() == "call" {
+            cursor = self.cursor_call(root, storage);
+            if cursor is Expr { return cursor; }
+        }
+        // The loop body can retain objects yielded by an arbitrary producer.
+        return @reader.expression(node);
+    }
+    def cursor_call(node : Tree, storage : Destination) -> Expr? {
+        m = @reader.module();
+        parts = node.children();
+        target = @reader.inner(parts.[0]);
+        if target is not Tree or target.label() != "member" { return nil; }
+        name = @reader.name(target.children().[2]);
+        args = parts.[2];
+        if args is not Tree or args.label() != "no_expressions" { return nil; }
+        if @reader.class_member(target) { return nil; }
+        receiver = @reader.receiver(target.children().[0]);
+        if receiver is Nil { return nil; }
+        owner = nominal(@reader, node, receiver.typ());
+        member = @reader.select_at(args, owner, name);
+        frame = borrowed_output(m, member, ResultStorage{storage, storage});
+        if frame is Nil { return @reader.expression_in(node, storage); }
+        m.require_vtable(receiver.typ().symbol());
+        m.require_vtable(member.slot().signature().result().symbol());
+        return @reader.graph().bind(MethodCall{receiver, member.slot(), [] of Argument, frame});
+    }
+    def bind(site : ForSite, step : NextItem, storage : Destination) {
+        item = step.item();
+        pattern = @node.children().[1];
+        body = site.bindings();
+        node = @reader.inner(pattern);
+        if node is Token {
+            write = self.binding(node, item);
+            body.append(write);
+            self.bind_result(write.local(), step, node);
+        }
+        else { self.unpack(body, node, item, storage); }
+        site.track(@items, @uniform);
+    }
+    def unpack(body : Array[LocalWrite], node : Syntax, item : Variable, storage : Destination) {
+        targets = @reader.tuple_items(node);
+        typ = item.typ();
+        if typ is TupleType {
+            @reader.check_tuple(node, targets.size(), typ.elements().size());
+            self.unpack_tuple(body, targets, item, storage);
+            return;
+        }
+        if typ.symbol() != "lib.pair.Pair" { @reader.fail(node, "Expected a tuple or Pair."); }
+        if targets.size() != 2 { @reader.fail(node, "A Pair requires two targets."); }
+        for (i, name) in ["first", "second"].enumerate() {
+            part = self.component(item, name, node, storage);
+            self.bind_part(body, targets.[i], part, storage);
+        }
+    }
+    def unpack_tuple(body : Array[LocalWrite], nodes : Nodes, item : Variable, dest : Destination) {
+        typ = item.typ();
+        if typ is not TupleType { err.raise("Expected a tuple."); }
+        for (i, target) in nodes.enumerate() {
+            self.bind_part(body, target, TupleElement{item, typ, i}, dest);
+        }
+    }
+    def bind_part(body : Array[LocalWrite], target : Syntax, part : Expr, storage : Destination) {
+        node = @reader.inner(target);
+        if node is Token {
+            body.append(self.binding(node, part));
+            return;
+        }
+        // Evaluate a nested component once, even when several names use it.
+        local = self.hidden(part.typ());
+        body.append(LocalWrite{@node, local, ValueSite{target, part}});
+        self.unpack(body, node, local, storage);
+    }
+    def bind_result(local : Variable, step : NextItem, site : Token) {
+        call = step.call();
+        if call is not MethodCall or call.invocation() is Nil { return; }
+        if local is LocalSlot and call.output() is IndependentOutput { local.define(step.item()); }
+        path = call.region_path();
+        if path is Nil { return; }
+        @reader.replace(RegionLocal{local.name(), local.slot(), local.typ(), path});
+        sites = @reader.calls();
+        if sites is CallSites { sites.at(site).place(path); }
+    }
+    def component(value : Expr, name : String, at : Syntax, storage : Destination?) -> Expr {
+        typ = nominal(@reader, at, value.typ());
+        member = @reader.select_zero(typ, name);
+        if member.source() is not Token { @reader.fail(at, "Expected a Pair getter."); }
+        result = member.slot().signature().result();
+        module = @reader.module();
+        module.check_visible(at, result);
+        dest : Destination? = nil;
+        if result is TypeParameter and storage is Destination {
+            field = field_region(module, typ, ".${name}", 0);
+            field.relative_to(storage);
+            dest = field;
+        }
+        return @reader.results().getter_call(value, member, dest);
+    }
+    def binding(node : Syntax, value : Expr) -> LocalWrite {
+        name = @reader.name(node);
+        if @reader.local(name) is Variable {
+            @reader.fail(node, "Loop variable is already in scope.");
+        }
+        variable = @reader.bind(node, name, value.typ());
+        items = @items;
+        if items is IterationStorage {
+            @reader.replace(IteratedLocal{name, variable.slot(), variable.typ(), items});
+        }
+        holder = @holder;
+        selected = @returned;
+        keep = selected is Nil or selected == name;
+        calls = @reader.calls();
+        if selected is String and selected == name and calls is CallSites {
+            calls.at(@reader.inner(node)).place("ret");
+        }
+        if keep and holder is String and not value.typ().is_value() {
+            @reader.replace(RetainedLocal{name, variable.slot(), variable.typ(), holder});
+        }
+        uniform = @uniform;
+        if holder is Nil and uniform is Destination {
+            @reader.replace(UniformLocal{name, variable.slot(), variable.typ(), uniform});
+        }
+        // Destructuring reads each component from the yielded value. Trace
+        // the getter through that value just as for an explicit field read.
+        if variable is LocalSlot { @reader.origin(variable, value); }
+        return LocalWrite{@node, variable, ValueSite{node, value}};
+    }
+}
+
+
+def forwards_region(m : ModuleReader, fn : MemberSignature, region : String) -> bool {
+    node = fn.source();
+    if node is not Tree { return false; }
+    laws = MethodDecl{node}.regions(m).rules();
+    if laws is Nil { return false; }
+    source = projected_path("self", ".${field_spelling(region)}");
+    result = "ret.${field_spelling(region)}";
+    if CallRelations{"self", laws}.permits(result, source, true) { return true; }
+    typ = fn.result();
+    if typ is not NamedType { return false; }
+    paths = object_equations(m, typ, "ret");
+    paths.extend(laws);
+    return regions_permit(paths, result, source, true);
+}
+

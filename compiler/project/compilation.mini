@@ -1,0 +1,65 @@
+import project.session, project.pool, project.manifest;
+
+// A compilation owns exactly one entry point and all decisions about its imports.
+class Compilation {
+    @session : BuildSession
+    @request : BuildRequest
+
+    def init(@session : BuildSession, @request : BuildRequest)
+
+    def run() {
+        FileSystem.create_dirs(@request.output().dirname());
+        saved = @request.intermediates();
+        if saved is String {
+            directory = FileSystem.current_dir() / saved;
+            FileSystem.create_dirs(directory);
+            self.build(directory);
+            return;
+        }
+        taking work = TempDir{@request.directory()} { self.build(work.path()); }
+    } ~> all_alias
+    def build(work : Path) {
+        search = @session.search(@request.entry());
+        link = NativeLink{@session.tools(), @session.target(), work, @request};
+        format = @session.format(link, @request.object());
+        output = format.output();
+        saved = PlanCache{@request, search, BuildKey{format.key(), @request.profile()}};
+        plan = saved.load();
+        cached = plan is BuildPlan;
+        if plan is Nil { plan = self.prepare(saved, output, work); }
+        link.build(plan.inputs(), output);
+        if not cached { saved.store(plan); }
+    }
+    def prepare(saved : PlanCache, output : ModuleOutput, work : Path) -> BuildPlan {
+        readers = @session.readers(@request);
+        taking stage = TempDir{readers.directory()} {
+            headers = readers.cache(stage.path());
+            frontend = Frontend{readers.reader(headers)};
+            compiler = BatchCompiler{frontend, output, stage.path()};
+            compiler.limit_errors(@request.error_limit());
+            workers = Workers{compiler, headers, @request.jobs(), work};
+            taking local = compiler { return self.plan(workers, saved); }
+        }
+    }
+    def plan(workers : Workers, saved : PlanCache) -> BuildPlan {
+        frontend = workers.frontend();
+        FileSystem.create_dirs(saved.modules());
+        fresh = saved.revise(frontend, @request.debug());
+        if fresh is BuildPlan { workers.run(saved.inputs(), fresh.pending(), nil); }
+        if fresh is BuildPlan and saved.unchanged(fresh) { return fresh; }
+        if @request.jobs() > 1 { workers.headers().defer(); }
+        project = frontend.discover(saved.search(), @session.target().system(), @request.entry());
+        hashes = DependencyHashes{project};
+        schedule = saved.schedule(hashes, frontend, @request.debug());
+        inputs = saved.prepare(project);
+        pending = schedule.pending();
+        while not pending.jobs().is_empty() {
+            workers.run(inputs, pending, schedule);
+            pending = schedule.pending();
+        }
+        result = schedule.finish();
+        workers.headers().flush();
+        saved.complete(hashes, schedule, inputs);
+        return result;
+    }
+}

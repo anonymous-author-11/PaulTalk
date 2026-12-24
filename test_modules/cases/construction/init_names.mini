@@ -1,0 +1,32 @@
+class Item {
+    @number : i32
+    getter @number
+
+    def init(@number : i32) {}
+
+}
+
+class Parent {
+    @value : Item
+    getter @value
+
+    def init(@value : Item, count : i32) {}
+    def init(factor : f64, @value : Item) {}
+
+}
+
+class Child extends Parent {
+    @other : Item
+    getter @other
+
+    def init(@other : Item, @value : Item) {}
+
+}
+
+def make(a : Item, b : Item) -> i32 {
+    child = Child{a, b};
+    return child.other().number() * 10 + child.value().number();
+} ~> no_alias
+
+print(make(Item{1}, Item{2}));
+print(Parent{1.5, Item{3}}.value().number());

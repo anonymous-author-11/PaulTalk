@@ -1,0 +1,3 @@
+import swiss;
+class Key extends Equatable[Self] { def init() {} def ==(other : Key) -> bool { return true; } }
+map = SwissMap[Key, i32]{};

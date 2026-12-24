@@ -1,0 +1,53 @@
+import file_system, io;
+
+def check(entries : DirEntries) {
+    first = entries.iterator();
+    second = entries.iterator();
+    taking opened = entries {
+        IO.print(opened.first() is Entry);
+        IO.print(first.next() is Entry and second.next() is Entry);
+    }
+    IO.print(first.next() is Nil and second.next() is Nil);
+    entries.release();
+    begin entries.iterator() with err (e : Exception) => { IO.print(e is FSErr); };
+} ~> all_alias
+
+FileSystem.create_dir("listing");
+FileSystem.write("listing/a", "0123456789");
+FileSystem.write("listing/b", "other");
+check(FileSystem.entries("listing"));
+check(FileSystem.walk("listing"));
+taking file = File{"listing/a", "rb"} {
+    view = file.slice(1, -1).slice(2, 6);
+    IO.print(String.from_bytes(view) == "3456");
+    it = view.iterator();
+    bytes = Array[u8]{4};
+    bytes.writer().write_from(it, 2);
+    bytes.extend(it);
+    IO.print(String.from_bytes(bytes) == "3456" and it.next() is Nil);
+}
+FileSystem.remove_tree("listing");
+FileSystem.create_dir("scan");
+FileSystem.create_dir("scan/dir");
+FileSystem.write("scan/λ", "a\0λ");
+taking names = FileSystem.names("scan") {
+    cursor = names.iterator();
+    if cursor.next() is Nil { err.raise("Empty listing."); }
+    files = [] of String;
+    folders = [] of String;
+    for item in names {
+        if item.is_directory() { folders.append(item.name()); }
+        if item.is_file() { files.append(item.name()); }
+    }
+    IO.print(files == ["λ"] and folders == ["dir"]);
+    names.release();
+    IO.print(cursor.next() is Nil);
+}
+text = FileSystem.read_text("scan/λ");
+IO.print(text == "a\0λ" and text.size() == 3);
+taking file = File{"scan/λ", "wb"} { file.append_byte(0xff); }
+begin FileSystem.read_text("scan/λ") with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+IO.print(FileSystem.read("scan/λ") == "\ufffd");
+FileSystem.remove_tree("scan");

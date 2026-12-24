@@ -1,0 +1,19 @@
+import array;
+
+class Source {
+
+    def init() {}
+    def to_item() -> Item { return Item{self}; } ~> { ret.owner == self }
+
+}
+
+class Item {
+    @owner : Source
+
+    def init(@owner : Source) {}
+
+}
+
+def bad(source : Source) -> Array[Item] {
+    return [source] of Item;
+} ~> no_alias

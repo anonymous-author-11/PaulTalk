@@ -1,0 +1,4 @@
+import foo;
+import bar;
+value : foo.Foo = bar.make_foo();
+print(foo.call_bar());

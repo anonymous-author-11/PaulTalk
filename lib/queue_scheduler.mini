@@ -1,0 +1,124 @@
+import scheduler, circle_queue, resource;
+
+no_export Batch;
+
+class QueueScheduler extends Scheduler, Resource {
+    @ready : CircleQueue[Coro]
+
+    regions { @ready == @ready$elems }
+
+    def init() { @ready = CircleQueue{}; }
+
+    def add(job : Coro) {
+        @ready.append(job);
+    } ~> { @ready == job }
+
+    def yield(next : Coro) { self.add(next); } ~> { @ready == next }
+
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        self.add(next);
+    } ~> +{ @ready == next }
+
+    def run(limit : i32) -> i32 { return self.run_ready(limit); }
+
+    // Bound a dispatch round so an event loop can service IO between rounds.
+    def run_ready(limit : i32) -> i32 {
+        count = 0;
+        while count < limit {
+            job = @ready.dequeue();
+            if job is Nil { return count; }
+            job.call();
+            count = count + 1;
+        }
+        return count;
+    }
+
+    def run() -> i32 { return self.run(i32.max()); }
+
+    def is_empty() -> bool { return @ready.is_empty(); }
+
+    def cancel() {
+        if self.is_empty() { return; }
+        taking jobs = Cancellation{@ready} {
+            @ready = CircleQueue{};
+            jobs.drain();
+        }
+    }
+
+    def release() {
+        if self.is_empty() { return; }
+        taking queue = self { queue.cancel(); }
+    }
+
+    def run[T](work : (T), inputs : Iterable[T], limit : i32) -> i32 {
+        if limit <= 0 { err.raise("Batch size must be positive."); }
+        source = inputs.iterator();
+        count = 0;
+        while true {
+            completed = self.batch(work, source, limit);
+            count = count + completed;
+            if completed < limit { return count; }
+        }
+    } ~> no_alias
+
+    def batch[T](work : (T), source : Iterator[T], limit : i32) -> i32 {
+        queue = QueueScheduler{};
+        return queue.dispatch(work, source, limit);
+    } ~> no_alias
+
+    def dispatch[T](work : (T), source : Iterator[T], limit : i32) -> i32 {
+        taking batch = Batch{self} { return batch.run(work, source, limit); }
+    } ~> { @ready holds (self, work, source, err) }
+}
+
+// Owns the jobs being cancelled separately from continuations created by their cleanup.
+class Cancellation extends Resource {
+    @ready : CircleQueue[Coro]
+
+    def init(@ready : CircleQueue[Coro]) {}
+    def is_empty() -> bool { return @ready.is_empty(); }
+
+    def release() {
+        if self.is_empty() { return; }
+        taking jobs = self { jobs.drain(); }
+    }
+
+    def drain() { self.drain_ready(); }
+
+    def drain_ready() {
+        while true {
+            job = @ready.dequeue();
+            if job is Nil { return; }
+            job.cancel();
+        }
+    }
+}
+
+// Progress survives a producer suspension independently of its native stack image.
+class Batch extends Resource {
+    @queue : QueueScheduler
+    @count : i32
+
+    def init(@queue : QueueScheduler) uses() { @count = 0; }
+
+    def run[T](work : (T), source : Iterator[T], limit : i32) -> i32 uses(err : ErrHandler) {
+        begin self.start(work, source, limit) with sched @queue;
+        begin @queue.run() with sched @queue;
+        return @count;
+    } ~> { @queue.ready holds (self, work, source, err) }
+
+    def release() {
+        if @queue.is_empty() { return; }
+        taking batch = self { @queue.cancel(); }
+    }
+
+    def start[T](work : (T), source : Iterator[T], limit : i32) {
+        for i in 0..limit {
+            value = source.next();
+            if value is Nil { break; }
+            @queue.add(Coro{work, value});
+            @count = @count + 1;
+        }
+    } ~> { @queue.ready holds (work, source, err, sched), cont holds self }
+}

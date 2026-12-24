@@ -1,0 +1,13 @@
+import array, io;
+
+def render(n : i32) -> String {
+    print(n);
+    if n == 0 { return "λ"; }
+    return "".join([n - 1].map(render));
+}
+
+parts = [2, 1].map(render);
+IO.print("lazy");
+IO.print(",".join(parts));
+IO.print("|".join(parts, 8));
+IO.print(".".join([] of String).is_empty());

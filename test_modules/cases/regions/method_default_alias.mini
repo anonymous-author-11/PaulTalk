@@ -1,0 +1,46 @@
+alias Count = i32;
+class Item {
+
+    def init() {}
+
+}
+
+class Box {
+    @item : Item
+
+    def init(@item : Item) {}
+    def inspect() -> i32 { return 1; }
+    def get() -> Item { return @item; }
+
+    def alias() {} ~> all_alias
+
+}
+
+def inspect(box : Box) -> i32 { return box.inspect(); } ~> no_alias
+def read(box : Box, index : Count) -> Count { return box.inspect() + index; }
+def visit(box : Box) { box.inspect(); }
+def merge(left : Box, right : Box) { right = left; }
+def identity(box : Box) -> Box { return box; }
+def wide(box : Box) { box.alias(); } ~> all_alias
+
+class Reader {
+
+    def Self.read(box : Box, index : Count) -> Count { return box.inspect() + index; }
+    def Self.visit(box : Box) { box.inspect(); }
+    def Self.merge(left : Box, right : Box) { right = left; }
+    def Self.identity(box : Box) -> Box { return box; }
+
+    def Self.wide(box : Box) { box.alias(); } ~> all_alias
+
+}
+def check(box : Box) {
+    visit(box);
+    read(box, 0);
+    Reader.visit(box);
+    Reader.read(box, 0);
+} ~> no_alias
+
+box = Box{Item{}};
+inspect(box);
+check(box);
+box.get();

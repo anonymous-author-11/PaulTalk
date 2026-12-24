@@ -1,0 +1,1 @@
+class Bad { def init() {} def Self.make() -> Self { return Bad{}; } }

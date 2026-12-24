@@ -1,0 +1,10 @@
+import environment, path, program_args, io;
+
+def base(words : ProgramArgs) -> bool {
+    home = Environment.get("PTALK_HOME");
+    if home is String and home.is_empty() { return false; }
+    (name, path) = (words.[0], Path{words.[1]});
+    return name == path.basename();
+}
+
+IO.print(base(ProgramArgs{}));

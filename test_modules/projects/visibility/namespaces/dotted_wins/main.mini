@@ -1,0 +1,3 @@
+import pkg.types;
+alias Box = i32;
+value : pkg.types.Box = pkg.types.Box{};

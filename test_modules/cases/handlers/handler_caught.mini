@@ -1,0 +1,7 @@
+import io;
+
+root = ErrHandler{(e : Exception) => { IO.print("caught"); }};
+begin {
+    err.raise(Exception{});
+    IO.print("unreachable");
+} with err root;

@@ -1,0 +1,15 @@
+def member(value : i32 | f64 | bool) -> i32 {
+    if value is i32 | f64 { return 1; }
+    return 0;
+}
+
+print(member(3));
+print(member(2.5));
+print(member(false));
+
+def observed() -> i32 | f64 | bool {
+    print(7);
+    return false;
+}
+
+if observed() is not i32 | f64 { print(8); }

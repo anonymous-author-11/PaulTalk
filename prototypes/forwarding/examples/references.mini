@@ -1,0 +1,11 @@
+import io, contacts;
+
+class Client extends Contact {}
+
+person = Person{"Ella"};
+client = Client{person};
+IO.print(read(client));
+person.name() = "Alex";
+IO.print(client.name());
+rename(client, "Pat");
+IO.print(person.name());

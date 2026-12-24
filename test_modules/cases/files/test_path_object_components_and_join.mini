@@ -1,0 +1,20 @@
+import std;
+
+clean = Path{"alpha/beta/../gamma.tar.gz"};
+IO.print(clean.to_string());
+for part in clean.components() { IO.print(part); }
+
+replaced = clean.with_extension("bin");
+IO.print(replaced.to_string());
+IO.print(clean.with_extension(".zip").to_string());
+
+base = Path{"foo/bar"};
+IO.print(base.join("/base//leaf").to_string());
+IO.print((base / Path{"../next"}).to_string());
+IO.print((base / "view".to_view()).to_string());
+
+rooted = Path{"/base//branch/"};
+IO.print(rooted.to_string());
+IO.print(rooted.parent().to_string());
+
+IO.print(Path{"../../a/../b"}.to_string());

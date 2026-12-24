@@ -1,0 +1,80 @@
+import routines.expressions, handlers.capture;
+
+// The extra parameter of a resumable handler is the continuation. Its input
+// contract determines where a handler can construct the value it sends back.
+class ResumeContract {
+    @reader : ExpressionReader
+    @handler : HandlerType
+    @methods : Signatures
+    @sources : ReturnSources?
+    @origin : String?
+    @retains : bool
+
+    def init(@reader : ExpressionReader, @handler : HandlerType, @methods : Signatures) {
+        @retains = false;
+    }
+    def owner() -> NamedType {
+        typ = @handler.typ();
+        if typ is NamedType { return typ; }
+        err.raise("Expected a handler object.");
+    }
+
+    def site(args : CallInputs, tail : CoroType) -> CaptureSite {
+        m = @reader.module();
+        at = args.site();
+        input = tail.input_type();
+        if input is ValueType and m.stored_regions(input) > 0 {
+            @sources = ReturnSources{m.output_paths(input.region_type()) into Array};
+        }
+        for method in @methods { self.check(method, args); }
+        site = CaptureSite{tail, m.descriptor(tail), @retains};
+        site.origin() = @origin;
+        sources = @sources;
+        if sources is ReturnSources and input is ValueType {
+            dest = @reader.intermediate(at, input, @reader.result_destination(at));
+            site.receive(sources, dest);
+        }
+        return site;
+    }
+    def check(method : MemberSignature, args : CallInputs) {
+        m = @reader.module();
+        decl = MethodDecl{m.tree(method.source(), "method")};
+        @retains = @retains or not decl.regions(m).independent();
+        current = @reader.signature();
+        rules = [] of RegionRelation;
+        if current is EffectFunction { rules = current.effects(); }
+        proof = @reader.effect_context(@handler.region_name(), rules);
+        @reader.bind_inputs(proof, args.nodes(), method.params());
+        name = method.params().[-1].name();
+        proof.capture(name, @handler.continuation_path());
+        self.bind_input(method, "${name}.$input", proof);
+        if current is not EffectFunction and current is not AliasFreeFunction { return; }
+        proof.bind("ret", "");
+        proof.check(m, args.site(), self.owner(), method);
+    }
+    def bind_input(method : MemberSignature, input : String, proof : CallRelations) {
+        decl = MethodDecl{@reader.tree(method.source(), "method")};
+        rules = decl.regions(@reader).rules();
+        if rules is Nil { return; }
+        for edge in rules {
+            if edge is not Equality { continue; }
+            other = edge.other(input);
+            if other is Nil { continue; }
+            path = proof.path(other);
+            proof.bind(input, path);
+            @origin = path;
+            self.locate(method, other);
+        }
+    }
+    def locate(method : MemberSignature, source : String) {
+        slots = @sources;
+        if slots is Nil { return; }
+        if @methods.size() != 1 {
+            @reader.fail(method.source(), "Ambiguous continuation input storage.");
+        }
+        slots.bind_paths(@reader.module(), self.owner(), method.params(), Equality{"ret", source});
+        if slots.caller_root() {
+            @reader.fail(method.source(), "Cannot locate continuation input storage.");
+        }
+    }
+}

@@ -1,0 +1,6 @@
+class Entry { def init() {} }
+def put(items : Buffer[Entry]) -> Entry {
+    result = Entry{};
+    items.[0] = result;
+    return result;
+} ~> { ret holds items }

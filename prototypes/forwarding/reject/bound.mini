@@ -1,0 +1,4 @@
+import ranking;
+
+items = Ranked[i32]{Ranking[i32]{}};
+print(items.score(Marker{}));

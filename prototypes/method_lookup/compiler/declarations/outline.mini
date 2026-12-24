@@ -1,0 +1,89 @@
+import lr.codec;
+import syntax.document;
+
+// The saved outline uses signed base-32 integers in postfix reduction order.
+// Decode the existing format into the same indexed nodes used for source syntax.
+class OutlineInput {
+    @bytes : Buffer[u8]
+    @position : i32
+    @end : i32
+
+    def init(@bytes : Buffer[u8], @position : i32, @end : i32) {}
+    def done() -> Bool { return @position == @end; }
+
+    def number() -> i32 {
+        bits = 0 as u32;
+        shift = 0;
+        while @position < @end {
+            digit = (@bytes.[@position] as i32) - 63;
+            @position = @position + 1;
+            invalid = digit < 0 or digit > 63 or (shift == 30 and digit > 3);
+            if invalid { err.raise("Invalid declaration integer."); }
+            bits = bits bit_or ((digit bit_and 31) as u32 << shift as u32);
+            if digit < 32 { return ((bits >> 1) as i32) bit_xor (-((bits bit_and 1) as i32)); }
+            shift = shift + 5;
+        }
+        err.raise("Truncated declaration integer.");
+    }
+}
+
+class InterfaceDecoder extends Decoder {
+    @table : Tables
+    @source : Source
+
+    def init(@data : String, @table : Tables, @source : Source) {
+        @position = 0;
+    }
+    def tree() -> Syntax {
+        end = @data.byte_length();
+        input = OutlineInput{@data.c_string(), @position, end};
+        count = input.number();
+        if count <= 0 or count > end - @position or count > i32.max() / 4 {
+            err.raise("Invalid declaration node count.");
+        }
+        result = SyntaxBuffer{count, count - 1};
+        self.decode(input, result, count);
+        @position = end;
+        nodes = NodeReader{@source.text(), result, @table};
+        return PagedDocument{nodes}.root();
+    }
+    def decode(input : OutlineInput, tree : SyntaxBuffer, limit : i32) {
+        (nodes, edges, sizes) = (tree.nodes(), tree.children(), @table.lengths());
+        grammar = @table.parser().grammar();
+        (rules, terminals) = (grammar.rules().size(), grammar.terminals());
+        stack = Buffer[i32].new(limit);
+        (used, links, top) = (0, 0, 0);
+        bytes = @source.text().byte_length();
+        while used < limit {
+            kind = input.number();
+            invalid = kind >= rules or (kind < -terminals and kind != i32.min());
+            if invalid { err.raise("Bad rule."); }
+            size = 0;
+            if kind >= 0 { size = sizes.[kind]; }
+            if size > top { err.raise("Missing declaration children."); }
+            top = top - size;
+            (start, end) = (0, 0);
+            if size == 0 { start = input.number(); }
+            else { start = nodes.[stack.[top] * 4 + 1]; }
+            end = start;
+            if kind == i32.min() { end = input.number(); }
+            else { if kind < 0 { end = start + input.number(); } }
+            if size > 0 { end = nodes.[stack.[top + size - 1] * 4 + 2]; }
+            if start < 0 or end < start or end > bytes { err.raise("Invalid declaration span."); }
+            pos = used * 4;
+            nodes.[pos] = kind;
+            nodes.[pos + 1] = start;
+            nodes.[pos + 2] = end;
+            nodes.[pos + 3] = links;
+            edges.copy_from(stack, top, links, size);
+            links = links + size;
+            stack.[top] = used;
+            top = top + 1;
+            used = used + 1;
+        }
+        if top != 1 or links != limit - 1 or not input.done() {
+            err.raise("Incomplete module interface.");
+        }
+        tree.finish(used, links);
+    }
+}

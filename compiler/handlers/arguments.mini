@@ -1,0 +1,156 @@
+import routines.context, handlers.coro;
+
+class HandlerCaptures {
+    @reader : RoutineContext
+    @signature : Signature
+    @bindings : LocalBindings
+
+    def init(@reader : RoutineContext) {
+        (@signature, @bindings) = (@reader.signature(), @reader.bindings());
+    } ~> { @signature == @reader.signature, @bindings == @reader.bindings }
+
+    // A deferred call can outlive its creator. Once started, it only needs
+    // a persistent checkpoint if a handler can retain a suspension.
+    def scoped(required : Handlers) -> bool {
+        for channel in required {
+            typ = channel.typ();
+            if typ is not NamedType { return false; }
+            capture = CaptureOwner{};
+            if capture.resumable(@reader.module(), typ) and capture.retains() { return false; }
+        }
+        return true;
+    }
+    def storage(site : Syntax, coro : NewCoro, dest : Destination) -> Destination {
+        fn = @signature;
+        returned = dest is CallerResult and fn.result() is NullableType;
+        if returned and fn is EffectFunction and fn.result().region_type() is CoroType {
+            self.returned(site, coro, fn);
+        }
+        if dest is not TrackedRegion { return dest; }
+        if fn is EffectFunction {
+            name = fn.continuation_owner();
+            result = @reader.returns();
+            if name is String and coro.captures(name) { return result.coro_region(name); }
+        }
+        owner = self.owner(effective_handlers(coro.entry().type().handlers()));
+        if owner is String { return ContinuationRegion{owner}; }
+        return dest;
+    }
+    // A Coro can outlive the call that starts it even if that call returns
+    // nothing. An incoming handler can save the Coro at its first suspension.
+    def owner(required : Handlers) -> String? {
+        active = effective_handlers(@bindings.handlers());
+        owner : String? = nil;
+        for channel in required {
+            handler = active.[required_slot(active, channel)];
+            if handler is LocalHandler { continue; }
+            typ = handler.typ();
+            if typ is not NamedType { continue; }
+            capture = CaptureOwner{};
+            if not capture.resumable(@reader.module(), typ) or not capture.retains() { continue; }
+            if owner is String { return nil; }
+            owner = handler.name();
+        }
+        return owner;
+    }
+
+    def check(site : Syntax, channel : HandlerType, input : Expr) {
+        if @reader.is_entry() or input.typ().is_value() or input is FunctionAddress { return; }
+        row = effective_handlers(@bindings.handlers());
+        handler = row.[required_slot(row, channel)];
+        fn = @signature;
+        if handler is not LocalHandler and fn is EffectFunction {
+            owner = fn.continuation_owner();
+            retained = owner is String and owner == handler.name();
+            if retained { self.check_parent(site, handler, input); }
+        }
+        while handler is LocalHandler {
+            parent = handler.parent();
+            if parent is Nil { return; }
+            self.check_parent(site, parent, input);
+            handler = parent;
+        }
+    }
+    def check_parent(site : Syntax, parent : HandlerType, input : Expr) {
+        typ = parent.typ();
+        owner = CaptureOwner{};
+        if typ is not NamedType or not owner.resumable(@reader.module(), typ) { return; }
+        if not owner.retains() { return; }
+        source = input.retained_path();
+        if source is not String { err.raise("Unknown lifetime of a captured argument."); }
+        path = parent.region_name();
+        field = owner.path();
+        if not field.is_empty() { path = projected_path(path, ".${field}"); }
+        allowed = @bindings.aliases(@signature);
+        if allowed is Permissions {
+            proof = CallRelations{"self", allowed.rules()};
+            if proof.permits(path, source, false) { return; }
+            if self.capture_local(parent, path, input, proof) { return; }
+        }
+        @reader.fail(site, "Missing region relationship: ${path} holds ${source}.");
+    }
+    def capture_local(h : HandlerType, path : String, arg : Expr, proof : CallRelations) -> bool {
+        value = arg.underlying();
+        notes = @bindings.inputs();
+        if notes is Nil or value is not Variable or h is LocalHandler { return false; }
+        if @signature.has_context() or not @signature.result().is_void() { return false; }
+        storage = notes.region();
+        if not survives(value, storage) { return false; }
+        for channel in effective_handlers(@signature.handlers()) {
+            if channel.typ().is_value() { continue; }
+            if not proof.permits(path, channel.name(), false) { return false; }
+        }
+        foreign = SwissSet[String]{};
+        for param in @signature.params() {
+            if param.typ().is_value() or proof.permits(path, param.name(), false) { continue; }
+            foreign.insert(param.name());
+        }
+        notes.capture(path, foreign, value.name());
+        typ = h.typ();
+        if typ is not NamedType { return false; }
+        suffix = path.remove_prefix(h.region_name()).to_string();
+        stored = stored_region(@reader.module(), typ, suffix);
+        storage.capture(ObjectStorage{HandlerValue{h}, stored});
+        return true;
+    }
+    def factory(site : Syntax, fn : CoroContract, args : Array[Expr]) {
+        owner = fn.owner();
+        if owner is Nil { return; }
+        proof = CallRelations{"", fn.effects()};
+        for (i, p) in fn.params().enumerate() {
+            if proof.permits("ret", p.name(), false) { self.check(site, owner, args.[i]); }
+        }
+        // A parent can keep the Coro itself as well as its arguments.
+        active = effective_handlers(@bindings.handlers());
+        channel = active.[required_slot(active, owner)];
+        if channel is not LocalHandler { return; }
+        local = channel.local();
+        if local is Variable { self.check(site, owner, local); }
+    }
+
+    def returned(site : Syntax, coro : NewCoro, fn : EffectFunction) {
+        proof = @reader.effect_context("", fn.effects());
+        row = effective_handlers(@bindings.handlers());
+        for effect in effective_handlers(coro.entry().type().handlers()) {
+            self.check_chain(site, row.[required_slot(row, effect)], proof);
+        }
+        inputs = coro.arguments().copy();
+        if coro.function() is not CapturedFunction { inputs.append(coro.function()); }
+        for input in inputs {
+            if input is BoxedAny { input = input.value(); }
+            if input.typ().is_value() or input is FunctionAddress { continue; }
+            path = input.region_path();
+            if path is String and proof.permits("ret", path, false) { continue; }
+            @reader.fail(site, "The Coro contract must retain each reference argument.");
+        }
+        coro.mark_checked();
+    }
+    // The Coro closes over the whole chain. A handler can delegate to its parent.
+    def check_chain(site : Syntax, channel : HandlerType, proof : CallRelations) {
+        path = channel.region_name();
+        if not proof.permits("ret", path, false) { @reader.fail(site, "Coro retains '${path}'."); }
+        if channel is not LocalHandler { return; }
+        parent = channel.parent();
+        if parent is HandlerType { self.check_chain(site, parent, proof); }
+    }
+}

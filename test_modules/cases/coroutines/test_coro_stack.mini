@@ -1,0 +1,21 @@
+import io;
+
+extern def argc() -> i32
+
+def walk(n : i32, a : i32, b : i32, c : i32, d : i32, e : i32, f : i32) -> i32 yields i32 {
+    if n > 0 {
+        result = walk(n - 1, a, b, c, d, e, f);
+        IO.print(n);
+        return result + n;
+    }
+    sum = a + b + c + d + e + f;
+    reply = yield(sum);
+    if reply is i32 { return sum + reply; }
+    return sum;
+}
+
+co = Coroutine.new(walk, argc() + 63, argc(), 2, 3, 4, 5, 6);
+IO.print(co.call());
+IO.print(999);
+co.call(10);
+IO.print(co.result());

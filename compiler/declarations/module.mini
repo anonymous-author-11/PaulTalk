@@ -1,0 +1,853 @@
+import declarations.scope, classes.definition, classes.layout.call_frames;
+import classes.layout.type_fields, types.specialization, catalog, classes.dispatch.selectors;
+import types.conformance, classes.contracts, classes.variance, handlers.coro, types.bounds;
+import declarations.variants, profiling.regions, syntax.source_file.logical_source, path;
+
+class ModuleReader extends DeclarationReader {
+    @names : ModuleNames
+    @types : ModuleTypes
+    @resolved : NameIndex[NamedType]
+    @calls : Array[Signature]
+    @symbols : Spellings
+    @strings : Catalog[String]
+    @coro_entries : Array[CoroEntry]
+    @initializers : MultiMap[String, Array[ValueType]]
+    @parents : ParentClasses
+    @profile : RegionProfile?
+    getters @calls, @types, @strings, @coro_entries, @initializers, @profile
+    setter @profile
+
+    def module() -> String { return @names.id(); }
+    def classes() -> ModuleClasses { return @names.classes(); }
+    def functions() -> Indexed[Signature] { return @names.functions().values(); }
+
+    def init(@source : Source, @words : Vocabulary, @names : ModuleNames, @types : ModuleTypes) {
+        @resolved = NameIndex{};
+        @symbols = Spellings{};
+        @calls = [];
+        @strings = Catalog{};
+        @coro_entries = [];
+        @initializers = MultiMap{};
+        @parents = ParentClasses{};
+    }
+
+    // Body groups share the declarations. Each emits its own references,
+    // constants, callbacks and handlers, regardless of compilation order.
+    def fragment() -> ModuleReader {
+        types = ModuleTypes{@types.layouts()};
+        for name in @types.constants().externals() { types.require_vtable(name); }
+        if @types.uses_handlers() { types.use_handlers(); }
+        reader = ModuleReader{@source, @words, @names, types};
+        reader.profile() = @profile;
+        for fn in @calls { reader.declare_external(fn); }
+        return reader;
+    }
+    def local_class(name : String) -> ClassDef? {
+        return self.classes().get(name);
+    }
+    def named_type(node : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        scalar = self.scalar_type(name);
+        if scalar is ValueType and arity == 0 { return scalar; }
+        alias_decl = @names.aliases().get(name);
+        if alias_decl is Tree { return self.expand_alias(alias_decl, arity, trail); }
+        cls = self.local_class(name);
+        if cls is ClassDef {
+            TypeUse{self, node, arity, trail}.check(self, cls.node());
+            return cls.typ();
+        }
+        typ = self.imported_type(node, name, arity, trail);
+        if typ is NamedType { self.require_vtable(typ.symbol()); }
+        if typ is ValueType { return typ; }
+        names = type_suggestions(name);
+        for local in self.classes() { names.consider(local.typ().name()); }
+        for alias_name in @names.aliases().keys() { names.consider(alias_name); }
+        self.files().graph().suggest(self.module(), names, true);
+        err.raise(self.suggestion(node, "Unknown type '${name}'.", names));
+    }
+    def imported_type(at : Syntax, name : String, n : i32, trail : Array[String]) -> ValueType? {
+        if at is Token and @words.is_qualified_type(at) and at.text() == name {
+            use = TypeUse{self, at, n, trail};
+            origin = self.files().qualified_name(self.module(), name, use);
+            typ = self.files().resolve(origin, use);
+            self.check_type(origin, use, typ);
+            return typ;
+        }
+        known = self.resolved_class(name);
+        if known is NamedType {
+            module = self.class_source(known);
+            decl = module.class_node(known.name());
+            if decl is Tree { TypeUse{self, at, n, trail}.check(module, decl); }
+            else { self.fail(at, "Missing reexported type '${name}'."); }
+            return known;
+        }
+        origin = self.files().graph().origin(self.module(), name);
+        if origin is Origin {
+            self.files().graph().check_export(self.module(), nil, name, origin);
+            use = TypeUse{self, at, n, trail};
+            typ = self.files().resolve(origin, use);
+            self.check_type(origin, use, typ);
+            local = typ.symbol() == "${origin.module()}.${origin.name()}";
+            if typ is NamedType and local { @resolved.[name] = typ; }
+            return typ;
+        }
+        return nil;
+    }
+    def application(site : Syntax, typ : AppliedType) -> ValueType {
+        return self.application(site, typ, nil);
+    }
+    def application(site : Syntax, typ : AppliedType, facts : TypeBounds?) -> ValueType {
+        module = self.class_source(typ);
+        cls = module.class_node(typ.name());
+        if cls is Nil { err.raise("Missing applied class '${typ.name()}'."); }
+        bounds = cls.children().[4];
+        if bounds is Tree and bounds.label() == "no_bounds" { return typ; }
+        failure = unmet(ClassScope{module, cls, typ}, bounds, facts);
+        if failure is BoundFailure { err.raise(failure.error(self.location(site), typ.name())); }
+        return typ;
+    }
+    def class_head(site : Token) -> NamedType {
+        name = site.text().to_string();
+        if @names.aliases().has_key(name) { return nominal(self, site, self.value_type(site)); }
+        local = self.local_class(name);
+        if local is ClassDef { return self.imports().declared(name, self.module()); }
+        known = self.resolved_class(name);
+        if known is NamedType { return known; }
+        origin = self.files().graph().origin(self.module(), name);
+        if origin is Nil { return nominal(self, site, self.value_type(site)); }
+        module = imported(self.imports(), origin.module());
+        decl = module.class_node(origin.name());
+        if decl is Nil { return nominal(self, site, self.value_type(site)); }
+        typ = self.imports().declared(origin.name(), origin.module());
+        self.check_type(origin, TypeUse{self, site, 0, [] of String}, typ);
+        @resolved.[name] = typ;
+        self.require_vtable(typ.symbol());
+        return typ;
+    }
+    def constructor_type(site : Token, expected : AppliedType) -> NamedType {
+        if expected.name() == site.text() {
+            self.check_visible(site, expected);
+            return expected;
+        }
+        base = self.class_head(site);
+        if base is AppliedType { return base; }
+        layout = self.selectors(base);
+        formals = formal_names(layout.module(), layout.declaration());
+        if formals.is_empty() { return base; }
+        args = layout.infer(formals, expected);
+        if args is Nil { return base; }
+        typ = bound_application(base, args);
+        actual = self.specialization(typ).views().get(expected.symbol());
+        if actual is Nil or actual.typ() != expected {
+            self.fail(site, "Constructor type arguments do not match the expected class view.");
+        }
+        self.application(site, typ);
+        return typ;
+    }
+    def check_visible(site : Syntax, typ : ValueType) {
+        if typ is ReceiverType {
+            self.check_visible(site, typ.bound());
+            return;
+        }
+        if typ is UnionType {
+            self.check_visible(site, typ.left());
+            self.check_visible(site, typ.right());
+        }
+        if typ is NullableType { self.check_visible(site, typ.element()); }
+        if typ is BufferType { self.check_visible(site, typ.element()); }
+        if typ is TupleType { for item in typ.elements() { self.check_visible(site, item); } }
+        if typ is not NamedType { return; }
+        arity = 0;
+        if typ is AppliedType {
+            arity = typ.arguments().size();
+            for arg in typ.arguments() { self.check_visible(site, arg); }
+        }
+        owner = self.imports().module_id(typ);
+        graph = self.files().graph();
+        if owner == self.module() or graph.visible(self.module(), owner, typ.name()) { return; }
+        for alias_name in graph.type_aliases(self.module()) {
+            origin = imported(self.imports(), alias_name.module());
+            if not origin.names_type(alias_name.name(), typ) { continue; }
+            graph.[self.module()].require(alias_name);
+            return;
+        }
+        visible = self.named_type(site, typ.name(), arity, [] of String);
+        if visible.symbol() != typ.symbol() { self.fail(site, "Hidden type '${typ.name()}'."); }
+    }
+
+    def resolved_class(name : String) -> NamedType? { return @resolved.get(name); }
+
+    def class_source(typ : NamedType) -> Declarations {
+        return class_source(self.files().modules(), typ);
+    }
+    def derives(typ : NamedType, base : NamedType) -> bool {
+        return self.class_source(typ).derives(typ, base);
+    }
+
+    def imports() -> Imports { return @types.layouts().imports(); }
+
+    def literal_class(site : Syntax, name : String) -> NamedType {
+        return nominal(self, site, self.named_type(site, name, 0, [] of String));
+    }
+    def character_class(site : Syntax, cp : i32) -> NamedType {
+        typ = self.literal_class(site, "Character");
+        // Only the library Character has a language-defined ASCII subtype.
+        if cp >= 128 or typ.symbol() != "lib.char.Character" { return typ; }
+        return self.imports().declared("ASCIICharacter", "lib.char");
+    }
+
+    def files() -> ModuleFiles { return @types.layouts().files(); }
+
+    def selectors(typ : NamedType) -> Selectors { return @types.selectors(typ); }
+
+    // Consumers that address the table by a constant index need every slot to be known.
+    def output_paths(typ : ValueType) -> Indexed[String] {
+        if typ is NamedType and not self.specialization(typ).shape().fixed() {
+            err.raise("The output table for '${typ.name()}' has a dynamic width.");
+        }
+        return @types.output_paths(typ);
+    }
+
+    def specialization(typ : NamedType) -> Specialization {
+        return @types.specialization(typ);
+    }
+
+    def descriptor(typ : ValueType) -> Descriptor { return describe(@types, typ); }
+
+    def parent_class(owner : NamedType, typ : NamedType, path : Set[String]) -> ClassDef {
+        local = self.local_class(typ.name());
+        if local is ClassDef and typ == local.typ() {
+            self.inherit(local, self, path);
+            return local;
+        }
+        symbol = typ.symbol();
+        if not typ.fixed_shape() or path.contains(symbol) { return self.read_parent(typ, path); }
+        entries = @parents.entries(owner, typ);
+        for parent in entries.values(symbol) { if parent.typ() == typ { return parent; } }
+        parent = self.read_parent(typ, path);
+        entries.add(symbol, parent);
+        return parent;
+    }
+    def read_parent(typ : NamedType, path : Set[String]) -> ClassDef {
+        module = self.class_source(typ);
+        cls = module.class_node(typ.name());
+        if cls is Nil { err.raise("Unresolved method class."); }
+        parent = ClassDef{cls, typ};
+        if typ is AppliedType { self.declare_generic(parent, typ); }
+        else { self.declare_class(parent, module, module.module()); }
+        for sig in parent.methods() { declare_overload_types(self, sig); }
+        self.inherit(parent, module, path);
+        self.require_vtable(typ.symbol());
+        return parent;
+    }
+
+    def require_vtable(symbol : String) { @types.require_vtable(symbol); }
+    def stored_regions(typ : ValueType) -> i32 { return @types.stored_regions(typ); }
+
+    def use_import(node : Syntax) {
+        name = qualified_name(self, node);
+        modules = self.files().modules().bound(self.module(), name);
+        graph = self.files().graph();
+        file = graph.[self.module()];
+        for edge in file.edges() { if edge.spelling() == name { return; } }
+        if modules is Array[Declarations] { self.bind_modules(modules, name); }
+        else { self.fail(node, "Unresolved import '${name}'."); }
+    }
+    def bind_modules(modules : Array[Declarations], name : String) {
+        graph = self.files().graph();
+        for m in modules { graph.bind(self.module(), ImportSpec{name, nil, nil}, m.module()); }
+    }
+    def namespace(name : String) -> bool {
+        for edge in self.files().graph().[self.module()].edges() {
+            if edge.namespace() and edge.local_name() == name { return true; }
+        }
+        return false;
+    }
+    def variants(id : String) -> PlatformAPI? {
+        files = self.files();
+        graph = files.graph();
+        if not graph.has_variants(id) or id == self.module() { return nil; }
+        if not graph.[self.module()].variants().is_empty() { return nil; }
+        return PlatformAPI{files, graph.[id]};
+    }
+    def check_type(origin : Origin, use : TypeUse, typ : ValueType) {
+        api = self.variants(origin.module());
+        if api is PlatformAPI { api.check_type(origin.name(), use, typ); }
+    }
+    def namespace_root(name : String) -> bool {
+        for edge in self.files().graph().[self.module()].edges() {
+            if not edge.namespace() { continue; }
+            prefix = edge.local_name();
+            if prefix == name or prefix.starts_with("${name}.") { return true; }
+        }
+        return false;
+    }
+    def qualified_function(site : Syntax, prefix : String) -> Signature {
+        name = self.name(site);
+        origin = self.files().graph().qualified(self.module(), prefix, name, false);
+        if origin is Origin { return self.import_function(site, origin); }
+        names = Suggestions{name};
+        for edge in self.files().graph().[self.module()].edges() {
+            if not edge.namespace() or edge.local_name() != prefix { continue; }
+            self.files().graph().exports(edge.target(), names);
+        }
+        message = "Module '${prefix}' has no public function '${name}'.";
+        err.raise(self.suggestion(site, message, names));
+    }
+    def import_function(site : Syntax, origin : Origin) -> Signature {
+        module = imported(self.imports(), origin.module());
+        fn = module.find(origin.name());
+        if fn is Nil { err.raise("Unknown imported function '${origin.name()}'."); }
+        api = self.variants(origin.module());
+        if api is PlatformAPI { api.function(module, fn); }
+        self.check_visible(site, fn.result());
+        self.declare_external(fn);
+        return fn;
+    }
+    def lookup(node : Syntax, name : String) -> Signature {
+        fn = self.find_function(node, name);
+        if fn is Signature { return fn; }
+        imported = self.files().graph().origin(self.module(), name);
+        if self.local_class(name) is ClassDef or imported is Origin {
+            title = "'${name}' is a type.";
+            self.explain(node, title, Advice{"Use braces for construction, as in '${name}{...}'."});
+        }
+        names = Suggestions{name};
+        for local in self.functions() { names.consider(local.name()); }
+        self.files().graph().suggest(self.module(), names, false);
+        err.raise(self.suggestion(node, "Unknown function '${name}'.", names));
+    }
+    def find_function(node : Syntax, name : String) -> Signature? {
+        local = @names.functions().get(name);
+        if local is Signature { return local; }
+        origins = self.files().graph().origins(self.module(), name);
+        origin = unique_origin(origins, name, false);
+        if origin is Origin {
+            self.files().graph().check_export(self.module(), nil, name, origin);
+            return self.import_function(node, origin);
+        }
+        return nil;
+    }
+    def register(node : Tree) {
+        cls = self.tree(node.children().[0], "class");
+        name = self.name(cls.children().[1]);
+        if reserved_class(name) {
+            self.fail(cls.children().[1], "Class name ${name} is reserved.");
+        }
+        if not capitalized(name, 0) and self.scalar_type(name) is Nil {
+            self.fail(cls.children().[1], "Class names should be capitalized.");
+        }
+        prior = self.local_class(name);
+        if prior is ClassDef {
+            self.duplicate(cls.children().[1], prior.node().children().[1], "class");
+        }
+        typ = declared_class(self, cls, self.imports().declared(name, self.module()));
+        @types.register(typ);
+        self.classes().add(ClassDef{cls, typ});
+    }
+    def inherit(cls : ClassDef, scope : DeclarationReader, path : Set[String]) {
+        if not cls.bases().is_empty() { return; }
+        base = cls.node().children().[3];
+        if base is Tree and base.label() == "no_parents" { return; }
+        if not path.insert(cls.typ().symbol()) { scope.fail(base, "Cyclic inheritance."); }
+        parents = parent_clauses(scope, cls.node());
+        node = parent_type(parents.[0]);
+        owner = cls.typ();
+        env = ClassScope{self.class_source(owner), cls.node(), owner};
+        typ = nominal(env, node, env.value_type(node));
+        parent = self.parent_class(owner, typ, path);
+        self.check_parent(parents.[0], env, parent);
+        if typ is AppliedType { parent.check_parent(env, node, owner, typ); }
+        if typ is AppliedType { self.map_parent(cls, parent, typ); }
+        bind_getters(self, cls, parent);
+        view = cls.inherit(parent, scope, @types.layouts());
+        for i in 1..parents.size() {
+            item = parent_type(parents.[i]);
+            extra = nominal(env, item, env.value_type(item));
+            inherited = self.parent_class(owner, extra, path);
+            self.check_parent(parents.[i], env, inherited);
+            inherit_protocol(self, cls, inherited);
+        }
+        order_regions(cls, @types.layouts());
+        path.remove(cls.typ().symbol());
+        if scope is not ModuleReader { return; }
+        for method in view.methods() {
+            if self.classes().defines(method) or method.is_abstract() { continue; }
+            self.declare_external(method);
+        }
+    }
+    def check_parent(clause : Syntax, scope : ClassScope, parent : ClassDef) {
+        if clause is not Tree or clause.label() != "conditional_parent" { return; }
+        scope.condition(clause, nil);
+        for field in parent.fields() {
+            if field is TypeSlot { continue; }
+            scope.fail(clause, "A conditional parent cannot introduce fields.");
+        }
+    }
+    def place_fields(cls : ClassDef) {
+        self.check_region_names(cls);
+        methods = cls.table().methods();
+        for fn in methods { declare_overload_types(self, fn); }
+        stored = false;
+        for field in cls.fields() {
+            typ = field.typ();
+            if typ is NullableType { self.require_vtable("nil_typ"); }
+            stored = stored or field is RegionField or reference_result(typ) or typ is BufferType;
+        }
+        bind_method_frames(@types, cls);
+        if not stored {
+            cls.place(RegionShape{});
+            return;
+        }
+        for field in cls.fields() {
+            if field is RegionField { self.region_projection(cls, field); }
+        }
+        cls.place(self.specialization(cls.typ()).shape());
+    }
+    def check_alias(name : String, decl : Tree) {
+        if self.local_class(name) is ClassDef {
+            self.fail(decl, "${name} is ambiguous in namespace ${self.module()}.");
+        }
+        target = self.inner(decl.children().[3]);
+        if target is Tree and target.label() == "generic_type" { self.value_type(target); }
+    }
+    def check_region_names(cls : ClassDef) {
+        block = cls.node().children().[7];
+        if block is not Tree or block.label() != "class_regions" { return; }
+        clause = self.inner(block.children().[1]);
+        if clause is not Tree or clause.label() != "relations" { return; }
+        list = clause.children().[1];
+        if list is not Tree or list.label() != "some_relations" { return; }
+        for rule in region_relations(self, list.children().[0]) {
+            self.check_region_root(cls, clause, rule.left());
+            self.check_region_root(cls, clause, rule.right());
+        }
+    }
+    def check_region_root(cls : ClassDef, at : Syntax, path : String) {
+        if path == "self" { return; }
+        name = path.remove_prefix("self.").to_string();
+        dot = name.index_of(".");
+        if dot is i32 { name = name.slice_bytes(0, dot).to_string(); }
+        if path.starts_with("self.") and not name.starts_with("$") { name = "@${name}"; }
+        if has_field(cls.fields(), name) { return; }
+        title = "Referenced region ${name} does not exist in class ${cls.typ().name()}.";
+        if has_field(cls.fields(), "@${name}") { title = "${title} Did you mean @${name}?"; }
+        self.fail(at, title);
+    }
+    def region_projection(cls : ClassDef, field : RegionField) {
+        for view in self.specialization(cls.typ()).views().values() {
+            project_methods(view, field);
+        }
+    }
+    def declare_external(method : Signature) {
+        if method.handlers() is Handlers { @types.use_handlers(); }
+        if @symbols.insert(method.symbol()) { @calls.append(method); }
+    }
+    def discard_calls(count : i32, coro_entries : i32) {
+        @coro_entries.truncate(coro_entries);
+        if @calls.size() == count { return; }
+        @calls.truncate(count);
+        @symbols = Spellings{};
+        for fn in @calls { @symbols.insert(fn.symbol()); }
+    }
+    def collect(stmt : Tree, decls : Array[Tree]) {
+        label = stmt.label();
+        if label == "import" {
+            items = self.comma_list(stmt.children().[1], "one_import", "more_imports");
+            for item in items { self.use_import(item); }
+            return;
+        }
+        if label == "no_export" { return; }
+        if label == "export" { return; }
+        if label == "extern_statement" {
+            sig = external_signature(self, stmt);
+            self.add_signature(stmt, sig, @calls);
+            @symbols.insert(sig.symbol());
+            return;
+        }
+        if label == "alias" {
+            site = stmt.children().[1];
+            if self.spelling(site) == "Self" { self.fail(site, "Alias name Self is reserved."); }
+            @names.aliases().[self.name(site)] = stmt;
+            return;
+        }
+        if label == "class_statement" {
+            self.register(stmt);
+            return;
+        }
+        if label == "function_statement" {
+            decls.append(self.tree(stmt.children().[0], "function"));
+        }
+    }
+
+    def declare(tree : Syntax) -> Array[Tree] { return self.declare(tree, true); }
+
+    def check_name(node : Syntax) {
+        header = self.inner(node);
+        if header is not Tree or header.label() != "module" { return; }
+        if logical_source(Path{@source.name()}).stem() != "index" {
+            self.fail(header, "Module declarations are only allowed in index modules.");
+        }
+        name = qualified_name(self, header.children().[1]);
+        expected = self.module();
+        if name != expected { self.fail(header, "Expected '${expected}', found '${name}'."); }
+    }
+    def declare(tree : Syntax, publish : bool) -> Array[Tree] {
+        program = self.tree(tree, "program").children();
+        self.check_name(program.[0]);
+        stmts = self.statements(program.[1]);
+        decls = Array[Tree]{stmts.size()};
+        errors = Diagnostics{};
+        for stmt in stmts {
+            if stmt is Tree { begin self.collect(stmt, decls) with err errors; }
+            else { self.fail(stmt, "Expected a top-level declaration."); }
+        }
+        errors.finish();
+        graph = self.files().graph();
+        graph.check(graph.[self.module()], self, stmts);
+        for (name, decl) in @names.aliases() { self.check_alias(name, decl); }
+        if publish and not self.classes().is_empty() {
+            local = Declarations{@source, "", self.module(), self.files()};
+            local.read(tree);
+            self.files().modules().publish(local);
+        }
+        // Signatures are independent. Inheritance and routine bodies require
+        // the complete set, so stop before either can see an incomplete table.
+        for decl in decls {
+            begin self.register_function(stmts, self.function(self.module(), decl)) with err errors;
+        }
+        for fn in @calls {
+            if fn is not ExternalFunction { continue; }
+            begin self.register_function(stmts, fn) with err errors;
+        }
+        for cls in self.classes() {
+            begin self.declare_members(cls) with err errors;
+        }
+        errors.finish();
+        path = SwissSet[String]{};
+        for cls in self.classes() { self.inherit(cls, self, path); }
+        for cls in self.classes() {
+            check_variance(self.imports(), cls);
+            self.place_fields(cls);
+        }
+        return decls;
+    }
+    def declare_members(cls : ClassDef) {
+        typ = cls.typ();
+        if typ is AppliedType { self.declare_generic(cls, typ); }
+        else { self.declare_class(cls, self, self.module()); }
+        @types.layouts().methods(typ).remember(cls.members(), cls.methods());
+        self.classes().index_methods(cls);
+        for sig in cls.methods() { declare_overload_types(self, sig); }
+    }
+    def register_function(stmts : Nodes, fn : Signature) {
+        if @names.functions().insert(fn.name(), fn) { return; }
+        first : Syntax? = nil;
+        for stmt in stmts {
+            if stmt is not Tree { continue; }
+            name = self.function_name(stmt);
+            if name is Nil or self.name(name) != fn.name() { continue; }
+            if first is Syntax { self.duplicate(name, first, "function"); }
+            first = name;
+        }
+        err.raise("Duplicate function '${fn.name()}'.");
+    }
+    def function_name(stmt : Tree) -> Syntax? {
+        if stmt.label() == "extern_statement" { return stmt.children().[2]; }
+        if stmt.label() != "function_statement" { return nil; }
+        decl = self.tree(stmt.children().[0], "function");
+        return decl.children().[1];
+    }
+    def wrong_arity(node : Syntax, fn : Signature, count : i32) {
+        title = argument_count(fn.name(), ["${fn.params().size()}"], count);
+        self.explain(node, title, Advice{"Call signature: ${fn.display()}"});
+    }
+    def declare_class(cls : ClassDef, r : DeclarationReader, module : String) {
+        parents = cls.node().children().[3];
+        if cls.typ() is AppliedType or not (parents is Tree and parents.label() == "no_parents") {
+            TypeFields{}.append_to(@types, cls.typ(), cls.fields());
+        }
+        cls.declare(r, module, self.imports());
+    }
+    def declare_generic(cls : ClassDef, typ : AppliedType) {
+        node = cls.node();
+        module = self.class_source(typ);
+        view = ClassScope{module, node, typ};
+        check = BoundCheck{view, module.modules(), nil};
+        failure = check.check(node.children().[4], typ.symbol());
+        if failure is BoundFailure { err.raise(failure.error(nil, typ.display())); }
+        self.declare_class(cls, view, module.module());
+    }
+    def map_parent(cls : ClassDef, parent : ClassDef, typ : AppliedType) {
+        if typ.uses_parameters_of(cls.typ()) { return; }
+        open = parent.generic();
+        if open is Nil { open = self.specialize_parent(parent, typ); }
+        if cls.methods().is_empty() { return; }
+        for (i, native) in open.methods().enumerate() {
+            bind_native(self, cls, parent.methods().[i], native);
+        }
+        if parent.bases().is_empty() { return; }
+        views = self.specialization(typ).views();
+        visited = Spellings{};
+        for table in parent.bases() {
+            if not visited.insert(table.symbol()) { continue; }
+            ancestor = views.[table.symbol()];
+            if ancestor.typ() is AppliedType { bind_erased_overrides(self, cls, ancestor); }
+        }
+    }
+    def inherit_accessor(parent : ClassDef, open : NamedType, field : Field) {
+        if field is not InheritedField { return; }
+        for (i, local) in parent.fields().enumerate() {
+            if local.name() != field.name() or local is InheritedField { continue; }
+            native = @types.field(open, field.name()).payload();
+            if native.ir_type() == local.typ().ir_type() { return; }
+            if native.ir_type() != field.view().ir_type() { return; }
+            (name, slot, typ) = (local.name(), local.slot(), local.typ());
+            parent.fields().[i] = InheritedField{name, slot, typ, field.view()};
+            return;
+        }
+    }
+    // The defining class may itself inherit overloads. Resolve their calling
+    // convention once, before substituting any descendant's type arguments.
+    def generic_base(node : Tree, typ : AppliedType) -> ClassDef {
+        saved = @parents.generic().get(typ.symbol());
+        if saved is ClassDef { return saved; }
+        module = self.class_source(typ);
+        head = generic_class(module, node, typ);
+        open = self.parent_class(head, head, SwissSet[String]{});
+        @parents.generic().[typ.symbol()] = open;
+        return open;
+    }
+    def specialize_parent(parent : ClassDef, typ : AppliedType) -> ClassDef {
+        open = self.generic_base(parent.node(), typ);
+        inherit_fields(open, parent);
+        for base in parent.bases() {
+            for field in base.fields() { self.inherit_accessor(parent, open.typ(), field); }
+        }
+        for (i, native) in open.methods().enumerate() {
+            bound = parent.methods().[i];
+            inherit_domain(bound, native);
+            if bound is MethodSignature { bound.use_entry(native); }
+            external = not native.is_abstract() and not self.classes().defines(native);
+            if external { self.declare_external(native); }
+        }
+        parent.generic() = open;
+        return open;
+    }
+}
+
+// A parent reached by several routes needs one definition per application.
+// Keep declarations with their own parameters separate from the copies whose
+// argument layout is adapted to the defining module's entry points.
+class ParentClasses {
+    @generic : NameIndex[ClassDef]
+    @direct : MultiMap[String, ClassDef]
+    @adapted : MultiMap[String, ClassDef]
+    getter @generic
+
+    def init() {
+        @generic = NameIndex{};
+        @direct = MultiMap{};
+        @adapted = MultiMap{};
+    }
+    def entries(owner : NamedType, typ : NamedType) -> MultiMap[String, ClassDef] {
+        if typ is not AppliedType or typ.uses_parameters_of(owner) { return @direct; }
+        return @adapted;
+    }
+}
+
+class ModuleNames {
+    @id : String
+    @functions : NameIndex[Signature]
+    @classes : ModuleClasses
+    @aliases : Map[String, Tree]
+    getters @id, @functions, @classes, @aliases
+
+    def init(@id : String) {
+        @functions = NameIndex{};
+        @classes = ModuleClasses{};
+        @aliases = SwissMap{};
+    }
+}
+
+class ModuleClasses extends Collection[ClassDef] {
+    @order : Array[ClassDef]
+    @names : Map[String, ClassDef]
+    @methods : Set[String]
+    regions { $elems == @order$elems == @names$values }
+
+    def init() {
+        @order = [];
+        @names = SwissMap{};
+        @methods = SwissSet{};
+    }
+    def add(cls : ClassDef) {
+        @order.append(cls);
+        @names.[cls.typ().name()] = cls;
+    }
+    def index_methods(cls : ClassDef) {
+        for method in cls.methods() { @methods.insert(method.symbol()); }
+    }
+
+    def defines(method : Signature) -> bool { return @methods.contains(method.symbol()); }
+    def get(name : String) -> ClassDef? { return @names.get(name); }
+    def size() -> i32 { return @order.size(); }
+    def iterator() -> Iterator[ClassDef] { return @order.iterator(); }
+
+}
+
+def inherit_domain(bound : Signature, native : Signature) {
+    if bound is MethodSignature and native is MethodSignature {
+        bound.inherit_domain(native);
+    }
+}
+
+def inherit_fields(open : ClassDef, parent : ClassDef) {
+    for original in open.fields() {
+        if original is TypeSlot or original is RegionField { continue; }
+        for (i, field) in parent.fields().enumerate() {
+            if field.name() != original.name() { continue; }
+            if field.typ().ir_type() == original.typ().ir_type() { continue; }
+            native = original.typ();
+            parent.fields().[i] = InheritedField{field.name(), field.slot(), field.typ(), native};
+        }
+    }
+}
+
+def bind_erased_overrides(r : ModuleReader, cls : ClassDef, base : ClassScope) {
+    (module, typ) = (base.module(), base.typ());
+    head = generic_class(module, base.node(), typ);
+    open = ClassScope{module, base.node(), head};
+    node = base.node().children().[8];
+    while node is Tree and node.label() != "no_methods" {
+        member = node;
+        node = node.children().[0];
+        if member.label() != "method" { continue; }
+        decl = MethodDecl{member};
+        if decl.is_static() { continue; }
+        name = decl.name(base);
+        arity = base.parameter_nodes(decl.params(), true).size();
+        if not declares_override(cls, name, arity) { continue; }
+        native = open.method_signature(module.module(), typ.name(), member);
+        bind_native(r, cls, native, native);
+    }
+}
+
+def declares_override(cls : ClassDef, name : String, arity : i32) -> bool {
+    for method in cls.methods() {
+        if method.name() == name and method.params().size() == arity { return true; }
+    }
+    return false;
+}
+
+def inherit_protocol(r : ModuleReader, cls : ClassDef, parent : ClassDef) {
+    site = cls.node();
+    typ = parent.typ();
+    if typ.symbol() == cls.typ().symbol() { r.fail(site, "Cyclic inheritance."); }
+    for base in cls.bases() {
+        if base.symbol() != typ.symbol() { continue; }
+        if typ is not AppliedType or not protocol(parent.node()) {
+            r.fail(site, "Repeated secondary parent.");
+        }
+    }
+    if typ is AppliedType {
+        parent.check_parent(r, site, cls.typ(), typ);
+        r.map_parent(cls, parent, typ);
+    }
+    table = cls.inherit(parent, r, r.types().layouts());
+    for method in table.methods() {
+        if method.is_abstract() or r.classes().defines(method) { continue; }
+        r.declare_external(method);
+    }
+}
+
+def bind_native(r : SyntaxReader, cls : ClassDef, base : Signature, native : Signature) {
+    for method in cls.methods() {
+        if not method.same_family(base) { continue; }
+        if not method.params().corresponds(base.params(), same_type) { continue; }
+        if method is not InstanceSignature { continue; }
+        erased = erased_inputs(r, cls.node(), method, native);
+        wide = method.result().ir_type() != native.result().ir_type();
+        invalid = wide and native.result().ir_type() != erased_argument();
+        if invalid { r.fail(cls.node(), "Unsupported inherited result ABI."); }
+        // Earlier parent views already reference this signature.
+        if erased or wide { method.use_entry(native); }
+    }
+}
+
+def erased_inputs(r : SyntaxReader, at : Syntax, fn : Signature, base : Signature) -> bool {
+    erased = false;
+    for (j, p) in fn.params().enumerate() {
+        incoming = base.argument_abi(j);
+        wide = p.typ().ir_type() != incoming;
+        if wide and incoming != erased_argument() { r.fail(at, "Override ABI."); }
+        supported = p.typ() is NamedType or p.width() > 0 or p.typ() is NilType;
+        if wide and not supported and p.typ() is not TupleType {
+            r.fail(at, "Unsupported boxed override input.");
+        }
+        erased = erased or wide;
+    }
+    return erased;
+}
+
+def project_methods(view : ClassScope, field : RegionField) {
+    node = view.node().children().[8];
+    while node is Tree and node.label() != "no_methods" {
+        method = node;
+        node = method.children().[0];
+        if method.label() == "method" { project_region(view, MethodDecl{method}, field); }
+    }
+}
+
+def project_region(view : ClassScope, method : MethodDecl, region : RegionField) {
+    names = [] of String;
+    result_regions(view.module(), method.contract(), names);
+    if not names.contains(region.name()) { return; }
+    typ = view.value_type(view.tree(method.result(), "result").children().[1]);
+    if typ is NullableType { typ = typ.element(); }
+    if typ is ClassParameter { region.project(typ.index()); }
+}
+
+def declare_overload_types(scope : ModuleReader, sig : Signature) {
+    if grouped_method(sig) {
+        for p in sig.params() { declare_pattern(scope, p.typ()); }
+        return;
+    }
+    if sig is not ScalarOverload { return; }
+    for p in sig.params() { scope.require_vtable(p.typ().symbol()); }
+    scope.require_vtable(sig.result().symbol());
+}
+
+def declare_pattern(scope : ModuleReader, typ : ValueType) {
+    if typ is MethodParameter {
+        scope.require_vtable("type_wildcard");
+        if not typ.bounds().is_empty() { declare_pattern(scope, pattern_bound(typ)); }
+        return;
+    }
+    if typ is TypeParameter { return; }
+    scope.require_vtable(typ.symbol());
+    if typ is AppliedType { for child in typ.arguments() { declare_pattern(scope, child); } }
+}
+
+def nullable_object(typ : ValueType) -> bool {
+    return typ is NullableType and typ.element() is NamedType;
+}
+
+def bind_getters(scope : ModuleReader, cls : ClassDef, parent : ClassDef) {
+    for (i, member) in cls.members().enumerate() {
+        if member is not Token { continue; }
+        method = cls.methods().[i];
+        if method is not MethodSignature { continue; }
+        actual = method.result();
+        if actual is not NamedType { continue; }
+        for base in parent.table().methods() {
+            if not base.same_selector(method) { continue; }
+            result = base.result();
+            if result is not NamedType or actual == result { continue; }
+            if not conforms(scope.imports(), actual, result) { continue; }
+            if scope.local_class(result.name()) is Nil { scope.require_vtable(result.symbol()); }
+            sig = GetterOverride{method, base};
+            sig.require(method.handlers());
+            cls.methods().[i] = sig;
+        }
+    }
+}

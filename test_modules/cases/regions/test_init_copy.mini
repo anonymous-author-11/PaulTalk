@@ -1,0 +1,21 @@
+import array;
+
+class Columns {
+    @names : Array[String]
+    getter @names
+
+    def init(source : String) {
+        @names = [];
+        for line in source.lines() {
+            pair = line.split_once(",");
+            if pair is Nil { continue; }
+            @names.append(pair.second().to_string());
+        }
+    }
+}
+
+def parsed() -> Columns {
+    return Columns{"x,abc\nnone\ny,def\n"};
+}
+
+for name in parsed().names() { print(name); }

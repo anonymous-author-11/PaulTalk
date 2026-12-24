@@ -1,0 +1,21 @@
+class Item {
+
+    def init()
+
+}
+
+class Box {
+    @item : Item
+    getter @item
+
+    def init(@item : Item)
+
+}
+
+class Copy {
+    @box : Box
+    @item : Item
+
+    def init(@box : Box) { @item = @box.item(); }
+
+}

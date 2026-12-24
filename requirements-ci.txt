@@ -5,3 +5,5 @@ rustworkx
 typing-extensions
 immutabledict
 pylint
+PyYAML
+filelock

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay · System monitor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="#ed5326"/>
+          <path d="M7 17v5m6-12v12m6-15v15m6-8v4" stroke="white" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+        Relay
+      </div>
+      <span class="context">System monitor</span>
+      <span id="link" role="status">Connecting</span>
+      <time id="clock"></time>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="title">
+      <h1>Overview</h1>
+      <div class="actions">
+        <button id="pause" disabled>Pause all</button>
+        <button id="export" disabled>Export CSV</button>
+      </div>
+    </div>
+    <section id="feeds" aria-label="Select a feed to inspect"></section>
+    <div class="panels">
+      <section class="panel detail" aria-labelledby="metric">
+        <div class="row">
+          <h2 id="metric">Waiting for feeds</h2>
+          <div class="ranges" aria-label="Chart window" role="group">
+            <button data-minutes="1" aria-pressed="true">1m</button>
+            <button data-minutes="5" aria-pressed="false">5m</button>
+            <button data-minutes="15" aria-pressed="false">15m</button>
+          </div>
+        </div>
+        <div id="summary">No samples yet</div>
+        <div class="plot">
+          <canvas aria-label="Live history of the selected feed" role="img"></canvas>
+          <div id="hint" hidden></div>
+          <div id="empty">Waiting for the first sample…</div>
+        </div>
+        <div id="stats"></div>
+      </section>
+      <section class="panel activity" aria-labelledby="activity-title">
+        <div class="row">
+          <h2 id="activity-title">Activity</h2>
+          <button id="clear">Clear</button>
+        </div>
+        <ol id="events" aria-live="polite" aria-relevant="additions"></ol>
+      </section>
+    </div>
+    <footer><span id="count"></span><span>Powered by PaulTalk</span></footer>
+  </main>
+  <template id="card">
+    <article class="card">
+      <button class="select" aria-pressed="false">
+        <span class="caption"><i></i><span class="label"></span></span>
+        <span class="value">—</span>
+        <span class="state"></span>
+        <canvas aria-hidden="true"></canvas>
+      </button>
+      <button class="toggle" role="switch" aria-checked="false"></button>
+    </article>
+  </template>
+</body>
+</html>

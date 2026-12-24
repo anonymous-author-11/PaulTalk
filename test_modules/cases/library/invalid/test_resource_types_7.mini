@@ -1,0 +1,2 @@
+class Resource { def init() uses () {} def acquire() uses () {} def release() uses () {} }
+taking r = Resource{} {} r.release();

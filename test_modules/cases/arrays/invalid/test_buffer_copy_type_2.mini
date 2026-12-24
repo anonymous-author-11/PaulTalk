@@ -1,0 +1,2 @@
+buf = Buffer[i32]{1};
+buf.copy_from(buf, 0.5, 0, 1);

@@ -1,0 +1,21 @@
+import exhibits.build, options, program_args, io;
+
+class Paused extends Scheduler {
+    @next : Coro?
+    getter @next
+    def init() {}
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        @next = next;
+    } ~> { @next == next }
+}
+
+build = Build{schema().parse(ProgramArgs{})};
+target = build.pending().[0];
+paused = Paused{};
+begin target.run() with sched paused;
+next = paused.next();
+if next is Nil { err.raise("The compiler job did not suspend."); }
+next.cancel();
+IO.print("cancelled");

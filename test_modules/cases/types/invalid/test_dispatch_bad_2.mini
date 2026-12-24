@@ -1,0 +1,9 @@
+class Pick {
+
+    def init() {}
+    def pick(value : Object) -> Object { return value; }
+    def pick(value : String) -> String { return value; }
+
+}
+
+def narrow(value : Object) -> String { return Pick{}.pick(value); }

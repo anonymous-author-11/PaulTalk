@@ -1,0 +1,12 @@
+class Base[T] {
+    $dest : Region[T]
+
+    abstract def retain(value : Buffer[i8]) ~> { $dest holds value }
+
+}
+class Bad extends Base[i8] {
+
+    def init() {}
+    def retain(value : Buffer[i8]) {} ~> { self holds value }
+
+}

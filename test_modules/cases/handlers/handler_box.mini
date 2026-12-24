@@ -1,0 +1,45 @@
+import io;
+
+alias Packet = Tuple[i64, i64, i32];
+
+class Sender {
+    @pending : Coro[Packet]?
+
+    def init() { @pending = nil; }
+
+    def now(continuation : Coro[Packet]) {
+        packet = (10 as i64, 20 as i64, 30);
+        continuation.call(packet);
+        IO.print(packet.[0]);
+    } ~> no_alias
+
+    def later(continuation : Coro[Packet]) {
+        @pending = continuation;
+    } ~> { @pending == continuation }
+
+    def take() -> Coro[Packet]? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+def work() uses also (sender : Sender) {
+    first = sender.now();
+    second = sender.later();
+    third = sender.later();
+    IO.print(first.[0] + second.[1] + third.[2] as i64);
+    IO.print(first.[2]);
+} ~> { sender.pending == cont }
+
+sender = Sender{};
+begin work() with sender sender;
+pending = sender.take();
+if pending is Coro[Packet] {
+    pending.call((40 as i64, 50 as i64, 60));
+}
+pending = sender.take();
+if pending is Coro[Packet] {
+    pending.call((70 as i64, 80 as i64, 90));
+}
+IO.print(17);

@@ -1,0 +1,9 @@
+import people;
+
+class Contact extends Person {
+    @person : Person
+    forwards @person
+
+    def init(@person : Person)
+
+}

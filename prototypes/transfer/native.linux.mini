@@ -1,0 +1,65 @@
+import builtins;
+import exception;
+import io.event_state.native_bytes;
+
+no_export open, close, pread, pwrite, copy_file_range, ptalk_errno;
+no_export native_address, native_bytes, Offset;
+
+alias Offset = Buffer[i64];
+
+extern def open(path : Buffer[i8], flags : i32, mode : i32) -> i32
+extern def close(handle : i32) -> i32
+extern def pread(fd : i32, data : Buffer[i8], count : i64, offset : i64) -> i64
+extern def pwrite(fd : i32, data : Buffer[i8], count : i64, offset : i64) -> i64
+extern def ptalk_errno() -> i32
+extern def copy_file_range(a : i32, x : Offset, b : i32, y : Offset, n : i64, f : i32) -> i64
+extern def native_address(buffer : Buffer[i8]) -> i64
+
+// Concrete blocking backend for the examples; scheduling is outside this sketch.
+def file_open(path : String, mode : String) -> i64 {
+    if mode != "r" and mode != "w" { err.raise("Example files support r or w mode."); }
+    flags = 0; // O_RDONLY
+    if mode == "w" { flags = 577; } // O_WRONLY | O_CREAT | O_TRUNC
+    handle = open(path.c_string(), flags, 438);
+    if handle < 0 { err.raise("Could not open '${path}'."); }
+    return handle as i64;
+}
+
+def file_close(handle : i64) {
+    if close(handle as i32) != 0 { err.raise("Could not close file."); }
+}
+
+def file_read(handle : i64, offset : i64, target : Buffer[i8], count : i32) -> i32 {
+    result = pread(handle as i32, target, count as i64, offset);
+    while result < 0 and ptalk_errno() == 4 {
+        result = pread(handle as i32, target, count as i64, offset);
+    }
+    if result < 0 { err.raise("File read failed."); }
+    return result as i32;
+}
+
+def file_write(handle : i64, offset : i64, source : Buffer[i8], start : i32, n : i32) -> i32 {
+    data = native_bytes(native_address(source) + start as i64);
+    result = pwrite(handle as i32, data, n as i64, offset);
+    while result < 0 and ptalk_errno() == 4 {
+        result = pwrite(handle as i32, data, n as i64, offset);
+    }
+    if result <= 0 { err.raise("File write failed."); }
+    return result as i32;
+}
+
+def file_copy(source : i64, from : i64, target : i64, to : i64, count : i32) -> i32? {
+    x = Buffer[i64].new(1);
+    y = Buffer[i64].new(1);
+    x.[0] = from;
+    y.[0] = to;
+    result = copy_file_range(source as i32, x, target as i32, y, count as i64, 0);
+    while result < 0 and ptalk_errno() == 4 {
+        result = copy_file_range(source as i32, x, target as i32, y, count as i64, 0);
+    }
+    if result >= 0 { return result as i32; }
+    code = ptalk_errno();
+    // EXDEV, ENOSYS, EOPNOTSUPP: decline without hiding ordinary IO failures.
+    if code == 18 or code == 38 or code == 95 { return nil; }
+    err.raise("Native file copy failed.");
+}

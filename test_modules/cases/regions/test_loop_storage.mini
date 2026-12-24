@@ -1,0 +1,18 @@
+import io;
+import path;
+
+names = ["one", "two"];
+for name in names {
+    file = Path{"root"} / name;
+    IO.print(file.basename().to_string());
+}
+for name in ["one", "two"] {
+    file = Path{"root"} / name;
+    IO.print(file.basename().to_string());
+}
+last = "three";
+trailing = [last];
+for name in trailing {
+    file = Path{"root"} / name;
+    IO.print(file.basename().to_string());
+}

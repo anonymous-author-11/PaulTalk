@@ -1,5 +1,4 @@
-import std;
-import allocator_retained_benchmark;
+import std, allocator_retained_benchmark;
 
 cycles = 25;
 count = 10000;

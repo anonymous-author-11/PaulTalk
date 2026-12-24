@@ -1,0 +1,5 @@
+import io;
+import child.Child;
+import base.matches;
+IO.print(matches(Child{}));
+IO.print(Child{}.value());

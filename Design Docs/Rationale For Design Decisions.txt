@@ -30,7 +30,7 @@ Stackful over Stackless Coroutines
 	- Does not require a default runtime scheduler / event loop
 	- Coroutine schedulers may be implemented in libraries
 
-Virtual-memory based coroutine stacks
+Virtual-memory based coroutine stacks [Outdated]
 
 	- Don't need to switch to a different stack to call C functions
 	- Don't need to insert morestack preludes

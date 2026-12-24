@@ -1,0 +1,142 @@
+import io;
+
+class Stop {
+    @tag : i32
+    getter @tag
+    def init(@tag : i32) uses () {}
+    def stop() uses () { print(@tag); }
+}
+
+class Route {
+    def init() uses () {}
+    def stop() uses (right : Stop) { right.stop(); }
+}
+
+class Log {
+    @tag : i32
+    def init(@tag : i32) uses () {}
+    def write() uses (log : Log) { print(@tag); }
+}
+
+class Relay extends Log {
+    def write() uses (log : Log) { log.write(); }
+}
+
+class Step {
+    @tag : i32
+    def init(@tag : i32) uses () {}
+    def pause(next : Coro) uses () {
+        print(@tag);
+        next.call();
+        print(@tag + 100);
+    } ~> no_alias
+}
+
+class Holder {
+    @saved : Coro?
+    getter @saved
+    def init() uses () { @saved = nil; }
+    def pause(next : Coro) uses () { @saved = next; } ~> { @saved == next }
+}
+
+class Peer {
+    def init() uses () {}
+    def pause(next : Coro) uses (second : Step) {
+        second.pause();
+        print(51);
+        next.call();
+        print(52);
+    } ~> no_alias
+}
+
+def make(tag : i32) -> Stop uses also (left : Stop) {
+    print(tag);
+    outer = left;
+    print(outer.tag());
+    return Stop{tag};
+}
+
+begin {
+    begin {
+        a = left;
+        b = right;
+        print(a.tag());
+        print(b.tag());
+    } with left make(1), right make(2);
+} with left Stop{90};
+
+begin {
+    left.stop();
+    print(0);
+} with left Stop{10}, right Stop{20};
+print(30);
+begin {
+    right.stop();
+    print(0);
+} with left Stop{10}, right Stop{20};
+print(40);
+begin left.stop() with left Route{}, right Stop{50};
+begin {
+    begin log.write() with log Relay{0}, right Stop{0};
+} with log Log{60};
+
+value = 0;
+begin {
+    value = 1;
+    first.pause();
+    value = 2;
+    second.pause();
+    value = 3;
+    print(value);
+} with first Step{11}, second Step{22};
+print(value);
+
+a = Holder{};
+b = Holder{};
+c = Holder{};
+begin {
+    first.pause();
+    print(41);
+    second.pause();
+    print(42);
+    third.pause();
+    print(45);
+} with first a, second b, third c;
+print(40);
+next = a.saved();
+if next is Coro { next.call(); }
+print(43);
+next = b.saved();
+if next is Coro { next.call(); }
+print(44);
+next = c.saved();
+if next is Coro { next.call(); }
+print(46);
+
+def leave() -> i32 {
+    begin {
+        return 70;
+    } with first Stop{0}, second Stop{0};
+    return 0;
+}
+print(leave());
+count = 0;
+for i in 0..3 {
+    begin {
+        count = count + 1;
+        if i == 0 { continue; }
+        break;
+    } with first Stop{0}, second Stop{0};
+    print(0);
+}
+print(count);
+
+begin {
+    begin err.raise("inner") with err (e : Exception) => { IO.print(80); }, spare Stop{0};
+    err.raise("outer");
+} with err (e : Exception) => { IO.print(81); };
+
+begin {
+    first.pause();
+    print(53);
+} with first Peer{}, second Step{54};

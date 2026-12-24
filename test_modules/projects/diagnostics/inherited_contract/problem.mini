@@ -1,0 +1,6 @@
+import api;
+class Child extends Base {
+
+    def save(a : String) {} ~> { self holds a }
+
+}

@@ -1,0 +1,564 @@
+import routines.reader;
+
+class ReturnChecker {
+    @reader : RoutineReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @signature : Signature
+
+    def init(@reader : RoutineReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+        @signature = @reader.signature();
+    } ~> { @module == @reader.module, @bindings == @reader.bindings,
+           @signature == @reader.signature }
+
+    def read(node : Syntax, typ : ValueType) -> Expr {
+        root = @reader.inner(node);
+        fn = @signature;
+        plan = @reader.returns().escape();
+        selected = plan is ReturnedGetter and plan.placed() and plan.target() is Nil;
+        if selected and plan is ReturnedGetter and root is Tree and plan.reads(@reader, root) {
+            return self.returned_getter(root, plan, typ);
+        }
+        captured = fn is BorrowedBuffer and returns_in_continuation(fn.effects());
+        returns_storage = fn.has_receiver() or fn.allocates_buffer() or captured;
+        if returns_storage and typ is BufferType and root is Tree and constructs_buffer(root) {
+            fresh = @reader.buffer(root, typ);
+            if captured { return PlacedResult{fresh, CurrentContinuation{}}; }
+            return PlacedResult{fresh, CallerResult{}};
+        }
+        if fn is EffectFunction and typ is BufferType {
+            path = fn.buffer_source();
+            if path is String and path != "cont" { return self.borrowed_buffer(root, typ, path); }
+            local = @reader.returns().local();
+            same = root is Token and local is String and root.text() == local;
+            if same { return @reader.expression(root); }
+            @module.fail(root, "The returned buffer needs its caller's allocation region.");
+        }
+        if fn is BorrowedFunction and typ is NamedType {
+            source = fn.borrowed_input();
+            made = root is Tree and constructs_object(root);
+            if made { return @reader.object_value(root, typ, CallerResult{}); }
+            value = @reader.expression(root);
+            path = value.region_path();
+            input = source is i32 and path is String and path == fn.params().[source].name();
+            valid = input and path is String and @bindings.stable(path);
+            if valid { return @reader.coerce(root, value, typ); }
+            @module.fail(root, "The returned value must be in the declared input region.");
+        }
+        if fn is CoroFactory {
+            name = @reader.returns().local();
+            bound = root is Token and name is String and root.text() == name;
+            if bound { return @reader.expression(root); }
+            return @reader.returned_coro(root, fn);
+        }
+        if fn is MethodSignature and typ is CoroType and constructs_coro(@reader, root) {
+            clause = fn.contract();
+            if clause is Tree { return self.coro_result(root, fn, clause); }
+            @module.fail(root, "A returned Coro needs a contract for its captures.");
+        }
+        if typ is FunctionType and root is Tree and root.label() == "function_literal" {
+            previous = @reader.temporary();
+            @reader.place_in(CallerResult{});
+            literal = @reader.literal_argument(root);
+            @reader.place_in(previous);
+            return bind_callback(@module, literal, typ);
+        }
+        if typ is CoroutineType {
+            value = @reader.expression_in(root, CallerResult{});
+            @reader.check_sources(root, value);
+            return @reader.coerce(root, value, typ);
+        }
+        rules = @bindings.permissions();
+        if rules is Permissions and typ is NamedType and root is Token {
+            returned = rules.returns(@reader.region_name(root));
+            if returned { return @reader.object_value(root, typ, nil); }
+        }
+        if rules is Permissions and typ is NullableType and root is Token {
+            returned = rules.returns(@reader.region_name(root));
+            if returned { return @reader.assignment_value(root, typ); }
+        }
+        if typ is CoroType or (typ is NullableType and typ.element() is CoroType) {
+            @reader.check_captures(node);
+        }
+        binding = @signature.result_binding();
+        if binding is Projection { return @reader.views().projected_return(node, typ, binding); }
+        if typ is AnyType {
+            value = @reader.expression_in(root, CallerResult{});
+            any = value.typ() is AnyType;
+            if any and value is CallbackCall and value.uses_output() { return value; }
+            if value.typ().is_value() { return @reader.coerce(node, value, typ); }
+            incoming = value is Variable and value.slot() < @signature.params().size();
+            if incoming and not @reader.isolated() { return @reader.coerce(node, value, typ); }
+            @module.fail(node, "The erased return needs a proven allocation destination.");
+        }
+        if typ.region_type() is TypeParameter {
+            value = self.generic_return(root, typ);
+            if value is Expr { return value; }
+        }
+        if @signature.separate_factory() and typ is ReceiverType {
+            local = @reader.returns().local();
+            saved = root is Token and local is String and root.text() == local;
+            if saved { return @reader.coerce(node, @reader.expression(root), typ); }
+            return @reader.object_value(node, typ, DynamicSelf{});
+        }
+        if @reader.isolated() and typ is NullableType and root is Token and root.text() != "nil" {
+            local = self.nullable_local(root, typ);
+            if local is Expr { return local; }
+        }
+        if typ.region_type() is TupleType and not typ.is_value() {
+            value = @reader.expression_in(root, ResultRoot{});
+            @reader.check_sources(root, value);
+            result = @reader.convert(root, value, typ);
+            if @reader.isolated() { self.check_tuple_return(root, result); }
+            return result;
+        }
+        if @reader.isolated() and reference_result(typ) {
+            return FreshReturn{@reader, typ}.read(node);
+        }
+        if typ is UnionType { return self.union_result(node, typ); }
+        if typ is NullableType {
+            payload = typ.element();
+            if payload is NamedType { return self.nullable_object(node, typ, payload); }
+            if payload is UnionType { return self.nullable_union(node, typ); }
+            return @reader.nullable_value(node, typ);
+        }
+        if typ is NamedType {
+            dest : Destination? = nil;
+            known = @reader.returns().declared_result() or @signature is BorrowedFunction;
+            placed = known and root is Tree and constructs_object(root);
+            if known and root is Tree and root.label() == "call" { placed = true; }
+            if placed { dest = CallerResult{}; }
+            return @reader.object_value(node, typ, dest);
+        }
+        if typ.width() > 0 { return @reader.scalar_value(node, typ); }
+        expr = @reader.fit_literal(node, @reader.expression(node), typ);
+        if widens(expr.typ(), typ) { return Cast{expr, typ}; }
+        if typ != expr.typ() { err.raise(@reader.mismatch(node, typ, expr.typ())); }
+        return expr;
+    }
+    def borrowed_buffer(root : Syntax, typ : ValueType, path : String) -> Expr {
+        origin = self.input_view(root);
+        if origin is BindingOrigin and origin.path() == path {
+            return @reader.convert(root, @reader.expression(root), typ);
+        }
+        err.raise(@module.error(root, "Expected a buffer from '${path}'."));
+    }
+    def check_tuple_return(site : Syntax, value : Expr) {
+        if value.typ().is_value() { return; }
+        sources = value.tuple_sources();
+        if sources is Array[Expr] {
+            for item in sources { self.check_tuple_return(site, item); }
+            return;
+        }
+        if value is NullableValue {
+            item = value.value();
+            if item is Expr { self.check_tuple_return(site, item); }
+            return;
+        }
+        if value is PlacedResult and value.destination() is ResultRoot { return; }
+        path = value.retained_path();
+        rules = @bindings.permissions();
+        if path is String and rules is Permissions and rules.stable(path) {
+            if CallRelations{"self", rules.rules()}.permits("ret", path, false) { return; }
+        }
+        @module.fail(site, "The tuple result must retain only references allowed by its contract.");
+    }
+    def input_view(node : Syntax) -> BindingOrigin? {
+        root = @reader.inner(node);
+        if root is Token {
+            name = root.text().to_string();
+            value = @reader.local(name);
+            if value is Nil or value.slot() >= @signature.params().size() { return nil; }
+            if not @bindings.stable(name) { return nil; }
+            return BindingOrigin{name, value.typ()};
+        }
+        if root is not Tree or root.label() != "call" { return nil; }
+        parts = root.children();
+        args = parts.[2];
+        if args is not Tree or args.label() != "no_expressions" { return nil; }
+        member = @reader.inner(parts.[0]);
+        if member is not Tree or member.label() != "member" { return nil; }
+        parent = self.input_view(member.children().[0]);
+        if parent is Nil { return nil; }
+        typ = parent.typ();
+        if typ is not NamedType { return nil; }
+        name = @reader.name(member.children().[2]);
+        return parent.getter(@reader, @reader.select_at(args, typ, name));
+    }
+    def returned_getter(root : Tree, plan : ReturnedGetter, typ : ValueType) -> Expr {
+        receiver = @reader.local(plan.local());
+        if receiver is Nil { err.raise("Missing receiver for a returned field."); }
+        owner = nominal(@reader, root, receiver.typ());
+        field = @reader.select_at(root.children().[2], owner, plan.field());
+        value = @reader.results().getter_call(receiver, field, CallerResult{});
+        return @reader.coerce(root, value, typ);
+    }
+    def generic_return(root : Syntax, typ : ValueType) -> Expr? {
+        if root is Token {
+            local = self.generic_local(root, typ);
+            if local is Expr { return local; }
+        }
+        if root is Tree and (root.label() == "into" or root.label() == "typed_call") {
+            result = @reader.expression_in(root, CallerResult{});
+            return @reader.coerce(root, result, typ);
+        }
+        if root is Tree and root.label() == "index" {
+            value = @reader.expression(root);
+            valid = not @reader.isolated() or @reader.returned_element(value);
+            if valid { return @reader.coerce(root, value, typ); }
+            @module.fail(root, "The return contract must permit the buffer's elements.");
+        }
+        if root is Tree and root.label() == "call" {
+            target = @reader.inner(root.children().[0]);
+            member = target is Tree and target.label() == "member";
+            method = member and target is Tree and not @reader.class_member(target);
+            if method and target is Tree { return self.returned_method(root, target, typ); }
+        }
+        if not @reader.isolated() { return nil; }
+        if typ.region_type() is TypeParameter and root is Tree and root.label() == "call" {
+            value = @reader.expression(root);
+            exact = value.typ() == typ.region_type();
+            if value is ClassCall and exact { return self.returned_factory(root, value, typ); }
+        }
+        if typ is NullableType and root is Token and root.text() == "nil" {
+            @module.require_vtable("nil_typ");
+            return NullableValue{typ, nil};
+        }
+        err.raise(@module.error(root, "Unproven generic result."));
+    }
+    def returned_factory(node : Syntax, call : ClassCall, typ : ValueType) -> Expr {
+        return @reader.coerce(node, PlacedResult{call, CallerResult{}}, typ);
+    }
+    def generic_local(root : Token, typ : ValueType) -> Expr? {
+        local = @reader.local(root.text().to_string());
+        if local is RetainedLocal {
+            if @reader.isolated() and not @reader.returned_element(local) { return nil; }
+            return @reader.coerce(root, local, typ);
+        }
+        allowed = @bindings.permissions();
+        path = @reader.region_name(root);
+        can_return = allowed is Permissions and allowed.returns(path);
+        if local is NarrowedLocal and allowed is Permissions {
+            holder = local.retained_path();
+            if holder is String and allowed.returns(holder) { can_return = true; }
+        }
+        if can_return { return @reader.coerce(root, @reader.expression(root), typ); }
+        if local is Variable and @bindings.storage(local.name()) == "ret" {
+            return @reader.coerce(root, @reader.expression(root), typ);
+        }
+        plan = @reader.returns().escape();
+        stored = local is Variable and plan is ReturnedGetter and plan.returns(local.name());
+        if local is Variable and stored { return @reader.coerce(root, local, typ); }
+        return nil;
+    }
+    def returned_method(call : Tree, member : Tree, typ : ValueType) -> Expr {
+        parts = member.children();
+        receiver = @reader.expression(parts.[0]);
+        name = @reader.name(parts.[2]);
+        if receiver.typ() is FunctionType {
+            saved = @reader.temporary();
+            @reader.place_in(CallerResult{});
+            value = @reader.callback_call(receiver, member, call.children().[2]);
+            @reader.place_in(saved);
+            return @reader.coerce(call, value, typ);
+        }
+        expr = @reader.member_call(receiver, name, call.children().[2], CallerResult{});
+        return @reader.coerce(call, expr, typ);
+    }
+    def nullable_call(root : Tree, typ : NullableType) -> Expr {
+        if @reader.isolated() {
+            // Only a verified direct no_alias call with already evaluated inputs gets this frame.
+            check_forwarded_args(@reader, root.children().[2]);
+            value = @reader.expression_in(root, CallerResult{});
+            if value.typ() != typ { @reader.fail(root, "Wrong nullable result type."); }
+            return value;
+        }
+        value = @reader.expression(root);
+        owner = @reader.enclosing_class();
+        if owner is ClassDef and @signature.overrides() and not self.returned_field(value) {
+            require_shared_result(@module, owner, @signature);
+        }
+        return @reader.coerce(root, value, typ);
+    }
+    def returned_field(value : Expr) -> bool {
+        if value is not GetterCall { return false; }
+        path = value.region_path();
+        allowed = @bindings.permissions();
+        return path is String and allowed is Permissions and allowed.returns(path);
+    }
+    def nullable_local(root : Token, typ : NullableType) -> Expr? {
+        if not object_payload(typ.element()) and typ.element() is not CoroType { return nil; }
+        var = @reader.local(root.text().to_string());
+        if var is not Variable or var.slot() < @signature.params().size() { return nil; }
+        record_return(@reader, @reader.locals().[var.slot()], root);
+        return @reader.coerce(root, var, typ);
+    }
+    def coro_result(root : Syntax, fn : MethodSignature, clause : Tree) -> Expr {
+        term = @reader.tree(clause.children().[0], "contract");
+        rule = @reader.tree(term.children().[1], "contract_relations");
+        return @reader.returned_coro(root, coro_factory(@reader, fn, rule));
+    }
+    def union_result(node : Syntax, typ : UnionType) -> Expr {
+        root = @reader.inner(node);
+        if typ.is_value() { return @reader.union_value(node, @reader.expression(root), typ); }
+        if root is Token {
+            value = @reader.expression(root);
+            @reader.check_sources(root, value);
+            return @reader.union_value(node, value, typ);
+        }
+        owner = @reader.enclosing_class();
+        if owner is ClassDef and @signature.overrides() {
+            require_shared_result(@module, owner, @signature);
+        }
+        if @module.output_paths(typ).size() != 1 and not self.shared_output() {
+            @module.fail(node, "Separate union result cells.");
+        }
+        value = @reader.expression_in(root, ResultRoot{});
+        @reader.check_sources(root, value);
+        return @reader.union_value(node, value, typ);
+    }
+    // A uniform result can supply every common field of both union arms.
+    def shared_output() -> bool {
+        allowed = @bindings.aliases(@signature);
+        if allowed is Nil { return false; }
+        return CallRelations{"self", allowed.rules()}.shares("ret", "ret");
+    } ~> all_alias
+    def nullable_union(node : Syntax, typ : NullableType) -> Expr {
+        root = @reader.inner(node);
+        if root is Token and root.text() == "nil" {
+            @module.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, CallerResult{}};
+        }
+        var = @reader.incoming_member(node);
+        if var.typ() == typ { return var; }
+        element = typ.element();
+        if element is UnionType {
+            return NullableValue{typ, @reader.union_value(node, var, element)};
+        }
+        err.raise(@module.error(node, "Expected a nullable union."));
+    }
+    def nullable_object(node : Syntax, typ : NullableType, payload : NamedType) -> Expr {
+        root = @reader.inner(node);
+        if root is Token and root.text() == "nil" {
+            @module.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, @reader.result_destination(node)};
+        }
+        if root is Token {
+            isolated = @reader.isolated();
+            if isolated { @module.fail(node, "This contract requires an independent result."); }
+            field = @reader.words().is_field(root);
+            var = @reader.local(root.text().to_string());
+            locals = @reader.locals();
+            if var is Variable and not field { record_return(@reader, locals.[var.slot()], root); }
+            return @reader.nullable_value(node, typ);
+        }
+        if root is Tree and object_operator(root) {
+            value = @reader.objects().operator_view(root, typ, CallerResult{});
+            @reader.check_sources(root, value);
+            return value;
+        }
+        if root is Tree and root.label() == "array" {
+            return NullableValue{typ, @reader.object_value(root, payload, CallerResult{})};
+        }
+        if root is Tree and constructs_object(root) {
+            return NullableValue{typ, @reader.object_value(node, payload, nil)};
+        }
+        text = root is Tree and root.label() == "string";
+        if text and root is Tree and @module.literal_class(root, "String") == payload {
+            return NullableValue{typ, @reader.object_value(node, payload, CallerResult{})};
+        }
+        if root is Tree and root.label() == "call" { return self.nullable_call(root, typ); }
+        err.raise(@module.error(node, "Expected a stored nullable value or a constructed result."));
+    }
+}
+
+class FreshReturn {
+    @reader : RoutineReader
+    @type : ValueType
+
+    def init(@reader : RoutineReader, @type : ValueType) {}
+
+    def read(node : Syntax) -> Expr {
+        m = @reader.module();
+        typ = @type;
+        root = @reader.inner(node);
+        if typ is NullableType and root is Token and root.text() == "nil" {
+            m.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, CallerResult{}};
+        }
+        if root is Token { return self.leaf(root); }
+        expected = result_object(typ);
+        if expected is Nil { err.raise("Expected a concrete no_alias result."); }
+        if root is Tree { return self.expression(root, expected); }
+        err.raise(self.error(node, "Cannot prove that this value has independent storage."));
+    }
+    def leaf(token : Token) -> Expr {
+        value = @reader.leaf(token);
+        if not accepts_value(@reader.module().imports(), value.typ(), @type) {
+            err.raise(@reader.mismatch(token, @type, value.typ()));
+        }
+        name = token.text();
+        if value is Variable and self.can_return(value) {
+            record_return(@reader, @reader.locals().[value.slot()], token);
+            return @reader.coerce(token, value, @type);
+        }
+        if value is Variable and value.slot() < @reader.signature().params().size() {
+            err.raise(self.error(token, "Returning '${name}' would return the input itself."));
+        }
+        err.raise(self.error(token, "Cannot prove that '${name}' has independent storage."));
+    }
+    def can_return(value : Variable) -> bool {
+        if @reader.in_return_storage(value) { return true; }
+        if value.slot() < @reader.signature().params().size() { return false; }
+        planned = @reader.returns().local();
+        if planned is String and value.name() == planned { return true; }
+        slot = @reader.locals().[value.slot()];
+        return slot is LocalSlot and slot.movable();
+    }
+    def error(node : Syntax, title : String) -> Diagnostic {
+        advice = Advice{};
+        bindings = @reader.bindings();
+        inputs = bindings.inputs();
+        root = @reader.inner(node);
+        if inputs is RoutineInputs and root is Token {
+            at = inputs.source().definition(root.text().to_string());
+            if at is Location { advice.add("'${root.text()}' was defined here.", at); }
+        }
+        bindings.contract_note(advice, "This contract requires separate storage for the result.");
+        return Diagnostic{@reader.location(node), title, advice};
+    }
+
+    def expression(root : Tree, expected : NamedType) -> Expr {
+        if object_operator(root) {
+            value = @reader.objects().operator_view(root, expected, CallerResult{});
+            method = value.underlying();
+            use : Invocation? = nil;
+            if method is MethodCall { use = method.invocation(); }
+            if use is Invocation { self.require_independent(root, use.call()); }
+            else { err.raise(self.error(root, "Cannot determine the operator's contract.")); }
+            return @reader.coerce(root, value, @type);
+        }
+        if root.label() == "string" or root.label() == "array" {
+            value = @reader.object_value(root, expected, CallerResult{});
+            return @reader.coerce(root, value, @type);
+        }
+        range = root.label() == "range" or root.label() == "inclusive_range";
+        if constructs_object(root) or root.label() == "into" or range {
+            value = @reader.object_value(root, expected, CallerResult{});
+            original = value.underlying();
+            input = original is Variable and original.slot() < @reader.signature().params().size();
+            if input { err.raise(self.error(root, "The result shares storage with an input.")); }
+            return @reader.coerce(root, value, @type);
+        }
+        if root.label() != "call" {
+            err.raise(self.error(root, "This expression cannot supply an independent result."));
+        }
+        target = @reader.inner(root.children().[0]);
+        if target is Token { return self.function_call(root, target, expected); }
+        member = @reader.tree(target, "member");
+        owner = @reader.inner(member.children().[0]);
+        if not self.class_name(owner) { return self.member(root); }
+        value = @reader.object_value(root, expected, CallerResult{});
+        return @reader.coerce(root, value, @type);
+    }
+    def function_call(call : Tree, target : Token, expected : NamedType) -> Expr {
+        fn = @reader.module().lookup(call, @reader.name(target));
+        if fn is FieldFunction { return self.returned_record_call(call, @type); }
+        if fn is not AliasFreeFunction {
+            err.raise(self.error(call, "This call may return an input."));
+        }
+        typ = @type;
+        if typ is NullableType and fn.result() == typ {
+            return ReturnChecker{@reader}.nullable_call(call, typ);
+        }
+        value = @reader.object_value(call, expected, CallerResult{});
+        return @reader.coerce(call, value, typ);
+    }
+    def returned_record_call(site : Tree, typ : ValueType) -> Expr {
+        result = @reader.expression_in(site, CallerResult{});
+        if result.typ() == typ and @reader.forwarded_record(result) { return result; }
+        err.raise(@reader.error(site, "The returned field needs the declared input region."));
+    }
+    def class_name(node : Syntax) -> bool {
+        if node is Tree { return node.label() == "generic_type"; }
+        if node is not Token { return false; }
+        return @reader.words().is_class_name(node);
+    }
+
+    def member(call : Tree) -> Expr {
+        m = @reader.module();
+        member = @reader.tree(@reader.inner(call.children().[0]), "member");
+        parts = member.children();
+        receiver = @reader.expression(parts.[0]);
+        owner = nominal(@reader, call, receiver.typ());
+        name = @reader.name(parts.[2]);
+        args = call.children().[2];
+        nodes = @reader.argument_nodes(args);
+        lookup = MemberLookup{m, owner};
+        lookup.site() = parts.[2];
+        layout = m.selectors(owner);
+        if lookup.generic(layout, "${name}/${nodes.size()}") {
+            @reader.track_calls();
+            value = @reader.member_call(receiver, name, args, CallerResult{});
+            call_info = @reader.resolved(args, name);
+            if call_info is Nil { err.raise("Missing declared method for a generic return."); }
+            allowed = @reader.retention().allows_call(receiver, call_info.methods(), nodes, "ret");
+            if not allowed { self.require_independent(parts.[2], call_info); }
+            return @reader.coerce(call, value, @type);
+        }
+        group = contracts(m, lookup.group(layout, name, nodes.size()));
+        lhs = @reader.inner(parts.[0]);
+        result = @type;
+        made = lhs is Tree and constructs_object(lhs);
+        if receiver is PlacedResult and lhs is Tree and made and result is NamedType {
+            mapped = @reader.objects().view_receiver(lhs, receiver, result, group);
+            if mapped is Expr { return self.mapped_call(call, mapped, name, args); }
+        }
+        if receiver is PlacedResult and owner == @type {
+            fresh = receiver.value();
+            simple = fresh is Construction and fresh.slot().signature().reference_inputs() == 0;
+            shared = simple and returns_receiver(@reader, group);
+            if shared { receiver = ReturnedReceiver{fresh, CallerResult{}}; }
+        }
+        if receiver is PlacedResult and receiver.value() is Construction { @reader.track_calls(); }
+        if result is ReceiverType and receiver is Receiver { @reader.track_calls(); }
+        value = @reader.member_call(receiver, name, args, CallerResult{});
+        forwarded = @reader.permitted(receiver, name, nodes, "ret");
+        actual = @reader.resolved(args, name);
+        if actual is ResolvedCall and actual.fields() is Array[String] { forwarded = true; }
+        for method in group {
+            if forwarded { break; }
+            source = method.source();
+            if source is not Tree { err.raise("The returned field needs its caller's storage."); }
+            decl = MethodDecl{@reader.tree(source, "method")};
+            clause = decl.regions(@reader);
+            rules = clause.rules();
+            if rules is RegionRules and not mentions(decl.term(@reader), "ret") { continue; }
+            check_no_alias(@reader, parts.[2], source);
+        }
+        if value.typ() == @type { return value; }
+        if result is ReceiverType and @reader.objects().forwards_self(receiver, actual) {
+            return ObjectView{value, result};
+        }
+        nullable = result is NullableType and result.element() == value.typ();
+        if nullable { return @reader.coerce(call, value, @type); }
+        err.raise(@reader.error(call, "Incompatible returned object layout."));
+    }
+    def require_independent(site : Syntax, call : ResolvedCall) {
+        for arm in call.contracts(@reader.module()) {
+            check_no_alias(@reader, site, arm.source());
+        }
+    }
+    def mapped_call(call : Tree, rec : Expr, name : String, args : Syntax) -> Expr {
+        result = @reader.member_call(rec, name, args, CallerResult{});
+        return @reader.coerce(call, result, @type);
+    }
+
+}
+
+class ReturnedReceiver extends PlacedResult {
+
+    def region_path() -> String? { return "ret"; }
+
+}

@@ -1,0 +1,17 @@
+class Item {}
+class Base {
+
+    def store(value : Item) {} ~> { self holds value }
+
+}
+class Strict extends Base {
+
+    def store(value : Item) {} ~> no_alias
+
+}
+class Bad extends Strict {
+    @saved : Item?
+
+    def store(value : Item) { @saved = value; } ~> { self holds value }
+
+}

@@ -1,0 +1,12 @@
+class InitBase {
+    def init() {}
+    def Self.new() -> Self { return Self{}; }
+}
+class IntoBase {
+    def init(value : i32) {}
+    def Self.make() -> Self { return 1 into Self; }
+}
+class NamedBase {
+    def init() {}
+    def copy() -> Self { return Self.new(); }
+}

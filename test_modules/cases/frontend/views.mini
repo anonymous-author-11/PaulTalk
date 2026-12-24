@@ -1,0 +1,12 @@
+import ir.type_test, io;
+
+class LineWriter extends IRWriter {
+
+    def <<(source : Text) -> Self {
+        IO.print("write:${source.to_string()}");
+        return self;
+    }
+}
+
+def type_of(expr : Expr) -> ValueType { return expr.typ(); }
+def stored_type(view : ObjectView) -> NamedType { return view.typ(); }

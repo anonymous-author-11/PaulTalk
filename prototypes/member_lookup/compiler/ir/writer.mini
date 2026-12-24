@@ -1,0 +1,60 @@
+import ir.constants;
+import catalog.Catalog;
+import keyed.set.Set;
+
+class IRWriter extends UTF8Writer {
+    @constants : StaticTypes
+    @functions : Array[IRFunction]
+    @runtime_types : Catalog[String]
+    @calls : Bool
+    @uses_nil : Bool
+    getters @constants, @functions, @runtime_types, @calls, @uses_nil
+
+    def init(@output : Writer[u8], @constants : StaticTypes) {
+        @functions = [];
+        @runtime_types = Catalog{};
+        @calls = false;
+        @uses_nil = false;
+    }
+
+    def mark_call() { @calls = true; }
+    def use_nil() { @uses_nil = true; }
+
+    def require_type(symbol : String) {
+        @runtime_types.intern(symbol);
+    }
+    def declare_type(symbol : String, declared : Set[String]) {
+        if declared.insert(symbol) {
+            self << "\"mid.external_typedef\"() {class_name = \"${symbol}\"} : () -> ()\n";
+        }
+    }
+
+    def flag(name : String, value : Bool) {
+        self << name << " = arith.constant ";
+        if value { self << "true\n"; }
+        else { self << "false\n"; }
+    }
+
+    def pointer_types(count : i32) {
+        if count == 0 { return; }
+        self << "!ptr";
+        for i in 1..count { self << ", !ptr"; }
+    }
+}
+
+class IRFunction {
+
+    abstract def emit(out : IRWriter)
+
+}
+
+def emit_spelling(text : String, out : TextWriter) { out.write(text); }
+
+def escape_symbol(name : String) -> String {
+    for i in 0..name.byte_length() {
+        byte = name.byte_at(i);
+        if byte != ('\\' as u8) and byte != ('"' as u8) { continue; }
+        return name.replace("\\", "\\5C").replace("\"", "\\22");
+    }
+    return name.copy();
+}

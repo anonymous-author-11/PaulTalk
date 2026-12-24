@@ -1,0 +1,25 @@
+import ranking;
+
+class Ordered[K] extends Ranked[K] {}
+
+class Prefer[K] {
+    @source : Ranking[K]
+    forwards @source
+
+    def init(@source : Ranking[K])
+    def rank() -> i32 where K <: Hashable { return 8; }
+
+}
+
+items = Ranked[i32]{Ranking[i32]{}};
+print(Ordered[i32]{Ranking[i32]{}}.both());
+print(items.rank());
+print(Ranked[Marker]{Ranking[Marker]{}}.rank());
+keys = Keys[i32]{Ranking[Pair[i32, i32]]{}};
+print(keys.rank());
+print(Keys[Marker]{Ranking[Pair[Marker, i32]]{}}.rank());
+print(keys.tag());
+print(items.score(3));
+print(items.weight[i32]());
+print(Prefer[i32]{Ranking[i32]{}}.rank());
+print(Prefer[Marker]{Ranking[Marker]{}}.rank());

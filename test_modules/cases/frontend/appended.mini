@@ -1,0 +1,18 @@
+import append, io;
+
+class MarkedWriter extends StringTextWriter {
+
+    def init() { @output = String{}; }
+
+    def <<(source : Text) -> Self {
+        IO.print("override");
+        return self;
+    }
+}
+
+dest = String{};
+writer = TextWriter{dest};
+append(writer, "ab");
+append(writer, "cd");
+IO.print(dest);
+append(MarkedWriter{}, "x");

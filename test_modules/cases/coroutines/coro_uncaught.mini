@@ -1,0 +1,9 @@
+import io;
+
+class ReportedError extends Exception {
+
+    def report() { IO.print("exception root reached report"); }
+
+}
+
+yield(ReportedError{});

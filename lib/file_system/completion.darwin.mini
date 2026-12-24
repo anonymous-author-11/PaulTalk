@@ -1,0 +1,129 @@
+import file_io, posix, transfer_state;
+
+no_export file_io, posix;
+no_export aio_read, aio_write, aio_error, aio_return, aio_cancel;
+no_export kqueue, kevent, fcntl, close, ptalk_errno, file_poll;
+
+extern def aio_read(block : Buffer[i64]) -> i32
+extern def aio_write(block : Buffer[i64]) -> i32
+extern def aio_error(block : Buffer[i64]) -> i32
+extern def aio_return(block : Buffer[i64]) -> i64
+extern def aio_cancel(handle : i32, block : Buffer[i64]) -> i32
+extern def kqueue() -> i32
+extern def kevent(
+    queue : i32, changes : Buffer[i64], count : i32,
+    events : Buffer[i64], capacity : i32, timeout : Buffer[i64]
+) -> i32
+extern def fcntl(handle : i32, command : i32, value : i32) -> i32
+extern def close(handle : i32) -> i32
+extern def ptalk_errno() -> i32
+
+def file_setup(control : i64) -> i32 {
+    if native_words(control).[5] != 0 { return 0; }
+    queue = kqueue();
+    if queue < 0 { return ptalk_errno(); }
+    // Darwin's AIO notification requires a positive queue descriptor.
+    if queue == 0 {
+        queue = fcntl(0, 0, 1);
+        code = ptalk_errno();
+        close(0);
+        if queue < 0 { return code; }
+    }
+    if fcntl(queue, 2, 1) < 0 {
+        code = ptalk_errno();
+        close(queue);
+        return code;
+    }
+    native_words(control).[5] = queue as i64;
+    return 0;
+}
+
+def file_dispose(control : i64) -> i32 {
+    queue = native_words(control).[5];
+    if queue == 0 { return 0; }
+    return file_handle_close(queue);
+}
+
+def transfer_create(control : i64, offset : i64, count : i32, writing : bool) -> i64 {
+    address = transfer_storage(control, count, 80, writing);
+    owner = native_words(control);
+    state = native_words(address);
+    // Darwin aiocb: fd, offset, buffer, length, priority, sigevent, opcode.
+    block = native_words(state.[6]);
+    block.[0] = owner.[0];
+    block.[1] = offset;
+    block.[2] = state.[7];
+    block.[3] = count as i64;
+    return address;
+}
+
+def transfer_submit(address : i64) {
+    state = native_words(address);
+    block = native_words(state.[6]);
+    state.[5] = native_words(state.[0]).[5];
+    // SIGEV_KEVENT = 4; sigev_signo contains the queue, sigev_value our transfer.
+    block.[5] = (state.[5] << 32) bit_or 4;
+    block.[6] = address;
+    status = 0;
+    if state.[4] != 0 { status = aio_write(block); }
+    else { status = aio_read(block); }
+    if status != 0 { transfer_done(address, 0, ptalk_errno()); }
+}
+
+def direct_io(file : i64, offset : i64, data : Buffer[u8], size : i32, writing : bool) -> i32 {
+    return posix_direct(file, offset, data, size, writing);
+} ~> no_alias
+
+def transfer_block(address : i64) {
+    state = native_words(address);
+    offset = native_words(state.[6]).[1];
+    file_transfer(address, offset);
+}
+
+def file_poll(control : i64, wait : bool) {
+    events = Buffer[i64]{128};
+    queue = native_words(control).[5] as i32;
+    count = 0;
+    if wait { count = kevent(queue, nil, 0, events, 32, nil); }
+    else {
+        timeout = Buffer[i64]{2};
+        count = kevent(queue, nil, 0, events, 32, timeout);
+    }
+    if count < 0 {
+        code = ptalk_errno();
+        if code == 4 { return; }
+        err.raise(FSErr{"wait for file completion", code});
+    }
+    for i in 0..count {
+        address = events.[i * 4 + 3];
+        state = native_words(address);
+        block = native_words(state.[6]);
+        code = aio_error(block);
+        result = aio_return(block);
+        if result < 0 { result = 0 as i64; }
+        transfer_done(address, result, code);
+    }
+}
+
+def transfer_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[3] == -1 { return false; }
+    if state.[3] == 0 { file_poll(state.[0], false); }
+    return state.[3] != 0;
+}
+
+def transfer_wait(address : i64) {
+    state = native_words(address);
+    while state.[3] == 0 { file_poll(state.[0], true); }
+}
+
+def transfer_cancel(address : i64) {
+    state = native_words(address);
+    if state.[3] != 0 { return; }
+    aio_cancel(native_words(state.[0]).[0] as i32, native_words(state.[6]));
+}
+
+def transfer_dispose(address : i64) -> i32 {
+    native_free(address);
+    return 0;
+}

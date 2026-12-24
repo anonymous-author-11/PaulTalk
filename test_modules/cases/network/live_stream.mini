@@ -1,0 +1,97 @@
+import http.server, http.client, io.pipe;
+
+def publish(listener : TcpListener) {
+    taking output = Connection{listener.accept()} {
+        request = output.request();
+        IO.print(request.target());
+        output.head("200 OK", "text/event-stream", "Transfer-Encoding: chunked\r\n");
+        output.stream().write_from("5\r\ndata:\r\n8\r\n 12345\n\n\r\n0\r\n\r\n".bytes());
+    }
+}
+
+def listen(port : i32) {
+    url = URL{"http://127.0.0.1:${port}?cpu"};
+    taking source = EventSource{url} {
+        events = source.events();
+        sample = events.next();
+        IO.print(sample is String and sample == "12345");
+        IO.print(events.next() is Nil);
+    }
+}
+
+// Keep the first body pending until the second request has arrived.
+def answer(listener : TcpListener) {
+    taking first = Connection{listener.accept()} {
+        first.request();
+        first.head("200 OK", "text/plain", "Content-Length: 1\r\n");
+        reply(listener);
+        first.stream().write(65);
+    }
+}
+
+def reply(listener : TcpListener) {
+    taking second = Connection{listener.accept()} {
+        second.request();
+        second.send("200 OK", "text/plain", "B");
+    }
+}
+
+def overlap(port : i32) {
+    client = Client{};
+    url = URL{"http://127.0.0.1:${port}/"};
+    limit = Timer{4000};
+    taking a = client.get(url, "text/plain", limit), b = client.get(url, "text/plain", limit) {
+        if b.body().required() != 66 { err.raise("Wrong second response."); }
+        if a.body().required() != 65 { err.raise("Lost the first response."); }
+        if a.body().next() is not Nil { err.raise("Read beyond content length."); }
+    }
+}
+
+def relay(listener : TcpListener, target : Output) {
+    taking socket = listener.accept() into Stream {
+        target.drain(socket);
+        target.close();
+    }
+}
+
+def verify(input : Input, expected : String) {
+    for byte in expected.bytes() {
+        actual = input.next();
+        if actual is Nil or actual != byte { err.raise("Wrong byte."); }
+    }
+}
+
+def exchange(port : i32, input : Input) {
+    taking source = TcpSocket{"127.0.0.1", port} into Stream {
+        for value in ["data: 12345\n\n", "data: 2\n\n"] {
+            source.write_from(value.bytes());
+            // The second write and EOF both depend on delivery of the first event.
+            verify(input, value);
+        }
+    }
+    IO.print(input.next() is Nil);
+}
+
+def records() {
+    bytes = "data: α\r\ndata: β\r\rdata: incomplete".bytes();
+    source = LimitedReader[u8].from(bytes.iterator(), bytes.size() as i64);
+    events = EventReader{source};
+    value = events.next();
+    IO.print(value is String and value == "α\nβ");
+    IO.print(events.next() is Nil);
+    short = LimitedReader[u8].from("x".bytes().iterator(), 2);
+    begin short.skip(2) with err (e : Exception) => { IO.print(e is IOError); };
+}
+
+taking listener = TcpListener{"127.0.0.1", 0}, loop = EventLoop{}, pipe = Pipe{} {
+    begin publish(listener) with sched loop;
+    begin listen(listener.local_port()) with sched loop;
+    loop.run_until(Timer{5000});
+    begin answer(listener) with sched loop;
+    begin overlap(listener.local_port()) with sched loop;
+    loop.run_until(Timer{5000});
+    begin relay(listener, pipe.output()) with sched loop;
+    begin exchange(listener.local_port(), pipe.input()) with sched loop;
+    loop.run_until(Timer{5000});
+}
+records();

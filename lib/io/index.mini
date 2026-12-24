@@ -1,23 +1,24 @@
-import core;
-import input;
-import native;
-import output;
-import writer;
+import core, array, input.Input, native, output.Output;
+import error;
 
-no_export input, native, output, writer;
+no_export native;
 
-// extern def snprintf(buf : Buffer[i8], n_bytes : i32, fmt_str : Buffer[i8], str : Buffer[i8])
-// extern def puts(str : Buffer[i8])
+// extern def snprintf(buf : Buffer[u8], n_bytes : i32, fmt_str : Buffer[u8], str : Buffer[u8])
+// extern def puts(str : Buffer[u8])
 
 class IO {
-    def Self.stdin() -> Iterator[i8] { return Input{stdin_handle()}; }
-    def Self.stdout() -> Writer[i8] { return Output{stdout_handle()}; }
-    def Self.stderr() -> Writer[i8] { return Output{stderr_handle()}; }
+
+    def Self.stdin() -> Iterator[u8] { return Input{stdin_handle()}; }
+    def Self.stdout() -> Writer[u8] { return Output{stdout_handle()}; }
+    def Self.stderr() -> Writer[u8] { return Output{stderr_handle()}; }
 
     def Self.print(x : i8) {
         print(x);
     }
-    def Self.print(x : i16) { print(x as i32); }
+
+    def Self.print(x : u8) { print(x); }
+    def Self.print(x : i16) { print(x); }
+
     def Self.print(x : i32) {
         print(x);
     }
@@ -27,11 +28,13 @@ class IO {
     def Self.print(x : u32) {
         print(x as i64);
     }
-    def Self.print(x : u16) { print(x as i32); }
+
+    def Self.print(x : u16) { print(x); }
+
     def Self.print(x : f64) {
         print(x);
     }
-    def Self.print(x : Bool) {
+    def Self.print(x : bool) {
         if x { print("true"); }
         else { print("false"); }
     }
@@ -41,8 +44,8 @@ class IO {
     def Self.print(x : String) {
         print(x);
     }
-    def Self.print(x : StringView) {
-        print(x into String);
+    def Self.print(x : Text) {
+        print(x.to_string());
     }
     def Self.print(x : Character){
         str = String{4};

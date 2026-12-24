@@ -1,0 +1,4 @@
+def reexported() -> i32 { return 8; }
+
+alias ReexportedNum = i32;
+class Shared { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }

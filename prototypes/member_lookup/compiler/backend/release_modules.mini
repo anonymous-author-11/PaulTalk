@@ -1,0 +1,75 @@
+import backend.optimization;
+import digest.sha256;
+import text.output;
+import backend.module_workers;
+import backend.module_passes;
+
+// Simplify each module with its layout helpers before linking the runtime.
+// The published bitcode remains reusable across executable links.
+class ReleaseModules {
+    @tools : Toolchain
+    @target : Target
+    @directory : Path
+    @wrappers : Path
+
+    def init(@tools : Toolchain, @target : Target, @directory : Path, @wrappers : Path) {}
+
+    def Self.new(tools : Toolchain, target : Target, directory : Path) -> Self {
+        wrappers = tools.home() / "data_files" / "wrappers.ll";
+        hash = SHA256{};
+        TextWriter{hash} << target.triple() << "\0" << target.layout() << "\0";
+        hash << SHA256.digest(wrappers) << SHA256.digest(tools.path("opt"));
+        hash << SHA256.digest(tools.path("llvm-link"));
+        cache = directory / "release_modules" / hash.hex();
+        FileSystem.create_dirs(cache);
+        result = Self{tools, target, cache, cache / "wrappers.bc"};
+        result.prepare_wrappers(wrappers);
+        return result;
+    }
+
+    def prepare_wrappers(source : Path) {
+        if FileSystem.exists(@wrappers) { return; }
+        taking stage = TempDir{@directory}, ctx = LLVMContext{}, module = ctx.open(source) {
+            module.target(@target.triple(), @target.layout());
+            output = stage.path() / "wrappers.bc";
+            module.save(output);
+            FileSystem.publish_if_absent(output, @wrappers);
+        }
+    }
+
+    def entry(source : Path) -> Path { return @directory / source.basename(); }
+
+    def compile(inputs : Indexed[String], jobs : i32, work : Path) {
+        pending = [] of String;
+        for input in inputs {
+            if not FileSystem.exists(@directory / Path{input}.basename()) { pending.append(input); }
+        }
+        workers = ModuleWorkers{@tools, @target, @directory};
+        workers.run("prepare-modules", pending, jobs, work);
+    }
+    def publish(source : Path, passes : ModulePasses) {
+        dest = self.entry(source);
+        if FileSystem.exists(dest) { return; }
+        taking stage = TempDir{@directory} {
+            result = stage.path() / "module.bc";
+            passes.prepare(source, result);
+            FileSystem.publish_if_absent(result, dest);
+        }
+    }
+}
+
+def prepare_modules(args : Array[String]) {
+    worker = ModuleWorkers.from_arguments(args);
+    (tools, target, directory) = (worker.tools(), worker.target(), worker.directory());
+    wrappers = directory / "wrappers.bc";
+    modules = ReleaseModules{tools, target, directory, wrappers};
+    inputs = FileSystem.read(args.[6]).split("\0");
+    taking machine = TargetMachine{target, 2} {
+        passes : ModulePasses = ToolPasses{tools, target, wrappers};
+        if machine.handle() != 0 {
+            configure_llvm(ModulePasses.flags());
+            passes = LibraryPasses{target, wrappers, machine};
+        }
+        for input in inputs { modules.publish(Path{input.to_string()}, passes); }
+    }
+}

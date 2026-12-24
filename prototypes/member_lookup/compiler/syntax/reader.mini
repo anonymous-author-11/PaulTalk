@@ -1,0 +1,178 @@
+import lr.parser;
+
+alias Nodes = Array[Syntax];
+
+class SyntaxReader {
+    @source : Source
+    @grammar : Grammar
+    getters @source, @grammar
+
+    def init(@source : Source, @grammar : Grammar) {}
+
+    def fail(node : Syntax, message : String) {
+        if node.end() > @source.text().byte_length() {
+            err.raise("While compiling ${@source.name()}: ${message}");
+        }
+        err.raise(@source.error(node.start(), node.end(), message));
+    } ~> no_alias
+
+    def tree(node : Syntax, label : String) -> Tree {
+        if node is Tree { if node.label() == label { return node; } }
+        if node is Tree { self.fail(node, "Expected '${label}', found '${node.label()}'."); }
+        self.fail(node, "Expected '${label}', found a token.");
+    }
+
+    def inner(node : Syntax) -> Syntax {
+        while node is Tree {
+            if node.children().size() != 1 { return node; }
+            node = node.children().[0];
+        }
+        return node;
+    }
+
+    def spelling(node : Syntax) -> String {
+        token = self.inner(node);
+        if token is Token { return token.text().to_string(); }
+        if token is Tree { self.fail(token, "Expected one token, found '${token.label()}'."); }
+        self.fail(node, "Expected a single token.");
+    }
+
+    def name(node : Syntax) -> String {
+        leaf = self.inner(node);
+        if leaf is Token {
+            kind = @grammar.symbols().[leaf.symbol()];
+            if kind == "ID" or kind == "TYPE" { return leaf.text().to_string(); }
+        }
+        self.fail(node, "Expected a name in scalar module.");
+    }
+
+    def target_name(node : Syntax) -> String {
+        target = self.inner(node);
+        if target is Token and @grammar.symbols().[target.symbol()] == "FIELD" {
+            return target.text().to_string();
+        }
+        return self.name(target);
+    }
+
+    def comma_list(node : Syntax, first : String, more : String) -> Array[Syntax] {
+        values = [] of Syntax;
+        while node is Tree and node.label() == more {
+            values.append(node.children().[2]);
+            node = node.children().[0];
+        }
+        values.append(self.tree(node, first).children().[0]);
+        return values.reverse();
+    }
+
+    def argument_nodes(list : Syntax) -> Nodes {
+        if list is Tree and list.label() == "expressions" {
+            return self.comma_list(list.children().[0], "one_expression", "more_expressions");
+        }
+        self.tree(list, "no_expressions");
+        return [] of Syntax;
+    }
+
+    def parameter_nodes(node : Syntax, method : Bool) -> Array[Syntax] {
+        if node is Tree and node.label() == "no_parameters" { return [] of Syntax; }
+        if node is Tree and node.label() == "no_method_parameters" { return [] of Syntax; }
+        label = "parameters";
+        first = "first_parameter";
+        more = "more_parameters";
+        if method { label = "method_parameters"; }
+        if method { first = "first_method_parameter"; }
+        if method { more = "more_method_parameters"; }
+        list = self.tree(node, label).children().[0];
+        return self.comma_list(list, first, more);
+    }
+
+    def tuple_items(node : Syntax) -> Nodes {
+        parts = self.tree(self.inner(node), "tuple_literal").children();
+        rest = self.comma_list(parts.[3], "one_expression", "more_expressions");
+        items = Array[Syntax]{rest.size() + 1};
+        return items.append(parts.[1]).extend(rest);
+    }
+
+    def tuple_binding(stmt : Tree) -> TupleBinding {
+        targets = self.tuple_items(stmt.children().[0]);
+        source = self.inner(stmt.children().[2]);
+        if source is Tree and source.label() == "tuple_literal" {
+            items = self.tuple_items(source);
+            if items.size() != targets.size() { self.fail(stmt, "Tuple arity mismatch."); }
+            return TupleBinding{targets, source, items};
+        }
+        return TupleBinding{targets, source, nil};
+    }
+
+    def statements(node : Syntax) -> Array[Syntax] {
+        result = [] of Syntax;
+        if node is Tree and node.label() == "resource_block" { node = node.children().[0]; }
+        if node is Tree and node.label() == "next_resource" { return result.append(node); }
+        if node is Tree and node.label() == "block" { node = node.children().[1]; }
+        if node is Tree { if node.label() == "no_statements" { return result; } }
+        list = self.tree(node, "statements").children().[0];
+        while list is Tree {
+            if list.label() == "first_statement" { break; }
+            more = self.tree(list, "more_statements").children();
+            result.append(more.[1]);
+            list = more.[0];
+        }
+        result.append(self.tree(list, "first_statement").children().[0]);
+        return result.reverse();
+    }
+
+    def handler_clauses(node : Syntax) -> Array[Tree] {
+        clauses = [] of Tree;
+        while node is Tree and node.label() == "bindings" {
+            clauses.append(node);
+            node = node.children().[0];
+        }
+        clauses.append(self.tree(node, "binding"));
+        return clauses.reverse();
+    }
+}
+
+class TupleBinding {
+    @targets : Nodes
+    @source : Syntax
+    @items : Nodes?
+    getters @targets, @source, @items
+
+    def init(@targets : Nodes, @source : Syntax, @items : Nodes?) {}
+
+    def input(i : i32) -> Syntax? {
+        items = @items;
+        if items is Nodes { return items.[i]; }
+        return nil;
+    }
+}
+
+def mentions(node : Syntax, name : String) -> Bool {
+    if node is Token { return node.text() == name; }
+    if node is not Tree { return false; }
+    for child in node.children() { if mentions(child, name) { return true; } }
+    return false;
+}
+
+def fresh_literal(node : Syntax) -> Bool {
+    return node is Tree and (node.label() == "array" or node.label() == "string");
+}
+
+def constructs_object(node : Tree) -> Bool {
+    label = node.label();
+    return label == "construct" or label == "construct_generic" or label == "construct_self"
+        or label == "construct_qualified";
+}
+
+def scalar_operator(label : Text) -> Bool {
+    return label == "negative" or label == "not" or label == "is" or label == "is_not"
+        or label == "and" or label == "or" or label == "equal" or label == "not_equal"
+        or label == "less" or label == "less_equal"
+        or label == "greater" or label == "greater_equal"
+        or label == "add" or label == "subtract" or label == "multiply" or label == "divide"
+        or label == "modulo" or label == "bit_and" or label == "bit_or" or label == "bit_xor"
+        or label == "shift_left" or label == "shift_right";
+}
+
+def resource_binding(label : Text) -> Bool {
+    return label == "resource_statement" or label == "next_resource";
+}

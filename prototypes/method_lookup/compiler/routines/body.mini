@@ -1,0 +1,3688 @@
+import declarations.module;
+import ir.buffer;
+import calls.callback;
+import literals.numbers;
+import strings.value.StringLiteral;
+import ir.iteration;
+import calls.handler;
+import calls.projected;
+import frames.layout;
+import frames.results.fields;
+import frames.constructor;
+import calls.members;
+import routines.resources;
+import routines.storage.uses;
+import handlers.installation;
+import handlers.owner;
+import routines.contracts.declarations;
+import routines.contracts.returned_fields;
+import calls.lookup;
+import calls.inference;
+import routines.storage.placement;
+import routines.storage.locals;
+import routines.storage.initializer;
+import routines.storage.factory_fields;
+import ir.tuple;
+import ir.type_test;
+
+class BodyReader extends CallbackReader {
+    @module : ModuleReader
+    @signature : Signature
+    @returns : RoutineResult
+    @bindings : LocalBindings
+    @locals : Array[Variable]
+    @assigned : Array[Bool]?
+    @owner : ClassDef?
+    @stopped : Bool
+    @isolated : Bool
+    @temporary : Destination?
+    regions { @source == @module.source, @grammar == @module.grammar }
+    getters @module, @signature
+
+    def init(@module : ModuleReader, @signature : Signature, @owner : ClassDef?) {
+        @returns = RoutineResult{};
+        (@source, @grammar) = (@module.source(), @module.grammar());
+        @bindings = LocalBindings{};
+        @locals = [];
+        @stopped = false;
+        @isolated = false;
+        if not @signature.has_receiver() or @signature.name() != "init" { return; }
+        owner = @owner;
+        if owner is Nil { err.raise("Missing initializer class."); }
+        fields = owner.fields();
+        assigned = Array[Bool]{fields.size()};
+        for field in fields {
+            implicit = field is TypeSlot or field is RegionField;
+            assigned.append(implicit or field.typ() is NullableType);
+        }
+        @assigned = assigned;
+    }
+
+    abstract def expression(node : Syntax) -> Expr
+
+    def expression_in(node : Syntax, storage : Destination) -> Expr {
+        previous = @temporary;
+        @temporary = storage;
+        value = self.expression(node);
+        @temporary = previous;
+        return value;
+    }
+
+    abstract def returned_job(node : Syntax, fn : JobFactory) -> Expr
+    abstract def call(node : Tree, expected : ValueType?) -> Expr
+    abstract def callback_call(fn : Expr, member : Tree, args : Syntax) -> Expr
+    abstract def object_value(node : Syntax, typ : NamedType, dest : Destination?) -> Expr
+    abstract def index_view(node : Tree, typ : ValueType, dest : Destination) -> Expr
+    abstract def member_call(rec : Expr, name : String, args : Syntax, dest : Destination?) -> Expr
+    abstract def getter_call(rec : Expr, m : SelectedMember, dest : Destination?) -> GetterCall
+    abstract def projected_return(node : Syntax, typ : ValueType, binding : Projection) -> Expr
+    abstract def forwards_call(node : Syntax) -> Bool
+    abstract def permitted(rec : Expr, name : String, args : Nodes, result : String) -> Bool
+    abstract def construct(node : Syntax, result : NamedType, value_inputs : Bool) -> Result
+    abstract def stored_record(node : Tree, field : Variable) -> Construction?
+    abstract def field_record(node : Tree, made : Construction, dest : Destination) -> Expr?
+    abstract def retains_inputs(path : String, inputs : Array[Expr]) -> Bool
+    abstract def result_destination(node : Syntax) -> Destination
+    abstract def for_loop(node : Tree, outer : ControlScope?) -> Statement
+    abstract def fresh_error(node : Tree) -> Expr
+    abstract def handler_call(effect : HandlerType, name : String, call : Tree) -> Statement
+    abstract def installed_value(site : Syntax, expected : NamedType) -> Expr
+    abstract def set_member(call : Tree, value : Syntax) -> Statement
+    def is_entry() -> Bool { return false; }
+
+    def read(node : Syntax) -> Routine {
+        if node is Tree { return self.body(node); }
+        field = self.named_field(node, self.owner().fields());
+        if node is SetterName {
+            param = @signature.params().[0];
+            body = [FieldStore{field, param, false}, Exit{nil}] of Statement;
+            return Routine{@signature, @signature.params(), body};
+        }
+        if field.typ().width() == 0 {
+            parent = inherited_contract(@module, self.owner(), @signature);
+            if parent is Tree { self.check_getter(node, field, parent); }
+        }
+        sig = @signature;
+        value : Expr = field;
+        if sig is GetterOverride {
+            value = ObjectView{field, nominal(self, node, sig.base().result())};
+        }
+        return Routine{sig, @locals, [Exit{value}] of Statement};
+    }
+
+    def body(decl : Tree) -> Routine {
+        @bindings.start(@signature.handlers());
+        literal = decl.label() == "function_literal";
+        block = decl.children().[-1];
+        if not literal { block = decl.children().[8]; }
+        if @signature.has_context() {
+            block = self.tree(MethodDecl{decl}.body(), "body").children().[0];
+            self.assume_bounds(decl);
+        }
+        stmts = self.statements(block);
+        if @assigned is Nil { @bindings.enter(RoutineInputs{block}); }
+        else { @bindings.enter(InitializerInputs{block}); }
+        @returns.prepare(@module, decl, @signature, stmts, @owner);
+        sig = @signature;
+        result = sig.result();
+        @isolated = sig is AliasFreeFunction or sig is EffectFunction;
+        if sig is LiteralSignature and sig.independent() { @isolated = true; }
+        @isolated = @isolated or @returns.fields() is not Nil;
+        if @signature.has_context() {
+            @isolated = checks_no_alias(@module, self.owner(), @signature, decl);
+            term = MethodDecl{decl}.term(self);
+            if term is Tree and term.label() == "no_contract" { term = self.method_contract(term); }
+            init = sig.name() == "init" and RegionClause{self, term}.all_alias();
+            if init { @temporary = ReceiverResult{}; }
+            explicit = term is Tree and term.label() == "contract";
+            checked = @isolated or explicit or @returns.declared_result();
+            checked = checked or result.region_type() is TypeParameter;
+            if checked { @bindings.allow(self.permissions(decl, term)); }
+            implicit = not @isolated and term is Tree and term.label() == "no_contract";
+            implicit = implicit and sig.name() != "init";
+            implicit = implicit and (sig.has_receiver() or sig.reference_inputs() > 0);
+            if implicit { @bindings.default_contract(); }
+        }
+        if not sig.has_context() and not literal and not sig.independent_inputs() {
+            clause = decl.children().[9];
+            implicit = clause is Tree and clause.label() == "no_contract";
+            if implicit { @bindings.default_contract(); }
+        }
+        if sig is EffectFunction or sig is AliasFreeFunction {
+            changed = SwissSet[String]{};
+            assigned_names(@module, block, changed);
+            rules = [] of RegionRelation;
+            if sig is EffectFunction { rules = sig.effects().copy(); }
+            capture_permissions(@module, sig, rules);
+            @bindings.allow(Permissions{rules, changed});
+            local = @returns.local();
+            if sig.allocates_buffer() and local is String { @bindings.bind_storage(local, "ret"); }
+        }
+        if @signature.is_self_factory() and self.owner().region_count() > 1 {
+            term = MethodDecl{decl}.term(self);
+            implicit = term is Tree and term.label() == "no_contract";
+            valid = implicit and has_object_input(@signature);
+            valid = valid or @signature.separate_factory();
+            if not valid { self.fail(decl, "Separate destinations required for factory locals."); }
+        }
+        returns = not @signature.result().is_void();
+        if @assigned is not Nil and returns { self.fail(decl, "init must return void."); }
+        for param in @signature.params() {
+            slot = self.slot(param.name(), param.slot(), param.typ());
+            if slot is LocalSlot and @isolated and not param.typ().is_value() { slot.unknown(); }
+            @locals.append(slot);
+        }
+        @bindings.variables().extend(@signature.params());
+        scope : RoutineScope? = nil;
+        retry = @temporary is ExpressionRegion;
+        if retry { @isolated = true; }
+        first_call = @module.calls().size();
+        first_job = @module.jobs().size();
+        initial = @assigned;
+        if initial is Array[Bool] { initial = initial.copy(); }
+        separate = @isolated and result_object(result) is NamedType;
+        private = private_routine(@signature) or (not literal and (retry or separate));
+        private = private or @signature is InferredLiteral;
+        if private or (literal and @isolated and scalar_result(result)) {
+            scope = RoutineScope{nil, @bindings.routine_region()};
+            @temporary = scope.storage();
+        }
+        if @signature.separate_factory() {
+            field = factory_field(self, @module, stmts);
+            if field is Destination { scope = nil; }
+            else { scope = RoutineScope{nil, @bindings.routine_region()}; }
+            if scope is RoutineScope { @temporary = scope.storage(); }
+            else { @temporary = field; }
+        }
+        body = Array[Statement]{stmts.size() + 1};
+        for param in @signature.params() {
+            if not param.name().starts_with("@") { continue; }
+            if not sig.has_receiver() { self.fail(decl, "Field parameter needs a receiver."); }
+            body.append(self.store_field(decl, param.name(), param));
+        }
+        for (i, stmt) in stmts.enumerate() {
+            last = literal and not @returns.returned() and i == stmts.size() - 1;
+            last = last and stmt is Tree and stmt.label() == "expression_statement";
+            expr = stmt;
+            if last and stmt is Tree { expr = self.inner(stmt.children().[0]); }
+            if last and expr is Tree and expr.label() == "call" { last = not self.raises(expr); }
+            if last and returns { @returns.mark_return(); }
+            if last { body.append(callback_result(self, expr, result)); }
+            if last { continue; }
+            body.append(self.statement(stmt, scope));
+        }
+        if returns and not @returns.returned() { self.fail(decl, "Expected a return statement."); }
+        self.check_initialized(decl);
+        self.check_returns();
+        self.resolve_buffers();
+        inputs = @bindings.inputs();
+        scratch = inputs is RoutineInputs and inputs.uses_scratch();
+        if scope is Nil and (@temporary is ExpressionRegion or scratch) {
+            // The first pass found an allocation with no outward destination.
+            // Recheck with private storage and require non-retaining calls throughout.
+            @module.discard_calls(first_call, first_job);
+            @assigned = initial;
+            @locals = [];
+            @stopped = false;
+            @temporary = @bindings.routine_region();
+            return self.body(decl);
+        }
+        if scope is RoutineScope and scope.storage().used() {
+            for fn in local_region_api() { @module.declare_external(fn); }
+            body = private_body(scope, body, @locals);
+        }
+        notes = @bindings.inputs();
+        if notes is RoutineInputs {
+            captures = notes.captures();
+            if captures is CapturedLocals { captures.check(self, self.tree(block, "block")); }
+        }
+        routine = Routine{@signature, @locals, body};
+        routine.capture(@returns.incoming());
+        return routine;
+    }
+
+    def statement(node : Syntax, scope : ControlScope?) -> Statement {
+        if node is Tree {
+            previous = @stopped;
+            @stopped = false;
+            stmt = self.read_statement(node, scope);
+            @stopped = previous or @stopped;
+            return stmt;
+        }
+        self.fail(node, "Expected a statement.");
+    }
+    def read_statement(node : Tree, scope : ControlScope?) -> Statement {
+        label = node.label();
+        if label == "block_statement" {
+            count = @bindings.variables().size();
+            block = self.read_block(node.children().[0], scope);
+            @bindings.variables().truncate(count);
+            return Block{block};
+        }
+        if label == "if" { return self.conditional(node, scope); }
+        if label == "while" { return self.while_loop(node, scope); }
+        if label == "for" { return self.for_loop(node, scope); }
+        if resource_binding(label) { return self.taking(node, scope); }
+        if label == "handler_statement" { return self.handler_block(node, scope); }
+        if label == "break" or label == "continue" {
+            @stopped = true;
+            return scope_jump(self, node, scope);
+        }
+        if label == "return" { return self.exit_statement(node, scope); }
+        if label == "expression_statement" { return self.evaluation(node.children().[0]); }
+        if label == "declaration" { return self.declare_local(node); }
+        stmt = self.tree(node, "assignment").children();
+        target = self.inner(stmt.[0]);
+        if target is Tree and target.label() == "tuple_literal" {
+            return self.unpack(node);
+        }
+        if target is Tree and target.label() == "index" {
+            return self.set_index(target, stmt.[2]);
+        }
+        if target is Tree and target.label() == "call" { return self.set_member(target, stmt.[2]); }
+        if target is Token and @grammar.symbols().[target.symbol()] == "FIELD" {
+            name = self.field_token(target);
+            field = self.field(target, name);
+            return self.store_field(target, name, self.field_value(field, stmt.[2]));
+        }
+        name = self.name(target);
+        original = self.local(name);
+        expected : ValueType? = nil;
+        if original is Variable { expected = @locals.[original.slot()].typ(); }
+        if original is Variable and original.width() > 0 and expected is ValueType {
+            if original.width() == expected.width() { expected = original.typ(); }
+        }
+        private = original is Variable and original.slot() >= @bindings.block_start();
+        if private and expected is ValueType and not self.needs_context(stmt.[2], expected) {
+            expected = nil;
+        }
+        local_name = @returns.local();
+        saved = @temporary;
+        if local_name is String and local_name == name and not @signature.separate_factory() {
+            @temporary = CallerResult{};
+        }
+        value = self.local_value(name, stmt.[2], expected);
+        if value is MethodCall and value.frame() is IndependentFrame {
+            inputs = @bindings.inputs();
+            if inputs is RoutineInputs { inputs.independent(self.inner(stmt.[2])); }
+        }
+        returned = local_name is String and local_name == name;
+        if returned { @temporary = saved; }
+        if returned and value is MethodCall {
+            generic = value.typ().region_type() is TypeParameter and value.frame() is OutputFrame;
+            if generic { @bindings.bind_storage(name, "ret"); }
+        }
+        if value is PlacedResult and not returned {
+            value = self.fresh_assignment(value, stmt.[2]);
+        }
+        if value is NullableValue { value = self.fresh_payload(value); }
+        raw = value.underlying();
+        if returned and raw is PlacedResult and raw.destination() is CallerResult {
+            @bindings.bind_storage(name, "ret");
+        }
+        if original is Nil and returned and raw is MethodCall and self.returns_owned_view(raw) {
+            @bindings.bind_storage(name, "ret");
+            value = PlacedCall{raw, ResultRoot{}};
+        }
+        if value.typ().is_void() { self.fail(stmt.[2], "Cannot assign a void expression."); }
+        if value is NilLiteral and original is Nil {
+            pending = NilLocal{name, @locals.size()};
+            @locals.append(pending);
+            @bindings.variables().append(Variable{name, pending.slot(), NilType{}});
+            return SetNil{pending};
+        }
+        storage : Variable? = nil;
+        if original is Variable { storage = @locals.[original.slot()]; }
+        if storage is NilLocal and value is NilLiteral { return SetNil{storage}; }
+        if storage is NilLocal and value.typ() is not NilType {
+            storage.promote(value.typ());
+            @module.require_vtable("nil_typ");
+            value = self.convert(stmt.[2], value, storage.typ());
+            expected = storage.typ();
+        }
+        protect = @isolated and not value.typ().is_value();
+        if original is RebuiltLocal and original.rebuild(value) {
+            return Assignment{original.slot(), value};
+        }
+        if protect and scope is ControlScope and original is Variable {
+            if scope.protects(original.slot()) { self.fail(node, "Loop reference may escape."); }
+        }
+        untyped = private and expected is Nil;
+        if untyped and original is Variable and original.typ() != value.typ() {
+            @bindings.shadow(name, nil);
+        }
+        var = self.bind(stmt.[0], name, value.typ());
+        assigned : Expr? = nil;
+        local = @locals.[var.slot()];
+        if @isolated { assigned = return_storage(@signature.result(), local, value); }
+        if assigned is Nil and local is LocalSlot and value is MethodCall {
+            assigned = self.forwarded_local(local, value);
+        }
+        planned = @isolated and not @returns.declared_result();
+        planned = planned and local_name is String and local_name == name;
+        fresh = planned and @bindings.storage(name) == "ret";
+        forward = local_name is String and local_name == name and @returns.declared_result();
+        if forward {
+            root = self.inner(stmt.[2]);
+            path = self.placement(root);
+            forward = path is String and path == "ret" or self.forwarded_record(value);
+            if not forward { forward = self.forwards_call(stmt.[2]); }
+        }
+        if assigned is Expr { value = assigned; }
+        if assigned is Nil and not fresh and not forward { self.remember(var, stmt.[2]); }
+        if var is KnownLocal { self.replace(local); }
+        self.remember_value(local, value, stmt.[2]);
+        if expected is NullableType and value is NullableValue and not value.is_empty() {
+            payload = value.value();
+            current = self.nullable_local(var, expected, payload);
+            self.replace(NarrowedLocal{current, expected.element(), expected});
+        }
+        return Assignment{var.slot(), value};
+    }
+
+    def enclosing_storage() -> Destination? { return @temporary; }
+    abstract def set_index(node : Tree, value : Syntax) -> Statement
+
+    def select_zero(typ : NamedType, name : String) -> SelectedMember {
+        lookup = CallLookup{@module, typ, [] of Expr};
+        lookup.under(@bindings.facts());
+        return lookup.resolve(@module.selectors(typ), name, false).member();
+    }
+    def component(value : Expr, name : String, at : Syntax, storage : Destination?) -> Expr {
+        typ = nominal(self, at, value.typ());
+        member = self.select_zero(typ, name);
+        if member.source() is not Token { self.fail(at, "Expected a Pair getter."); }
+        result = member.slot().signature().result();
+        @module.check_visible(at, result);
+        dest : Destination? = nil;
+        if result is TypeParameter and storage is Destination {
+            field = field_region(@module, typ, ".${name}", 0);
+            field.relative_to(storage);
+            dest = field;
+        }
+        return self.getter_call(value, member, dest);
+    }
+
+    def method_destination(site : Syntax) -> Destination {
+        if not @signature.has_receiver() { self.fail(site, "Expected an instance receiver."); }
+        if @signature.name() == "init" {
+            self.fail(site, "Missing initializer allocation destination.");
+        }
+        if @signature.overrides() { return CallerResult{}; }
+        // New instance methods with a reference result default to all_alias.
+        return ReceiverResult{};
+    }
+    def declared_storage(node : Syntax) -> Destination? {
+        fn = @signature;
+        owner = @owner;
+        result = fn.result();
+        if fn.is_self_factory() and has_object_input(fn) { return ResultRoot{}; }
+        if result.region_type() is TypeParameter { return CallerResult{}; }
+        if result is ReceiverType or result is UnionType or result is CoroutineType {
+            return CallerResult{};
+        }
+        if fn is LiteralSignature and result is NamedType { return CallerResult{}; }
+        object = result_object(result);
+        if owner is ClassDef and fn.has_receiver() {
+            scalar = scalar_result(result);
+            if fn.name() == "init" { return nil; }
+            if result is BufferType { return ResultRoot{}; }
+            if scalar and not @isolated and shares_receiver(fn) { return ReceiverResult{}; }
+            own = scalar and not @isolated and not fn.overrides();
+            valid = object is NamedType or own;
+            if valid { return self.method_destination(node); }
+            private = scalar and fn.name() != "init";
+            if not private { self.fail(node, "Missing result region."); }
+            return nil;
+        }
+        shared = not @isolated and not fn.has_receiver();
+        if @isolated and object is NamedType { return CallerResult{}; }
+        first : Variable? = nil;
+        references = 0;
+        for param in fn.params() {
+            ref = reference_result(param.typ()) or param.typ() is BufferType;
+            if ref { references = references + 1; }
+            if param.typ() is not NamedType { continue; }
+            if object is NamedType { return InputResult{param.slot()}; }
+            if first is Nil { first = param; }
+        }
+        if shared and first is Variable and (references > 1 or result.is_void()) {
+            return InputResult{first.slot()};
+        }
+        if object is NamedType { return CallerResult{}; }
+        if result is BufferType and (@isolated or references == 0) { return ResultRoot{}; }
+        if not fn.has_receiver() and scalar_result(result) { return nil; }
+        self.fail(node, "No result allocation region.");
+    }
+    def owner() -> ClassDef {
+        cls = @owner;
+        if cls is ClassDef { return cls; }
+        err.raise("Expected a class routine.");
+    } ~> { ret == @owner }
+    def called_type(node : Syntax) -> NamedType {
+        target = self.inner(node);
+        if target is Token and target.text() == "Self" { return ReceiverType{self.owner().typ()}; }
+        return nominal(self, node, self.value_type(node));
+    }
+    def constructor_head(node : Syntax) -> NamedType {
+        name = self.inner(node);
+        if name is Token and name.text() != "Self" { return @module.class_head(name); }
+        return self.called_type(name);
+    }
+    def names_class(node : Syntax) -> Bool {
+        target = self.inner(node);
+        if target is Tree { return target.label() == "generic_type"; }
+        if target is not Token { return false; }
+        kind = @grammar.symbols().[target.symbol()];
+        return target.text() == "Self" or kind == "TYPE" or kind == "QTYPE";
+    }
+    def class_member(node : Tree) -> Bool {
+        return node.label() == "member" and self.names_class(node.children().[0]);
+    }
+    def buffer_layout(typ : ValueType) -> BufferLayout {
+        if typ is TypeParameter { return BufferLayout{typ, @module.descriptor(typ)}; }
+        if typ.is_void() { err.raise("A buffer requires an element type."); }
+        return BufferLayout{typ, nil};
+    }
+    def bound_view(p : TypeParameter, name : String, arity : i32) -> NamedType {
+        bounds = p.bounds();
+        facts = @bindings.facts();
+        if facts is TypeBounds { bounds = facts.bounds(p); }
+        found : NamedType? = nil;
+        for bound in bounds {
+            if bound.width() > 0 { return builtin_interface(@module, bound, name, arity); }
+            if bound is not NamedType { continue; }
+            if not @module.selectors(bound).has(name, arity) { continue; }
+            if found is NamedType and conforms(@module.imports(), found, bound) { continue; }
+            unrelated = found is NamedType and not conforms(@module.imports(), bound, found);
+            if unrelated { err.raise("Incomparable bounds supply '${name}'."); }
+            found = bound;
+        }
+        if found is Nil { err.raise("No bound on '${p.name()}' supplies '${name}'."); }
+        @module.require_vtable(found.symbol());
+        return found;
+    }
+    def named_type(node : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        if name == "Self" and arity == 0 and @owner is ClassDef {
+            return ReceiverType{self.owner().typ()};
+        }
+        param = self.type_parameter(name);
+        if param is TypeParameter {
+            if arity != 0 { self.fail(node, "A class parameter takes no type arguments."); }
+            return param;
+        }
+        return @module.named_type(node, name, arity, trail);
+    }
+    def type_parameter(name : String) -> TypeParameter? {
+        sig = @signature;
+        context : TypeContext? = nil;
+        if sig is LiteralSignature { context = sig.context(); }
+        if context is TypeContext {
+            for p in context.formals() { if p.name() == name { return p; } }
+        }
+        if sig is GenericMethod {
+            for p in sig.formals() { if p.name() == name { return p; } }
+        }
+        owner = @owner;
+        if owner is Nil { return nil; }
+        typ = owner.typ();
+        if typ is not AppliedType { return nil; }
+        for arg in typ.arguments() {
+            if arg is ClassParameter and arg.name() == name { return arg; }
+        }
+        return nil;
+    }
+    def literal_argument(node : Tree) -> CallbackArgument {
+        arg = CallbackArgument{node, nil, @signature};
+        arg.read_with(self);
+        available = [] of TypeParameter;
+        sig = @signature;
+        if sig is GenericMethod { for p in sig.formals() { available.append(p); } }
+        if sig is LiteralSignature {
+            outer = sig.context();
+            if outer is TypeContext { for p in outer.formals() { available.append(p); } }
+        }
+        owner = @owner;
+        if owner is ClassDef { self.class_parameters(owner.typ(), available); }
+        if available.is_empty() { return arg; }
+        context = TypeContext{available.size()};
+        for p in available { context.capture(@module, p, node, @bindings.facts()); }
+        if not context.formals().is_empty() { arg.capture(context, self.result_destination(node)); }
+        return arg;
+    }
+    def class_parameters(typ : NamedType, available : Array[TypeParameter]) {
+        if typ is not AppliedType { return; }
+        for p in typ.arguments() { if p is ClassParameter { available.append(p); } }
+    }
+    def erased(node : Syntax) -> Bool {
+        root = self.inner(node);
+        return root is Token and self.type_parameter(root.text().to_string()) is TypeParameter;
+    }
+    def application(site : Syntax, typ : AppliedType) -> ValueType {
+        return @module.application(site, typ, @bindings.facts());
+    }
+
+    def derives(typ : NamedType, base : NamedType) -> Bool { return @module.derives(typ, base); }
+
+    def check_getter(site : Syntax, field : Field, parent : Tree) {
+        clause = RegionClause{@module, parent};
+        if clause.all_alias() { return; }
+        laws = clause.rules();
+        if laws is RegionRules {
+            allowed = class_bindings(@module, self.owner()).with_method(laws);
+            relations = CallRelations{"self", allowed.allowed()};
+            if relations.permits("ret", field.name(), true) { return; }
+        }
+        self.fail(site, "The inherited contract must allow returning '${field.name()}'.");
+    }
+
+    def local(name : String) -> Variable? {
+        return @bindings.find(name);
+    }
+
+    def constructor_at(site : Syntax) -> NamedType? { return @bindings.constructor_at(site); }
+    def calls() -> ResolvedCalls? { return @bindings.calls(); }
+
+    def track_calls() { if @bindings.calls() is Nil { @bindings.track_calls(); } }
+    def check_groups(rules : RegionRules) { @bindings.groups() = rules; }
+
+    def resolved(site : Syntax, name : String) -> ResolvedCall? {
+        return @bindings.resolved(site, name);
+    }
+    def assume_bounds(decl : Tree) {
+        owner = @owner;
+        if owner is ClassDef { @bindings.assume(self, owner.node().children().[4]); }
+        @bindings.assume(self, decl.children().[11]);
+    }
+    def method_contract(implicit : Tree) -> Tree {
+        parent = inherited_contract(@module, self.owner(), @signature);
+        if parent is Tree { return parent; }
+        return implicit;
+    }
+    def permissions(node : Tree, term : Syntax) -> Permissions? {
+        decl = MethodDecl{node};
+        if term is Tree and term.label() == "no_contract" {
+            parent = inherited_contract(@module, self.owner(), @signature);
+            if parent is Nil { return nil; }
+            term = parent;
+        }
+        clause = RegionClause{@module, term};
+        rules = clause.rules();
+        if clause.independent() { rules = [] of RegionRelation; }
+        if clause.all_alias() { rules = default_aliases(@signature); }
+        if rules is Nil { return nil; }
+        capture_permissions(@module, @signature, rules);
+        result = result_object(@signature.result());
+        if result is NamedType { input_relations(@module, result, "ret", rules); }
+        bindings = class_bindings(@module, self.owner());
+        rules.extend(bindings.allowed());
+        changed = SwissSet[String]{};
+        assigned_names(@module, decl.body(), changed);
+        return Permissions{rules, changed};
+    }
+    def region_name(node : Syntax) -> String {
+        root = self.inner(node);
+        if root is not Token { return origin_key(node); }
+        name = root.text().to_string();
+        if name == "self" or name.starts_with("@") { return name; }
+        value = self.local(name);
+        if value is RegionLocal { return value.path(); }
+        if value is BufferLocal and @bindings.storage(name) != name {
+            return @bindings.storage(name);
+        }
+        if value is Variable {
+            path = value.region_path();
+            if path is String and path != name { return path; }
+        }
+        if value is Variable and value.slot() < @signature.params().size() { return name; }
+        if value is Variable { return origin_key(node); }
+        for effect in effective_handlers(@bindings.handlers()) {
+            if effect.name() == name { return effect.region_name(); }
+        }
+        return origin_key(node);
+    }
+    def effect_context(receiver : String, rules : RegionRules) -> CallRelations {
+        proof = CallRelations{receiver, rules};
+        for effect in effective_handlers(@bindings.handlers()) {
+            proof.bind(effect.name(), effect.region_name());
+        }
+        return proof;
+    }
+    def bind_inputs(proof : CallRelations, nodes : Nodes, params : Locals) {
+        if nodes.size() > params.size() { err.raise("Too many arguments."); }
+        for (i, node) in nodes.enumerate() {
+            p = params.[i];
+            path = "";
+            if p.width() == 0 { path = self.region_name(node); }
+            proof.bind(p.name(), path);
+        }
+    }
+    def check_effects(site : Syntax, callee : EffectFunction, args : Nodes) {
+        if self.is_entry() or callee.buffer_source() is String { return; }
+        perms = @bindings.aliases(self, @signature);
+        if perms is not Permissions {
+            calls = self.calls();
+            if calls is Nil { self.fail(site, "Cannot establish the callee's region contract."); }
+            if calls is ResolvedCalls { self.defer_effects(calls, site, callee, args); }
+            return;
+        }
+        proof = self.effect_context("", perms.rules());
+        self.bind_inputs(proof, args, callee.params());
+        proof.bind_continuation(@bindings.handlers(), callee.effects());
+        for node in args {
+            if not perms.stable(self.region_name(node)) { self.fail(node, "Rebound call input."); }
+        }
+        params = callee.params();
+        for edge in callee.effects() {
+            if proof.allows(edge) { continue; }
+            if edge is Retention and self.handler_retains(proof, edge) { continue; }
+            if edge is Retention and self.place_bound(edge, params, args, proof) { continue; }
+            calls = self.calls();
+            if calls is ResolvedCalls { self.defer_effects(calls, site, callee, args); }
+            else { proof.require(self, site, [edge]); }
+            return;
+        }
+    }
+    def defer_effects(calls : ResolvedCalls, site : Syntax, fn : EffectFunction, args : Nodes) {
+        calls.defer(site, fn.name());
+        for edge in fn.effects() {
+            if edge is not Retention { continue; }
+            index = fn.parameter(edge.right());
+            if index is Nil { continue; }
+            arg = self.inner(args.[index]);
+            if arg is not Token { continue; }
+            local = self.local(arg.text().to_string());
+            if local is not MethodLocal { continue; }
+            path = edge.left();
+            dot = path.index_of(".");
+            if dot is Nil { continue; }
+            owner = fn.parameter(path.slice_bytes(0, dot).to_string());
+            if owner is Nil { continue; }
+            base = self.inner(args.[owner]);
+            if base is not Token { continue; }
+            if not @bindings.stable(self, base.text().to_string()) { continue; }
+            suffix = path.slice_bytes_from(dot).to_string();
+            if not self.publish_result(local.call(), self.expression(base), suffix) { continue; }
+            calls.retain(args.[index], projected_path(self.region_name(base), suffix));
+        }
+    }
+    def publish_result(call : MethodCall, owner : Expr, suffix : String) -> Bool {
+        typ = owner.typ();
+        if typ is not NamedType or @assigned is not Nil { return false; }
+        input = owner is Variable and self.original_input(owner);
+        if owner is not Field and not input { return false; }
+        root = owner.region_path();
+        frame = call.frame();
+        if root is Nil or frame is Nil or not frame.supplies_root() { return false; }
+        storage = call.root_destination();
+        if storage is Nil { return false; }
+        place = projected_path(root, suffix);
+        if storage is not LocalPlacement {
+            if storage is not TrackedRegion and storage is not ReceiverResult { return false; }
+            storage = LocalPlacement{storage};
+            call.place(storage);
+        }
+        if storage is not LocalPlacement { return false; }
+        previous = storage.owner();
+        cls = @owner;
+        if previous is String and cls is ClassDef {
+            rules = class_bindings(@module, cls).allowed();
+            if CallRelations{"self", rules}.permits(place, previous, true) { return true; }
+        }
+        target = ObjectStorage{owner, stored_region(@module, typ, suffix)};
+        return storage.use(place, target);
+    }
+    def place_bound(edge : Retention, params : Locals, args : Nodes, call : CallRelations) -> Bool {
+        for (i, p) in params.enumerate() {
+            if p.name() != edge.right() { continue; }
+            storage = self.handler_storage(edge.left(), "");
+            if storage is Nil { return false; }
+            path = call.path(edge.left());
+            if not self.place_fresh(args.[i], path, storage) { return false; }
+            call.bind(p.name(), path);
+            return true;
+        }
+        return false;
+    }
+    def place_fresh(node : Syntax, path : String, storage : Destination) -> Bool {
+        token = self.inner(node);
+        if token is not Token { return false; }
+        name = token.text().to_string();
+        value = self.local(name);
+        if value is not ConstructedLocal or not @bindings.first_use(self, name, token) {
+            return false;
+        }
+        allocation = value.construction();
+        if allocation.destination() is not TrackedRegion { return false; }
+        ctor = allocation.value();
+        if ctor is not Construction or ctor.slot().signature().reference_inputs() != 0 {
+            return false;
+        }
+        allocation.place(storage);
+        @bindings.bind_storage(name, path);
+        self.replace(RegionLocal{name, value.slot(), value.typ(), path});
+        return true;
+    }
+    def handler_retains(proof : CallRelations, edge : Retention) -> Bool {
+        (left, right) = (proof.path(edge.left()), proof.path(edge.right()));
+        effects = effective_handlers(@bindings.handlers());
+        for h in effects {
+            if h is not LocalHandler or not h.private_storage() { continue; }
+            root = h.region_name();
+            if left != root and not contains_path(root, left) { continue; }
+            if right == root or contains_path(root, right) { return true; }
+            return self.incoming_path(right);
+        }
+        return false;
+    }
+    def incoming_path(path : String) -> Bool {
+        for p in @signature.params() {
+            if path != p.name() and not contains_path(p.name(), path) { continue; }
+            if @bindings.stable(self, p.name()) { return true; }
+        }
+        for outer in effective_handlers(@signature.handlers()) {
+            if path == outer.name() or contains_path(outer.name(), path) { return true; }
+        }
+        return false;
+    }
+    def bind(node : Syntax, name : String, typ : ValueType) -> Variable {
+        value = self.local(name);
+        if value is Variable {
+            if value.typ() == typ { return value; }
+            slot = @locals.[value.slot()];
+            if slot.typ() != typ { self.fail(node, "Local changes type."); }
+            self.replace(slot);
+            return slot;
+        }
+        slot = self.slot(name, @locals.size(), typ);
+        @locals.append(slot);
+        @bindings.variables().append(slot);
+        return slot;
+    }
+    def slot(name : String, index : i32, typ : ValueType) -> Variable {
+        result = @signature.result();
+        if reference_result(result) and typ.width() == 0 {
+            return LocalSlot{name, index, typ};
+        }
+        return Variable{name, index, typ};
+    }
+    def remember(target : Variable, node : Syntax) {
+        slot = @locals.[target.slot()];
+        if slot is not LocalSlot { return; }
+        slot.fixed();
+        term = self.inner(node);
+        self.origin(slot, term);
+    }
+    def origin(slot : LocalSlot, node : Syntax) {
+        root = self.inner(node);
+        if root is Token {
+            kind = @grammar.symbols().[root.symbol()];
+            if kind != "ID" or root.text() == "self" or root.text() == "nil" { return; }
+            source = self.local(root.text().to_string());
+            if source is Variable { slot.borrows(source); }
+            else { slot.unknown(); }
+            return;
+        }
+        if root is not Tree {
+            slot.unknown();
+            return;
+        }
+        label = root.label();
+        parts = root.children();
+        if label == "parenthesized" {
+            self.origin(slot, parts.[1]);
+            return;
+        }
+        if @temporary is Destination {
+            slot.unknown();
+            return;
+        }
+        if label == "string" { return; }
+        if label == "call" or constructs_object(root) {
+            fn = self.inner(parts.[0]);
+            if fn is Tree and fn.label() == "member" { self.origin(slot, fn.children().[0]); }
+            self.argument_origins(slot, parts.[2]);
+            return;
+        }
+        if label == "generic_type" { return; }
+        if label == "into" {
+            self.origin(slot, parts.[0]);
+            return;
+        }
+        if label == "array" {
+            self.argument_origins(slot, parts.[1]);
+            return;
+        }
+        if label == "index" {
+            self.origin(slot, parts.[0]);
+            self.argument_origins(slot, parts.[3]);
+            return;
+        }
+        if scalar_operator(label) { return; }
+        if label == "cast" and @module.value_type(parts.[2]).width() > 0 { return; }
+        slot.unknown();
+    }
+    def argument_origins(slot : LocalSlot, node : Syntax) {
+        if node is Tree and node.label() == "no_expressions" { return; }
+        if node is not Tree or node.label() != "expressions" {
+            slot.unknown();
+            return;
+        }
+        for arg in self.comma_list(node.children().[0], "one_expression", "more_expressions") {
+            self.origin(slot, arg);
+        }
+    }
+    def check_returns() {
+        result = @signature.result();
+        if not reference_result(result) { return; }
+        changed = true;
+        while changed {
+            changed = false;
+            for slot in @locals { changed = self.propagate(slot) or changed; }
+        }
+        for slot in @locals {
+            if slot is not LocalSlot or not slot.unproven() { continue; }
+            site = slot.returned();
+            if site is Syntax { self.fail(site, "Unproven result lifetime."); }
+        }
+    }
+    def propagate(slot : Variable) -> Bool {
+        if slot is not LocalSlot or slot.unproven() { return false; }
+        for index in slot.sources() {
+            source = @locals.[index];
+            if source is not LocalSlot or not source.unproven() { continue; }
+            slot.unknown();
+            return true;
+        }
+        return false;
+    } ~> no_alias
+    def fit_literal(node : Syntax, expr : Expr, typ : ValueType) -> Expr {
+        if typ is FloatType { return expr; }
+        bare = typ.width() > 0 and not typ.is_bool() and self.inner(node) is Token;
+        if expr is IntegerConstant and bare {
+            if expr.typ() == typ { return expr; }
+            width = typ.width() as u64;
+            if typ is not UnsignedInteger { width = width - 1; }
+            large = width < 64 and expr.bits() >= ((1 as u64) << width);
+            if large { self.fail(node, "Literal out of range."); }
+            return IntegerConstant{expr.bits(), typ};
+        }
+        if expr is not IntegerLiteral or typ.width() == 0 or typ.is_bool() { return expr; }
+        if expr.typ() == typ { return expr; }
+        n = expr.value();
+        if typ is UnsignedInteger and n < 0 { self.fail(node, "Expected an unsigned literal."); }
+        if typ.width() < 32 {
+            width = typ.width();
+            if typ is not UnsignedInteger { width = width - 1; }
+            limit = 1 << width;
+            if n < 0 - limit or n >= limit { self.fail(node, "Integer literal out of range."); }
+        }
+        return Cast{expr, typ};
+    }
+    def operand(node : Syntax, width : i32) -> Expr {
+        expr = self.expression(node);
+        if width == 1 and not expr.typ().is_bool() {
+            self.fail(node, "Expected a Boolean operand.");
+        }
+        if expr.width() != width { self.fail(node, "Expected i${width} operand."); }
+        return expr;
+    }
+    def replace(var : Variable) {
+        @bindings.replace(var);
+    }
+
+    def refine(condition : Syntax) { self.refine_branch(condition, true); }
+
+    def refine_branch(condition : Syntax, positive : Bool) {
+        test = self.inner(condition);
+        if test is not Tree { return; }
+        parts = test.children();
+        if test.label() == "parenthesized" { self.refine_branch(parts.[1], positive); }
+        if test.label() == "not" { self.refine_branch(parts.[1], not positive); }
+        if (positive and test.label() == "and") or (not positive and test.label() == "or") {
+            self.refine_branch(parts.[0], positive);
+            self.refine_branch(parts.[2], positive);
+        }
+        if test.label() != "is" and test.label() != "is_not" { return; }
+        name = self.inner(parts.[0]);
+        if name is not Token { return; }
+        var = self.local(name.text().to_string());
+        if var is not Variable { return; }
+        target = self.value_type(parts.[-1]);
+        storage = @locals.[var.slot()].typ();
+        matches = positive == (test.label() == "is");
+        if storage is UnionType {
+            other = storage.other(target);
+            if not matches and other is Nil { return; }
+            if not matches and other is ValueType { target = other; }
+            @module.check_visible(test, target);
+            @module.require_vtable(target.symbol());
+            self.replace(NarrowedLocal{var, target, storage});
+            return;
+        }
+        if storage is NullableType and not matches {
+            empty = target is NilType;
+            if not empty and target != storage.element() { return; }
+            target = storage.element();
+            if not empty { target = NilType{}; }
+            matches = true;
+        }
+        if not matches { return; }
+        if storage is AnyType {
+            self.replace(UnboxedLocal{var.name(), var.slot(), target});
+            return;
+        }
+        if storage is NullableType {
+            self.replace(NarrowedLocal{var, target, storage});
+            return;
+        }
+        self.replace(NarrowedLocal{var, target, storage});
+    }
+    def widen_assigned_locals(node : Syntax) {
+        if node is not Tree { return; }
+        if node.label() != "assignment" {
+            for child in node.children() { self.widen_assigned_locals(child); }
+            return;
+        }
+        target = self.inner(node.children().[0]);
+        if target is not Token { return; }
+        var = self.local(target.text().to_string());
+        if var is not Variable { return; }
+        slot = @locals.[var.slot()];
+        if slot is NilLocal and slot.typ() is NilType {
+            rhs = self.inner(node.children().[2]);
+            if rhs is Token and rhs.text() == "nil" { return; }
+            if rhs is Token { self.promote_literal(slot, rhs); }
+            if rhs is Tree and rhs.label() == "call" { self.promote_call(slot, rhs); }
+            if rhs is Tree { self.promote_operation(slot, rhs); }
+            if slot.typ() is NilType { slot.backedge(rhs, @bindings, @locals); }
+        }
+        rhs = self.inner(node.children().[2]);
+        if self.rebuilt_local(var, rhs) { return; }
+        if slot.width() == 0 { self.replace(slot); }
+    }
+    def rebuilt_local(local : Variable, rhs : Syntax) -> Bool {
+        if not @isolated { return false; }
+        if local is not ConstructedLocal and local is not RebuiltLocal { return false; }
+        if rhs is not Tree or rhs.label() != "construct" { return false; }
+        (head, args) = (self.inner(rhs.children().[0]), rhs.children().[2]);
+        if head is not Token or args is not Tree { return false; }
+        if args.label() != "no_expressions" { return false; }
+        typ = local.typ();
+        if typ is not NamedType or head.text() != typ.name() { return false; }
+        if not direct_initializer(@module, typ, 0, @signature) { return false; }
+        if local is RebuiltLocal { return true; }
+        if local is not ConstructedLocal { return false; }
+        initial = local.construction();
+        ctor = initial.value();
+        if ctor is not Construction or not ctor.args().is_empty() { return false; }
+        dest = initial.destination();
+        if dest is not LocalPlacement {
+            dest = LocalPlacement{dest};
+            initial.place(dest);
+        }
+        self.replace(RebuiltLocal{local.name(), local.slot(), typ, dest});
+        return true;
+    }
+    def promote_operation(slot : NilLocal, rhs : Tree) {
+        if not scalar_operator(rhs.label()) or rhs.children().size() != 3 { return; }
+        left = self.loop_source(self.inner(rhs.children().[0]));
+        right = self.loop_source(self.inner(rhs.children().[2]));
+        if left is not ValueType or right is not ValueType { return; }
+        if left.width() > 0 and right.width() > 0 { slot.promote(self.expression(rhs).typ()); }
+    }
+    def promote_literal(slot : NilLocal, token : Token) {
+        kind = @grammar.symbols().[token.symbol()];
+        if kind == "INT" or kind == "HEX" { slot.promote(ValueType{32}); }
+        if kind == "TRUE" or kind == "FALSE" { slot.promote(ValueType{1}); }
+        if kind == "FLOAT" { slot.promote(FloatType{64}); }
+    }
+    def promote_call(slot : NilLocal, call : Tree) {
+        target = self.inner(call.children().[0]);
+        if target is Tree and target.label() == "member" {
+            args = call.children().[2];
+            if args is not Tree or args.label() != "no_expressions" { return; }
+            source = self.loop_source(self.inner(target.children().[0]));
+            if source is not NamedType { return; }
+            method = self.name(target.children().[2]);
+            result = self.select_zero(source, method).slot().signature().result();
+            if not result.is_void() { slot.promote(result); }
+            return;
+        }
+        if target is not Token { return; }
+        name = target.text().to_string();
+        if self.local(name) is Variable { return; }
+        fn = @module.find_function(target, name);
+        if fn is Signature and not fn.result().is_void() { slot.promote(fn.result()); }
+    }
+    def loop_source(node : Syntax) -> ValueType? {
+        if node is Token {
+            if node.text() == "self" and @signature.has_receiver() { return self.owner().typ(); }
+            text = node.text();
+            if text.starts_with("@") { return self.field(node, self.field_token(node)).typ(); }
+            local = self.local(text.to_string());
+            if local is Variable { return @locals.[local.slot()].typ(); }
+        }
+        if node is not Tree or node.label() != "index" { return nil; }
+        base = self.loop_source(self.inner(node.children().[0]));
+        if base is BufferType { return base.element(); }
+        if base is not NamedType { return nil; }
+        indices = self.tuple_index(node.children().[3]);
+        if indices is Nil { return nil; }
+        lookup = CallLookup{@module, base, [indices] of Expr};
+        member = lookup.resolve(@module.selectors(base), "[]", false).member();
+        return member.slot().signature().result();
+    }
+    def tuple_index(args : Syntax) -> Expr? {
+        if args is not Tree or args.label() != "expressions" { return nil; }
+        item = args.children().[0];
+        if item is not Tree or item.label() != "one_expression" { return nil; }
+        value = self.inner(item);
+        if value is Tree and value.label() == "negative" {
+            value = self.inner(value.children().[1]);
+        }
+        if value is not Token or @grammar.symbols().[value.symbol()] != "INT" { return nil; }
+        return IntegerLiteral{0};
+    }
+
+    def nullable_local(var : Variable, typ : NullableType, payload : Expr?) -> Variable {
+        if payload is not PlacedResult { return var; }
+        if payload.value() is Construction {
+            return ConstructedLocal{var.name(), var.slot(), typ, payload};
+        }
+        if payload.destination() is LocalPlacement {
+            return AllocatedLocal{var.name(), var.slot(), typ, payload.destination()};
+        }
+        return var;
+    }
+    def forwarded_local(local : LocalSlot, call : MethodCall) -> LocalResult? {
+        if call.typ() != @signature.result() { return nil; }
+        path = call.region_path();
+        rules = @bindings.permissions();
+        if path is Nil or rules is Nil or not rules.returns(path) { return nil; }
+        return LocalResult{local, call, PlacedCall{call, CallerResult{}}};
+    }
+    def returns_owned_view(call : MethodCall) -> Bool {
+        sig = @signature;
+        if sig is not EffectFunction or not sig.uniform_result() { return false; }
+        receiver = call.receiver().underlying();
+        if receiver is not PlacedResult or receiver.destination() is not ResultRoot {
+            return false;
+        }
+        factory = receiver.value();
+        if factory is not ClassCall or not factory.independent() { return false; }
+        return receiver_only(@module, call);
+    }
+    def forwarded_record(value : Expr) -> Bool {
+        if value is not PlacedResult or value.destination() is not CallerResult { return false; }
+        call = value.value();
+        if call is not DirectCall { return false; }
+        fn = call.callee();
+        if fn is not FieldFunction or fn.result() != @signature.result() { return false; }
+        projection = fn.projection();
+        arg = call.argument(projection.input());
+        if arg is MethodCall and arg.uses_receiver_storage() { arg = arg.receiver(); }
+        rules = @bindings.permissions();
+        if arg is Nil or rules is Nil { return false; }
+        path = arg.region_path();
+        if path is Nil or not rules.stable(path) { return false; }
+        return rules.equates("ret${projection.result()}", path);
+    }
+    def remember_value(local : Variable, value : Expr, site : Syntax?) {
+        value = value.underlying();
+        (name, slot, typ) = (local.name(), local.slot(), local.typ());
+        incoming = value is Variable and value.slot() < @signature.params().size();
+        if incoming and value is Variable and not typ.is_value() {
+            path = value.name();
+            if @bindings.stable(self, path) { self.replace(RegionLocal{name, slot, typ, path}); }
+        }
+        if value is RegionLocal { self.replace(RegionLocal{name, slot, typ, value.path()}); }
+        root = @returns.local();
+        planned = root is String and value is Variable and value.name() == root;
+        if planned and root is String and @bindings.storage(root) == "ret" {
+            self.replace(RegionLocal{name, slot, typ, "ret"});
+        }
+        if value is BufferElement and self.returned_element(value) {
+            holder = value.retained_path();
+            if holder is String { self.replace(RetainedLocal{name, slot, typ, holder}); }
+        }
+        if value is RetainedLocal { self.replace(RetainedLocal{name, slot, typ, value.holder()}); }
+        if value is ElementRead {
+            path = value.retained_path();
+            if path is String { self.replace(RetainedLocal{name, slot, typ, path}); }
+        }
+        if value is PlacedResult {
+            producer = value.value();
+            dest = value.destination();
+            fresh = producer is ClassCall and producer.fresh();
+            owns = fresh or dest is LocalPlacement;
+            if owns { self.replace(AllocatedLocal{name, slot, typ, dest}); }
+            factory = not owns and producer is ClassCall;
+            if factory { self.replace(FactoryLocal{name, slot, typ, value}); }
+            independent = producer is ClassCall and producer.owns_storage();
+            movable = dest is LocalPlacement and (producer is StringLiteral or independent);
+            if movable { self.replace(OwnedLocal{name, slot, typ, dest}); }
+        }
+        storage = self.uniform_storage(value);
+        if storage is Destination { self.replace(UniformLocal{name, slot, typ, storage}); }
+        if value is Field and value.typ() is BufferType and self.named_backing(value) {
+            self.replace(RegionLocal{name, slot, typ, value.name()});
+        }
+        if value is Field and not typ.is_value() {
+            region = self.field_region_name(value.name());
+            unbound = region is Nil and typ is NamedType and @assigned is Nil;
+            field = value.name();
+            if unbound and not @bindings.stable(self, field) { region = self.field_anchor(field); }
+            if region is String { self.replace(RegionLocal{name, slot, typ, region}); }
+            retained = region is Nil and typ is not BufferType;
+            exact = retained and @assigned is not Nil;
+            if exact { self.replace(RegionLocal{name, slot, typ, field}); }
+            if retained and not exact { self.replace(RetainedLocal{name, slot, typ, field}); }
+        }
+        if value is RegionLocal or (value is not Variable and value is not Field) {
+            path = value.region_path();
+            if path is String { self.replace(RegionLocal{name, slot, typ, path}); }
+        }
+        if value is PlacedResult and value.value() is BufferAllocation {
+            self.replace(BufferLocal{name, slot, typ, value.destination()});
+        }
+        if value is BufferLocal {
+            self.replace(BufferLocal{name, slot, typ, value.storage()});
+        }
+        self.remember_function(local, value);
+        remember = typ is NamedType or typ.region_type() is TypeParameter;
+        if value is MethodCall and remember and value is not GetterCall {
+            self.replace(MethodLocal{local, value, site});
+        }
+        if value is MethodLocal { self.replace(MethodLocal{local, value}); }
+        if value is PlacedResult and value.value() is Construction {
+            self.replace(ConstructedLocal{name, slot, typ, value});
+        }
+        if value is ConstructedLocal {
+            self.replace(ConstructedLocal{name, slot, typ, value.construction()});
+        }
+    }
+    def confine_local(local : Variable, storage : LocalPlacement) {
+        if storage.owner() is String or storage.chosen() is TrackedRegion { return; }
+        inputs = @bindings.inputs();
+        typ = local.typ();
+        if inputs is Nil or typ is not NamedType { return; }
+        uses = LocalUses{@module, typ, local.name(), self.calls()};
+        if not uses.confined(inputs.block(), false) { return; }
+        storage.use("#routine", @bindings.routine_region().select());
+    }
+    def fresh_payload(value : NullableValue) -> Expr {
+        payload = value.value();
+        if payload is not PlacedResult { return value; }
+        return NullableValue{value.typ(), self.fresh_local(payload)};
+    }
+    def fresh_local(value : PlacedResult) -> Expr {
+        fn = value.value();
+        fresh = fn is StringLiteral or fn is ClassCall and fn.owns_storage();
+        buffer = fn.typ();
+        scalar = buffer is BufferType and buffer.element().is_value();
+        fresh = fresh or (scalar and fresh_buffer(fn));
+        if fresh and value.destination() is not LocalPlacement {
+            return PlacedResult{fn, LocalPlacement{value.destination()}};
+        }
+        if fn is not DirectCall { return value; }
+        sig = fn.callee();
+        if not sig.params().is_empty() and sig is not AliasFreeFunction { return value; }
+        if sig is EffectFunction or sig.result_binding() is not Nil { return value; }
+        if value.destination() is not TrackedRegion { return value; }
+        if result_object(value.typ()) is Nil { return value; }
+        return PlacedResult{fn, LocalPlacement{value.destination()}};
+    }
+    def fresh_assignment(value : PlacedResult, site : Syntax) -> Expr {
+        inputs = @bindings.inputs();
+        if inputs is not InitializerInputs { return self.fresh_local(value); }
+        dest = value.destination();
+        if dest is not TrackedRegion or value.value() is not BufferAllocation {
+            return self.fresh_local(value);
+        }
+        return PlacedResult{value.value(), inputs.buffer(@module, self.inner(site), dest)};
+    }
+    def uniform_storage(value : Expr) -> Destination? {
+        if value is UniformLocal { return value.storage(); }
+        if value is MethodLocal { value = value.call(); }
+        if value is MethodCall { return self.method_storage(value); }
+        if value is not PlacedResult { return nil; }
+        call = value.value();
+        dest = value.destination();
+        chosen = dest;
+        if dest is LocalPlacement { chosen = dest.chosen(); }
+        if call is StringLiteral and chosen is TrackedRegion { return dest; }
+        if call is not ClassCall { return nil; }
+        if call.owns_storage() and chosen is TrackedRegion { return dest; }
+        storage = call.storage();
+        if storage is Destination and value.shares_root(storage) { return storage; }
+        return nil;
+    }
+    def method_storage(call : MethodCall) -> Destination? {
+        if call.typ().is_value() { return nil; }
+        if not call.uses_receiver_storage() and call.frame() is ResultFrame {
+            return call.independent_storage();
+        }
+        storage = self.uniform_storage(call.receiver());
+        if storage is Nil { return nil; }
+        if call.frame() is Nil and call is not GetterCall {
+            typ = call.receiver().typ();
+            if typ is not NamedType { return nil; }
+            lookup = MemberLookup{@module, typ};
+            sig = call.slot().signature();
+            arms = lookup.group(@module.selectors(typ), sig.name(), sig.params().size());
+            if not returns_receiver(self, arms) { return nil; }
+        }
+        for arg in call.args() {
+            if arg is not TypedArgument { return nil; }
+            value = arg.value();
+            if value.typ().is_value() { continue; }
+            other = self.uniform_storage(value);
+            if other is Nil or not other.same_root(storage) { return nil; }
+        }
+        return storage;
+    }
+    def named_backing(field : Field) -> Bool {
+        return self.backing_slot(field, "") is i32;
+    }
+    def field_region_name(name : String) -> String? {
+        allowed = @bindings.permissions();
+        if allowed is Nil { return nil; }
+        for rule in allowed.rules() {
+            if rule is not Equality { continue; }
+            other = rule.other(name);
+            if other is String and other.starts_with("$") { return other; }
+        }
+        return nil;
+    }
+    def field_anchor(name : String) -> String? {
+        for rule in class_bindings(@module, self.owner()).allowed() {
+            if rule is not Equality { continue; }
+            path = rule.other(name);
+            if path is String and path != name { return path; }
+        }
+        return nil;
+    }
+    def backing_slot(field : Field, suffix : String) -> i32? {
+        layout = @module.specialization(self.owner().typ());
+        root = ".${field_spelling(field.name())}${suffix}";
+        paths = layout.paths();
+        index = paths.index_of(root);
+        if index is Nil { return nil; }
+        groups = layout.groups();
+        for (i, path) in paths.enumerate() {
+            if not path.starts_with(".$") or groups.root(i) != groups.root(index) { continue; }
+            if not path.remove_prefix(".").contains(".") { return i; }
+        }
+        return nil;
+    }
+    def local_factory_address(name : String, token : Token, rhs : Syntax) -> FunctionAddress? {
+        if @grammar.symbols().[token.symbol()] != "ID" { return nil; }
+        target = token.text().to_string();
+        if self.local(target) is Variable or self.handler(token) is HandlerType { return nil; }
+        fn = @module.find_function(token, target);
+        if fn is not JobFactory { return nil; }
+        inputs = @bindings.inputs();
+        if inputs is Nil or not inputs.calls_only(self, inputs.block(), name, rhs) { return nil; }
+        return FunctionAddress{callback_type(fn), fn.symbol(), fn};
+    }
+    def local_value(name : String, node : Syntax, expected : ValueType?) -> Expr {
+        plan = @returns.escape();
+        root = self.inner(node);
+        if expected is Nil and root is Token {
+            known = self.local_factory_address(name, root, node);
+            if known is FunctionAddress { return known; }
+        }
+        record = root is Tree and (root.label() == "call" or constructs_object(root));
+        if expected is Nil and plan is ReturnedGetter and plan.local() == name and record {
+            if root is Tree { return self.returned_record(root, plan); }
+        }
+        if expected is Nil {
+            planned = self.planned_local(name, node);
+            if planned is Expr { return planned; }
+        }
+        result_name = @returns.local();
+        result = @signature.result();
+        returned = result_name is String and result_name == name;
+        fresh = root is Tree and self.constructs_receiver(root);
+        if root is Tree { fresh = fresh or constructs_object(root) or root.label() == "array"; }
+        if returned and fresh and result is NamedType and @returns.declared_result() {
+            return self.object_value(root, result, CallerResult{});
+        }
+        if returned and result is NullableType and @returns.declared_result() {
+            payload = result.element();
+            root = self.inner(node);
+            made = root is Tree and constructs_object(root);
+            dest = CallerResult{};
+            if payload is NamedType and made { return self.object_value(node, payload, dest); }
+        }
+        if returned and @signature.separate_factory() and result is ReceiverType {
+            return self.object_value(node, result, DynamicSelf{});
+        }
+        if returned and @isolated and not @returns.declared_result() and result is NamedType {
+            value = self.object_value(node, result, CallerResult{});
+            if root is not Tree or not constructs_object(root) { return value; }
+            @bindings.bind_storage(name, "ret");
+            // Keep the constructed type for local calls. Conversion belongs at return.
+            return value.underlying();
+        }
+        fields = @returns.fields();
+        if fields is ResultFields {
+            field = fields.local(@module, node, name);
+            if field is Field { return self.placed_local(name, node, fields, field); }
+        }
+        if @assigned is Nil or expected is ValueType {
+            return self.assignment_value(node, expected);
+        }
+        root = self.inner(node);
+        if root is not Tree or not constructs_object(root) { return self.expression(node); }
+        local = StoredLocal{@module, name, root};
+        field = local.field(self.owner(), @signature);
+        if field is Nil { return self.expression(node); }
+        payload = field.typ();
+        if payload is NullableType { payload = payload.element(); }
+        typ = nominal(self, node, payload);
+        dest = field_destination(@module, self.owner(), field);
+        return PlacedResult{self.construct(root, typ, true), dest};
+    }
+    def constructs_receiver(node : Tree) -> Bool {
+        if node.label() != "call" { return false; }
+        target = self.inner(node.children().[0]);
+        if target is not Tree or target.label() != "member" { return false; }
+        receiver = self.inner(target.children().[0]);
+        return receiver is Tree and constructs_object(receiver);
+    }
+    // A previous assignment supplies a type only to expressions that need one.
+    def needs_context(node : Syntax, typ : ValueType) -> Bool {
+        if typ is NullableType or typ is UnionType or typ is AnyType or typ is NilType {
+            return true;
+        }
+        root = self.inner(node);
+        if root is Token {
+            kind = @grammar.symbols().[root.symbol()];
+            return kind == "INT" or kind == "HEX" or root.text() == "nil";
+        }
+        if root is not Tree { return false; }
+        if root.label() == "function_literal" or root.label() == "array" { return true; }
+        if root.label() != "construct" or typ is not NamedType { return false; }
+        head = self.inner(root.children().[0]);
+        return head is Token and (head.text() == typ.name() or head.text() == "Self");
+    }
+    def remember_function(local : Variable, value : Expr) {
+        fn : Signature? = nil;
+        if value is FunctionAddress { fn = value.function(); }
+        if value is FunctionLocal {
+            self.replace(value.at(local));
+            return;
+        }
+        if value is PlacedResult {
+            made = value.value();
+            if made is CapturedFunction { fn = made.function(); }
+        }
+        if fn is Nil { return; }
+        bound = FunctionLocal{local.name(), local.slot(), local.typ(), fn};
+        if value is PlacedResult { bound.capture(value); }
+        self.replace(bound);
+    }
+    def returned_record(node : Tree, plan : ReturnedGetter) -> Expr {
+        value = self.expression(node);
+        fresh = false;
+        if value is PlacedResult {
+            made = value.value();
+            fresh = made is Construction;
+        }
+        if not fresh and (value is not MethodCall or value.frame() is not OutputFrame) {
+            return value;
+        }
+        record = result_object(value.typ());
+        if record is Nil or not @module.selectors(record).has(plan.field(), 0) { return value; }
+        member = self.select_zero(record, plan.field());
+        if member.source() is not Token { return value; }
+        field = member.slot().signature().result();
+        if field != @signature.result().region_type() { return value; }
+        if not plan.observed_only(@module, record) { return value; }
+        if value is MethodCall and not self.independent_field(value, node, plan.field()) {
+            return value;
+        }
+        if field is not NamedType and not plan.separate(@module, record) { return value; }
+        storage = @temporary;
+        if storage is Nil {
+            storage = @bindings.routine_region();
+            @temporary = storage;
+        }
+        if storage is not ExpressionRegion { return value; }
+        dest : Destination = ReturnedFieldFrame{@module, record, plan.field(), storage.select()};
+        if field is NamedType {
+            mapped = plan.map(@module, record, field, storage.select());
+            if mapped is Nil { return value; }
+            dest = mapped;
+        }
+        if value is PlacedResult {
+            made = value.value();
+            if made is not Construction { return value; }
+            result = self.field_record(node, made, dest);
+            if result is Nil { return value; }
+            plan.place();
+            return result;
+        }
+        plan.place();
+        if value is MethodCall { return PlacedCall{value, dest}; }
+        return value;
+    }
+    def independent_field(call : MethodCall, node : Tree, field : String) -> Bool {
+        if call.frame() is IndependentFrame { return true; }
+        receiver = call.receiver();
+        owner = receiver.typ();
+        source = receiver.region_path();
+        if owner is not NamedType or source is Nil { return false; }
+        head = self.inner(node.children().[0]);
+        if head is not Tree or head.label() != "member" { return false; }
+        list = node.children().[2];
+        args = [] of Syntax;
+        if list is Tree and list.label() == "expressions" {
+            args = self.comma_list(list.children().[0], "one_expression", "more_expressions");
+        }
+        name = self.name(head.children().[2]);
+        group = MemberLookup{@module, owner}.group(@module.selectors(owner), name, args.size());
+        allowed = @bindings.permissions();
+        cls = @owner;
+        if allowed is Nil and cls is ClassDef {
+            term = inherited_contract(@module, cls, @signature);
+            if term is Nil { return false; }
+            rules = RegionClause{@module, term}.rules();
+            if rules is Nil { return false; }
+            rules.extend(class_bindings(@module, cls).allowed());
+            allowed = Permissions{rules, SwissSet[String]{}};
+        }
+        if allowed is Nil { return false; }
+        for method in contracts(@module, group) {
+            site = method.source();
+            if site is not Tree { return false; }
+            rules = MethodDecl{site}.regions(@module).rules();
+            if rules is Nil { return false; }
+            proof = self.effect_context(source, allowed.rules());
+            self.bind_inputs(proof, args, method.params());
+            if not proof.retains_field(rules, field) { return false; }
+        }
+        return true;
+    }
+    def planned_local(name : String, node : Syntax) -> Expr? {
+        members = @returns.members();
+        if members is ReturnedLocals and members.fields().has_key(name) {
+            p = members.fields().[name];
+            buffer = p.typ() is BufferType and makes_buffer(self, node);
+            if buffer { return self.result_buffer(members, name, node); }
+            record = self.result_member(p, members.owner(), node);
+            place = "ret.${field_spelling(p.name())}";
+            if record is Expr { @bindings.bind_storage(name, place); }
+            return record;
+        }
+        owner = @owner;
+        if owner is Nil and makes_buffer(self, node) {
+            inputs = @bindings.inputs();
+            scratch = inputs is RoutineInputs and inputs.scratch(self, name, node);
+            if scratch { return self.private_buffer(node); }
+        }
+        if owner is not ClassDef or not @signature.has_receiver() or @assigned is not Nil {
+            return nil;
+        }
+        if not makes_buffer(self, node) { return nil; }
+        region = replaced_buffer(@module, owner, @signature, name);
+        if region is Nil {
+            inputs = @bindings.inputs();
+            if inputs is Nil or @signature.separate_factory() { return nil; }
+            scratch = inputs.scratch(self, name, node);
+            if not scratch { return self.passed_buffer(inputs, name, node); }
+            return self.private_buffer(node);
+        }
+        saved = @temporary;
+        @temporary = ReceiverStorage{stored_region(@module, owner.typ(), ".${region}")};
+        value = self.expression(node);
+        @temporary = saved;
+        @bindings.bind_storage(name, region);
+        return value;
+    }
+    def private_buffer(node : Syntax) -> Expr {
+        value = self.expression(node);
+        typ = value.typ();
+        if value is not PlacedResult or typ is not BufferType { return value; }
+        if typ.element().is_value() { return value; }
+        return PlacedResult{value.value(), @bindings.routine_region().select()};
+    }
+    def passed_buffer(inputs : RoutineInputs, name : String, node : Syntax) -> Expr? {
+        perms = @bindings.permissions();
+        if perms is Nil or writes_to(self, inputs.block(), name) != 1 { return nil; }
+        call = buffer_call(self, inputs.block(), name);
+        if call is Nil { return nil; }
+        head = self.tree(self.inner(call.children().[0]), "member");
+        receiver = self.inner(head.children().[0]);
+        if receiver is not Token or receiver.text() != "self" { return nil; }
+        owner = self.owner().typ();
+        args = self.argument_nodes(call.children().[2]);
+        key = self.name(head.children().[2]);
+        layout = @module.selectors(owner);
+        family = @module.specialization(owner).declarations(layout, "${key}/${args.size()}");
+        if family.size() != 1 or family.[0].second().size() != 1 { return nil; }
+        path = self.buffer_holder(MethodDecl{family.[0].second().[0]}, args, name);
+        if path is Nil { return nil; }
+        storage = self.named_storage(path, perms);
+        if storage is Nil { return nil; }
+        @bindings.bind_storage(name, path);
+        return self.expression_in(node, storage);
+    }
+    def buffer_holder(method : MethodDecl, args : Nodes, name : String) -> String? {
+        laws = method.regions(self).rules();
+        if laws is Nil { return nil; }
+        proof = self.effect_context("self", [] of RegionRelation);
+        nodes = self.parameter_nodes(method.params(), true);
+        names = Array[String]{nodes.size()};
+        for (i, node) in nodes.enumerate() {
+            formal = self.tree(self.inner(node), "parameter");
+            names.append(self.name(formal.children().[0]));
+            proof.bind(names.[i], self.region_name(args.[i]));
+        }
+        for (i, arg) in args.enumerate() {
+            token = self.inner(arg);
+            if token is not Token or token.text() != name { continue; }
+            formal = names.[i];
+            owner = retained_argument(laws, formal);
+            if owner is String { return proof.path(owner); }
+        }
+        return nil;
+    }
+    def result_buffer(members : ReturnedLocals, name : String, node : Syntax) -> Expr {
+        p = members.fields().[name];
+        path = ".${field_spelling(p.name())}";
+        saved = @temporary;
+        if p.name().starts_with("$") {
+            collection = @returns.local();
+            if collection is Nil { err.raise("Missing returned collection."); }
+            receiver = self.local(collection);
+            if receiver is Nil { self.fail(node, "The collection must exist before its buffer."); }
+            backing = stored_region(@module, members.owner(), path);
+            if receiver is Variable { @temporary = ObjectStorage{receiver, backing}; }
+        }
+        else { @temporary = members.buffer_region(@module, path); }
+        value = self.expression(node);
+        @temporary = saved;
+        @bindings.bind_storage(name, "ret${path}");
+        return value;
+    }
+
+    def buffer_path(name : String) -> String { return @bindings.storage(name); }
+
+    def resolve_buffers() {
+        buffers = self.constructor_buffers();
+        if buffers is Nil { return; }
+        owner = self.owner();
+        allowed = @bindings.permissions();
+        rules = class_bindings(@module, owner).allowed();
+        if allowed is Permissions { rules = allowed.rules(); }
+        proof = self.effect_context("self", rules);
+        buffers.resolve(owner.typ(), proof, self.calls());
+    }
+    def constructor_buffers() -> ConstructorBuffers? {
+        if @assigned is Nil { return nil; }
+        inputs = @bindings.inputs();
+        if inputs is InitializerInputs { return inputs.allocations(); }
+        return nil;
+    }
+
+    def buffer_elements(name : String) -> BufferContents? {
+        inputs = @bindings.inputs();
+        if inputs is Nil { return nil; }
+        return inputs.elements(name);
+    }
+
+    def placement(site : Syntax) -> String? {
+        calls = self.calls();
+        if calls is Nil { return nil; }
+        return calls.placement(site);
+    }
+    def placed_local(name : String, node : Syntax, fields : ResultFields, field : Field) -> Expr {
+        if self.local(name) is Variable { self.fail(node, "Reassigned result field."); }
+        fields.record(@module, name, node);
+        value = self.expression(node);
+        if value is not PlacedResult { err.raise("Expected a freshly allocated field value."); }
+        if value.typ() != field.typ() { self.fail(node, "Wrong field type."); }
+        return PlacedResult{value.value(), FieldResult{field.slot(), 0}};
+    }
+    def result_member(param : Variable, owner : NamedType, site : Syntax) -> Expr? {
+        root = self.inner(site);
+        formal = param.typ();
+        if formal is NamedType and root is Tree and root.label() == "array" {
+            dest = nested_field(@module, owner, formal, param.name());
+            return self.object_value(site, formal, dest);
+        }
+        if formal is not NamedType or root is not Tree or not constructs_object(root) {
+            return nil;
+        }
+        if root.label() == "construct_self" { return nil; }
+        value = self.stored_record(root, param);
+        if value is Nil { return nil; }
+        actual = nominal(self, root, value.typ());
+        dest = nested_field(@module, owner, formal, param.name());
+        if actual == formal { return PlacedResult{value, dest}; }
+        if not conforms(@module.imports(), actual, formal) { return nil; }
+        layout = ConstructorLayout{@module, actual, formal};
+        layout.register(value.slot());
+        return PlacedResult{value, layout.frame(dest)};
+    }
+    def handler_block(node : Tree, outer : ControlScope?) -> Statement {
+        parts = node.children();
+        bindings = self.handler_bindings(parts.[3]);
+        outside = @bindings.handlers();
+        inside = effective_handlers(outside).copy();
+        for binding in bindings {
+            effect = binding.effect();
+            slot = handler_index(inside, effect.name());
+            if slot is i32 { inside.[slot] = effect; }
+            else { inside.append(effect); }
+        }
+        channel = self.continuation_channel(bindings, inside);
+        calls = self.calls();
+        if channel is String and calls is ResolvedCalls { calls.channel(node, channel); }
+        scope = HandlerScope{outer, bindings, inside, channel};
+        for fn in installation_api() { @module.declare_external(fn); }
+        handled = parts.[1];
+        initial = [] of Statement;
+        self.handler_slots(handled, initial);
+        assigned_locals = @bindings.assigned(self, handled);
+        self.widen_assigned_locals(handled);
+        locals = @bindings.variables();
+        assigned = @assigned;
+        if assigned is Array[Bool] { @assigned = assigned.copy(); }
+        @bindings.rebind(locals.copy());
+        prior_start = @bindings.block_start();
+        @bindings.block_start() = @locals.size();
+        @bindings.use_handlers(scope.inside());
+        for binding in bindings { @bindings.shadow(binding.effect().name(), nil); }
+        body = [] of Statement;
+        if handled is Tree and handled.label() == "handled_block" {
+            block = self.tree(handled.children().[0], "block");
+            stmts = self.statements(block);
+            body.reserve(stmts.size());
+            for stmt in stmts { body.append(self.statement(stmt, scope)); }
+        }
+        else {
+            expr = self.tree(handled, "handled_expression").children().[0];
+            body.append(self.evaluation(expr));
+        }
+        @bindings.rebind(locals);
+        @bindings.block_start() = prior_start;
+        @bindings.use_handlers(outside);
+        @assigned = assigned;
+        @stopped = false;
+        block = HandledBlock{scope, body, assigned_locals};
+        if initial.is_empty() { return block; }
+        initial.append(block);
+        return Block{initial};
+    }
+    // An abort can expose either side of an assignment to the enclosing code.
+    // Establish the joined slot before installing the handlers.
+    def handler_slots(node : Syntax, initial : Array[Statement]) {
+        if node is not Tree or node.label() == "function_literal" { return; }
+        parts = node.children();
+        if node.label() != "assignment" {
+            for part in parts { self.handler_slots(part, initial); }
+            return;
+        }
+        name = self.inner(parts.[0]);
+        if name is not Token { return; }
+        prior = self.local(name.text().to_string());
+        if prior is Nil { return; }
+        rhs = self.inner(parts.[2]);
+        typ : ValueType? = nil;
+        if rhs is Tree and rhs.label() == "string" { typ = @module.literal_class(rhs, "String"); }
+        if rhs is Token {
+            other = self.local(rhs.text().to_string());
+            if other is Variable { typ = other.typ(); }
+        }
+        if typ is Nil or prior.typ() is NilType { return; }
+        if accepts_value(@module.imports(), typ, prior.typ()) { return; }
+        joined = UnionType{prior.typ(), typ};
+        slot = self.slot(prior.name(), @locals.size(), joined);
+        @locals.append(slot);
+        @bindings.shadow(prior.name(), slot);
+        initial.append(Assignment{slot.slot(), self.union_value(name, prior, joined)});
+    }
+    def handler_bindings(node : Syntax) -> Array[HandlerBinding] {
+        clauses = self.handler_clauses(node);
+        bindings = Array[HandlerBinding]{clauses.size()};
+        names = SwissSet[String]{};
+        for clause in clauses {
+            parts = clause.children();
+            name = self.name(parts.[-2]);
+            if not names.insert(name) { self.fail(clause, "Duplicate handler '${name}'."); }
+            site = parts.[-1];
+            bindings.append(self.installation(name, site));
+        }
+        return bindings;
+    }
+    def continuation_channel(bindings : Array[HandlerBinding], inside : Handlers) -> String? {
+        name : String? = nil;
+        for binding in bindings {
+            if binding.owner() is Nil { continue; }
+            if name is String { return nil; }
+            name = binding.effect().name();
+        }
+        if name is Nil { return nil; }
+        for effect in inside {
+            if effect.name() == name { continue; }
+            typ = effect.typ();
+            if typ is NamedType and CaptureOwner{}.resumable(@module, typ) { return nil; }
+        }
+        return name;
+    }
+    def installation(name : String, site : Syntax) -> HandlerBinding {
+        value = self.binding_value(name, site);
+        typ = value.typ();
+        if typ is not NamedType and typ.width() <= 0 { self.fail(site, "Invalid handler type."); }
+        effect = LocalHandler{@module, name, typ, self.region_name(site)};
+        outside = effective_handlers(@bindings.handlers());
+        parent = handler_index(outside, name);
+        if parent is i32 { effect.parent() = outside.[parent]; }
+        storage = self.private_handler_storage(value);
+        if storage is TrackedRegion {
+            effect.mark_private();
+            @bindings.install(effect.region_name(), storage);
+        }
+        root = self.inner(site);
+        literal = root is Tree and root.label() == "function_literal";
+        if literal and value is PlacedResult and self.wraps_callback(value) {
+            effect.mark_private();
+            @bindings.install(effect.region_name(), value.destination());
+        }
+        owner : RegionSource? = nil;
+        retains = false;
+        if typ is NamedType {
+            capture = CaptureOwner{};
+            if parent is i32 { capture.channel() = name; }
+            if capture.resumable(@module, typ) { owner = self.capture_source(typ, capture); }
+            retains = capture.retains();
+            if owner is StoredRegion and retains { effect.capture(capture.path()); }
+            if owner is ParentRegion and parent is i32 { effect.forward(); }
+        }
+        calls = self.calls();
+        if calls is ResolvedCalls { calls.install(site, effect); }
+        binding = HandlerBinding{effect, value, owner, retains};
+        if typ is NamedType and @module.selectors(typ).region_start() == 0 { binding.fieldless(); }
+        return binding;
+    }
+    def private_handler_storage(value : Expr) -> Destination? {
+        if value is AllocatedLocal {
+            dest = value.lifetime();
+            if dest is TrackedRegion { return dest; }
+        }
+        if value is not ConstructedLocal { return nil; }
+        placed = value.construction();
+        made = placed.value();
+        if made is not Construction { return nil; }
+        if made.slot().signature().reference_inputs() != 0 { return nil; }
+        if placed.destination() is ReceiverResult and self.confined_handler(value) {
+            @temporary = @bindings.routine_region();
+            placed.place(@bindings.routine_region().select());
+        }
+        return placed.destination();
+    }
+    def confined_handler(local : ConstructedLocal) -> Bool {
+        typ = local.typ();
+        inputs = @bindings.inputs();
+        if typ is not NamedType or inputs is Nil or self.calls() is Nil { return false; }
+        block = inputs.block();
+        if writes_to(self, block, local.name()) != 1 { return false; }
+        return LocalUses{@module, typ, local.name()}.confined(block, true);
+    }
+    def wraps_callback(value : PlacedResult) -> Bool {
+        made = value.value();
+        if made is not Construction { return false; }
+        params = made.slot().signature().params();
+        return params.size() == 1 and params.[0].typ() is FunctionType;
+    }
+    def capture_source(typ : NamedType, capture : CaptureOwner) -> RegionSource {
+        return capture.storage(@module, typ);
+    }
+    def binding_value(name : String, site : Syntax) -> Expr {
+        row = effective_handlers(@bindings.handlers());
+        i = handler_index(row, name);
+        if i is i32 {
+            target = row.[i].typ();
+            if target is NamedType { return self.installed_value(site, target); }
+        }
+        return self.expression(site);
+    }
+    def taking(node : Tree, outer : ControlScope?) -> Statement {
+        parts = node.children();
+        value = self.resource_expression(parts.[4]);
+        typ = value.typ();
+        annotation = parts.[2];
+        if annotation is Tree and annotation.label() == "annotation" {
+            typ = self.value_type(annotation.children().[1]);
+            value = self.coerce(parts.[4], value, typ);
+        }
+        methods = resource_methods(@module, node, self.resource_type(node, typ));
+        symbol = @signature.symbol();
+        stem = symbol.slice_bytes(2, symbol.byte_length() - 1);
+        name = self.name(parts.[1]);
+        prior = self.local(name);
+        local = self.slot(name, @locals.size(), typ);
+        scope = ResourceScope{outer, methods, "_release_${stem}_${local.slot()}"};
+        confined = false;
+        if value is PlacedResult and typ is NamedType {
+            confined = self.confined_resource(value, name, parts.[5]);
+        }
+        if value is PlacedResult and (confined or self.private_resource(value)) {
+            for api in local_region_api() { @module.declare_external(api); }
+            value = PlacedResult{value.value(), scope.storage()};
+        }
+        if value is PlacedResult {
+            local = self.resource_local(local, value, parts.[5]);
+        }
+        if local is ResourceLocal and value is PlacedResult {
+            if confined { local.allocation().confine(); }
+            value = PlacedResult{value.value(), local.allocation()};
+        }
+        @locals.append(local);
+        self.remember(local, parts.[4]);
+        self.shadow(name, local);
+        if local is not ResourceLocal and value is Field {
+            self.remember_value(local, value, parts.[4]);
+        }
+        if local is not ResourceLocal and value is PlacedResult {
+            self.replace(AllocatedLocal{name, local.slot(), typ, value.destination()});
+        }
+        uniform = self.uniform_storage(value);
+        if uniform is Destination { self.replace(UniformLocal{name, local.slot(), typ, uniform}); }
+        if value is MethodCall and value.typ() is NamedType {
+            self.replace(MethodLocal{local, value, parts.[4]});
+        }
+        if value is MethodLocal {
+            self.replace(MethodLocal{local, value});
+        }
+        stmts = self.statements(parts.[5]);
+        body = Array[Statement]{stmts.size()};
+        for stmt in stmts { body.append(self.statement(stmt, scope)); }
+        if local is ResourceLocal {
+            owner = local.allocation().owner();
+            calls = self.calls();
+            if owner is String and calls is ResolvedCalls { calls.retain(node, owner); }
+        }
+        self.shadow(name, prior);
+        return ResourceBlock{scope, local, value, body};
+    }
+    def resource_expression(node : Syntax) -> Expr {
+        if not @isolated or @temporary is Destination { return self.expression(node); }
+        return self.expression_in(node, @bindings.routine_region().select());
+    }
+    def confined_resource(value : PlacedResult, name : String, body : Syntax) -> Bool {
+        ctor = value.value();
+        typ = value.typ();
+        if typ is not NamedType or ctor is not Construction { return false; }
+        if ctor.slot().signature().reference_inputs() != 0 { return false; }
+        uses = LocalUses{@module, typ, name};
+        return uses.confined(body, false) and uses.borrows();
+    }
+    def private_resource(value : PlacedResult) -> Bool {
+        if value.destination() is not TrackedRegion { return false; }
+        made = value.value();
+        if made is not Construction { return false; }
+        if made.slot().signature().reference_inputs() != 0 { return false; }
+        for effect in effective_handlers(@bindings.handlers()) {
+            if effect is LocalHandler and effect.retains() { return true; }
+        }
+        return false;
+    }
+    def resource_local(v : Variable, value : PlacedResult, body : Syntax) -> Variable {
+        if writes_to(self, body, v.name()) != 0 { return v; }
+        allocation = resource_scope(@module, value, @bindings.handlers());
+        if allocation is Nil { return v; }
+        return ResourceLocal{v.name(), v.slot(), v.typ(), allocation};
+    }
+    def resource_type(site : Syntax, typ : ValueType) -> NamedType {
+        if typ is TypeParameter { return self.bound_view(typ, "release", 0); }
+        return nominal(self, site, typ);
+    }
+    def shadow(name : String, binding : Variable?) {
+        @bindings.shadow(name, binding);
+    }
+    def declare_local(node : Tree) -> Statement {
+        parts = node.children();
+        name = self.name(parts.[0]);
+        if self.local(name) is Variable { self.fail(node, "Local already declared."); }
+        typ = self.value_type(parts.[2]);
+        init = self.tree(parts.[3], "initializer");
+        value = self.assignment_value(init.children().[1], typ);
+        if value.typ() != typ { self.fail(node, "Wrong local initializer type."); }
+        var = self.bind(node, name, typ);
+        assigned : Expr? = nil;
+        if @isolated { assigned = return_storage(@signature.result(), var, value); }
+        if assigned is Expr { value = assigned; }
+        else { self.remember(var, init.children().[1]); }
+        return Assignment{var.slot(), value};
+    }
+    def assignment_value(node : Syntax, typ : ValueType?) -> Expr {
+        if typ is ValueType and typ.width() > 0 { return self.scalar_value(node, typ); }
+        if typ is NullableType { return self.nullable_value(node, typ); }
+        if typ is UnionType { return self.union_value(node, self.expression(node), typ); }
+        root = self.inner(node);
+        if typ is FunctionType and root is Tree and root.label() == "function_literal" {
+            return bind_callback(@module, self.literal_argument(root), typ);
+        }
+        if typ is NamedType and root is Tree {
+            constructed = constructs_object(root) or root.label() == "array";
+            if constructed { return self.object_value(root, typ, nil); }
+        }
+        value = self.expression(node);
+        if typ is NamedType and value.typ() != typ {
+            return ObjectView{self.coerce(node, value, typ), typ};
+        }
+        return value;
+    }
+    def convert(node : Syntax, value : Expr, typ : ValueType) -> Expr {
+        return self.coerce(node, self.fit_literal(node, value, typ), typ);
+    }
+    def convert_tuple(node : Syntax, value : Expr, from : TupleType, to : TupleType) -> Expr {
+        if not satisfies(@module.imports(), from, to) { self.fail(node, "Incompatible tuples."); }
+        source = SavedOperand{value};
+        items = Array[Expr]{from.elements().size()};
+        for (i, target) in to.elements().enumerate() {
+            items.append(self.coerce(node, TupleElement{source, from, i}, target));
+        }
+        return ConvertedValue{source, TupleLiteral{items, to}};
+    }
+    def proves(typ : ValueType, bound : ValueType) -> Bool {
+        facts = @bindings.facts();
+        if facts is TypeBounds { return facts.proves(@module.imports(), typ, bound); }
+        return satisfies(@module.imports(), typ, bound);
+    }
+    def coerce(node : Syntax, value : Expr, typ : ValueType) -> Expr {
+        from = value.typ();
+        if typ is NamedType { @module.require_vtable(typ.symbol()); }
+        if from == typ { return value; }
+        if from is TupleType and typ is TupleType {
+            return self.convert_tuple(node, value, from, typ);
+        }
+        if from is TypeParameter and typ.width() > 0 and self.proves(from, typ) {
+            return UnboxedValue{value, typ};
+        }
+        if typ is AnyType {
+            if from.is_void() { self.fail(node, "Cannot box a void expression."); }
+            @module.require_vtable(from.symbol());
+            if value is Result { value = PlacedResult{value, self.result_destination(node)}; }
+            dest : Destination? = nil;
+            wide = from is TupleType and from.payload_width() > 128;
+            if wide { dest = self.result_destination(node); }
+            return BoxedAny{value, dest};
+        }
+        if from is TypeParameter and (typ is NamedType or typ is TypeParameter) {
+            allowed = self.proves(from, typ);
+            if allowed and typ is NamedType { return ObjectView{value, typ}; }
+            if allowed { return WidenedResult{value, typ}; }
+        }
+        if widens(from, typ) { return Cast{value, typ}; }
+        if from is UnionType and from.widens_to(typ) {
+            @module.require_vtable(from.left().symbol());
+            return NumericUnionCast{value, from, typ};
+        }
+        // Place a fresh value before wrapping it. The wrapper has no allocation destination.
+        if value is Result and (typ is UnionType or typ is NullableType) {
+            value = PlacedResult{value, self.result_destination(node)};
+        }
+        if typ is UnionType { return self.union_value(node, value, typ); }
+        if typ is NullableType { @module.require_vtable("nil_typ"); }
+        if typ is NullableType and from is NullableType {
+            member = typ.element();
+            wider = object_payload(from.element()) and accepts_value(@module.imports(), from, typ);
+            if wider { return NullableView{typ, value}; }
+            tuple = member is TupleType and from.element() is TupleType;
+            valid = tuple or widens(from.element(), member);
+            if not valid { self.fail(node, "Invalid nullable conversion."); }
+            @module.require_vtable(member.symbol());
+            source = SavedOperand{value};
+            converted = self.coerce(node, PresentValue{source, from}, member);
+            return ConvertedValue{source, NullableValue{typ, converted}};
+        }
+        if typ is NullableType {
+            if from is NilType { return NullableValue{typ, nil}; }
+            member = self.convert(node, value, typ.element());
+            if member.typ() is not TypeParameter { @module.require_vtable(member.typ().symbol()); }
+            return NullableValue{typ, member};
+        }
+        if typ is NamedType and from is NamedType {
+            if conforms(@module.imports(), from, typ) { return value; }
+        }
+        if typ is NamedType and from.width() > 0 and satisfies(@module.imports(), from, typ) {
+            @module.require_vtable(from.symbol());
+            return BoxedValue{value, typ};
+        }
+        self.fail(node, "Expected ${typ.name()}.");
+    }
+ 
+    def union_value(node : Syntax, value : Expr, typ : UnionType) -> Expr {
+        actual = value.typ();
+        if actual == typ { return value; }
+        if accepts_value(@module.imports(), actual, typ) {
+            if actual.width() > 0 { @module.require_vtable(actual.symbol()); }
+            return UnionValue{typ, value};
+        }
+        self.fail(node, "Value is outside the union.");
+    }
+    def field_value(field : Field, node : Syntax) -> Expr {
+        typ = field.typ();
+        if @assigned is not Nil and typ.width() > 0 { return self.scalar_value(node, typ); }
+        root = self.inner(node);
+        if @assigned is Nil and typ is NamedType and empty_replacement(@module, typ, root) {
+            dest = replaced_field(@module, self.owner().typ(), field.name(), typ);
+            return self.object_value(root, typ, dest);
+        }
+        call = root is Tree and root.label() == "call";
+        if call and typ is BufferType and root is Tree {
+            return self.buffer_field(field, root, typ);
+        }
+        payload = result_object(typ);
+        if root is Tree and root.label() == "string" and payload is NamedType {
+            return self.text_field(field, root, payload);
+        }
+        fresh = root is Tree and constructs_object(root);
+        placing = @assigned is not Nil and (fresh or call);
+        if placing and typ is NullableType and payload is NamedType {
+            dest = field_destination(@module, self.owner(), field);
+            if fresh { return self.coerce(node, self.object_value(node, payload, dest), typ); }
+            previous = @temporary;
+            @temporary = dest;
+            value = self.assignment_value(node, typ);
+            @temporary = previous;
+            return value;
+        }
+        if @assigned is not Nil and typ is NamedType and root is Tree {
+            shared = fresh or call or scalar_operator(root.label());
+            dest = self.field_storage(field, shared);
+            value = self.object_value(node, typ, dest);
+            if call { self.place_field_receiver(root, value, field, dest); }
+            return value;
+        }
+        value = self.assignment_value(node, typ);
+        if call and root is Tree and value is MethodCall and typ is NamedType {
+            self.place_field_value(field, root, value, typ);
+        }
+        return value;
+    }
+    def place_field_value(field : Field, node : Tree, call : MethodCall, typ : NamedType) {
+        result = result_object(@signature.result());
+        perms = @bindings.permissions();
+        if result is Nil or perms is Nil { return; }
+        root = field.name();
+        if not constrains_field(perms.rules(), root) { return; }
+        backing = stored_region(@module, self.owner().typ(), ".${field_spelling(root)}");
+        target = FieldTarget{root, ReceiverStorage{backing}};
+        self.bind_field_call(node, call, FieldPlacement{@module, result, target, perms.rules()});
+    }
+    def bind_field_call(node : Tree, call : MethodCall, plan : FieldPlacement) -> Bool {
+        head = self.inner(node.children().[0]);
+        calls = self.calls();
+        if calls is Nil or head is not Tree or head.label() != "member" { return false; }
+        member = self.name(head.children().[2]);
+        chosen = calls.get(node.children().[2], member);
+        typ = result_object(call.typ());
+        if chosen is Nil or typ is Nil { return false; }
+        frame = plan.frame(chosen.member());
+        if frame is Nil { return false; }
+        path = plan.field().path();
+        call.bind(path, frame);
+        calls.place_call(node, path);
+        return true;
+    }
+    def view_receiver(at : Tree, rec : PlacedResult, typ : NamedType, arms : Signatures) -> Expr? {
+        m = @module;
+        source = rec.typ();
+        made = rec.value();
+        if source is not NamedType or made is not Construction { return nil; }
+        if not m.specialization(source).shape().fixed() { return nil; }
+        if not m.specialization(typ).shape().fixed() { return nil; }
+        fields = ReceiverFields{FieldRegions{m, source}, FieldRegions{m, typ}};
+        for arm in arms {
+            node = arm.source();
+            if node is not Tree or not arm.params().is_empty() { return nil; }
+            rules = MethodDecl{node}.regions(self).rules();
+            if rules is Nil or rules.is_empty() or not fields.links(rules) { return nil; }
+        }
+        frame = fields.frame();
+        if fields.private_inputs(m, source, made) { return PlacedResult{made, frame}; }
+        checked = @returns.declared_result() and self.calls() is ResolvedCalls;
+        if checked and self.returns_inputs(made) { return PlacedResult{made, frame}; }
+        allowed = @bindings.permissions();
+        plain = checked and default_fields(m, source, made.slot().signature());
+        if plain and allowed is Permissions {
+            view = ContractView{m};
+            valid = view.object("ret", typ, typ) and fields.permitted(view, made, allowed);
+            if valid { return PlacedResult{made, frame}; }
+        }
+        return self.field_record(at, made, frame);
+    }
+    def returns_inputs(record : Construction) -> Bool {
+        typ = record.typ();
+        if typ is not NamedType { return false; }
+        if not default_fields(@module, typ, record.slot().signature()) { return false; }
+        values = record.inputs();
+        return values is Array[Expr] and self.retains_inputs("ret", values);
+    }
+    def place_field_receiver(site : Tree, value : Expr, field : Field, dest : Destination) {
+        outer = value.underlying();
+        if outer is not MethodCall { return; }
+        inner = outer.receiver().underlying();
+        if inner is not MethodCall { return; }
+        frame = inner.frame();
+        if frame is Nil or not frame.supplies_root() { return; }
+        slot = outer.slot().signature();
+        call = self.resolved(site.children().[2], slot.name());
+        if call is Nil { return; }
+        path = held_receiver(self, contracts(@module, call.methods()));
+        if path is Nil { return; }
+        if not path.is_empty() {
+            typ = field.typ();
+            if typ is not NamedType { return; }
+            child = field_region(@module, typ, path, 0);
+            child.relative_to(dest);
+            dest = child;
+        }
+        inner.place(ResultRegion{dest, 0});
+        call.place_receiver(ReceiverPlacement{"${field.name()}${path}", not path.is_empty()});
+    }
+    def field_storage(field : Field, fresh : Bool) -> Destination {
+        owner = self.owner();
+        dest = FieldParameters{@signature.params()}.field_result(@module, owner, field);
+        rules = @bindings.permissions();
+        if not fresh or rules is Nil { return dest; }
+        name = field.name();
+        proof = CallRelations{"self", rules.rules()};
+        if proof.shares(name, name) { return SharedField{dest, name}; }
+        return dest;
+    }
+    def buffer_field(field : Field, call : Tree, typ : BufferType) -> Expr {
+        path = ".${field_spelling(field.name())}";
+        owner = self.owner().typ();
+        buffer = buffer_storage(self, @module, call, typ);
+        if @assigned is Nil {
+            if buffer is not Result { return self.assignment_value(call, typ); }
+            return PlacedResult{buffer, ReceiverStorage{stored_region(@module, owner, path)}};
+        }
+        dest = field_region(@module, owner, path, 0);
+        if buffer is Result { return PlacedResult{buffer, dest}; }
+        if not simple_call(self, call) { return self.assignment_value(call, typ); }
+        saved = @temporary;
+        @temporary = dest;
+        value = self.convert(call, self.expression(call), typ);
+        @temporary = saved;
+        return value;
+    }
+    def text_field(field : Field, text : Tree, typ : NamedType) -> Expr {
+        owner = self.owner();
+        if @assigned is not Nil {
+            return self.object_value(text, typ, field_destination(@module, owner, field));
+        }
+        dest = self.replacement_region(field);
+        if dest is Nil { return self.assignment_value(text, field.typ()); }
+        return self.object_value(text, typ, dest);
+    }
+    def replacement_region(field : Field) -> ReceiverStorage? {
+        owner = self.owner().typ();
+        path = ".${field_spelling(field.name())}";
+        paths = @module.specialization(owner).shape().paths();
+        if not stored_groups(@module, owner, paths).uniform(path) { return nil; }
+        return ReceiverStorage{stored_region(@module, owner, path)};
+    }
+    // Only a scalar crosses the end of this expression. If producing it needs
+    // fresh storage, check that calls cannot retain the intermediate objects.
+    def scalar_value(node : Syntax, typ : ValueType) -> Expr {
+        saved = @temporary;
+        local = @assigned is not Nil or @isolated;
+        local = local or (not @signature.has_context() and can_isolate_locals(@signature));
+        if saved is Destination or not local {
+            return self.scalar_expression(node, typ);
+        }
+        region = ExpressionRegion{node.start(), self.enclosing_storage()};
+        @temporary = region;
+        value = self.scalar_expression(node, typ);
+        if region.used() {
+            isolated = @isolated;
+            @isolated = true;
+            value = self.scalar_expression(node, typ);
+            @isolated = isolated;
+            for fn in abort_api() { @module.declare_external(fn); }
+            value = TemporaryValue{value, region};
+        }
+        @temporary = saved;
+        return value;
+    }
+    def scalar_expression(node : Syntax, typ : ValueType) -> Expr {
+        root = self.inner(node);
+        if root is Tree and root.label() == "call" {
+            return self.convert(node, self.call(root, typ), typ);
+        }
+        return self.convert(node, self.expression(node), typ);
+    }
+    def evaluation(node : Syntax) -> Statement {
+        call = self.inner(node);
+        if call is not Tree or call.label() != "call" { return Evaluation{self.expression(node)}; }
+        if self.raises(call) {
+            @stopped = true;
+            args = self.tree(call.children().[2], "expressions").children().[0];
+            return self.raise_statement(self.tree(args, "one_expression").children().[0]);
+        }
+        member = self.inner(call.children().[0]);
+        if member is not Tree or member.label() != "member" {
+            return Evaluation{self.expression(node)};
+        }
+        effect = self.handler(self.inner(member.children().[0]));
+        if effect is HandlerType {
+            name = self.name(member.children().[2]);
+            return self.handler_call(effect, name, call);
+        }
+        return Evaluation{self.expression(node)};
+    }
+    def observe_callback(site : Syntax, stmt : Statement) {
+        result = ValueType{0};
+        if stmt is Evaluation { result = stmt.call().typ(); }
+        sig = @signature;
+        if sig is InferredLiteral  {
+            sig.observe(result);
+            return;
+        }
+        if not result.is_void() { self.fail(site, "Expected a void callback result."); }
+    }
+    def handler(site : Syntax) -> HandlerType? {
+        if site is not Token or @grammar.symbols().[site.symbol()] != "ID" { return nil; }
+        name = site.text().to_string();
+        row = @bindings.handlers();
+        if row is Nil and name != "err" and name != "sched" { return nil; }
+        if self.local(name) is Variable { return nil; }
+        have = effective_handlers(row);
+        for effect in have { if effect.name() == name { return effect; } }
+        return nil;
+    }
+    def raises(call : Tree) -> Bool {
+        member = self.inner(call.children().[0]);
+        if member is not Tree or member.label() != "member" { return false; }
+        receiver = self.inner(member.children().[0]);
+        return receiver is Token and receiver.text() == "err" and self.local("err") is Nil
+            and self.name(member.children().[2]) == "raise";
+    }
+    def raise_statement(arg : Syntax) -> Statement {
+        node = self.inner(arg);
+        if node is Tree and fresh_error_expression(node) {
+            return self.raise_value(arg, self.fresh_error(node));
+        }
+        if node is Tree and node.label() == "call" {
+            args = node.children().[2];
+            empty = args is Tree and args.label() == "no_expressions";
+            if empty { return self.raise_value(arg, self.fresh_error(node)); }
+            return self.raise_value(arg, self.error_call(node));
+        }
+        if @isolated and @temporary is TrackedRegion and not self.incoming_exception(node) {
+            self.fail(arg, "Private error argument.");
+        }
+        if node is Tree and node.label() == "index" {
+            return self.raise_value(arg, self.fresh_error(node));
+        }
+        if node is Token {
+            value = self.local(node.text().to_string());
+            if value is Variable { return self.raise_value(arg, value); }
+        }
+        self.fail(arg, "Expected a borrowed error argument.");
+    }
+    def error_call(node : Tree) -> Expr {
+        parts = node.children();
+        member = self.tree(self.inner(parts.[0]), "member");
+        receiver = self.error_reference(member.children().[0]);
+        items = self.argument_nodes(parts.[2]);
+        storage = TrackedRegion{};
+        values = Array[Expr]{items.size()};
+        for item in items {
+            arg = self.inner(item);
+            text = arg is Tree and arg.label() == "string";
+            if text { values.append(self.expression_in(arg, storage)); }
+            else { values.append(self.error_reference(item)); }
+        }
+        return RaisedValue{projected_call(@module, member, receiver, values), storage};
+    }
+    def error_reference(site : Syntax) -> Expr {
+        node = self.inner(site);
+        if node is Tree and node.label() != "call" {
+            operand = self.expression(node);
+            if operand.typ().is_value() { return operand; }
+            self.fail(site, "Expected a scalar expression or a borrowed exception input.");
+        }
+        value = self.error_operand(site);
+        if not @isolated or @temporary is not TrackedRegion or value.typ().is_value() {
+            return value;
+        }
+        path = value.region_path();
+        if path is String and (receiver_path(path) or self.incoming_exception(self.inner(site))) {
+            return value;
+        }
+        self.fail(site, "Private error argument.");
+    }
+
+    abstract def raise_value(site : Syntax, value : Expr) -> Raise
+
+    def error_operand(node : Syntax) -> Expr {
+        root = self.inner(node);
+        if root is Token { return self.expression(root); }
+        call = self.tree(root, "call").children();
+        member = self.tree(self.inner(call.[0]), "member").children();
+        receiver = self.expression(self.inner(member.[0]));
+        self.tree(call.[2], "no_expressions");
+        typ = nominal(self, node, receiver.typ());
+        field = getter_field(@module, typ, self.name(member.[2]));
+        if field is Nil { self.fail(node, "Expected a declared field getter."); }
+        if self.inner(member.[0]) is not Token { self.fail(node, "Expected a stored receiver."); }
+        return self.expression(node);
+    }
+    def exit_statement(node : Tree, scope : ControlScope?) -> Statement {
+        self.record_return(node);
+        @stopped = true;
+        self.check_initialized(node);
+        result = node.children().[1];
+        observed = @signature;
+        if observed is InferredLiteral {
+            empty = result is Tree and result.label() == "no_expression";
+            if empty { observed.observe(ValueType{0}); }
+            if empty { return Exit{nil}; }
+            value = self.tree(result, "optional_expression").children().[0];
+            observed.observe(self.expression(value).typ());
+            return Exit{nil};
+        }
+        typ = @signature.result();
+        if typ.is_void() {
+            self.tree(result, "no_expression");
+            if scope is ControlScope { return ScopedReturn{scope, nil}; }
+            return Exit{nil};
+        }
+        value = self.tree(result, "optional_expression").children().[0];
+        expr = self.return_value(value, typ);
+        fn = @signature;
+        native = fn.native_result();
+        if native.ir_type() != expr.typ().ir_type() { expr = WidenedResult{expr, native}; }
+        if scope is ControlScope { return ScopedReturn{scope, expr}; }
+        return Exit{expr};
+    }
+
+    def incoming_exception(node : Syntax) -> Bool {
+        if node is not Token { return false; }
+        value = self.local(node.text().to_string());
+        if value is Nil or value.slot() >= @signature.params().size() { return false; }
+        fn = @signature;
+        if fn is LiteralSignature { return writes_to(self, fn.literal(), value.name()) == 0; }
+        return self.original_input(value);
+    }
+    def original_input(value : Variable) -> Bool {
+        if value.slot() >= @signature.params().size() { return false; }
+        if @bindings.stable(self, value.name()) { return true; }
+        slot = @locals.[value.slot()];
+        return slot is LocalSlot and not slot.unproven() and slot.sources().is_empty();
+    }
+
+    def record_return(node : Tree) { @returns.mark_return(); }
+
+    def return_value(node : Syntax, typ : ValueType) -> Expr {
+        root = self.inner(node);
+        fn = @signature;
+        plan = @returns.escape();
+        selected = plan is ReturnedGetter and plan.placed() and plan.target() is Nil;
+        if selected and plan is ReturnedGetter and root is Tree and plan.reads(self, root) {
+            return self.returned_getter(root, plan, typ);
+        }
+        returns_storage = fn.has_receiver() or fn.allocates_buffer();
+        if returns_storage and typ is BufferType and root is Tree and root.label() == "call" {
+            fresh = buffer_storage(self, @module, root, typ);
+            if fresh is Result { return PlacedResult{fresh, CallerResult{}}; }
+        }
+        if fn is EffectFunction and typ is BufferType {
+            path = fn.buffer_source();
+            if path is String { return self.borrowed_buffer(root, typ, path); }
+            local = @returns.local();
+            same = root is Token and local is String and root.text() == local;
+            if same { return self.expression(root); }
+            self.fail(root, "The returned buffer needs its caller's allocation region.");
+        }
+        if fn is BorrowedFunction and typ is NamedType {
+            source = fn.borrowed_input();
+            made = root is Tree and constructs_object(root);
+            if made { return self.object_value(root, typ, CallerResult{}); }
+            value = self.expression(root);
+            path = value.region_path();
+            input = source is i32 and path is String and path == fn.params().[source].name();
+            valid = input and path is String and @bindings.stable(self, path);
+            if valid { return self.coerce(root, value, typ); }
+            self.fail(root, "The returned value must be in the declared input region.");
+        }
+        if fn is JobFactory { return self.returned_job(root, fn); }
+        if fn is MethodSignature and typ is CoroType and constructs_job(self, root) {
+            clause = fn.contract();
+            if clause is Tree { return self.job_result(root, fn, clause); }
+            self.fail(root, "A returned Coro needs a contract for its captures.");
+        }
+        if typ is FunctionType and root is Tree and root.label() == "function_literal" {
+            previous = @temporary;
+            @temporary = CallerResult{};
+            literal = self.literal_argument(root);
+            @temporary = previous;
+            return bind_callback(@module, literal, typ);
+        }
+        if typ is CoroutineType {
+            self.check_sources(root);
+            saved = @temporary;
+            @temporary = CallerResult{};
+            value = self.expression(root);
+            @temporary = saved;
+            return self.coerce(root, value, typ);
+        }
+        rules = @bindings.permissions();
+        if rules is Permissions and typ is NamedType and root is Token {
+            if rules.returns(self.region_name(root)) { return self.object_value(root, typ, nil); }
+        }
+        if rules is Permissions and typ is NullableType and root is Token {
+            if rules.returns(self.region_name(root)) { return self.assignment_value(root, typ); }
+        }
+        if typ is CoroType or (typ is NullableType and typ.element() is CoroType) {
+            self.check_sources(node);
+        }
+        binding = @signature.result_binding();
+        if binding is Projection { return self.projected_return(node, typ, binding); }
+        if typ is AnyType {
+            saved = @temporary;
+            @temporary = CallerResult{};
+            value = self.expression(root);
+            @temporary = saved;
+            any = value.typ() is AnyType;
+            if any and value is CallbackCall and value.uses_output() { return value; }
+            if value.typ().is_value() { return self.coerce(node, value, typ); }
+            incoming = value is Variable and value.slot() < @signature.params().size();
+            if incoming and not @isolated { return self.coerce(node, value, typ); }
+            self.fail(node, "The erased return needs a proven allocation destination.");
+        }
+        if typ.region_type() is TypeParameter {
+            value = self.generic_return(root, typ);
+            if value is Expr { return value; }
+        }
+        if @signature.separate_factory() and typ is ReceiverType {
+            local = @returns.local();
+            saved = root is Token and local is String and root.text() == local;
+            if saved { return self.coerce(node, self.expression(root), typ); }
+            return self.object_value(node, typ, DynamicSelf{});
+        }
+        if @isolated and typ is NullableType and root is Token and root.text() != "nil" {
+            local = self.nullable_local(root, typ);
+            if local is Expr { return local; }
+        }
+        if typ.region_type() is TupleType and not typ.is_value() {
+            self.check_sources(root);
+            saved = @temporary;
+            @temporary = ResultRoot{};
+            result = self.convert(root, self.expression(root), typ);
+            @temporary = saved;
+            if @isolated { self.check_tuple_return(root, result); }
+            return result;
+        }
+        if @isolated and reference_result(typ) {
+            planned = @returns.local();
+            saved = root is Token and planned is String and root.text() == planned;
+            if root is not Token { return FreshReturn{self, typ}.read(node); }
+            value = self.local(root.text().to_string());
+            local = value is Variable and self.can_return(value);
+            if saved or local { return self.fresh_local(root, typ); }
+            return FreshReturn{self, typ}.read(node);
+        }
+        if typ is UnionType { return self.union_result(node, typ); }
+        if typ is NullableType {
+            payload = typ.element();
+            if payload is NamedType { return self.nullable_object(node, typ, payload); }
+            if payload is UnionType { return self.nullable_union(node, typ); }
+            return self.nullable_value(node, typ);
+        }
+        if typ is NamedType {
+            dest : Destination? = nil;
+            known = @returns.declared_result() or @signature is BorrowedFunction;
+            placed = known and root is Tree and constructs_object(root);
+            if known and root is Tree and root.label() == "call" { placed = true; }
+            if placed { dest = CallerResult{}; }
+            return self.object_value(node, typ, dest);
+        }
+        if typ.width() > 0 { return self.scalar_value(node, typ); }
+        expr = self.fit_literal(node, self.expression(node), typ);
+        if widens(expr.typ(), typ) { return Cast{expr, typ}; }
+        if typ != expr.typ() { self.fail(node, "Wrong return type."); }
+        return expr;
+    }
+    def borrowed_buffer(root : Syntax, typ : ValueType, path : String) -> Expr {
+        origin = self.input_view(root);
+        if origin is BindingOrigin and origin.path() == path {
+            return self.convert(root, self.expression(root), typ);
+        }
+        self.fail(root, "Expected a buffer from '${path}'.");
+    }
+    def check_tuple_return(site : Syntax, value : Expr) {
+        if value.typ().is_value() { return; }
+        if value is TupleLiteral {
+            for item in value.values() { self.check_tuple_return(site, item); }
+            return;
+        }
+        if value is NullableValue {
+            item = value.value();
+            if item is Expr { self.check_tuple_return(site, item); }
+            return;
+        }
+        if value is PlacedResult and value.destination() is ResultRoot { return; }
+        path = value.retained_path();
+        rules = @bindings.permissions();
+        if path is String and rules is Permissions and rules.stable(path) {
+            if CallRelations{"self", rules.rules()}.permits("ret", path, false) { return; }
+        }
+        self.fail(site, "The tuple result must retain only references allowed by its contract.");
+    }
+
+    def input_view(node : Syntax) -> BindingOrigin? {
+        root = self.inner(node);
+        if root is Token {
+            name = root.text().to_string();
+            value = self.local(name);
+            if value is Nil or value.slot() >= @signature.params().size() { return nil; }
+            if not @bindings.stable(self, name) { return nil; }
+            return BindingOrigin{name, value.typ()};
+        }
+        if root is not Tree or root.label() != "call" { return nil; }
+        parts = root.children();
+        args = parts.[2];
+        if args is not Tree or args.label() != "no_expressions" { return nil; }
+        member = self.inner(parts.[0]);
+        if member is not Tree or member.label() != "member" { return nil; }
+        parent = self.input_view(member.children().[0]);
+        if parent is Nil { return nil; }
+        typ = parent.typ();
+        if typ is not NamedType { return nil; }
+        return parent.getter(self, self.select_zero(typ, self.name(member.children().[2])));
+    }
+    def returned_getter(root : Tree, plan : ReturnedGetter, typ : ValueType) -> Expr {
+        receiver = self.local(plan.local());
+        if receiver is Nil { err.raise("Missing receiver for a returned field."); }
+        field = self.select_zero(nominal(self, root, receiver.typ()), plan.field());
+        return self.coerce(root, self.getter_call(receiver, field, CallerResult{}), typ);
+    }
+    def generic_return(root : Syntax, typ : ValueType) -> Expr? {
+        if root is Token {
+            local = self.generic_local(root, typ);
+            if local is Expr { return local; }
+        }
+        if root is Tree and (root.label() == "into" or root.label() == "typed_call") {
+            saved = @temporary;
+            @temporary = CallerResult{};
+            result = self.expression(root);
+            @temporary = saved;
+            return self.coerce(root, result, typ);
+        }
+        if root is Tree and root.label() == "index" {
+            value = self.expression(root);
+            valid = not @isolated or self.returned_element(value);
+            if valid { return self.coerce(root, value, typ); }
+            self.fail(root, "The return contract must permit the buffer's elements.");
+        }
+        if root is Tree and root.label() == "call" {
+            target = self.inner(root.children().[0]);
+            member = target is Tree and target.label() == "member";
+            method = member and target is Tree and not self.class_member(target);
+            if method and target is Tree { return self.returned_method(root, target, typ); }
+        }
+        if not @isolated { return nil; }
+        if typ.region_type() is TypeParameter and root is Tree and root.label() == "call" {
+            value = self.expression(root);
+            exact = value.typ() == typ.region_type();
+            if value is ClassCall and exact { return self.returned_factory(root, value, typ); }
+        }
+        if typ is NullableType and root is Token and root.text() == "nil" {
+            @module.require_vtable("nil_typ");
+            return NullableValue{typ, nil};
+        }
+        self.fail(root, "Unproven generic result.");
+    }
+    def returned_factory(node : Syntax, call : ClassCall, typ : ValueType) -> Expr {
+        return self.coerce(node, PlacedResult{call, CallerResult{}}, typ);
+    }
+    def generic_local(root : Token, typ : ValueType) -> Expr? {
+        local = self.local(root.text().to_string());
+        if local is RetainedLocal { return self.coerce(root, local, typ); }
+        allowed = @bindings.permissions();
+        path = self.region_name(root);
+        can_return = allowed is Permissions and allowed.returns(path);
+        if local is NarrowedLocal and allowed is Permissions {
+            holder = local.retained_path();
+            if holder is String and allowed.returns(holder) { can_return = true; }
+        }
+        if can_return { return self.coerce(root, self.expression(root), typ); }
+        if local is Variable and @bindings.storage(local.name()) == "ret" {
+            return self.coerce(root, self.expression(root), typ);
+        }
+        plan = @returns.escape();
+        stored = local is Variable and plan is ReturnedGetter and plan.returns(local.name());
+        if local is Variable and stored { return self.coerce(root, local, typ); }
+        return nil;
+    }
+    def returned_method(call : Tree, member : Tree, typ : ValueType) -> Expr {
+        parts = member.children();
+        receiver = self.expression(parts.[0]);
+        name = self.name(parts.[2]);
+        if receiver.typ() is FunctionType {
+            saved = @temporary;
+            @temporary = CallerResult{};
+            value = self.callback_call(receiver, member, call.children().[2]);
+            @temporary = saved;
+            return self.coerce(call, value, typ);
+        }
+        expr = self.member_call(receiver, name, call.children().[2], CallerResult{});
+        return self.coerce(call, expr, typ);
+    }
+    def returned_element(value : Expr) -> Bool {
+        return self.returned_element(value, "ret");
+    }
+    def returned_element(value : Expr, result : String) -> Bool {
+        rules = @bindings.permissions();
+        if value is not BufferElement or rules is Nil { return false; }
+        path = value.source().region_path();
+        if path is not String or not rules.stable(path) { return false; }
+        return CallRelations{"self", rules.rules()}.permits(result, path, false);
+    }
+    def nullable_local(root : Token, typ : NullableType) -> Expr? {
+        if not object_payload(typ.element()) { return nil; }
+        var = self.local(root.text().to_string());
+        if var is not Variable or var.slot() < @signature.params().size() { return nil; }
+        record_return(self, @locals.[var.slot()], root);
+        return self.coerce(root, var, typ);
+    }
+    def job_result(root : Syntax, fn : MethodSignature, clause : Tree) -> Expr {
+        term = self.tree(clause.children().[0], "contract");
+        rule = self.tree(term.children().[1], "contract_relations");
+        return self.returned_job(root, job_factory(self, fn, rule));
+    }
+    def in_return_storage(value : Expr) -> Bool {
+        path = value.region_path();
+        return path is String and path == "ret";
+    }
+    def can_return(value : Variable) -> Bool {
+        if self.in_return_storage(value) { return true; }
+        if value.slot() < @signature.params().size() { return false; }
+        slot = @locals.[value.slot()];
+        return slot is LocalSlot and slot.movable();
+    }
+    def fresh_local(token : Token, expected : ValueType) -> Expr {
+        var = self.local(token.text().to_string());
+        if var is Variable and accepts_value(@module.imports(), var.typ(), expected) {
+            record_return(self, @locals.[var.slot()], token);
+            return self.coerce(token, var, expected);
+        }
+        self.fail(token, "Expected a locally constructed result of the declared type.");
+    }
+    def union_result(node : Syntax, typ : UnionType) -> Expr {
+        root = self.inner(node);
+        if typ.is_value() { return self.union_value(node, self.expression(root), typ); }
+        if root is Token {
+            self.check_sources(root);
+            return self.union_value(node, self.expression(root), typ);
+        }
+        owner = @owner;
+        if owner is ClassDef and @signature.overrides() {
+            require_shared_result(@module, owner, @signature);
+        }
+        if @module.output_paths(typ).size() != 1 { self.fail(node, "Expected a root-only union."); }
+        self.check_sources(root);
+        saved = @temporary;
+        @temporary = ResultRoot{};
+        value = self.expression(root);
+        @temporary = saved;
+        return self.union_value(node, value, typ);
+    }
+    def check_sources(node : Syntax) {
+        if node is Tree {
+            for part in node.children() { self.check_sources(part); }
+            return;
+        }
+        if node is not Token or @grammar.symbols().[node.symbol()] != "ID" { return; }
+        v = self.local(node.text().to_string());
+        if v is not Variable or v.width() > 0 or v.slot() < @signature.params().size() { return; }
+        record_return(self, @locals.[v.slot()], node);
+    }
+    def incoming_member(node : Syntax) -> Variable {
+        root = self.inner(node);
+        if root is Token {
+            var = self.local(root.text().to_string());
+            if var is Variable and var.slot() < @signature.params().size() { return var; }
+        }
+        self.fail(node, "Expected an incoming union member.");
+    }
+    def nullable_union(node : Syntax, typ : NullableType) -> Expr {
+        root = self.inner(node);
+        if root is Token and root.text() == "nil" {
+            @module.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, CallerResult{}};
+        }
+        var = self.incoming_member(node);
+        if var.typ() == typ { return var; }
+        element = typ.element();
+        if element is UnionType {
+            return NullableValue{typ, self.union_value(node, var, element)};
+        }
+        self.fail(node, "Expected a nullable union.");
+    }
+    def nullable_object(node : Syntax, typ : NullableType, payload : NamedType) -> Expr {
+        root = self.inner(node);
+        if root is Token and root.text() == "nil" {
+            @module.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, self.result_destination(node)};
+        }
+        if root is Token {
+            if @isolated { self.fail(node, "An input cannot be returned under no_alias."); }
+            field = @grammar.symbols().[root.symbol()] == "FIELD";
+            var = self.local(root.text().to_string());
+            if var is Variable and not field { record_return(self, @locals.[var.slot()], root); }
+            return self.nullable_value(node, typ);
+        }
+        if root is Tree and root.label() == "index" {
+            self.check_sources(root);
+            return self.index_view(root, typ, CallerResult{});
+        }
+        if root is Tree and constructs_object(root) {
+            return NullableValue{typ, self.object_value(node, payload, nil)};
+        }
+        text = root is Tree and root.label() == "string";
+        if text and root is Tree and @module.literal_class(root, "String") == payload {
+            return NullableValue{typ, self.object_value(node, payload, CallerResult{})};
+        }
+        if root is Tree and root.label() == "call" { return self.nullable_call(root, typ); }
+        self.fail(node, "Expected a stored nullable value or a constructed result.");
+    }
+    def nullable_call(root : Tree, typ : NullableType) -> Expr {
+        if @isolated {
+            // Only a verified direct no_alias call with already evaluated inputs gets this frame.
+            check_forwarded_args(self, root.children().[2]);
+            saved = @temporary;
+            @temporary = CallerResult{};
+            value = self.expression(root);
+            @temporary = saved;
+            if value.typ() != typ { self.fail(root, "Wrong nullable result type."); }
+            return value;
+        }
+        owner = @owner;
+        if owner is ClassDef and @signature.overrides() {
+            require_shared_result(@module, owner, @signature);
+        }
+        return self.coerce(root, self.expression(root), typ);
+    }
+    def returned_record_call(site : Tree, typ : ValueType) -> Expr {
+        prior = @temporary;
+        @temporary = CallerResult{};
+        result = self.expression(site);
+        @temporary = prior;
+        if result.typ() == typ and self.forwarded_record(result) { return result; }
+        self.fail(site, "The returned field needs the declared input region.");
+    }
+    def nullable_value(node : Syntax, typ : NullableType) -> Expr {
+        return self.convert(node, self.expression(node), typ);
+    }
+    def conditional(node : Tree, scope : ControlScope?) -> Statement {
+        parts = node.children();
+        test = self.condition(parts.[1]);
+        outer = @bindings.variables();
+        before = @assigned;
+        if before is Array[Bool] { @assigned = before.copy(); }
+        body = self.guarded(parts.[2], node, scope, true);
+        positive = @bindings.variables();
+        @bindings.rebind(outer);
+        yes = @assigned;
+        then_stops = @stopped;
+        @stopped = false;
+        @assigned = before;
+        other = [] of Statement;
+        tail = parts.[3];
+        if tail is Tree and tail.label() == "otherwise" {
+            block = tail.children().[1];
+            if before is Array[Bool] { @assigned = before.copy(); }
+            other = self.guarded(block, node, scope, false);
+        }
+        else {
+            @bindings.rebind(outer.copy());
+            self.refine_branch(parts.[1], false);
+        }
+        else_stops = @stopped;
+        no = @assigned;
+        @assigned = before;
+        both = not then_stops and not else_stops;
+        if both and yes is Array[Bool] and no is Array[Bool] {
+            for i in 0..yes.size() { yes.[i] = yes.[i] and no.[i]; }
+            @assigned = yes;
+        }
+        if then_stops { @assigned = no; }
+        if else_stops { @assigned = yes; }
+        @stopped = then_stops and else_stops;
+        writes : Set[String]? = nil;
+        for (i, local) in outer.enumerate() {
+            left = positive.[i];
+            right = @bindings.variables().[i];
+            merged = left;
+            distinct = both and left.typ() != right.typ();
+            if distinct { merged = self.join_local(local, left, right); }
+            lost = both and merged is KnownLocal and not merged.agrees(left);
+            lost = lost or (both and merged is KnownLocal and not merged.agrees(right));
+            if then_stops { merged = right; }
+            outer.[i] = merged;
+            joined : Variable? = nil;
+            if both { joined = self.branch_binding(merged.typ(), left, right); }
+            owned = left is OwnedLocal or left is LocalAlternatives;
+            merge = both and left.typ() == right.typ() and owned;
+            if merge and writes is Nil { writes = self.assigned_names(node); }
+            replace = merge and writes is Set[String] and writes.contains(local.name());
+            if replace { joined = LocalAlternatives.join(left, right); }
+            if joined is Variable { outer.[i] = joined; }
+            if joined is Variable { continue; }
+            if not lost { continue; }
+            if writes is Nil { writes = self.assigned_names(node); }
+            outer.[i] = @locals.[local.slot()];
+            unchanged = left.typ() == local.typ() and right.typ() == local.typ();
+            if unchanged and not writes.contains(local.name()) { outer.[i] = local; }
+        }
+        @bindings.rebind(outer);
+        return Conditional{test, body, other};
+    }
+    def branch_binding(typ : ValueType, left : Variable, right : Variable) -> Variable? {
+        constructed = left is ConstructedLocal or right is ConstructedLocal;
+        if not constructed and left is not NarrowedLocal { return nil; }
+        storage = @locals.[left.slot()];
+        pair = self.join_origins(storage, left.binding(), right.binding());
+        if pair is Nil or pair.typ() == typ { return pair; }
+        return NarrowedLocal{pair, typ, storage.typ()};
+    }
+    def join_origins(local : Variable, left : Variable, right : Variable) -> JoinedLocal? {
+        if right is ConstructedLocal and left is not ConstructedLocal {
+            return self.join_origins(local, right, left);
+        }
+        if left is not ConstructedLocal { return nil; }
+        if right is not RegionLocal and right is not RetainedLocal { return nil; }
+        return JoinedLocal{local, right, left};
+    }
+    def assigned_names(node : Syntax) -> Set[String] {
+        writes = SwissSet[String]{};
+        assigned_names(self, node, writes);
+        return writes;
+    }
+    // Joining branches can keep an earlier non-nil refinement.
+    def join_local(before : Variable, left : Variable, right : Variable) -> Variable {
+        imports = @module.imports();
+        if accepts_value(imports, left.typ(), right.typ()) { return right; }
+        if accepts_value(imports, right.typ(), left.typ()) { return left; }
+        storage = @locals.[before.slot()];
+        if storage.typ() == before.typ() { return storage; }
+        if not accepts_value(imports, left.typ(), before.typ()) { return storage; }
+        if accepts_value(imports, right.typ(), before.typ()) { return before; }
+        return storage;
+    }
+    def yielded_storage(node : Syntax, scope : ForScope) -> Destination {
+        if @isolated { return scope.storage(); }
+        if @signature.result() is NamedType {
+            dest = self.result_destination(node);
+            if dest is CallerResult and not @signature.has_context() { return ResultRoot{}; }
+            if dest is CallerResult { return self.shared_storage(node); }
+            return dest;
+        }
+        owner = @owner;
+        if owner is ClassDef and @signature.overrides() {
+            private = scalar_result(@signature.result()) and @signature.reference_inputs() == 0;
+            if private { return ReceiverResult{}; }
+            if shares_receiver(@signature) { return ReceiverResult{}; }
+            if shared_result(@module, owner, @signature) { return ReceiverResult{}; }
+            self.fail(node, "Cannot place a yielded reference in an overridden method.");
+        }
+        if @signature.has_receiver() { return ReceiverResult{}; }
+        return self.result_destination(node);
+    }
+    def shared_storage(node : Syntax) -> Destination {
+        owner = self.owner();
+        if @signature.overrides() {
+            require_shared_result(@module, owner, @signature);
+            return ResultRoot{};
+        }
+        if @signature.has_receiver() { return self.method_destination(node); }
+        self.fail(node, "No shared return contract.");
+    }
+    def hidden(typ : ValueType) -> Variable {
+        value = self.slot("", @locals.size(), typ);
+        @locals.append(value);
+        return value;
+    }
+    def named_storage(name : String, perms : Permissions) -> Destination? {
+        if name == "ret" { return ResultRoot{}; }
+        if name.starts_with("ret.") {
+            typ = result_object(@signature.result());
+            if typ is Nil { return nil; }
+            path = name.remove_prefix("ret").to_string();
+            return ResultRegion{field_region(@module, typ, path, 0), 0};
+        }
+        dot = name.index_of(".");
+        if dot is i32 and not name.starts_with("@") and not name.starts_with("$") {
+            root = name.slice_bytes(0, dot).to_string();
+            suffix = name.slice_bytes_from(dot).to_string();
+            if not perms.stable(root) { return nil; }
+            captured = self.handler_storage(root, suffix);
+            if captured is Destination { return captured; }
+            input = self.local(root);
+            if input is Nil or not self.original_input(input) { return nil; }
+            typ = input.typ();
+            if typ is not NamedType { return nil; }
+            return ObjectStorage{input, stored_region(@module, typ, suffix)};
+        }
+        if not @signature.has_receiver() { return nil; }
+        owner = self.owner().typ();
+        if dot is i32 and name.starts_with("@") {
+            root = name.slice_bytes(0, dot).to_string();
+            if not perms.stable(root) or @assigned is not Nil { return nil; }
+            path = ".${field_spelling(name)}";
+            if not @module.specialization(owner).shape().paths().contains(path) { return nil; }
+            if not flat_backing(@module, owner, name) { return nil; }
+            return ReceiverStorage{stored_region(@module, owner, path)};
+        }
+        if not name.starts_with("$") { return nil; }
+        path = ".${name}";
+        shape = @module.specialization(owner).shape();
+        params = shape.parameters();
+        if params is RegionParameters and params.has_key(path) {
+            err.raise("Yielded elements need the receiver's typed input table.");
+        }
+        for slot in shape.paths() {
+            if slot.starts_with("${path}.") { err.raise("Separate element regions in receiver."); }
+        }
+        return ReceiverStorage{stored_region(@module, owner, path)};
+    }
+    def yield_origin(item : LocalSlot, node : Syntax, source : Expr, storage : Destination) {
+        source = source.underlying();
+        if not storage.outlives_loop() {
+            item.unknown();
+            return;
+        }
+        root = self.inner(node);
+        if root is Token {
+            self.origin(item, root);
+            return;
+        }
+        if source is not MethodCall {
+            item.unknown();
+            return;
+        }
+        if source.uses_receiver_storage() {
+            self.origin(item, root);
+            return;
+        }
+        item.unknown();
+    }
+    def read_loop_body(nodes : Nodes, loop : ForScope, body : Array[Statement]) {
+        // The iteration variables now have their element types. Widen before
+        // reading any statement that can execute on a later iteration.
+        for node in nodes { self.widen_assigned_locals(node); }
+        outside = Locals{@bindings.variables().size()};
+        for var in @bindings.variables() { if loop.protects(var.slot()) { outside.append(var); } }
+        saved = @assigned;
+        if saved is Array[Bool] { @assigned = saved.copy(); }
+        prior_start = @bindings.block_start();
+        @bindings.block_start() = @locals.size();
+        self.sequence(nodes, loop, body);
+        @bindings.rebind(outside);
+        @bindings.block_start() = prior_start;
+        @assigned = saved;
+    }
+    def sequence(nodes : Nodes, outer : ControlScope?, body : Array[Statement]) {
+        for node in nodes { body.append(self.statement(node, outer)); }
+    }
+    def while_loop(node : Tree, outer : ControlScope?) -> Statement {
+        parts = node.children();
+        self.widen_assigned_locals(parts.[2]);
+        target = LoopTarget{node.start()};
+        test = self.condition(parts.[1]);
+        saved = @assigned;
+        locals = @bindings.variables();
+        if saved is Array[Bool] { @assigned = saved.copy(); }
+        body = self.guarded(parts.[2], node, LoopScope{target, outer}, true);
+        @bindings.rebind(locals);
+        @assigned = saved;
+        @stopped = false;
+        return Loop{test, body, target};
+    }
+    def condition(node : Syntax) -> Expr {
+        return self.scalar_value(node, ValueType{1});
+    }
+    def guarded(node : Syntax, test : Syntax, ctx : ControlScope?, yes : Bool) -> Array[Statement] {
+        if test is not Tree { err.raise("Expected a conditional or loop."); }
+        before = @bindings.variables();
+        @bindings.rebind(before.copy());
+        self.refine_branch(test.children().[1], yes);
+        if yes and test.label() == "if" {
+            check_reachable(self, test, before, @bindings.variables());
+        }
+        prior_start = @bindings.block_start();
+        @bindings.block_start() = @locals.size();
+        body = self.read_block(node, ctx);
+        @bindings.block_start() = prior_start;
+        return body;
+    }
+    def read_block(node : Syntax, ctx : ControlScope?) -> Array[Statement] {
+        stmts = self.statements(node);
+        body = Array[Statement]{stmts.size()};
+        for stmt in stmts { body.append(self.statement(stmt, ctx)); }
+        return body;
+    }
+    def field(node : Syntax, name : String) -> Field {
+        if not @signature.has_receiver() {
+            self.fail(node, "Field access needs an instance receiver.");
+        }
+        for field in self.owner().fields() { if field.name() == name { return field; } }
+        self.fail(node, "Unknown field '${name}'.");
+    }
+    def unpack(stmt : Tree) -> ParallelAssignment {
+        binding = self.tuple_binding(stmt);
+        targets = binding.targets();
+        count = targets.size();
+        names = Array[String]{count};
+        values = Array[Expr]{count};
+        for (i, node) in targets.enumerate() {
+            target = self.inner(node);
+            name = self.target_name(target);
+            if names.contains(name) { self.fail(node, "Repeated tuple target."); }
+            names.append(name);
+            input = binding.input(i);
+            if input is Syntax { values.append(self.tuple_input(name, input)); }
+        }
+        tuple : SavedOperand? = nil;
+        if binding.items() is Nil { tuple = self.unpack_value(binding, values); }
+        stores = Array[Store]{count};
+        for (i, target) in targets.enumerate() {
+            stores.append(self.tuple_store(target, names.[i], values.[i], binding.input(i)));
+            if tuple is Nil or values.[i].typ().is_value() { continue; }
+            local = self.local(names.[i]);
+            if local is LocalSlot { self.origin(local, binding.source()); }
+        }
+        return ParallelAssignment{stores, tuple};
+    }
+    def handler_storage(root : String, suffix : String) -> Destination? {
+        for effect in effective_handlers(@bindings.handlers()) {
+            typ = effect.typ();
+            if effect.name() != root or typ is not NamedType { continue; }
+            return ObjectStorage{HandlerValue{effect}, stored_region(@module, typ, suffix)};
+        }
+        return nil;
+    }
+    def unpack_value(binding : TupleBinding, values : Array[Expr]) -> SavedOperand {
+        rhs = binding.source();
+        value = self.expression(rhs);
+        typ = value.typ();
+        count = binding.targets().size();
+        tuple = SavedOperand{value};
+        if typ is AppliedType and typ.symbol() == "Pair$lib.pair" {
+            if count != 2 { self.fail(rhs, "A Pair requires two targets."); }
+            self.unpack_pair(binding, tuple, values);
+            return tuple;
+        }
+        if typ is not TupleType { err.raise("Expected a tuple or Pair."); }
+        if typ.elements().size() != count { self.fail(rhs, "Tuple assignment arity mismatch."); }
+        for i in 0..count { values.append(TupleElement{tuple, typ, i}); }
+        return tuple;
+    }
+    def unpack_pair(binding : TupleBinding, pair : SavedOperand, values : Array[Expr]) {
+        typ = nominal(self, binding.source(), pair.typ());
+        plan = @returns.escape();
+        for (i, name) in ["first", "second"].enumerate() {
+            target = self.target_name(binding.targets().[i]);
+            field = self.select_zero(typ, name);
+            result = field.slot().signature().result();
+            dest : Destination? = nil;
+            returns = result is TypeParameter and plan is ReturnedGetter and plan.returns(target);
+            if returns { dest = CallerResult{}; }
+            if field.source() is not Token { self.fail(binding.source(), "Missing Pair getter."); }
+            @module.check_visible(binding.source(), result);
+            values.append(self.getter_call(pair, field, dest));
+        }
+    }
+    def tuple_input(name : String, rhs : Syntax) -> Expr {
+        if name.starts_with("@") { return self.field_value(self.field(rhs, name), rhs); }
+        old = self.local(name);
+        if old is Nil { return self.local_value(name, rhs, nil); }
+        if old.width() == 0 { self.fail(rhs, "Reference tuple reassignment."); }
+        return self.local_value(name, rhs, old.typ());
+    }
+    def tuple_store(site : Syntax, name : String, value : Expr, input : Syntax?) -> Store {
+        if value.typ().is_void() { self.fail(site, "Cannot assign void."); }
+        if name.starts_with("@") { return self.store_field(site, name, value); }
+        var = self.bind(site, name, value.typ());
+        if input is Syntax {
+            assigned : Expr? = nil;
+            if @isolated { assigned = return_storage(@signature.result(), var, value); }
+            if assigned is Expr { value = assigned; }
+            else { self.remember(var, input); }
+        }
+        if var is KnownLocal { self.replace(@locals.[var.slot()]); }
+        self.remember_value(var, value, input);
+        return Assignment{var.slot(), value};
+    }
+    def store_field(node : Syntax, name : String, value : Expr) -> FieldStore {
+        field = self.field(node, name);
+        buffers = self.constructor_buffers();
+        if buffers is ConstructorBuffers { buffers.capture(value, name, true); }
+        checked = @isolated or @bindings.checks_field(name);
+        if checked and @assigned is Nil and not value.typ().is_value() {
+            self.place_replacement(field, value);
+        }
+        calls = self.calls();
+        field_source = value is Field or value is RegionLocal;
+        if @assigned is Nil and calls is ResolvedCalls and field_source {
+            source = value.region_path();
+            if source is String { calls.store(node, source); }
+        }
+        if checked and not value.typ().is_value() and not self.permits_field(name, value) {
+            defer = value.underlying() is MethodCall and @assigned is not Nil;
+            if not defer or calls is Nil { self.fail(node, "Unproven storage for '${name}'."); }
+            if calls is ResolvedCalls { calls.defer(node, name); }
+        }
+        value = self.convert(node, value, field.typ());
+        assigned = @assigned;
+        if assigned is Array[Bool] { assigned.[field.slot()] = true; }
+        return FieldStore{field, value, needs_field_region(field.typ(), value)};
+    }
+    def place_replacement(field : Field, value : Expr) {
+        raw = value.underlying();
+        if raw is NullableValue {
+            inner = raw.value();
+            if inner is Expr { self.place_replacement(field, inner); }
+            return;
+        }
+        if raw is not MethodCall or raw.frame() is not IndependentFrame { return; }
+        dest = self.replacement_region(field);
+        if dest is ReceiverStorage { raw.place(dest); }
+    }
+    def permits_field(name : String, value : Expr) -> Bool {
+        value = value.underlying();
+        if value is MethodCall {
+            dest = value.independent_storage();
+            if dest is ReceiverStorage and dest.replaces(name) { return true; }
+        }
+        if value is MethodCall and value.frame() is FieldOutput {
+            root = value.root_destination();
+            if root is ReceiverStorage and root.replaces(name) { return true; }
+        }
+        if value is FunctionAddress { return true; }
+        if value is GetterCall and self.reads_stored_field(value, name) { return true; }
+        if value is NullableValue {
+            payload = value.value();
+            if payload is Nil { return true; }
+            return self.permits_field(name, payload);
+        }
+        if value is Variable and value.name() == name { return true; }
+        if value is MethodCall and @assigned is not Nil {
+            frame = value.frame();
+            if frame is IndependentFrame and frame.in_field() { return true; }
+        }
+        if value is PlacedResult {
+            dest = value.destination();
+            if dest.in_field() and @assigned is not Nil { return true; }
+            if dest is ReceiverStorage and dest.replaces(name) { return true; }
+        }
+        rules = @bindings.permissions();
+        source = value.region_path();
+        if rules is Nil or source is Nil { return false; }
+        if not rules.stable(source) {
+            if @assigned is not Nil or not source.starts_with("@") { return false; }
+            if value is not Field and value is not RegionLocal { return false; }
+            // Replacing a field must preserve the equalities declared by its class.
+            same = class_bindings(@module, self.owner()).allowed();
+            return CallRelations{"self", same}.permits(name, source, true);
+        }
+        return self.effect_context("self", rules.rules()).permits(name, source, true);
+    }
+    def reads_stored_field(call : GetterCall, name : String) -> Bool {
+        local = call.receiver();
+        if local is not ConstructedLocal { return false; }
+        made = local.construction().value();
+        if made is not Construction { return false; }
+        typ = made.typ();
+        init = made.slot().signature();
+        if typ is not NamedType or not default_fields(@module, typ, init) { return false; }
+        field = "@${call.slot().signature().name()}";
+        for (i, p) in init.params().enumerate() {
+            if p.name() != field { continue; }
+            arg = made.args().[i];
+            if arg is not TypedArgument { return false; }
+            stored = arg.value().underlying();
+            return stored is Field and stored.name() == name;
+        }
+        return false;
+    }
+    def check_initialized(node : Syntax) {
+        assigned = @assigned;
+        if assigned is Nil { return; }
+        for field in self.owner().fields() {
+            if assigned.[field.slot()] { continue; }
+            self.fail(node, "Uninitialized field '${field.name()}'.");
+        }
+    }
+
+}
+
+// The declared result determines the default storage. A private expression or
+// an explicitly placed construction can override it while reading the body.
+class RoutineResult {
+    @returned : Bool
+    @fields : ResultFields?
+    @members : ReturnedLocals?
+    @shared : Destination?
+    @independent : Destination?
+    @declared_result : Bool
+    @field : String?
+    @local : String?
+    @incoming : IncomingRegion?
+    @escape : ReturnedGetter?
+    getters @returned, @fields, @members, @declared_result, @field, @local, @incoming, @escape
+
+    def init()  {
+        @returned = false;
+        @declared_result = false;
+    }
+
+    def mark_return() { @returned = true; }
+
+    def job_region(owner : String) -> IncomingRegion {
+        saved = @incoming;
+        if saved is IncomingRegion { return saved; }
+        region = IncomingRegion{owner};
+        @incoming = region;
+        return region;
+    }
+
+    def plan_method(r : ModuleReader, decl : Tree, fn : Signature, stmts : Nodes, cls : ClassDef) {
+        clause = MethodDecl{decl}.contract();
+        term = contract_term(r, clause);
+        if term is Tree and term.label() == "no_contract" and not scalar_result(fn.result()) {
+            inherited = inherited_contract(r, cls, fn);
+            if inherited is Tree { term = inherited; }
+        }
+        @declared_result = mentions(term, "ret");
+        if is_independent(term) { @escape = ReturnedGetter.find(r, decl, stmts); }
+        explicit = term is Tree and term.label() == "contract";
+        if fn.separate_factory() or is_independent(term) or explicit {
+            @local = returned_local(r, MethodDecl{decl}.body(), stmts, @declared_result);
+            search = @local is Nil and @declared_result and fn.result() is NullableType;
+            if search { @local = lookup_result(r, MethodDecl{decl}.body(), fn.result()); }
+        }
+        if @declared_result or @local is String or is_independent(term) {
+            @members = field_locals(r, fn, MethodDecl{decl}.body(), stmts);
+        }
+        regions = RegionClause{r, term};
+        if regions.list() is Syntax { @field = regions.result().returned_field(); }
+    }
+    def prepare(r : ModuleReader, decl : Tree, fn : Signature, stmts : Nodes, owner : ClassDef?) {
+        @returned = false;
+        if fn is AliasFreeFunction or fn.result().region_type() is TypeParameter {
+            @escape = ReturnedGetter.find(r, decl, stmts);
+        }
+        if owner is ClassDef and fn.has_context() and result_object(fn.result()) is NamedType {
+            self.plan_method(r, decl, fn, stmts, owner);
+        }
+        fresh = fn is AliasFreeFunction or (fn is EffectFunction and fn.retains_in_fields());
+        if fresh and fn.result() is NamedType {
+            @local = returned_local(r, decl.children().[8], stmts, false);
+        }
+        name = @local;
+        if name is String { for arg in fn.params() { if arg.name() == name { @local = nil; } } }
+        generic = fn.result().region_type() is TypeParameter;
+        if @local is Nil and generic and fn.has_context() {
+            @local = returned_binding(r, MethodDecl{decl}.body());
+        }
+        if fn is EffectFunction and fn.uniform_result() and decl.label() == "function" {
+            @local = returned_binding(r, decl.children().[8]);
+        }
+        if fn.allocates_buffer() and not fn.has_context() and decl.label() != "function_literal" {
+            @local = returned_buffer(r, decl.children().[8], stmts);
+        }
+        if fn is FieldFunction {
+            fields = ResultFields{fn.projection(), fn.result()};
+            fields.plan(r, stmts);
+            @fields = fields;
+            return;
+        }
+        if fn.result_binding() is Nil { return; }
+        if stmts.size() != 1 { r.fail(decl, "A projected return must forward one call."); }
+        r.tree(stmts.[0], "return");
+        nominal(r, decl, fn.result());
+    }
+    def storage(r : BodyReader, node : Syntax, isolated : Bool) -> Destination? {
+        dest = @shared;
+        if isolated { dest = @independent; }
+        if dest is Destination { return dest; }
+        dest = r.declared_storage(node);
+        if isolated { @independent = dest; }
+        else { @shared = dest; }
+        return dest;
+    }
+}
+
+def record_return(reader : SyntaxReader, slot : Variable, site : Syntax) {
+    if slot is LocalSlot { slot.escapes(site); }
+    else { reader.fail(site, "Unproven lifetime for the nullable result."); }
+}
+
+def return_storage(ret : ValueType, v : Variable, val : Expr) -> Expr? {
+    if v is not LocalSlot { return nil; }
+    if ret is NullableType { ret = ret.element(); }
+    raw = val;
+    raw = raw.underlying();
+    if raw is BufferedResult and raw.typ() == ret {
+        dest = raw.destination();
+        if dest is not TrackedRegion { return nil; }
+        raw.place(LocalDestination{dest, v});
+        v.prepare_return();
+        return val;
+    }
+    if val is MethodCall and ret == val.typ() and val.frame() is IndependentFrame {
+        return LocalResult{v, val, PlacedCall{val, CallerResult{}}};
+    }
+    if ret is NamedType and val is PlacedResult and ret == val.typ() {
+        made = val.value();
+        independent = made is StringLiteral;
+        if made is DirectCall { independent = made.callee() is AliasFreeFunction; }
+        if made is ClassCall { independent = made.independent(); }
+        if made is Construction { independent = made.slot().signature().reference_inputs() == 0; }
+        if independent { return LocalResult{v, val, PlacedResult{made, CallerResult{}}}; }
+    }
+    return nil;
+}
+
+def fresh_buffer(value : Result) -> Bool {
+    if value is BufferAllocation { return true; }
+    return value is DirectCall and value.callee().allocates_buffer();
+}
+
+def scope_jump(reader : SyntaxReader, node : Tree, scope : ControlScope?) -> Statement {
+    if scope is ControlScope {
+        jump = scope.jump(node.label() == "continue");
+        if jump is Statement { return jump; }
+    }
+    reader.fail(node, "${node.label()} outside a loop.");
+}
+
+def callback_result(reader : BodyReader, node : Syntax, result : ValueType) -> Statement {
+    if not result.is_void() { return Exit{reader.return_value(node, result)}; }
+    stmt = reader.evaluation(node);
+    reader.observe_callback(node, stmt);
+    return stmt;
+}
+
+// For an unannotated class method returning Self, a reference input makes the
+// result root and the statically exposed reference regions a single alias group.
+def has_object_input(sig : Signature) -> Bool {
+    for param in sig.params() { if param.typ() is NamedType { return true; } }
+    return false;
+}
+
+def shares_receiver(sig : Signature) -> Bool {
+    return sig.has_receiver() and sig.name() != "init" and has_object_input(sig);
+}
+
+def check_reachable(reader : SyntaxReader, site : Syntax, before : Locals, after : Locals) {
+    for (i, prior) in before.enumerate() {
+        next = after.[i];
+        if prior is not NarrowedLocal or next is not NarrowedLocal { continue; }
+        if (prior.typ() is NilType) == (next.typ() is NilType) { continue; }
+        reader.fail(site, "The then branch is impossible for '${prior.name()}'.");
+    }
+}
+
+def fresh_error_expression(node : Tree) -> Bool {
+    return node.label() == "string" or node.label() == "into" or constructs_object(node);
+}
+
+class FreshReturn {
+    @reader : BodyReader
+    @type : ValueType
+
+    def init(@reader : BodyReader, @type : ValueType) {}
+
+    def read(node : Syntax) -> Expr {
+        m = @reader.module();
+        typ = @type;
+        expected = result_object(typ);
+        if expected is Nil { err.raise("Expected a concrete no_alias result."); }
+        root = @reader.inner(node);
+        if typ is NullableType and root is Token and root.text() == "nil" {
+            m.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, CallerResult{}};
+        }
+        if root is Tree { return self.expression(root, expected); }
+        @reader.fail(node, "An input cannot be returned under no_alias.");
+    }
+
+    def expression(root : Tree, expected : NamedType) -> Expr {
+        m = @reader.module();
+        typ = @type;
+        if root.label() == "string" or root.label() == "array" {
+            value = @reader.object_value(root, expected, CallerResult{});
+            return @reader.coerce(root, value, @type);
+        }
+        range = root.label() == "range" or root.label() == "inclusive_range";
+        if constructs_object(root) or root.label() == "into" or range {
+            value = @reader.object_value(root, expected, CallerResult{});
+            original = value.underlying();
+            input = original is Variable and original.slot() < @reader.signature().params().size();
+            if input { @reader.fail(root, "An input cannot be returned under no_alias."); }
+            return @reader.coerce(root, value, @type);
+        }
+        call = @reader.tree(root, "call");
+        target = @reader.inner(call.children().[0]);
+        if target is Token {
+            fn = m.lookup(root, @reader.name(target));
+            if fn is FieldFunction { return @reader.returned_record_call(call, @type); }
+            if fn is not AliasFreeFunction { err.raise("Expected an independent result."); }
+            same = fn.result() == typ;
+            if typ is NullableType and same { return @reader.nullable_call(call, typ); }
+        }
+        else {
+            member = @reader.tree(target, "member");
+            owner = @reader.inner(member.children().[0]);
+            static = self.class_name(owner);
+            if not static { return self.member(call); }
+        }
+        value = @reader.object_value(root, expected, CallerResult{});
+        return @reader.coerce(root, value, @type);
+    }
+    def class_name(node : Syntax) -> Bool {
+        if node is Tree { return node.label() == "generic_type"; }
+        if node is not Token { return false; }
+        tag = @reader.grammar().symbols().[node.symbol()];
+        return tag == "TYPE" or tag == "QTYPE" or node.text() == "Self";
+    }
+
+    def member(call : Tree) -> Expr {
+        m = @reader.module();
+        member = @reader.tree(@reader.inner(call.children().[0]), "member");
+        parts = member.children();
+        receiver = @reader.expression(parts.[0]);
+        owner = nominal(@reader, call, receiver.typ());
+        name = @reader.name(parts.[2]);
+        args = call.children().[2];
+        nodes = @reader.argument_nodes(args);
+        lookup = MemberLookup{m, owner};
+        layout = m.selectors(owner);
+        if lookup.generic(layout, "${name}/${nodes.size()}") {
+            @reader.track_calls();
+            value = @reader.member_call(receiver, name, args, CallerResult{});
+            call_info = @reader.resolved(args, name);
+            if call_info is Nil { err.raise("Missing declared method for a generic return."); }
+            self.require_independent(call_info);
+            return @reader.coerce(call, value, @type);
+        }
+        group = contracts(m, lookup.group(layout, name, nodes.size()));
+        lhs = @reader.inner(parts.[0]);
+        result = @type;
+        made = lhs is Tree and constructs_object(lhs);
+        if receiver is PlacedResult and lhs is Tree and made and result is NamedType {
+            mapped = @reader.view_receiver(lhs, receiver, result, group);
+            if mapped is Expr { return self.mapped_call(call, mapped, name, args); }
+        }
+        if receiver is PlacedResult and owner == @type {
+            fresh = receiver.value();
+            simple = fresh is Construction and fresh.slot().signature().reference_inputs() == 0;
+            shared = simple and returns_receiver(@reader, group);
+            if shared { receiver = ReturnedReceiver{fresh, CallerResult{}}; }
+        }
+        if receiver is PlacedResult and receiver.value() is Construction { @reader.track_calls(); }
+        value = @reader.member_call(receiver, name, args, CallerResult{});
+        forwarded = @reader.permitted(receiver, name, nodes, "ret");
+        actual = @reader.resolved(args, name);
+        if actual is ResolvedCall and actual.fields() is Array[String] { forwarded = true; }
+        for method in group {
+            if forwarded { break; }
+            source = method.source();
+            if source is not Tree { err.raise("The returned field needs its caller's storage."); }
+            decl = MethodDecl{@reader.tree(source, "method")};
+            clause = decl.regions(@reader);
+            rules = clause.rules();
+            if rules is RegionRules and not mentions(decl.term(@reader), "ret") { continue; }
+            check_no_alias(@reader, decl);
+        }
+        if value.typ() == @type { return value; }
+        nullable = result is NullableType and result.element() == value.typ();
+        if nullable { return @reader.coerce(call, value, @type); }
+        @reader.fail(call, "Incompatible returned object layout.");
+    }
+    def require_independent(call : ResolvedCall) {
+        for arm in contracts(@reader.module(), call.methods()) {
+            check_no_alias(@reader, MethodDecl{@reader.tree(arm.source(), "method")});
+        }
+    }
+    def mapped_call(call : Tree, rec : Expr, name : String, args : Syntax) -> Expr {
+        result = @reader.member_call(rec, name, args, CallerResult{});
+        return @reader.coerce(call, result, @type);
+    }
+
+
+
+}
+
+class ReturnedReceiver extends PlacedResult {
+
+    def region_path() -> String? { return "ret"; }
+
+}
+
+def returns_receiver(r : SyntaxReader, group : Signatures) -> Bool {
+    for method in group {
+        source = method.source();
+        if source is not Tree { return false; }
+        clause = MethodDecl{source}.regions(r);
+        if clause.list() is Nil or not clause.result().returns_self() { return false; }
+    }
+    return true;
+}
+
+def check_forwarded_args(r : SyntaxReader, list : Syntax) {
+    if list is not Tree or list.label() != "expressions" { return; }
+    for arg in r.comma_list(list.children().[0], "one_expression", "more_expressions") {
+        r.name(r.inner(arg));
+    }
+}
+
+def buffer_storage(r : BodyReader, m : ModuleReader, call : Tree, typ : BufferType) -> Result? {
+    parts = call.children();
+    head = r.inner(parts.[0]);
+    if head is not Tree or head.label() != "member" { return nil; }
+    if r.name(head.children().[2]) != "new" { return nil; }
+    base = r.inner(head.children().[0]);
+    if base is Token and base.text() != "Buffer" { return nil; }
+    if base is Tree and m.value_type(base) != typ { return nil; }
+    list = r.tree(parts.[2], "expressions").children().[0];
+    arg = r.tree(list, "one_expression").children().[0];
+    size = r.expression(arg);
+    if size.width() <= 1 or size.typ() is FloatType { r.fail(arg, "Expected an integer size."); }
+    return BufferAllocation{typ, Cast{size, ValueType{64}}, r.buffer_layout(typ.element())};
+}
+
+def simple_call(r : SyntaxReader, call : Tree) -> Bool {
+    if r.inner(call.children().[0]) is not Token { return false; }
+    list = call.children().[2];
+    if list is Tree and list.label() == "no_expressions" { return true; }
+    args = r.tree(list, "expressions").children().[0];
+    for arg in r.comma_list(args, "one_expression", "more_expressions") {
+        if r.inner(arg) is not Token { return false; }
+    }
+    return true;
+}
+
+def factory_field(r : BodyReader, m : ModuleReader, body : Nodes) -> Destination? {
+    c = r.owner();
+    size = body.size();
+    if size != 1 and size != 2 { return nil; }
+    last = body.[-1];
+    if last is not Tree or last.label() != "return" { return nil; }
+    ret = last.children().[1];
+    call = r.inner(r.tree(ret, "optional_expression").children().[0]);
+    if call is not Tree or call.label() != "construct_self" { return nil; }
+    items = call.children().[2];
+    if items is not Tree or items.label() != "expressions" { return nil; }
+    list = items.children().[0];
+    if list is not Tree or list.label() != "one_expression" { return nil; }
+    arg = r.inner(list.children().[0]);
+    if body.size() == 2 {
+        stmt = body.[0];
+        if stmt is not Tree or stmt.label() != "assignment" or arg is not Token { return nil; }
+        local = stmt.children();
+        if arg.text() != r.spelling(local.[0]) { return nil; }
+        arg = r.inner(local.[2]);
+    }
+    if arg is not Tree or arg.label() != "string" { return nil; }
+    init = c.initializer(1).signature();
+    p = init.params().[0];
+    if not p.name().starts_with("@") or p.typ() != m.literal_class(arg, "String") {
+        return nil;
+    }
+    for field in c.fields() {
+        if field.name() == p.name() { return field_destination(m, c, field); }
+    }
+    r.fail(ret, "Missing constructor field.");
+}
+
+def checks_no_alias(scope : ModuleReader, cls : ClassDef, sig : Signature, node : Syntax) -> Bool {
+    parent = inherited_contract(scope, cls, sig);
+    if parent is Nil {
+        return node is Tree and isolated_method(scope, MethodDecl{node});
+    }
+    if scalar_result(sig.result()) and sig.params().is_empty() {
+        if scalar_projection(scope, parent) { return true; }
+    }
+    if node is not Tree { return true; }
+    term = MethodDecl{node}.term(scope);
+    if term is Tree and term.label() == "no_contract" { return true; }
+    if is_independent(term) { return true; }
+    if is_independent(parent) { scope.fail(node, "Override must satisfy inherited no_alias."); }
+    if not override_permissions(scope, cls, sig, term) {
+        method = "${cls.typ().name()}.${sig.name()}";
+        scope.fail(node, "Cannot establish the inherited region contract for '${method}'.");
+    }
+    return false;
+}
+
+def scalar_projection(r : SyntaxReader, term : Tree) -> Bool {
+    if term.label() != "contract" { return false; }
+    rule = term.children().[1];
+    if rule is not Tree or rule.label() != "contract_relations" { return false; }
+    list = rule.children().[1];
+    if list is not Tree or list.label() != "one_relation" { return false; }
+    eq = list.children().[0];
+    if eq is not Tree or eq.label() != "equality" { return false; }
+    tail = eq.children().[1];
+    if tail is not Tree or tail.label() != "equal_path" { return false; }
+    left = r.inner(eq.children().[0]);
+    right = r.inner(tail.children().[1]);
+    if left is not Token or right is not Token { return false; }
+    return (left.text() == "ret" and right.text().starts_with("$"))
+        or (right.text() == "ret" and left.text().starts_with("$"));
+}

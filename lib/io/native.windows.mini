@@ -1,55 +1,60 @@
 import error;
 
-no_export CreatePipe, ReadFile, WriteFile, CloseHandle, GetStdHandle, GetLastError;
+no_export ReadFile, WriteFile, CloseHandle, GetStdHandle, GetLastError;
+no_export DuplicateHandle, GetCurrentProcess;
 no_export std_handle;
 
-extern def CreatePipe(r:Buffer[i64], w:Buffer[i64], a:Buffer[i64], n:u32) -> i32 ~> no_alias
-extern def ReadFile(h:i64, b:Buffer[i8], n:u32, out:Buffer[u32], overlap:i64) -> i32 ~> no_alias
-extern def WriteFile(h:i64, b:Buffer[i8], n:u32, out:Buffer[u32], overlap:i64) -> i32 ~> no_alias
-extern def CloseHandle(handle : i64) -> i32 ~> no_alias
-extern def GetStdHandle(kind : i32) -> i64 ~> no_alias
-extern def GetLastError() -> i32 ~> no_alias
+extern def ReadFile(h:i64, b:Buffer[u8], n:u32, out:Buffer[u32], overlap:i64) -> i32
+extern def WriteFile(h:i64, b:Buffer[u8], n:u32, out:Buffer[u32], overlap:i64) -> i32
+extern def CloseHandle(handle : i64) -> i32
+extern def GetStdHandle(kind : i32) -> i64
+extern def GetLastError() -> i32
+extern def GetCurrentProcess() -> i64
+extern def DuplicateHandle(
+    source_process : i64, source : i64, target_process : i64, target : Buffer[i64],
+    access : u32, inherit : i32, options : u32
+) -> i32
 
-def pipe_create(handles : Buffer[i64]) {
-    read_handle = Buffer[i64].new(1);
-    write_handle = Buffer[i64].new(1);
-    if CreatePipe(read_handle, write_handle, nil, 0 as u32) == 0 {
-        yield(IOError.native("create pipe", GetLastError()));
-    }
-    handles.[0] = read_handle.[0];
-    handles.[1] = write_handle.[0];
-} ~> no_alias
-
-def handle_read(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
-    read_count = Buffer[u32].new(1);
-    status = ReadFile(handle, buffer, count as u32, read_count, 0 as i64);
+def handle_read(handle : i64, buffer : Buffer[u8], count : i32) -> i32 {
+    read_count = Buffer[u32]{1};
+    status = ReadFile(handle, buffer, count as u32, read_count, 0);
     if status != 0 { return read_count.[0] as i32; }
     code = GetLastError();
     if code == 109 { return 0; }
-    yield(IOError.native("read pipe", code));
-} ~> no_alias
+    err.raise(IOError{"read pipe", code});
+}
 
-def handle_write(handle : i64, buffer : Buffer[i8], count : i32) -> i32 {
-    write_count = Buffer[u32].new(1);
-    if WriteFile(handle, buffer, count as u32, write_count, 0 as i64) == 0 {
-        yield(IOError.native("write output", GetLastError()));
+def handle_write(handle : i64, buffer : Buffer[u8], count : i32) -> i32 {
+    write_count = Buffer[u32]{1};
+    if WriteFile(handle, buffer, count as u32, write_count, 0) == 0 {
+        err.raise(IOError{"write output", GetLastError()});
     }
-    if write_count.[0] == 0 as u32 { yield(IOError{"Could not write output."}); }
+    if write_count.[0] == 0 { err.raise("Could not write output." into IOError); }
     return write_count.[0] as i32;
-} ~> no_alias
+}
 
 def std_handle(kind : i32) -> i64 {
     handle = GetStdHandle(kind);
-    if handle == 0 as i64 or handle == (-1) as i64 {
-        yield(IOError.native("get standard handle", GetLastError()));
+    if handle == 0 or handle == -1 {
+        err.raise(IOError{"get standard handle", GetLastError()});
     }
     return handle;
-} ~> no_alias
+}
 
-def stdin_handle() -> i64 { return std_handle(-10); }
+def stdin_handle() -> i64 {
+    // Input closes at EOF; the process and CRT must retain their original standard handle.
+    source = std_handle(-10);
+    process = GetCurrentProcess();
+    handle = Buffer[i64]{1};
+    if DuplicateHandle(process, source, process, handle, 0, 0, 2) == 0 {
+        code = GetLastError();
+        err.raise(IOError{"duplicate standard input", code});
+    }
+    return handle.[0];
+}
 def stdout_handle() -> i64 { return std_handle(-11); }
 def stderr_handle() -> i64 { return std_handle(-12); }
 
 def handle_close(handle : i64) {
-    if CloseHandle(handle) == 0 { yield(IOError.native("close handle", GetLastError())); }
-} ~> no_alias
+    if CloseHandle(handle) == 0 { err.raise(IOError{"close handle", GetLastError()}); }
+}

@@ -1,0 +1,139 @@
+import classes.dispatch.selectors;
+
+// A portable client depends on the representation of classes it uses, but
+// only on the method contracts of selectors it invokes.
+class PlatformAPI {
+    @files : ModuleFiles
+    @file : ImportFile
+
+    def init(@files : ModuleFiles, @file : ImportFile) {}
+
+    def check_type(name : String, use : TypeUse, typ : ValueType) {
+        module = imported(@files.modules(), @file.name());
+        cls = module.class_node(name);
+        for path in @file.variants() {
+            peer = @files.variant(@file.name(), path);
+            if cls is Tree { self.layout(module, cls, peer, name); }
+            else { self.alias_type(peer, name, use, typ); }
+        }
+    }
+    def alias_type(peer : Declarations, name : String, use : TypeUse, typ : ValueType) {
+        if peer.exported_type(name, use) == typ { return; }
+        err.raise(use.error("Alias ${name} has a different meaning in ${peer.source().name()}."));
+    }
+    def layout(module : Declarations, cls : Tree, peer : Declarations, name : String) {
+        other = peer.exported_class(name);
+        if other is Tree and self.same_layout(module, cls, other) { return; }
+        path = peer.source().name();
+        module.fail(cls.children().[1], "Class ${name} has incompatible layouts in ${path}.");
+    }
+    def same_layout(module : Declarations, a : Tree, b : Tree) -> bool {
+        for i in 2..8 {
+            if not same_declarations(a.children().[i], b.children().[i]) { return false; }
+        }
+        return self.selectors(module, a) == self.selectors(module, b);
+    }
+    def selectors(module : Declarations, cls : Tree) -> Array[String] {
+        keys = [] of String;
+        node = cls.children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            keys.extend(member_keys(module, node));
+            node = node.children().[0];
+        }
+        return keys;
+    }
+    def method(layout : Selectors, name : String, arity : i32) {
+        (module, cls) = (layout.module(), layout.declaration());
+        owner = module.name(cls.children().[1]);
+        key = "${name}/${arity}";
+        for path in @file.variants() {
+            peer = @files.variant(@file.name(), path);
+            other = peer.exported_class(owner);
+            if other is Tree and self.methods_match(module, cls, other, key) { continue; }
+            title = "Method ${owner}.${name} has an incompatible contract in ${path}.";
+            module.fail(cls.children().[1], title);
+        }
+    }
+    def methods_match(scope : Declarations, cls : Tree, other : Tree, key : String) -> bool {
+        (a, b) = (cls.children().[8], other.children().[8]);
+        while a is Tree and b is Tree and a.label() != "no_methods" {
+            if b.label() == "no_methods" { return false; }
+            if member_keys(scope, a).contains(key) and not self.matches(a, b) { return false; }
+            (a, b) = (a.children().[0], b.children().[0]);
+        }
+        return true;
+    }
+    def matches(a : Tree, b : Tree) -> bool {
+        if a.label() != b.label() { return false; }
+        if a.label() != "method" { return same_declarations(a.children().[2], b.children().[2]); }
+        for i in 1..14 {
+            if i == 12 { continue; }
+            if not same_declarations(a.children().[i], b.children().[i]) { return false; }
+        }
+        return true;
+    }
+    def function(module : Declarations, fn : Signature) {
+        api = FunctionAPI{module, fn};
+        for path in @file.variants() {
+            api.check(@files.variant(@file.name(), path));
+        }
+    }
+}
+
+class FunctionAPI {
+    @module : Declarations
+    @fn : Signature
+    getter @fn
+
+    def init(@module : Declarations, @fn : Signature) {}
+
+    def check(peer : Declarations) {
+        (name, path) = (@fn.name(), peer.source().name());
+        other = peer.find(name);
+        if other is Nil {
+            err.raise("Function ${name} is not defined as a function in ${path}.");
+        }
+        if self.matches(FunctionAPI{peer, other}) { return; }
+        title = "Function ${name} has incompatible declarations";
+        err.raise("${title} in ${@module.source().name()} and ${path}.");
+    }
+    def matches(other : FunctionAPI) -> bool {
+        fn = other.fn();
+        if not @fn.params().corresponds(fn.params(), same_type) { return false; }
+        if @fn.result() != fn.result() or not same_handlers(@fn.handlers(), fn.handlers()) {
+            return false;
+        }
+        (a, b) = (@fn.yielded(), fn.yielded());
+        if a is ValueType and b is ValueType and a != b { return false; }
+        if (a is Nil) != (b is Nil) { return false; }
+        return self.contract() == other.contract();
+    }
+    def contract() -> Array[String] {
+        node = @module.function_node(@fn.name());
+        if node is Nil { err.raise("Missing function declaration."); }
+        clause = RegionClause{@module, node.children().[-1]};
+        if clause.omitted() { return ["default"]; }
+        if clause.independent() { return []; }
+        if clause.all_alias() { return ["all"]; }
+        rules = clause.rules();
+        if rules is Nil { return []; }
+        keys = Array[String]{rules.size()};
+        for rule in rules { keys.append(self.relation(rule)); }
+        return keys.sort();
+    }
+    def relation(rule : RegionRelation) -> String {
+        (a, b) = (self.path(rule.left()), self.path(rule.right()));
+        if rule is Retention { return "${a} holds ${b}"; }
+        if a > b { (a, b) = (b, a); }
+        if rule is SharedStorage { return "all_alias(${a}, ${b})"; }
+        return "${a} == ${b}";
+    }
+    def path(value : String) -> String {
+        for (i, param) in @fn.params().enumerate() {
+            if value == param.name() { return "${i}"; }
+            if not value.starts_with("${param.name()}.") { continue; }
+            return "${i}${value.remove_prefix(param.name())}";
+        }
+        return value;
+    }
+}

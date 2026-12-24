@@ -1,0 +1,5 @@
+class Box { def init() {} }
+
+def take(f : (Box) -> Box uses() ~> no_alias) {}
+
+take((value : Box) uses() => { value; });

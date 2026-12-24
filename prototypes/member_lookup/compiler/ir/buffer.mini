@@ -1,0 +1,265 @@
+import classes.fields;
+import frames.destination;
+import ir.operators;
+
+def wrap_operand(code : Emitter, value : i32, shape : String) -> i32 {
+    id = code.next_value();
+    code.out() << "%v${id} = \"mid.wrap\"(%v${value}) : (${shape}) -> !ptr\n";
+    return id;
+}
+
+def unwrap_operand(code : Emitter, value : i32, shape : String) -> i32 {
+    id = code.next_value();
+    code.out() << "%v${id} = \"mid.unwrap\"(%v${value}) : (!ptr) -> ${shape}\n";
+    return id;
+}
+
+class BufferLayout {
+    @element : ValueType
+    @parameter : Descriptor?
+    getters @element, @parameter
+
+    def init(@element : ValueType, @parameter : Descriptor?) {}
+
+    def argument(code : Emitter) -> String {
+        info = @parameter;
+        if info is Descriptor { return ", %v${info.emit(code)}"; }
+        return "";
+    }
+    def pointer() -> String {
+        if @parameter is Descriptor { return ", !ptr"; }
+        return "";
+    }
+    def count() -> i32 {
+        if @parameter is Descriptor { return 1; }
+        return 0;
+    }
+}
+
+def allocate_buffer(code : Emitter, layout : BufferLayout, count : i32, region : i32) -> i32 {
+    id = code.next_value();
+    n = wrap_operand(code, count, "i64");
+    out = code.out();
+    param = layout.argument(code);
+    out << "%v${id} = \"mid.create_buffer\"(%v${n}${param}, %v${region}) ";
+    out << "<{operandSegmentSizes = array<i32: 1, ${layout.count()}, 1>}>";
+    out << " {typ = ${layout.element().ir_type()}, ";
+    out << "region_id = \"buffer\"}";
+    out << " : (!ptr${layout.pointer()}, !ptr) -> !ptr\n";
+    return id;
+}
+
+def store_element(code : Emitter, ptr : i32, pos : i32, raw : i32, layout : BufferLayout) {
+    index = wrap_operand(code, pos, "i64");
+    element = layout.element().ir_type();
+    value = wrap_operand(code, raw, element);
+    param = layout.argument(code);
+    code.out() << "\"mid.buffer_set\"(%v${ptr}, %v${index}, %v${value}${param})";
+    code.out() << " {typ = ${element}} ";
+    code.out() << ": (!ptr, !ptr, !ptr${layout.pointer()}) -> ()\n";
+}
+
+class BufferAllocation extends Result {
+    @typ : BufferType
+    @count : Expr
+    @layout : BufferLayout
+    getter @typ
+
+    def init(@typ : BufferType, @count : Expr, @layout : BufferLayout) {}
+    def width() -> i32 { return 0; }
+    def allocates() -> Bool { return true; }
+
+    def emit_at(code : Emitter, dest : Destination) -> i32 {
+        n = @count.emit(code);
+        ptr = allocate_buffer(code, @layout, n, dest.region(code));
+        return unwrap_operand(code, ptr, @typ.ir_type());
+    }
+}
+
+class BufferAccess extends Expr {
+    @source : Expr
+    getter @source
+
+    abstract def store(code : Emitter, value : Expr)
+
+}
+
+class BufferElement extends BufferAccess {
+    @index : Expr
+    @layout : BufferLayout
+    getter @index
+
+    def init(@source : Expr, @index : Expr, @layout : BufferLayout) {}
+    def typ() -> ValueType { return @layout.element(); }
+    def width() -> i32 { return @layout.element().width(); }
+    def retained_path() -> String? { return @source.region_path(); }
+
+    def emit(code : Emitter) -> i32 {
+        pos = wrap_operand(code, @index.emit(code), "i64");
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        id = code.next_value();
+        param = @layout.argument(code);
+        type = @layout.element().ir_type();
+        code.out() << "%v${id} = \"mid.buffer_get\"(%v${ptr}, %v${pos}${param}) {typ = ${type}} ";
+        code.out() << ": (!ptr, !ptr${@layout.pointer()}) -> !ptr\n";
+        return unwrap_operand(code, id, type);
+    }
+    def store(code : Emitter, value : Expr) {
+        pos = @index.emit(code);
+        if self.copy_element(code, pos, value) { return; }
+        raw = value.emit(code);
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        store_element(code, ptr, pos, raw, @layout);
+    }
+    def copy_element(code : Emitter, pos : i32, value : Expr) -> Bool {
+        parameter = @layout.parameter();
+        if parameter is Nil or value is not BufferElement { return false; }
+        if value.typ() != self.typ() { return false; }
+        // The source value must be read before an effectful destination expression runs.
+        if @source is not Variable and @source is not Field { return false; }
+        size = TypeSize{parameter}.emit(code);
+        src = value.address(code, value.index().emit(code), size);
+        dest = self.address(code, pos, size);
+        code.out() << "\"mid.buffer_copy\"(%v${src}, %v${dest}, %v${size}) ";
+        code.out() << ": (!ptr, !ptr, i64) -> ()\n";
+        return true;
+    }
+    def address(code : Emitter, pos : i32, size : i32) -> i32 {
+        index = wrap_operand(code, pos, "i64");
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        id = code.next_value();
+        code.out() << "%v${id} = \"mid.buffer_indexation\"(%v${ptr}, %v${index}, %v${size}) ";
+        code.out() << ": (!ptr, !ptr, i64) -> !ptr\n";
+        return id;
+    }
+}
+
+class BufferGather extends BufferAccess {
+    @indices : Expr
+    @typ : TupleType
+    getter @typ
+
+    def init(@source : Expr, @indices : Expr, @typ : TupleType) {}
+    def width() -> i32 { return 0; }
+
+    def attributes(out : TextWriter) {
+        n = @typ.elements().size();
+        elem = @typ.elements().[0];
+        alignment = (elem.width() + 7) / 8;
+        out << " {elem_typ = ${elem.ir_type()}, vec_typ = ${@typ.ir_type()}, ";
+        out << "idx_typ = ${@indices.typ().ir_type()}, mask_typ = vector<${n}xi1>, ";
+        out << "ptrs_vec = !llvm.vec<${n} x ptr>, alignment = ${alignment} : i32}";
+    }
+    def emit(code : Emitter) -> i32 {
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        return self.read(code, ptr, @indices.emit(code));
+    }
+
+    def read(code : Emitter, ptr : i32, raw : i32) -> i32 { return self.gather(code, ptr, raw); }
+
+    def gather(code : Emitter, ptr : i32, raw : i32) -> i32 {
+        indices = wrap_operand(code, raw, @indices.typ().ir_type());
+        result = code.next_value();
+        out = code.out();
+        out << "%v${result} = \"mid.gather\"(%v${ptr}, %v${indices})";
+        self.attributes(out);
+        out << " : (!ptr, !ptr) -> !ptr\n";
+        return unwrap_operand(code, result, @typ.ir_type());
+    }
+    def store(code : Emitter, value : Expr) {
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        indices = wrap_operand(code, @indices.emit(code), @indices.typ().ir_type());
+        vals = wrap_operand(code, value.emit(code), @typ.ir_type());
+        out = code.out();
+        out << "\"mid.scatter\"(%v${ptr}, %v${indices}, %v${vals})";
+        self.attributes(out);
+        out << " : (!ptr, !ptr, !ptr) -> ()\n";
+    }
+}
+
+class BufferRange extends BufferAccess {
+    @start : Expr
+    @typ : TupleType
+    getter @typ
+
+    def init(@source : Expr, @start : Expr, @typ : TupleType) {}
+    def width() -> i32 { return 0; }
+
+    def attributes(out : TextWriter) {
+        elem = @typ.elements().[0].ir_type();
+        out << " {elem_typ = ${elem}, vec_typ = ${@typ.ir_type()}, alignment = 1 : i64}";
+    }
+    def emit(code : Emitter) -> i32 {
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        start = wrap_operand(code, @start.emit(code), "i64");
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"mid.vec_load\"(%v${ptr}, %v${start})";
+        self.attributes(out);
+        out << " : (!ptr, !ptr) -> !ptr\n";
+        return unwrap_operand(code, id, @typ.ir_type());
+    }
+    def store(code : Emitter, value : Expr) {
+        ptr = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        start = wrap_operand(code, @start.emit(code), "i64");
+        vals = wrap_operand(code, value.emit(code), @typ.ir_type());
+        out = code.out();
+        out << "\"mid.vec_store\"(%v${ptr}, %v${start}, %v${vals})";
+        self.attributes(out);
+        out << " : (!ptr, !ptr, !ptr) -> ()\n";
+    }
+}
+
+class BufferStore extends Statement {
+    @element : BufferAccess
+    @value : Expr
+
+    def init(@element : BufferAccess, @value : Expr) {}
+
+    def emit(code : Emitter) -> Bool {
+        @element.store(code, @value);
+        return false;
+    }
+}
+
+class BufferCopy extends Expr {
+    @target : Expr
+    @source : Expr
+    @indices : Array[Expr]
+    @layout : BufferLayout
+
+    def init(@target : Expr, @source : Expr, @indices : Array[Expr], @layout : BufferLayout) {}
+    def typ() -> ValueType { return ValueType{0}; }
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        dest = wrap_operand(code, @target.emit(code), @target.typ().ir_type());
+        src = wrap_operand(code, @source.emit(code), @source.typ().ir_type());
+        indices = Array[String]{3};
+        for value in @indices {
+            indices.append("%v${wrap_operand(code, value.emit(code), "i64")}");
+        }
+        param = @layout.argument(code);
+        out = code.out();
+        out << "\"mid.buffer_copy_range\"(%v${dest}, %v${src}, ";
+        out.separated(indices, ", ") << param << ") ";
+        out << "{typ = " << @layout.element().ir_type() << "} : ";
+        out << "(!ptr, !ptr, !ptr, !ptr";
+        out << ", !ptr${@layout.pointer()}) -> ()\n";
+        return 0;
+    }
+}
+
+class NullBuffer extends Expr {
+    @typ : BufferType
+    getter @typ
+
+    def init(@typ : BufferType) {}
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        code.out() << "%v${id} = llvm.mlir.zero : ${@typ.ir_type()}\n";
+        return id;
+    }
+}

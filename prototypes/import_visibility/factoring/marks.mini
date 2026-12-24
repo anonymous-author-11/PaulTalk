@@ -1,0 +1,28 @@
+import exception;
+
+// mark returns true the first time an index is marked after a clear.
+class Marks {
+    @stamps : Buffer[i32]
+    @size : i32
+    @stamp : i32
+
+    def init(@size : i32) {
+        if @size < 0 { err.raise("Negative mark count."); }
+        @stamps = Buffer.new(@size);
+        @stamp = 1;
+    }
+    def clear() {
+        if @stamp == i32.max() {
+            @stamps = Buffer.new(@size);
+            @stamp = 1;
+            return;
+        }
+        @stamp = @stamp + 1;
+    }
+    def mark(index : i32) -> Bool {
+        if index < 0 or index >= @size { err.raise(OutOfBounds{@size, index}); }
+        if @stamps.[index] == @stamp { return false; }
+        @stamps.[index] = @stamp;
+        return true;
+    }
+}

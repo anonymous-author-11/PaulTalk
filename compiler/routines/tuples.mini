@@ -1,0 +1,132 @@
+import routines.indexing, ir.vectors;
+
+class TupleMethods {
+    @reader : RoutineContext
+    @value : Expr
+    @tuple : TupleType
+
+    def init(@reader : RoutineContext, @value : Expr, @tuple : TupleType) {}
+
+    def call(site : Syntax, args : Syntax) -> Expr {
+        name = @reader.name(site);
+        nodes = @reader.argument_nodes(args);
+        if not @tuple.vector() { @reader.fail(site, "Expected a homogeneous numeric tuple."); }
+        if name == "select" { return self.select(site, nodes); }
+        if not nodes.is_empty() { @reader.fail(args, "'${name}' takes no arguments."); }
+        element = @tuple.elements().[0];
+        if element.is_bool() { return self.mask(site, name); }
+        if name == "sum" or name == "product" or name == "min" or name == "max" {
+            return self.reduce(element, name);
+        }
+        err.raise(@reader.error(site, "Unknown numeric tuple method '${name}'."));
+    }
+    def mask(site : Syntax, name : String) -> Expr {
+        n = @tuple.elements().size();
+        if name == "any" { return Reduction{@value, "or", ValueType{1}}; }
+        if name == "all" { return Reduction{@value, "and", ValueType{1}}; }
+        if name == "count" { return BitCount{@value, n, "ctpop"}; }
+        if name == "first_true" { return BitCount{@value, n, "cttz"}; }
+        if name == "last_true" {
+            leading = SavedOperand{BitCount{@value, n, "ctlz"}};
+            empty = Comparison{"arith.cmpi eq,", leading, ScalarConstant{n}};
+            last = Binary{"arith.subi", ScalarConstant{n - 1}, leading};
+            return ConvertedValue{leading, Select{empty, ScalarConstant{n}, last}};
+        }
+        err.raise(@reader.error(site, "Unknown boolean tuple method '${name}'."));
+    }
+    def reduce(element : ValueType, name : String) -> Expr {
+        if element is FloatType {
+            return FloatReduction{@value, name, element, @tuple.elements().size()};
+        }
+        if name == "sum" { return Reduction{@value, "add", element}; }
+        if name == "product" { return Reduction{@value, "mul", element}; }
+        if element is UnsignedInteger { return Reduction{@value, "u${name}", element}; }
+        return Reduction{@value, "s${name}", element};
+    }
+    def select(site : Syntax, args : Nodes) -> Expr {
+        lanes = @tuple.bit_vector_width();
+        if lanes == 0 { @reader.fail(site, "Expected a boolean mask."); }
+        if args.size() != 2 { @reader.fail(site, "select expects two tuples."); }
+        yes = @reader.expression(args.[0]);
+        no = @reader.expression(args.[1]);
+        typ = yes.typ();
+        if typ != no.typ() { @reader.fail(site, "select requires matching tuple types."); }
+        if typ is TupleType and typ.vector() and typ.elements().size() == lanes {
+            return Select{@value, yes, no};
+        }
+        err.raise(@reader.error(site, "select expects two vectors with ${lanes} lanes."));
+    }
+}
+
+// The same literal positions select elements on a read and destinations on a write.
+class TupleIndices {
+    @reader : RoutineContext
+    @source : TupleType
+    @positions : Array[i32]
+
+    def init(@reader : RoutineContext, @source : TupleType, index : ValueSite) {
+        @positions = literal_indices(@reader, index);
+        for i in @positions { check_position(@reader, index.site(), @source, i); }
+    }
+    def selection() -> TupleType {
+        elements = Array[ValueType]{@positions.size()};
+        for i in @positions { elements.append(@source.elements().[i]); }
+        return TupleType{elements};
+    }
+    def read(value : Expr) -> Expr {
+        saved = TupleOperand{value};
+        result = self.selection();
+        if @source.vector() {
+            return ConvertedValue{saved, Shuffle{saved, saved, @positions, result}};
+        }
+        parts = Array[Expr]{@positions.size()};
+        for i in @positions { parts.append(saved.at(i)); }
+        return ConvertedValue{saved, TupleLiteral{parts, result}};
+    }
+    def update(value : Expr, rhs : Syntax) -> Expr {
+        count = @source.elements().size();
+        order = Array[i32].filled(count, -1);
+        for (i, index) in @positions.enumerate() {
+            if order.[index] >= 0 { @reader.fail(rhs, "Repeated destination index ${index}."); }
+            order.[index] = i;
+        }
+        old = TupleOperand{value};
+        target : ValueType = self.selection();
+        if @positions.size() == 1 { target = @source.elements().[@positions.[0]]; }
+        input = @reader.assignment_value(rhs, target);
+        next = SavedOperand{@reader.convert(rhs, input, target)};
+        elements = Array[Expr]{count};
+        for (i, position) in order.enumerate() {
+            if position < 0 { elements.append(old.at(i)); }
+            else { elements.append(self.component(next, position)); }
+        }
+        return TupleOperation{old, next, TupleLiteral{elements, @source}};
+    }
+    def component(input : SavedOperand, position : i32) -> Expr {
+        typ = input.typ();
+        if @positions.size() > 1 and typ is TupleType { return TupleElement{input, typ, position}; }
+        return input;
+    }
+}
+
+def literal_indices(reader : SyntaxReader, index : ValueSite) -> Array[i32] {
+    value = index.value();
+    if value is IntegerLiteral { return [literal_position(reader, index.site(), value)]; }
+    if value is TupleLiteral {
+        positions = Array[i32]{value.values().size()};
+        for component in value.values() {
+            positions.append(literal_position(reader, index.site(), component));
+        }
+        return positions;
+    }
+    err.raise(reader.error(index.site(), "Expected a literal tuple index or tuple of indices."));
+} ~> no_alias
+
+def literal_position(reader : SyntaxReader, at : Syntax, value : Expr) -> i32 {
+    if value is IntegerLiteral {
+        index = value.index();
+        if index is i32 { return index; }
+        reader.fail(at, "Index is out of bounds for a tuple.");
+    }
+    err.raise(reader.error(at, "Tuple indices must be integer literals."));
+} ~> no_alias

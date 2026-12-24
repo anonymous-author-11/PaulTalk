@@ -1,0 +1,4 @@
+import ranking;
+
+keys = Keys[Marker]{Ranking[Pair[Marker, i32]]{}};
+print(keys.tag());

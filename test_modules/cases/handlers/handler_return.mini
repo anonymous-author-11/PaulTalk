@@ -1,0 +1,20 @@
+import io;
+
+class Stepper {
+    def init() {}
+    def step(value : i32, continuation : Coro) {
+        kept = value * 2;
+        IO.print(value);
+        continuation.call();
+        IO.print(kept);
+    } ~> no_alias
+}
+
+stepper = Stepper{};
+begin {
+    step.step(3);
+    IO.print(11);
+    step.step(5);
+    IO.print(13);
+} with step stepper;
+IO.print(17);

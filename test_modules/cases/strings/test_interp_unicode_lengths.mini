@@ -1,0 +1,16 @@
+import std;
+
+name = "\u00e9";
+s = "\u03b1 100% ${name} ${5 + 1} \u03b2";
+IO.print(s);
+IO.print(s.size());
+IO.print(s.byte_length());
+
+def change(text : String) -> i32 {
+    text.append('b');
+    return 7;
+}
+
+source = "a";
+IO.print("${source}${change(source)}");
+IO.print(source);

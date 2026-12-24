@@ -1,0 +1,15 @@
+import std, io.loop;
+
+// The host supplies an empty named pipe: ReadFile must remain pending until cancelled.
+taking file = File{ProgramArgs{}.[0], "rb"}, loop = EventLoop{} {
+    begin {
+        file.read_at(0);
+        IO.print("unexpected read");
+    } with sched loop;
+    IO.print(not loop.is_empty());
+    begin {
+        loop.close();
+        IO.print("closed");
+    } with sched loop;
+    if not loop.is_empty() { loop.run(); }
+}

@@ -1,0 +1,29 @@
+import array, io;
+class Notebook {
+    @pages : Array[Buffer[u8]]
+
+    def init() { @pages = Array{4}; }
+    def keep() { @pages.append(Buffer[u8]{65536}); }
+    def count() -> i32 { return @pages.size(); }
+
+    def fill() {
+        for i in 0..4 { self.keep(); }
+    }
+}
+
+class Other {
+
+    def init() {}
+    def fill() {}
+
+}
+
+def run() {
+    other = Other{};
+    other.fill();
+    book = Notebook{};
+    book.fill();
+    IO.print(book.count());
+}
+
+run();

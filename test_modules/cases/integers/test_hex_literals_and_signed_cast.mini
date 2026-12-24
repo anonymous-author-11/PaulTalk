@@ -1,0 +1,17 @@
+import std;
+
+codepoint = 65;
+if codepoint <= 0xFFFF { IO.print(3); }
+else { IO.print(7); }
+
+byte = 0xEF as i8;
+IO.print(byte as i32);
+IO.print(11_644_473_600 as i64);
+
+def widen(value : u8) -> i32 { return value as i32; }
+
+bytes = [] of u8;
+bytes.writer().write(255);
+IO.print(widen(bytes.[0]));
+IO.print(widen('é' as u8));
+for i in 0b10..0x4 { IO.print(i); }

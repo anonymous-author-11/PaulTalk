@@ -1,0 +1,46 @@
+import tcp, io.chunk_reader, io.chunk_writer;
+
+// A buffered reader and writer over one transport. Deadlines are absolute
+// so partial transfers cannot reset the time allowed for an operation.
+class Stream extends ChunkReader, ChunkWriter {
+    @transport : Transport
+    @capacity : i32
+    @ended : bool
+    @read_deadline : Timer?
+    @write_deadline : Timer?
+    setters @read_deadline, @write_deadline
+
+    def init(@transport : Transport) {
+        @capacity = 128;
+        @buffer = Buffer{@capacity};
+        (@cursor, @filled, @ended) = (0, 0, false);
+    }
+    def deadline(limit : Timer?) {
+        (@read_deadline, @write_deadline) = (limit, limit);
+    }
+    def refill() {
+        // Only grow after the caller has consumed a full block.
+        if @filled == @capacity and @capacity < 8192 {
+            @capacity = 8192;
+            @buffer = Buffer{@capacity};
+        }
+        @filled = @transport.receive(@buffer, @capacity, @read_deadline);
+        @cursor = 0;
+        @ended = @filled == 0;
+    }
+    def available() -> i32 {
+        if not @ended and @cursor >= @filled { self.refill(); }
+        return @filled - @cursor;
+    }
+    def failure() -> Exception {
+        return "Stream write made no progress." into IOError;
+    }
+    def write_native(buffer : Buffer[u8], start : i32, count : i32) -> i32 {
+        return @transport.send(bytes_at(buffer, start), count, @write_deadline);
+    }
+    def close() {
+        @ended = true;
+        @cursor = @filled;
+        @transport.close();
+    }
+}

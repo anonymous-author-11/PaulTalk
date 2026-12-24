@@ -1,0 +1,21 @@
+class First {
+
+    def id() -> i32 { return 1; }
+
+}
+
+class Second {
+
+    def id() -> i32 { return 2; }
+
+}
+
+class Both extends First, Second {
+    @first : First
+    @second : Second
+    forwards @first
+    forwards @second
+
+    def init(@first : First, @second : Second)
+
+}

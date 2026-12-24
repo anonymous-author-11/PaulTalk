@@ -1,0 +1,15 @@
+import io, time;
+
+start = Clock.nanoseconds();
+start_ms = Clock.milliseconds();
+before = Clock.nanoseconds();
+Clock.sleep(20);
+after = Clock.nanoseconds();
+end_ms = Clock.milliseconds();
+end = Clock.nanoseconds();
+IO.print(start);
+IO.print(start_ms);
+IO.print(before);
+IO.print(after);
+IO.print(end_ms);
+IO.print(end);

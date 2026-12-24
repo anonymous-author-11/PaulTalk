@@ -1,0 +1,23 @@
+class Sizes[A, B] {
+    def init() {}
+    def width() -> i64 { return sizeof(A) * 100 + sizeof(B); }
+}
+
+class Box[T] {
+    @value : T
+    getter @value
+    def init(@value : T) {}
+    def copy() -> Self { return Self{@value}; }
+}
+
+class Maker[T] {
+    def init() {}
+    def make[U]() -> Box[Sizes[T, U]] { return Box{Sizes[T, U]{}}; }
+}
+
+first = Maker[i8]{}.make[i64]();
+second = Maker[i64]{}.make[i8]();
+print(first.copy().value().width());
+print(second.copy().value().width());
+for i in 0..3 { print(Maker[i32]{}.make[i16]().copy().value().width()); }
+print(first.copy().value().width());

@@ -1,0 +1,23 @@
+import io, array, text.lines;
+
+IO.print("mixed");
+text = "a\r\nb\rc\n";
+views = text.lines().iterator();
+reader = text.codepoints().iterator() into LineReader;
+for wanted in ["a", "b", "c"] {
+    view = views.next();
+    line = reader.next();
+    IO.print(view is StringView and view == wanted and line is String and line == wanted);
+}
+IO.print(views.next() is Nil and reader.next() is Nil);
+
+IO.print("tail");
+tail = "last".codepoints().iterator() into LineReader;
+line = tail.next();
+IO.print(line is String and line == "last" and tail.next() is Nil);
+
+IO.print("empty");
+empty = "";
+IO.print(empty.lines().iterator().next() is Nil);
+empty_reader = empty.codepoints().iterator() into LineReader;
+IO.print(empty_reader.next() is Nil and empty_reader.next() is Nil);

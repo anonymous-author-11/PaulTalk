@@ -1,0 +1,8 @@
+import io.notifier;
+class Client {
+    @condition : Notifier
+
+    def init(@condition : Notifier)
+    def run() { @condition.await(); }
+
+}

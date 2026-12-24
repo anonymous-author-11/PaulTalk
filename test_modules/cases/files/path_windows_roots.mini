@@ -1,0 +1,15 @@
+import std;
+
+drive = Path{"C:\\base\\..\\leaf"};
+IO.print(drive.to_string());
+IO.print(drive.is_absolute());
+IO.print(drive.dirname().to_string());
+
+share = Path{"\\\\server\\share\\folder\\..\\file"};
+IO.print(share.to_string());
+IO.print(share.dirname().to_string());
+IO.print(Path{"\\\\server\\share"}.dirname().to_string());
+normalized = Path{"C:/leaf"};
+IO.print(drive == normalized and drive.hash() == normalized.hash());
+IO.print(drive != Path{"D:/leaf"} and drive != Path{"c:/leaf"});
+IO.print(share == Path{"//server/share/file"} and share != Path{"//server/other/file"});

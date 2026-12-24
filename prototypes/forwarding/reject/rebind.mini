@@ -1,0 +1,14 @@
+class Parent {
+
+    def id() -> i32 { return 3; }
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+    def change(other : Parent) { @parent = other; }
+
+}

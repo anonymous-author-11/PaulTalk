@@ -1,0 +1,5 @@
+import string;
+
+def tail(text : String, other : String, index : i32) -> TextView {
+    return other.slice_bytes_from(index);
+} ~> { ret holds text, text$bytes == ret$bytes }

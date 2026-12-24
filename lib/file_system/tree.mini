@@ -1,0 +1,80 @@
+import directory, handle, entry, array, info;
+import error, path, scan;
+
+no_export directory, handle, entry, array, info, error, path, scan;
+
+class DirTree extends DirEntries {
+    def iterator() -> TreeIterator {
+        self.prepare();
+        scan = TreeScan{self};
+        @open.append(scan);
+        return TreeIterator{scan};
+    } ~> +{ ret.scan == @open$elems }
+}
+
+class TreeIterator extends ClosableIterator[Entry] {
+    @scan : TreeScan
+
+    regions { $elems == @scan$elems, $nxt.path == $elems }
+
+    def init(@scan : TreeScan) {}
+    def skip() { @scan.skip(); }
+    def next() -> Entry? { return @scan.read(); }
+    def close() { @scan.close(); }
+
+}
+
+class TreeScan extends DirScan {
+    $elems : Region[Entry]
+    @stack : Array[DirHandle]
+    @pending : Path?
+    @started : bool
+
+    regions { $elems == @stack$elems == @pending, all_alias(@pending) }
+
+    def init(entries : DirEntries) {
+        path = entries.path();
+        if query_entry(path) is not DirEntry {
+            err.raise("Not a directory: ${path}." into FSErr);
+        }
+        @stack = [];
+        @pending = path;
+        @closed = false;
+        @started = false;
+    } ~> { $elems == entries$elems }
+
+    def skip() { if @started { @pending = nil; } }
+
+    def read() -> Entry? {
+        if @closed { return nil; }
+        @started = true;
+        pending = @pending;
+        @pending = nil;
+        if pending is Path { @stack.append(open_directory(pending)); }
+        entry = nil;
+        while entry is Nil and not @stack.is_empty() {
+            entry = @stack.[-1].read();
+            if entry is Nil { self.ascend(); }
+        }
+        if entry is DirEntry { @pending = entry.path(); }
+        if entry is Nil { @closed = true; }
+        return entry;
+    } ~> { all_alias(ret.path, $elems) }
+
+    def close() {
+        @closed = true;
+        @pending = nil;
+        if @stack.is_empty() { return; }
+        taking remaining = self { remaining.drain(); }
+    }
+
+    def drain() {
+        while not @stack.is_empty() { self.ascend(); }
+    }
+
+    def ascend() {
+        current = @stack.[-1];
+        @stack.pop();
+        current.close();
+    }
+}

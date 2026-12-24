@@ -1,0 +1,83 @@
+import std;
+
+def check(map : Map[i32, i32]) {
+    for i in 0..160 { map.[i] = i * 3; }
+    correct = true;
+    for i in 0..160 { correct = correct and map.[i] == i * 3; }
+    IO.print(correct);
+    map.[7] = 99;
+    IO.print(map.size() == 160 and map.[7] == 99);
+    for i in 0..80 { map.remove(i); }
+    IO.print(map.size() == 80 and not map.has_key(7));
+    for i in 0..80 { map.[i] = i + 1000; }
+    correct = map.size() == 160;
+    for i in 0..80 { correct = correct and map.[i] == i + 1000; }
+    IO.print(correct);
+    map.clear();
+    map.[5] = 17;
+    IO.print(map.size() == 1 and map.[5] == 17);
+}
+
+class Key extends Hashable, Equatable[Self] {
+    @id : i32
+    def init(@id : i32) {}
+    def id() -> i32 { return @id; }
+    def hash() -> i32 {
+        if @id < 0 { err.raise("negative key"); }
+        if @id < 64 { return 59; }
+        return -1;
+    }
+    def ==(other : Key) -> bool { return @id == other.id(); }
+}
+
+def collisions() {
+    map = {Key{0}: 0};
+    for i in 0..96 { map.[Key{i}] = i; }
+    correct = true;
+    for i in 0..96 { correct = correct and map.[Key{i}] == i; }
+    IO.print(correct);
+    map.[Key{7}] = 99;
+    IO.print(map.size() == 96 and map.[Key{7}] == 99);
+    IO.print(map.remove_or(Key{7}, -1) == 99 and not map.has_key(Key{7}));
+    map.[Key{7}] = 17;
+    IO.print(map.size() == 96 and map.[Key{7}] == 17);
+}
+
+def deleted_slots() {
+    map = SwissMap[i32, i32]{(key : i32) => { key; }, i32_eq};
+    for i in 0..64 {
+        map.[i] = i;
+        map.remove(i);
+    }
+    map.[64] = 17;
+    IO.print(map.size() == 1 and map.[64] == 17 and not map.has_key(65));
+}
+
+IO.print("protocol");
+check(SwissMap[i32, i32]{});
+IO.print("callbacks");
+check(SwissMap[i32, i32]{i32_hasher, i32_eq});
+IO.print("collisions");
+collisions();
+deleted_slots();
+
+IO.print("values");
+values = SwissMap[i32, String]{};
+values.[3] = "three";
+IO.print(values.[3] == "three");
+values.[3] = "other";
+IO.print(values.remove_or(3, "missing") == "other" and values.size() == 0);
+
+IO.print("set");
+set = SwissSet[i32]{i32_hasher, i32_eq};
+set.insert(5);
+set.insert(7);
+set.insert(5);
+IO.print(set.size() == 2 and set.has_key(5) and set.keys().size() == 2);
+set.remove(5);
+IO.print(set.size() == 1 and not set.has_key(5) and set.values().size() == 1);
+
+IO.print("handlers");
+begin {
+    map = {Key{-1}: 0};
+} with err (e : Exception) => { IO.print("hash error"); };

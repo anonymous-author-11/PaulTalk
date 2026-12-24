@@ -1,0 +1,172 @@
+import routines.storage.destinations, classes.region_use;
+
+// Map the public paths of an overload onto the actual operands. A reference
+// reached through an object keeps the object alive unless the call supplies
+// a separate allocation destination for it.
+class CallFlow {
+    @graph : Requirements
+    @scope : ModuleReader
+    @receiver : i32
+    @result : i32
+    @args : Array[i32]
+
+    def init(plan : Destinations, @receiver : i32, @result : i32, count : i32) {
+        @scope = plan.reader().module();
+        @graph = plan.graph();
+        @args = Array{count};
+    } ~> { @scope == plan.reader.module, @graph == plan.graph }
+
+    def argument(id : i32) { @args.append(id); }
+
+    def method(use : Invocation) {
+        for fn in use.call().contracts(@scope) { self.arm(use.owner(), fn); }
+    }
+    def arm(owner : NamedType, fn : MemberSignature) {
+        node = fn.source();
+        if node is SetterName {
+            @graph.store(@receiver, @args.[0]);
+            return;
+        }
+        if node is Token {
+            @graph.getter(@receiver, node.text(), @result);
+            return;
+        }
+        if node is not Tree {
+            self.shared();
+            return;
+        }
+        clause = MethodDecl{node}.regions(@scope);
+        if clause.independent() { return; }
+        // The implicit contract relates the receiver to reference
+        // arguments and results. With neither, its fields stay separate.
+        if clause.omitted() and scalar_result(fn.result()) {
+            if fn.params().all((p : Variable) => { p.typ().is_value(); }) { return; }
+        }
+        rules = clause.rules();
+        if rules is Nil {
+            self.shared();
+            return;
+        }
+        self.relations(rules, owner, fn.params(), fn.result());
+    }
+    def function(fn : Signature) {
+        if fn is AliasFreeFunction or fn is IndependentExternal { return; }
+        if fn is EffectFunction {
+            self.relations(fn.effects(), nil, fn.params(), fn.result());
+            return;
+        }
+        // These signatures encode the contract in the choice of result
+        // storage. Only the named input supplies the result or its field.
+        slot = fn.borrowed_input();
+        if slot is i32 {
+            self.relate(Equality{"ret", fn.params().[slot].name()}, @result, @args.[slot]);
+            return;
+        }
+        view = fn.result_binding();
+        if view is Projection {
+            input = self.operand(view.input(), fn.params());
+            self.relate(Retention{"ret", view.input()}, @result, input);
+            return;
+        }
+        self.shared();
+    }
+    def constructor(typ : ValueType, sig : InitSignature) {
+        if sig.independent() { return; }
+        fields = @graph.fields();
+        copies = sig.copied_fields(@scope);
+        if fields is InitializerStorage { self.fields(fields, sig.params(), copies); }
+        if typ is not NamedType or not MemberLookup{@scope, typ}.private_initializer(sig) {
+            self.shared();
+            return;
+        }
+        // An initializer can keep one argument and copy the contents of another.
+        // Only a complete contract lets us drop an unmentioned argument.
+        separate = sig.fields_only() and @scope.specialization(typ).rules().is_empty();
+        unbound = false;
+        for (i, p) in sig.params().enumerate() {
+            if p.typ().is_value() { continue; }
+            arg = @args.[i];
+            if separate { @graph.copy(@result, p.name(), arg); }
+            if copied_parameter(p, copies).name().starts_with("@") { @graph.hold(@result, arg); }
+            else { unbound = true; }
+        }
+        if unbound and not self.explicit_fields(typ, sig, copies) { self.shared(); }
+    }
+    def explicit_fields(typ : NamedType, sig : InitSignature, copies : RegionRules) -> bool {
+        terms = sig.terms();
+        if terms is Nil or terms.size() != 1 { return false; }
+        if RegionClause{@scope, terms.[0]}.omitted() { return false; }
+        for edge in copies {
+            if edge.left().contains(".") or edge.right().contains(".") { return false; }
+        }
+        return @scope.specialization(typ).rules().is_empty();
+    }
+    def fields(storage : InitializerStorage, params : Locals, copies : RegionRules) {
+        for (i, id) in @args.enumerate() {
+            if id <= 0 { continue; }
+            name = copied_parameter(params.[i], copies).name();
+            if name.starts_with("@") { storage.link(@result, id, name); }
+        }
+    }
+    def shared() {
+        fields = @graph.fields();
+        if fields is InitializerStorage and @result > 0 {
+            fields.retain(@result, @receiver);
+            for id in @args { fields.retain(@result, id); }
+        }
+        group = @receiver;
+        if group < 0 { group = @result; }
+        for id in @args {
+            if group < 0 { group = id; }
+            @graph.share(group, id);
+        }
+        @graph.share(group, @result);
+        @graph.collapse(group);
+    }
+    def relations(rules : RegionRules, owner : NamedType?, params : Locals, result : ValueType) {
+        types = RegionUse{@scope, owner, params, result};
+        for rule in rules {
+            if not types.active(rule) { continue; }
+            left = self.operand(rule.left(), params);
+            right = self.operand(rule.right(), params);
+            self.relate(rule, left, right);
+        }
+    }
+    def relate(rule : RegionRelation, left : i32, right : i32) {
+        fields = @graph.fields();
+        if fields is InitializerStorage {
+            if left == @result { fields.retain(left, right); }
+            if right == @result and rule is Equality { fields.retain(right, left); }
+        }
+        if rule is SharedStorage { @graph.collapse(left); }
+        if rule is Retention {
+            if rule.left() == "ret" { @graph.hold(left, right); }
+            else { @graph.store(left, right); }
+            return;
+        }
+        // A result can have its own root while a field comes from an input.
+        // The field's cell is supplied separately by the result frame.
+        if rule is Equality and rule.left().starts_with("ret.") {
+            @graph.hold(left, right);
+            return;
+        }
+        if rule is Equality and rule.right().starts_with("ret.") {
+            @graph.hold(right, left);
+            return;
+        }
+        @graph.share(left, right);
+    }
+    def operand(path : String, params : Locals) -> i32 {
+        if path.starts_with("@") { return @graph.field(@receiver, path); }
+        if receiver_path(path) { return @receiver; }
+        if path == "ret" or path.starts_with("ret.") { return @result; }
+        for (i, param) in params.enumerate() {
+            if path == param.name() { return @args.[i]; }
+            if not contains_path(param.name(), path) { continue; }
+            suffix = path.remove_prefix(param.name()).to_string();
+            return @graph.field(@args.[i], projected_path("self", suffix));
+        }
+        // A result can retain an installed handler even after its block exits.
+        return @graph.handler(path);
+    }
+}

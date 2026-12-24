@@ -1,0 +1,86 @@
+import ir.emitter;
+
+// These are the bindings supplied by the caller. Nested installations
+// replace the active frame within their own lexical scope.
+def receive_bindings(code : Emitter, types : Handlers?) {
+    code.receive(types);
+    if types is Nil or types.is_empty() { return; }
+    ids = Array[i32]{types.size()};
+    for i in 0..types.size() { ids.append(effect_binding(code, i)); }
+    code.receive(types, ids);
+}
+
+def effect_binding(code : Emitter, slot : i32) -> i32 {
+    frame = code.frame();
+    if frame is HandlerFrame {
+        values = frame.bindings();
+        if values is Array[i32] { return values.[slot]; }
+    }
+    id = code.next_value();
+    code.out() << "%slot${id} = arith.constant ${slot} : i32\n";
+    code.out() << "%v${id} = func.call @EffectBinding(%slot${id}) : (i32) -> !ptr\n";
+    return id;
+}
+
+def null_binding(code : Emitter) -> i32 {
+    id = code.next_value();
+    code.out().instructions().null_pointer(id);
+    return id;
+}
+
+def named_binding(code : Emitter, name : String) -> i32 {
+    row = code.handlers();
+    if row is Nil {
+        if name == "err" { return effect_binding(code, 0); }
+        if name == "sched" { return effect_binding(code, 1); }
+        return null_binding(code);
+    }
+    index = handler_index(row, name);
+    if index is i32 { return effect_binding(code, index); }
+    return null_binding(code);
+} ~> no_alias
+
+def effect_frame(code : Emitter, bindings : Array[i32]) -> i32 {
+    out = code.out();
+    frame = code.next_value();
+    out << "%v${frame} = \"mid.alloc\"() {typ = !llvm.array<${bindings.size()} x !ptr>} ";
+    out << ": () -> !ptr\n";
+    for (i, value) in bindings.enumerate() {
+        id = code.next_value();
+        out << "%slot${id} = arith.constant ${i} : i32\n";
+        out << "func.call @InitEffectSlot(%v${frame}, %slot${id}, %v${value}) ";
+        out << ": (!ptr, i32, !ptr) -> ()\n";
+    }
+    return frame;
+} ~> no_alias
+
+// An empty requirement can run with any incoming frame. Other calls need
+// each requested binding in its declared position, including subtype checks.
+def pass_handlers(code : Emitter, required : Handlers?) -> i32? {
+    caller = code.handlers();
+    if caller is Nil and required is Nil { return nil; }
+    if required is Handlers and required.is_empty() { return nil; }
+    have = effective_handlers(caller);
+    want = effective_handlers(required);
+    slots = Array[i32]{want.size()};
+    rearrange = false;
+    for (i, effect) in want.enumerate() {
+        slot = required_slot(have, effect);
+        slots.append(slot);
+        rearrange = rearrange or i != slot;
+    }
+    if not rearrange { return nil; }
+    ids = Array[i32]{slots.size()};
+    for slot in slots { ids.append(effect_binding(code, slot)); }
+    return use_frame(code, effect_frame(code, ids));
+}
+
+def use_frame(code : Emitter, frame : i32) -> i32 {
+    id = code.next_value();
+    code.out() << "%v${id} = func.call @SetEffectFrame(%v${frame}) : (!ptr) -> !ptr\n";
+    return id;
+}
+
+def restore_handlers(code : Emitter, older : i32?) {
+    if older is i32 { use_frame(code, older); }
+}

@@ -1,0 +1,13 @@
+import std;
+
+def interesting(a : i32, b : i32) yields i32 {
+    c = 7;
+    while true {
+        inc = yield(a + b + c);
+        if inc is i32 { c = c + inc; }
+    }
+}
+
+co = Coroutine.new(interesting, 6, 4);
+IO.print(co.call(2));
+IO.print(co.call(3));

@@ -1,0 +1,14 @@
+import io;
+
+def inner() -> String yields i32 {
+    yield(1);
+    return "nested";
+}
+
+def outer() -> String yields i32 { return inner(); }
+
+co = Coroutine.new(outer);
+co.call();
+co.call();
+result = co.result();
+if result is String { IO.print(result); }

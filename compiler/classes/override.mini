@@ -1,0 +1,216 @@
+import types.specialization, types.conformance, classes.slots, classes.method_variables;
+import classes.family, types.bounds, types.environment.ModuleEnvironment;
+
+class OverrideBounds {
+    @child : ClassScope
+    @parent : ClassScope
+    @required : Syntax
+    @given : Syntax?
+
+    def init(@child : ClassScope, @parent : ClassScope, @required : Syntax, @given : Syntax?)
+
+    def verify(path : ParentBound?) {
+        facts = TypeBounds{};
+        facts.assume(path);
+        given = @given;
+        if given is Syntax { facts.read(@parent, given); }
+        if unmet(@child, @required, facts) is Nil { return; }
+        @child.fail(@required, "An override cannot strengthen the inherited where bounds.");
+    }
+}
+
+class Overrides {
+    @layouts : ModuleEnvironment
+    @owner : NamedType
+    @families : MethodFamilies
+    @local : Spellings
+
+    def init(@layouts : ModuleEnvironment, @owner : NamedType, methods : Methods) {
+        @families = MethodFamilies{methods};
+        @local = Spellings{};
+        for fn in methods {
+            if fn is not MethodSignature or fn.owner_symbol() != @owner.symbol() { continue; }
+            @local.insert(fn.selector_key());
+        }
+    }
+
+    def apply(table : MethodTable) -> MethodTable {
+        if @families.is_empty() { return table; }
+        self.inherit_abis(table);
+        entries = Array[Signature]{table.methods().size()};
+        for base in table.methods() { entries.append(self.implementation(base, table.symbol())); }
+        result = MethodTable{table.symbol(), table.fields(), entries};
+        if table is SecondaryView {
+            result = SecondaryView{table.symbol(), table.fields(), entries};
+        }
+        result.from_view(table);
+        return result;
+    }
+    def inherit_abis(parent : MethodTable) {
+        if @local.size() == 0 { return; }
+        changed = false;
+        for base in parent.methods() {
+            if base is not MethodSignature { continue; }
+            if @local.find(base.selector_key()) < 0 { continue; }
+            changed = self.inherit_signature(base) or changed;
+        }
+        if changed { prepare_grouped(@layouts.imports(), @families, @owner.symbol()); }
+    }
+    def inherit_signature(base : MethodSignature) -> bool {
+        family = @families.find(base);
+        if family is Nil { return false; }
+        changed = false;
+        abi = base.dispatch_inputs();
+        for fn in family.members() {
+            if fn is not MethodSignature or fn.owner_symbol() != @owner.symbol() { continue; }
+            changed_params = not fn.params().corresponds(base.params(), same_type);
+            params = fn.params();
+            if changed_params and not callback_parameters_match(params, base.params()) { continue; }
+            if changed_params { inherit_callbacks(fn.params(), base.params()); }
+            if abi is Array[String] and not grouped_method(fn) { fn.share_inputs(abi); }
+            erased = abi is Nil and not grouped_method(fn) and inherits_erasure(fn, base);
+            if erased { fn.use_entry(base); }
+            same = base.domain().corresponds(base.params(), same_type);
+            if same and fn.declared_result() == base.declared_result() { continue; }
+            fn.inherit_domain(base);
+            changed = true;
+        }
+        return changed;
+    }
+    def implementation(base : Signature, view : String) -> Signature {
+        family = @families.find(base);
+        if family is Nil { return base; }
+        for method in family.members() {
+            if method.symbol() == base.symbol() { return base; }
+            if init_pair(base, method) and not base.same_selector(method) { continue; }
+            if self.replaces(method, base, view) { return method; }
+        }
+        return base;
+    }
+    def replaces(fn : Signature, base : Signature, view : String) -> bool {
+        if not same_handlers(fn.handlers(), base.handlers()) {
+            fn.conflict(base, "The override of '${base.name()}' requires different handlers.");
+        }
+        result = base.result();
+        args = base.params();
+        if (fn is GenericMethod) != (base is GenericMethod) {
+            disjoint = separate_domains(@layouts.imports(), fn.params(), args);
+            if not disjoint { fn.conflict(base, "Overloads bind different type parameters."); }
+            self.extend(fn, base, args);
+            return false;
+        }
+        if fn is GenericMethod and base is GenericMethod {
+            vars = MethodVariables.checked(base, fn);
+            result = vars.apply(result);
+            args = vars.parameters(args);
+        }
+        if not args.corresponds(fn.params(), same_type) {
+            self.extend(fn, base, args);
+            if separate_domains(@layouts.imports(), fn.params(), args) { return false; }
+            // The inherited, narrower arm still wins for every call in its domain.
+            if self.refines(args, fn.params()) { return false; }
+            if self.compatible_result(fn, result, view) { return false; }
+            fn.conflict(base, "Overlapping calls to '${fn.name()}' have incompatible results.");
+            return false;
+        }
+        if not fn.matches_result(base) and not self.compatible_result(fn, result, view) {
+            title = "Incompatible override of '${base.name()}' in ${@owner.display()}.";
+            expected = "Expected ${result.display()}, got ${fn.result().display()}.";
+            fn.conflict(base, "${title} ${expected}");
+        }
+        if fn is MethodSignature and base is MethodSignature {
+            if not base.is_abstract() and fn.bounds() is Syntax { return false; }
+            if not base.is_abstract() and self.conditional(fn) { return false; }
+            self.check_bounds(fn, base);
+        }
+        return true;
+    }
+    def conditional(fn : MethodSignature) -> bool {
+        if fn.owner_symbol() == @owner.symbol() { return false; }
+        return @layouts.get(@owner).views().[fn.owner_symbol()].paths() is not Nil;
+    }
+    // Every route which promises the parent's method must admit its implementation.
+    def check_bounds(fn : MethodSignature, base : MethodSignature) {
+        bounds = fn.bounds();
+        if bounds is Nil or fn is GenericMethod { return; }
+        views = @layouts.get(@owner).views();
+        parent = views.[base.owner_symbol()];
+        own = views.[fn.owner_symbol()];
+        check = OverrideBounds{own, parent, bounds, base.bounds()};
+        paths = parent.paths();
+        if paths is Nil { check.verify(nil); }
+        else { for path in paths { check.verify(path); } }
+    }
+    def extend(fn : Signature, base : Signature, inherited : Locals) {
+        if fn is not MethodSignature { err.raise("Expected a method."); }
+        // A narrower inherited overload still receives its arguments through
+        // the original declaration. Each independent overload keeps its own binders.
+        if fn.owner_symbol() == @owner.symbol() and fn is GenericMethod and base is GenericMethod {
+            if self.refines(fn.params(), inherited) { fn.inherit_domain(base); }
+        }
+        for (i, p) in inherited.enumerate() {
+            child = fn.params().[i];
+            if p.name() == child.name() { continue; }
+            fn.conflict(base, "Expected parameter '${p.name()}', found '${child.name()}'.");
+        }
+        // An inherited implementation keeps the ABI of its defining module.
+        if fn.owner_symbol() != @owner.symbol() { return; }
+        group = [base] of Signature;
+        family = @families.find(fn);
+        if family is Nil { err.raise("Missing override family."); }
+        for arm in family.members() {
+            if arm.params().corresponds(base.params(), same_type) { continue; }
+            group.append(arm);
+        }
+        inputs = family_inputs(@layouts.imports(), group);
+        for (i, p) in inherited.enumerate() {
+            if base.argument_abi(i) == erased_argument() { inputs.[i] = erased_argument(); }
+        }
+        fn.share_inputs(inputs);
+        output = base.native_result();
+        broad = family_result(@layouts.imports(), group);
+        if broad is UnionType { fn.broaden_result(broad); }
+        if output.ir_type() == erased_argument() { fn.broaden_result(output); }
+    }
+    def refines(params : Locals, inherited : Locals) -> bool {
+        for (i, p) in params.enumerate() {
+            if not satisfies(@layouts.imports(), p.typ(), inherited.[i].typ()) { return false; }
+        }
+        return true;
+    }
+    def compatible_result(method : Signature, parent : ValueType, view : String) -> bool {
+        result = method.result();
+        if result == parent { return true; }
+        if result is ReceiverType and parent is ReceiverType { return true; }
+        if result is not NamedType or parent is not NamedType { return false; }
+        if parent is ReceiverType { return false; }
+        if result is ReceiverType { return conforms(@layouts.imports(), @owner, parent); }
+        if not conforms(@layouts.imports(), result, parent) { return false; }
+        concrete = @layouts.get(@owner);
+        actual = concrete.result_shape(result);
+        source = concrete.result_shape(parent);
+        if actual.matches(source) {
+            if not method.has_receiver() or not concrete.shape().receiver_inputs() { return true; }
+            declared = concrete.views().[view];
+            return concrete.shape().matches_inputs(concrete.result_shape(declared.typ()));
+        }
+        if not method.has_receiver() or grouped_method(method) { return false; }
+        return not actual.ambiguous() and not source.ambiguous();
+    }
+}
+
+// A non-generic intermediate parent can carry the erased result or inputs
+// of a generic declaration, even when the source types are now concrete.
+def inherits_erasure(fn : MethodSignature, base : MethodSignature) -> bool {
+    result = base.native_result().ir_type();
+    wider = fn.native_result().ir_type() != result;
+    if wider and result != erased_argument() { return false; }
+    for (i, p) in base.params().enumerate() {
+        incoming = base.argument_abi(i);
+        current = fn.argument_abi(i);
+        if incoming == current { continue; }
+        if incoming != erased_argument() or current != p.typ().ir_type() { return false; }
+        wider = true;
+    }
+    return wider;
+}

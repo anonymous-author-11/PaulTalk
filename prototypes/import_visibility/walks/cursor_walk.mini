@@ -1,0 +1,41 @@
+import cursor;
+
+class ExportWalk {
+    @graph : Reexports
+    @seen : Buffer[i32]
+    @hits : Array[i32]
+    @cursor : ImportCursor
+    @stamp : i32
+    @size : i32
+    getter @hits
+
+    def init(@graph : Reexports, @size : i32) {
+        @seen = Buffer.new(@size);
+        @hits = Array{@size};
+        @cursor = ImportCursor{@graph, Buffer[i32].new(2 * (@size + 1))};
+        @stamp = 0;
+    }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        if @stamp == i32.max() {
+            @seen = Buffer.new(@size);
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+        @hits.clear();
+        cursor = @cursor;
+        cursor.reset(file, key, exported);
+        (ready, flags) = (@graph.ready(), @graph.bindings().flags());
+        for id in cursor {
+            if @seen.[id] == @stamp { continue; }
+            @seen.[id] = @stamp;
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 4) != 0 { continue; }
+            local = (mask bit_and 1) != 0;
+            if (mask bit_and 8) != 0 { @graph.check(id, name, local); }
+            if local { @hits.append(id); }
+            else { cursor.descend(id); }
+        }
+        return @hits.size();
+    }
+}

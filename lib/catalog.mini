@@ -1,0 +1,27 @@
+import array, swiss;
+
+// Append-only numbering. Equal values share an ID; IDs never move or get reused.
+// Values must not change their hash/equality while held by the catalog.
+class Catalog[T] extends Indexed[T] where T <: Hashable, T <: Equatable[T] {
+    @values : Array[T]
+    @ids : SwissMap[T, i32]
+    regions { $elems == @values$elems == @ids$keys }
+
+    def init() {
+        @values = [];
+        @ids = SwissMap{};
+    }
+
+    def size() -> i32 { return @values.size(); }
+    def get_unchecked(index : i32) -> T { return @values.get_unchecked(index); }
+    def id(value : T) -> i32? { return @ids.get(value); } ~> no_alias
+
+    def intern(value : T) -> i32 {
+        old = @ids.get(value);
+        if old is i32 { return old; }
+        index = @values.size();
+        @values.append(value);
+        @ids.insert(value, index);
+        return index;
+    } ~> { $elems holds value }
+}

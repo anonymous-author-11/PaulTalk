@@ -1,9 +1,18 @@
 import exception;
 
-no_export exception;
-
 class IOError extends Exception {
-    def Self.native(operation : String, code : i32) -> Self {
+
+    def duplicate() -> Exception { return IOError{self.message().copy()}; }
+
+    def Self.new(operation : String, code : i32) -> Self {
         return Self{"Could not ${operation} (native error ${code})."};
     } ~> no_alias
+}
+
+// An operation in progress failed because the connection went away.
+// An orderly end of input is still reported by next() returning nil.
+class Disconnected extends IOError {
+
+    def duplicate() -> Exception { return Disconnected{self.message().copy()}; }
+
 }

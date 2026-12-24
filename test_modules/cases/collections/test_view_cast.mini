@@ -1,0 +1,6 @@
+import string;
+def visit(source : Text) {
+    bytes = source.bytes();
+    if bytes is StringBytes { print(bytes.size()); }
+}
+visit("hello");

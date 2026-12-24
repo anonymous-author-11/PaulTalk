@@ -1,0 +1,13 @@
+import io;
+
+class Temp[T] {
+
+    def init() {}
+
+    def print() {
+        IO.print(sizeof(T));
+    }
+}
+
+temp = Temp[String?].new();
+temp.print();

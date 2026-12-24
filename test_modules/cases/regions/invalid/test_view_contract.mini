@@ -1,0 +1,9 @@
+class Bad[T] {
+    $dest : Region[T]
+    @saved : Buffer[Buffer[i8]]
+    regions { $dest == @saved }
+
+    def init() { @saved = Buffer{1}; }
+    def retain(value : Buffer[i8]) { @saved.[0] = value; } ~> { $dest holds value }
+
+}

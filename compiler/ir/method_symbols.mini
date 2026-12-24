@@ -1,0 +1,49 @@
+import types.value;
+
+// Resolve the source name and both ABI spellings once per declaring class.
+class MethodOwner {
+    @name : String
+    @qualified : String
+    @symbol : String
+    @prefix : String
+    getters @name, @qualified, @symbol, @prefix
+
+    def init(@name : String, @qualified : String, @symbol : String, @prefix : String) {}
+
+    def Self.new(module : String, name : String) -> Self {
+        if module == "lib.builtins" {
+            native = primitive_type(name);
+            if native is ValueType { return Self.primitive(native); }
+        }
+        symbol = "${module}.${name}";
+        return Self{name, symbol, symbol, symbol};
+    }
+    def Self.primitive(typ : ValueType) -> Self {
+        name = typ.name();
+        prefix = "lib.builtins.${primitive_prefix(typ)}";
+        return Self{name, "lib.builtins.${name}", typ.symbol(), prefix};
+    }
+
+    def entry(name : String) -> String { return "@\"${@prefix}.${name}\""; } ~> no_alias
+
+}
+
+class MethodSymbols {
+    @name : String
+    @owner : String
+    @member : String
+    @symbol : String
+    getters @name, @owner, @member, @symbol
+
+    def init(cls : MethodOwner, @name : String, @member : String) {
+        @owner = cls.symbol();
+        @symbol = cls.entry(@member);
+    } ~> { @owner == cls.symbol }
+    // A signature used only for checking a call has no native entry point.
+    def init(@name : String) {
+        (@owner, @member, @symbol) = ("", "", "");
+    }
+
+    def selector(cls : String) -> String { return "@\"${cls}.B_${@member}\""; } ~> no_alias
+
+}

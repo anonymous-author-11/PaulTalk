@@ -1,0 +1,56 @@
+import declarations.module;
+import time;
+import text.output;
+import io;
+
+// Measure each part of ModuleReader.declare without instrumenting the compiler binary.
+class TimedModule extends ModuleReader {
+    def declare(tree : Syntax) -> Array[Tree] {
+        start = Clock.nanoseconds();
+        program = self.tree(tree, "program").children();
+        header = self.inner(program.[0]);
+        if header is Tree and header.label() == "module" {
+            name = qualified_name(self, header.children().[1]);
+            if name != @module { self.fail(header, "Expected '${@module}', found '${name}'."); }
+        }
+        stmts = self.statements(program.[1]);
+        decls = Array[Tree]{stmts.size()};
+        for stmt in stmts {
+            if stmt is Tree { self.collect(stmt, decls); }
+            else { self.fail(stmt, "Expected a top-level declaration."); }
+        }
+        collected = Clock.nanoseconds();
+        if not @classes.is_empty() {
+            local = Declarations{@source, "", @module, self.files()};
+            local.read(tree);
+            self.files().modules().ids().[@module] = local;
+        }
+        indexed = Clock.nanoseconds();
+        for decl in decls {
+            self.register_function(decl, self.function(@module, decl));
+        }
+        for fn in @calls { if fn is ExternalFunction { self.register_function(tree, fn); } }
+        functions = Clock.nanoseconds();
+        for cls in @classes {
+            typ = cls.typ();
+            if typ is AppliedType { self.declare_generic(cls, typ); }
+            else { self.declare_class(cls, self, @module); }
+            @classes.index_methods(cls);
+            for sig in cls.methods() { declare_overload_types(self, sig); }
+        }
+        signatures = Clock.nanoseconds();
+        path = SwissSet[String]{};
+        for cls in @classes { self.inherit(cls, self, path); }
+        inherited = Clock.nanoseconds();
+        for cls in @classes {
+            check_variance(self.imports(), cls);
+            self.place_fields(cls);
+        }
+        end = Clock.nanoseconds();
+        out = TextWriter{IO.stdout()};
+        out << "declare " << @module << " ${collected - start} ${indexed - collected} ";
+        out << "${functions - indexed} ${signatures - functions} ${inherited - signatures} ";
+        out << "${end - inherited}\n";
+        return decls;
+    }
+}

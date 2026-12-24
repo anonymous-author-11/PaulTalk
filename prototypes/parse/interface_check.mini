@@ -1,0 +1,67 @@
+import declarations.fingerprint;
+import syntax.prefix;
+import declarations.files;
+import scalar_tables;
+import file_system;
+import program_args;
+import time;
+
+class Readers {
+    @language : Language
+    @reference : FileParser
+    @rules : InterfaceRules
+    getters @language, @reference, @rules
+
+    def init(parser : Parser) {
+        @language = Language{parser};
+        @reference = FileParser{parser, nil};
+        @rules = InterfaceRules{parser.grammar()};
+    }
+}
+
+class InterfaceCheck {
+    @readers : Readers
+    @source : Source
+
+    def init(@readers : Readers, @source : Source) {}
+
+    def run() -> i64 {
+        language = @readers.language();
+        parsed = ParseFile{@source, language};
+        parsed.read();
+        start = Clock.nanoseconds();
+        hash = SHA256{};
+        fingerprint = InterfaceFingerprint{@source.text(), TextWriter{hash}, @readers.rules()};
+        fingerprint.write(parsed.tree(), language.tables());
+        actual = hash.hex();
+        elapsed = Clock.nanoseconds() - start;
+        old = @readers.reference().file(@source.name());
+        if actual != old.fingerprint() { err.raise("Interface mismatch in ${@source.name()}."); }
+        prefix = ImportSection{@source, language};
+        self.check_header(prefix, old.header());
+        return elapsed;
+    }
+    def check_header(prefix : ImportSection, header : Header) {
+        (a, b) = (prefix.module(), header.module());
+        if a is String and b is String { if a != b { err.raise("Module name mismatch."); } }
+        if (a is Nil) != (b is Nil) { err.raise("Module declaration mismatch."); }
+        names = prefix.names();
+        if names.size() != header.imports().size() { err.raise("Import count mismatch."); }
+        for (i, name) in names.enumerate() {
+            if name != header.imports().[i] { err.raise("Import mismatch."); }
+        }
+    }
+}
+
+paths = (ProgramArgs{} into Array).[0];
+readers = Readers{make_parser()};
+elapsed = 0 as i64;
+count = 0;
+for path in FileSystem.read(paths).lines() {
+    name = path.to_string();
+    source = Source{name, FileSystem.read(name)};
+    check = InterfaceCheck{readers, source};
+    elapsed = elapsed + check.run();
+    count = count + 1;
+}
+IO.print("interfaces ${count} ${elapsed}");

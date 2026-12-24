@@ -1,0 +1,12 @@
+import core;
+
+extern def LoadLibraryA(name : Buffer[u8]) -> i64
+extern def GetProcAddress(module : i64, name : Buffer[u8]) -> i64
+extern def FreeLibrary(module : i64) -> i32
+
+def lookup(module : i64, name : String) -> i64 {
+    return GetProcAddress(module, name.c_string());
+}
+
+def open_library() -> i64 { return LoadLibraryA("ucrtbase.dll".c_string()); }
+def close_library(module : i64) { FreeLibrary(module); }

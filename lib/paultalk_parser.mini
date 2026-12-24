@@ -1,4 +1,4 @@
-import std;
+import ascii.ASCII, std, stacktrace;
 
 class ParseError extends Exception {
     @line : i32
@@ -6,8 +6,7 @@ class ParseError extends Exception {
 
     getters @line, @column
 
-    def init(message : String, @line : i32, @column : i32) {
-        @message = message;
+    def init(@message : String, @line : i32, @column : i32) {
         @line_number = @line;
         @file_name = "<paultalk_parser>";
         @stacktrace = Stacktrace{};
@@ -21,7 +20,7 @@ class ParseError extends Exception {
 
     def header() -> String {
         return "Parse error at line ${@line}, column ${@column}: ${@message}";
-    }
+    } ~> no_alias
 
     def format(source : String) -> String {
         return format_parse_error(source, self);
@@ -38,9 +37,10 @@ class Token extends Representable {
     def init(@lexeme : String, @line : i32, @column : i32) {
     }
 
-    def is_lexeme(text : String) -> Bool { return @lexeme == text; }
+    def is_lexeme(text : String) -> bool { return @lexeme == text; }
 
     def repr() -> String { return @lexeme; }
+
 }
 
 class EOF extends Token {}
@@ -50,17 +50,18 @@ class Field extends Token {}
 class RegionName extends Token {}
 class Literal extends Token {}
 class IntLiteral extends Literal {}
+class HexLiteral extends IntLiteral {}
+class BinaryLiteral extends IntLiteral {}
 class FloatLiteral extends Literal {}
-class HexLiteral extends Literal {}
 class StringLiteral extends Literal {}
 class CharLiteral extends Literal {}
 class Keyword extends Token {}
 class Symbol extends Token {}
 
-def starts_with_upper(text : String) -> Bool {
+def starts_with_upper(text : String) -> bool {
     if text.byte_length() == 0 { return false; }
-    first = text.get_unchecked(0);
-    return first >= ('A' as i8) and first <= ('Z' as i8);
+    first = text.byte_at(0);
+    return first >= ('A' as u8) and first <= ('Z' as u8);
 }
 
 class ParseNode extends Representable {
@@ -72,22 +73,22 @@ class ParseNode extends Representable {
     getters @value, @line, @column, @children
 
     def init(@value : String, @line : i32, @column : i32) {
-        @children = [] of ParseNode;
+        @children = [];
     }
     def init(@line : i32, @column : i32) {
         @value = "";
-        @children = [] of ParseNode;
+        @children = [];
     }
     def init(@value : String) {
         @line = 0;
         @column = 0;
-        @children = [] of ParseNode;
+        @children = [];
     }
     def init() {
         @value = "";
         @line = 0;
         @column = 0;
-        @children = [] of ParseNode;
+        @children = [];
     }
 
     def name() -> String { return "node"; }
@@ -127,310 +128,513 @@ class ParseNode extends Representable {
         for i in 0..depth { out.extend("  "); }
     }
 
-    def is_assignable() -> Bool { return self is Assignable; }
+    def is_assignable() -> bool { return self is Assignable; }
 
-    def is_object_creation_target() -> Bool { return false; }
+    def is_object_creation_target() -> bool { return false; }
 
-    def can_parameterize() -> Bool { return false; }
+    def can_parameterize() -> bool { return false; }
+
 }
 
 class Assignable {}
 
 class AccessorDirective extends ParseNode {
+
     def name() -> String { return "accessor_directive"; }
+
 }
 class Additive extends ParseNode {
+
     def name() -> String { return "additive"; }
+
 }
 class AliasStmt extends ParseNode {
+
     def name() -> String { return "alias_stmt"; }
+
 }
 class ArrayLiteral extends ParseNode {
+
     def name() -> String { return "array_literal"; }
+
 }
 class Assignment extends ParseNode {
+
     def name() -> String { return "assignment"; }
+
 }
 class Block extends ParseNode {
+
     def name() -> String { return "block"; }
+
 }
 class BreakStmt extends ParseNode {
+
     def name() -> String { return "break_stmt"; }
+
 }
 class CallExpr extends ParseNode, Assignable {
+
     def name() -> String { return "call_expr"; }
+
 }
 class Cast extends ParseNode {
+
     def name() -> String { return "cast"; }
+
 }
 class ClassBody extends ParseNode {
+
     def name() -> String { return "class_body"; }
+
 }
 class ClassDef extends ParseNode {
+
     def name() -> String { return "class_def"; }
+
 }
 class ClassReceiver extends ParseNode {
+
     def name() -> String { return "class_receiver"; }
+
 }
 class Comparison extends ParseNode {
+
     def name() -> String { return "comparison"; }
+
 }
 class ConstraintAtom extends ParseNode {
+
     def name() -> String { return "constraint_atom"; }
+
 }
 class ConstraintList extends ParseNode {
+
     def name() -> String { return "constraint_list"; }
+
 }
 class Constraints extends ParseNode {
+
     def name() -> String { return "constraints"; }
+
 }
 class ContinueStmt extends ParseNode {
+
     def name() -> String { return "continue_stmt"; }
+
 }
 class DictionaryLiteral extends ParseNode {
+
     def name() -> String { return "dictionary_literal"; }
+
 }
 class ElementType extends ParseNode {
+
     def name() -> String { return "element_type"; }
+
 }
 class EqualityChain extends ParseNode {
+
     def name() -> String { return "equality_chain"; }
+
 }
 class Equality extends ParseNode {
+
     def name() -> String { return "equality"; }
+
 }
 class ErrorMember extends ParseNode {
+
     def name() -> String { return "error_member"; }
+
 }
 class ErrorStmt extends ParseNode {
+
     def name() -> String { return "error_stmt"; }
+
 }
 class ExportStmt extends ParseNode {
+
     def name() -> String { return "export_stmt"; }
+
 }
 class ExpressionList extends ParseNode {
+
     def name() -> String { return "expression_list"; }
+
 }
 class ExprStmt extends ParseNode {
+
     def name() -> String { return "expression_stmt"; }
+
+}
+class ConditionalParent extends ParseNode {
+
+    def name() -> String { return "conditional_parent"; }
+
 }
 class Extends extends ParseNode {
+
     def name() -> String { return "extends"; }
+
 }
 class ExternDef extends ParseNode {
+
     def name() -> String { return "extern_def"; }
+
 }
 class FieldName extends ParseNode {
+
     def name() -> String { return "field"; }
+
 }
 class FieldDecl extends ParseNode {
+
     def name() -> String { return "field_decl"; }
+
 }
 class RegionDecl extends ParseNode {
+
     def name() -> String { return "region_decl"; }
+
 }
 class FieldRef extends ParseNode, Assignable {
+
     def name() -> String { return "field_ref"; }
+
 }
 class ForStmt extends ParseNode {
+
     def name() -> String { return "for_stmt"; }
+
 }
 class FunctionDef extends ParseNode {
+
     def name() -> String { return "function_def"; }
+
 }
 class FunctionLiteral extends ParseNode {
+
     def name() -> String { return "function_literal"; }
+
 }
 class FunctionType extends ParseNode {
+
     def name() -> String { return "function_type"; }
+
 }
 class GenericParams extends ParseNode {
+
     def name() -> String { return "generic_params"; }
+
 }
 class GroupExpr extends ParseNode {
+
     def name() -> String { return "group_expr"; }
 
-    def is_assignable() -> Bool {
+    def is_assignable() -> bool {
         if @children.size() != 1 { return false; }
         return @children.[0].is_assignable();
     }
 }
 class GroupedType extends ParseNode {
+
     def name() -> String { return "grouped_type"; }
+
 }
 class HoldsMany extends ParseNode {
+
     def name() -> String { return "holds_many"; }
+
 }
 class HoldsOne extends ParseNode {
+
     def name() -> String { return "holds_one"; }
+
 }
 class Name extends ParseNode, Assignable {
+
     def name() -> String { return "identifier"; }
 
-    def is_object_creation_target() -> Bool {
+    def is_object_creation_target() -> bool {
         return starts_with_upper(@value);
     }
 
-    def can_parameterize() -> Bool { return true; }
+    def can_parameterize() -> bool { return true; }
+
 }
 class IfStmt extends ParseNode {
+
     def name() -> String { return "if_stmt"; }
+
 }
 class ImportStmt extends ParseNode {
+
     def name() -> String { return "import_stmt"; }
+
+}
+class ImportGroup extends ParseNode {
+
+    def name() -> String { return "import_group"; }
+
+}
+class ImportAlias extends ParseNode {
+
+    def name() -> String { return "import_alias"; }
+
 }
 class IndexExpr extends ParseNode, Assignable {
+
     def name() -> String { return "index_expr"; }
+
 }
 class IsCheck extends ParseNode {
+
     def name() -> String { return "is"; }
+
 }
 class IsNotCheck extends ParseNode {
+
     def name() -> String { return "is_not"; }
+
 }
 class KvPair extends ParseNode {
+
     def name() -> String { return "kv_pair"; }
+
 }
 class LiteralExpr extends ParseNode {
+
     def name() -> String { return "literal"; }
+
 }
 class LogicalAnd extends ParseNode {
+
     def name() -> String { return "logical_and"; }
+
 }
 class LogicalOr extends ParseNode {
+
     def name() -> String { return "logical_or"; }
+
 }
 class ManyHolds extends ParseNode {
+
     def name() -> String { return "many_holds"; }
+
 }
 class MemberAccess extends ParseNode {
+
     def name() -> String { return "member_access"; }
 
-    def is_object_creation_target() -> Bool {
+    def is_object_creation_target() -> bool {
         return starts_with_upper(@value);
     }
 
-    def can_parameterize() -> Bool {
+    def can_parameterize() -> bool {
         return starts_with_upper(@value);
     }
 }
 class MethodCall extends ParseNode, Assignable {
+
     def name() -> String { return "method_call"; }
+
 }
 class MethodDef extends ParseNode {
+
     def name() -> String { return "method_def"; }
+
 }
 class Modifier extends ParseNode {
+
     def name() -> String { return "modifier"; }
+
 }
 class Multiplicative extends ParseNode {
+
     def name() -> String { return "multiplicative"; }
+
 }
 class NamedType extends ParseNode {
+
     def name() -> String { return "named_type"; }
+
 }
 class NilableType extends ParseNode {
+
     def name() -> String { return "nilable_type"; }
+
 }
 class NoExportStmt extends ParseNode {
+
     def name() -> String { return "no_export_stmt"; }
+
 }
 class ObjectCreation extends ParseNode, Assignable {
+
     def name() -> String { return "object_creation"; }
+
 }
 class Param extends ParseNode {
+
     def name() -> String { return "param"; }
+
 }
 class ParameterizedName extends ParseNode {
+
     def name() -> String { return "parameterized_name"; }
-    def is_object_creation_target() -> Bool { return true; }
+    def is_object_creation_target() -> bool { return true; }
+
 }
 class ParameterizedType extends ParseNode {
+
     def name() -> String { return "parameterized_type"; }
+
 }
 class Params extends ParseNode {
+
     def name() -> String { return "params"; }
+
 }
 class PathSegment extends ParseNode {
+
     def name() -> String { return "path_segment"; }
+
+}
+class Power extends ParseNode {
+
+    def name() -> String { return "power"; }
+
 }
 class Program extends ParseNode {
+
     def name() -> String { return "program"; }
+
 }
 class QualifiedName extends ParseNode {
+
     def name() -> String { return "qualified_name"; }
+
 }
 class RegionVars extends ParseNode {
+
     def name() -> String { return "region_variable_list"; }
+
 }
 class RegionVar extends ParseNode {
+
     def name() -> String { return "region_variable"; }
+
 }
 class RegionsClause extends ParseNode {
+
     def name() -> String { return "regions_clause"; }
+
 }
 class ReturnStmt extends ParseNode {
+
     def name() -> String { return "return_stmt"; }
+
 }
 class Segment extends ParseNode {
+
     def name() -> String { return "segment"; }
+
 }
 class SetterSuffix extends ParseNode {
+
     def name() -> String { return "setter_suffix"; }
+
 }
 class SizeofExpr extends ParseNode {
+
     def name() -> String { return "sizeof_expr"; }
+
 }
 class StringInterp extends ParseNode {
+
     def name() -> String { return "string_interp"; }
+
 }
 class InterpolatedString extends ParseNode {
+
     def name() -> String { return "string_literal"; }
+
 }
 class StringText extends ParseNode {
+
     def name() -> String { return "string_text"; }
+
 }
 class TupleLiteral extends ParseNode, Assignable {
+
     def name() -> String { return "tuple_literal"; }
+
 }
 class TupleTarget extends ParseNode {
+
     def name() -> String { return "tuple_target"; }
+
 }
 class TypeCount extends ParseNode {
+
     def name() -> String { return "type_count"; }
+
 }
 class TypeList extends ParseNode {
+
     def name() -> String { return "type_list"; }
+
 }
 class Unary extends ParseNode {
+
     def name() -> String { return "unary"; }
+
 }
 class UnionType extends ParseNode {
+
     def name() -> String { return "union_type"; }
+
 }
 class UnknownMemberToken extends ParseNode {
+
     def name() -> String { return "unknown_member_token"; }
+
 }
 class Unreachable extends ParseNode {
+
     def name() -> String { return "unreachable"; }
+
 }
 class VarDecl extends ParseNode {
+
     def name() -> String { return "var_decl"; }
+
 }
 class VectorOp extends ParseNode {
+
     def name() -> String { return "vector_op"; }
+
 }
 class WhereBound extends ParseNode {
+
     def name() -> String { return "where_bound"; }
+
 }
 class Where extends ParseNode {
+
     def name() -> String { return "where"; }
+
 }
 class WhileStmt extends ParseNode {
+
     def name() -> String { return "while_stmt"; }
+
 }
 class YieldExpr extends ParseNode {
+
     def name() -> String { return "yield_expr"; }
+
 }
 
 class ParseResult {
@@ -442,7 +646,7 @@ class ParseResult {
     def init(@tree : ParseNode, @errors : Array[ParseError]) {
     }
 
-    def has_errors() -> Bool { return @errors.size() > 0; }
+    def has_errors() -> bool { return @errors.size() > 0; }
 
     def formatted_errors(source : String) -> String {
         return format_parse_errors(source, @errors);
@@ -459,12 +663,7 @@ def line_text_at(source : String, line_number : i32) -> String {
     if line_number < 1 { return ""; }
     line_text = source.lines().at(line_number - 1);
     if line_text is Nil { return ""; }
-    return trim_trailing_cr(line_text.bytes()).to_string();
-}
-
-def trim_trailing_cr(text : StringBytes) -> StringBytes {
-    if not text.ends_with("\r") { return text; }
-    return text.slice(0, text.size() - 1);
+    return line_text.to_string();
 }
 
 def format_parse_error(source : String, error : ParseError) -> String {
@@ -501,8 +700,8 @@ class PaulTalkLexer {
     getters @errors
 
     def init(@source : String) {
-        @tokens = [] of Token;
-        @errors = [] of ParseError;
+        @tokens = [];
+        @errors = [];
         @length = @source.byte_length();
         @cursor = 0;
         @line = 1;
@@ -526,12 +725,12 @@ class PaulTalkLexer {
         return @tokens.append(EOF{"<eof>", @line, @column});
     }
 
-    def scan_token(byte : i8, line : i32, column : i32, start : i32) -> Bool {
-        if byte == ('@' as i8) {
+    def scan_token(byte : u8, line : i32, column : i32, start : i32) -> bool {
+        if byte == ('@' as u8) {
             self.scan_field(line, column, start);
             return true;
         }
-        if byte == ('$' as i8) {
+        if byte == ('$' as u8) {
             self.scan_region(line, column, start);
             return true;
         }
@@ -543,34 +742,34 @@ class PaulTalkLexer {
             self.scan_number(line, column, start);
             return true;
         }
-        if byte == ('"' as i8) {
+        if byte == ('"' as u8) {
             self.scan_string_literal(line, column, start);
             return true;
         }
-        if byte == ('\'' as i8) {
+        if byte == ('\'' as u8) {
             self.scan_char_literal(line, column, start);
             return true;
         }
         return false;
     }
 
-    def at_end() -> Bool { return @cursor >= @length; }
+    def at_end() -> bool { return @cursor >= @length; }
 
-    def peek_byte() -> i8 {
-        if self.at_end() { return 0 as i8; }
-        return @source.get_unchecked(@cursor);
+    def peek_byte() -> u8 {
+        if self.at_end() { return 0; }
+        return @source.byte_at(@cursor);
     }
 
-    def peek_byte_at(offset : i32) -> i8 {
+    def peek_byte_at(offset : i32) -> u8 {
         index = @cursor + offset;
-        if index < 0 or index >= @length { return 0 as i8; }
-        return @source.get_unchecked(index);
+        if index < 0 or index >= @length { return 0; }
+        return @source.byte_at(index);
     }
 
-    def advance_byte() -> i8 {
+    def advance_byte() -> u8 {
         byte = self.peek_byte();
         @cursor = @cursor + 1;
-        if byte == ('\n' as i8) {
+        if byte == ('\n' as u8) {
             @line = @line + 1;
             @column = 1;
             return byte;
@@ -580,8 +779,8 @@ class PaulTalkLexer {
     }
 
     def slice_from(start : i32) -> String {
-        return @source.bytes().slice(start, @cursor).to_string();
-    }
+        return @source.slice_bytes(start, @cursor).to_string();
+    } ~> no_alias
 
     def skip_ignored() {
         while not self.at_end() {
@@ -589,19 +788,19 @@ class PaulTalkLexer {
             is_ws = ASCII.is_whitespace(byte);
             if is_ws { self.advance_byte(); }
             if is_ws { continue; }
-            if byte != ('/' as i8) { return; }
+            if byte != ('/' as u8) { return; }
             if not self.skip_comment_after_slash() { return; }
         }
     }
 
-    def skip_comment_after_slash() -> Bool {
-        if self.peek_byte_at(1) == ('/' as i8) {
+    def skip_comment_after_slash() -> bool {
+        if self.peek_byte_at(1) == ('/' as u8) {
             self.advance_byte();
             self.advance_byte();
             self.skip_line_comment();
             return true;
         }
-        if self.peek_byte_at(1) != ('*' as i8) { return false; }
+        if self.peek_byte_at(1) != ('*' as u8) { return false; }
         self.advance_byte();
         self.advance_byte();
         self.skip_block_comment();
@@ -610,7 +809,7 @@ class PaulTalkLexer {
 
     def skip_line_comment() {
         while not self.at_end() {
-            if self.peek_byte() == ('\n' as i8) { return; }
+            if self.peek_byte() == ('\n' as u8) { return; }
             self.advance_byte();
         }
     }
@@ -618,8 +817,8 @@ class PaulTalkLexer {
     def skip_block_comment() {
         while not self.at_end() {
             byte = self.advance_byte();
-            if byte != ('*' as i8) { continue; }
-            if self.peek_byte() != ('/' as i8) { continue; }
+            if byte != ('*' as u8) { continue; }
+            if self.peek_byte() != ('/' as u8) { continue; }
             self.advance_byte();
             return;
         }
@@ -660,7 +859,7 @@ class PaulTalkLexer {
             @tokens.append(Keyword{text, line, column});
             return;
         }
-        first = @source.get_unchecked(start) as i32;
+        first = @source.byte_at(start) as i32;
         if first >= 65 and first <= 90 {
             @tokens.append(TypeIdentifier{text, line, column});
             return;
@@ -669,47 +868,62 @@ class PaulTalkLexer {
     }
 
     def scan_number(line : i32, column : i32, start : i32) {
-        if self.starts_hex_literal() {
-            self.advance_byte();
-            self.advance_byte();
-            bad_hex = not ASCII.is_hex(self.peek_byte());
-            bad_message = "Expected hex digits.";
-            if bad_hex { self.record_error(bad_message, line, column); }
-            self.consume_hex_digits();
-            @tokens.append(HexLiteral{self.slice_from(start), line, column});
+        base = self.number_base();
+        if base != 10 {
+            self.scan_prefixed(line, column, start, base);
             return;
         }
-        self.consume_digits();
+        self.consume_digits(10);
         if not self.starts_float_fraction() {
             @tokens.append(IntLiteral{self.slice_from(start), line, column});
             return;
         }
         self.advance_byte();
-        self.consume_digits();
+        self.consume_digits(10);
         @tokens.append(FloatLiteral{self.slice_from(start), line, column});
     }
 
-    def consume_hex_digits() {
-        while self.is_hex_digit_or_underscore(self.peek_byte()) {
+    def number_base() -> i32 {
+        if self.peek_byte() != ('0' as u8) { return 10; }
+        marker = self.peek_byte_at(1);
+        if marker == ('x' as u8) or marker == ('X' as u8) { return 16; }
+        if marker == ('b' as u8) and not ASCII.is_alpha(self.peek_byte_at(2)) { return 2; }
+        return 10;
+    }
+
+    def scan_prefixed(line : i32, column : i32, start : i32, base : i32) {
+        self.advance_byte();
+        self.advance_byte();
+        if not self.digit(0, base) {
+            message = "Expected hex digits.";
+            if base == 2 { message = "Expected binary digits."; }
+            self.record_error(message, line, column);
+        }
+        self.consume_digits(base);
+        text = self.slice_from(start);
+        if base == 16 { @tokens.append(HexLiteral{text, line, column}); }
+        else { @tokens.append(BinaryLiteral{text, line, column}); }
+    }
+
+    def consume_digits(base : i32) {
+        while self.digit(0, base) or self.peek_byte() == ('_' as u8) {
+            bad = self.peek_byte() == ('_' as u8) and not self.digit(1, base);
+            if bad { self.record_error("Expected a digit after '_'.", @line, @column); }
             self.advance_byte();
+        }
+        if base == 2 and ASCII.is_digit(self.peek_byte()) {
+            self.record_error("Expected 0 or 1 in a binary literal.", @line, @column);
+            self.consume_digits(10);
         }
     }
 
-    def consume_digits() {
-        while self.is_digit_or_underscore(self.peek_byte()) {
-            self.advance_byte();
-        }
+    def digit(offset : i32, base : i32) -> bool {
+        return ASCII.digit_value(self.peek_byte_at(offset) as i32, base) >= 0;
     }
 
-    def starts_hex_literal() -> Bool {
-        if self.peek_byte() != ('0' as i8) { return false; }
-        return self.peek_byte_at(1) == ('x' as i8) or
-            self.peek_byte_at(1) == ('X' as i8);
-    }
-
-    def starts_float_fraction() -> Bool {
-        if self.peek_byte() != ('.' as i8) { return false; }
-        if self.peek_byte_at(1) == ('.' as i8) { return false; }
+    def starts_float_fraction() -> bool {
+        if self.peek_byte() != ('.' as u8) { return false; }
+        if self.peek_byte_at(1) == ('.' as u8) { return false; }
         return ASCII.is_digit(self.peek_byte_at(1));
     }
 
@@ -717,9 +931,9 @@ class PaulTalkLexer {
         self.advance_byte();
         while not self.at_end() {
             byte = self.peek_byte();
-            is_quote = byte == ('"' as i8);
-            is_escape = byte == ('\\' as i8);
-            if byte == ('"' as i8) { self.advance_byte(); }
+            is_quote = byte == ('"' as u8);
+            is_escape = byte == ('\\' as u8);
+            if byte == ('"' as u8) { self.advance_byte(); }
             if is_quote { self.emit_string(line, col, start); }
             if is_quote { return; }
             if is_escape { self.advance_byte(); }
@@ -743,8 +957,8 @@ class PaulTalkLexer {
         char_count = 0;
         while not self.at_end() {
             byte = self.peek_byte();
-            is_quote = byte == ('\'' as i8);
-            is_escape = byte == ('\\' as i8);
+            is_quote = byte == ('\'' as u8);
+            is_escape = byte == ('\\' as u8);
             bad_count = is_quote and char_count != 1;
             if bad_count { self.record_error(bad_message, line, col); }
             if is_quote { self.advance_byte(); }
@@ -755,7 +969,7 @@ class PaulTalkLexer {
             if is_escape { self.advance_byte(); }
             if is_escape { char_count = char_count + 1; }
             if is_escape { continue; }
-            is_newline = byte == ('\n' as i8);
+            is_newline = byte == ('\n' as u8);
             if is_newline { self.record_error(line_message, line, col); }
             self.advance_byte();
             char_count = char_count + 1;
@@ -772,11 +986,11 @@ class PaulTalkLexer {
         first_byte = self.peek_byte();
         second_byte = self.peek_byte_at(1);
         third_byte = self.peek_byte_at(2);
-        is_three = first_byte == ('[' as i8) and second_byte == (']' as i8);
-        if is_three { is_three = third_byte == ('=' as i8); }
+        is_three = first_byte == ('[' as u8) and second_byte == (']' as u8);
+        if is_three { is_three = third_byte == ('=' as u8); }
         if not is_three {
-            is_three = first_byte == ('.' as i8) and second_byte == ('.' as i8);
-            if is_three { is_three = third_byte == ('.' as i8); }
+            is_three = first_byte == ('.' as u8) and second_byte == ('.' as u8);
+            if is_three { is_three = third_byte == ('.' as u8); }
         }
         if is_three { self.emit_symbol(3, line, col, start); }
         if is_three { return; }
@@ -802,7 +1016,7 @@ class PaulTalkLexer {
         @tokens.append(Symbol{self.slice_from(start), line, col});
     }
 
-    def is_two_char_symbol(left : i8, right : i8) -> Bool {
+    def is_two_char_symbol(left : u8, right : u8) -> bool {
         (l_char, r_char) = (Character{left as i32}, Character{right as i32});
         if l_char == '=' { return r_char == '>' or r_char == '='; }
         if l_char == '<' {
@@ -817,15 +1031,15 @@ class PaulTalkLexer {
         return false;
     }
 
-    def is_single_char_symbol(byte : i8) -> Bool {
+    def is_single_char_symbol(byte : u8) -> bool {
         char = Character{byte as i32};
-        if char == '%' or char == '[' or char == ']' { return true; }
-        if byte >= ('(' as i8) and byte <= ('/' as i8) { return true; }
-        if byte >= (':' as i8) and byte <= ('?' as i8) { return true; }
-        return byte >= ('{' as i8) and byte <= ('}' as i8);
+        if char == '%' or char == '^' or char == '[' or char == ']' { return true; }
+        if byte >= ('(' as u8) and byte <= ('/' as u8) { return true; }
+        if byte >= (':' as u8) and byte <= ('?' as u8) { return true; }
+        return byte >= ('{' as u8) and byte <= ('}' as u8);
     }
 
-    def is_keyword(text : String) -> Bool {
+    def is_keyword(text : String) -> bool {
         keywords = [
             "if", "in", "is", "or", "of", "as", "def", "for", "not", "nil",
             "and", "else", "true", "from", "into", "class", "alias", "while",
@@ -837,29 +1051,21 @@ class PaulTalkLexer {
         ];
         for keyword in keywords { if keyword == text { return true; } }
         return false;
+    } ~> no_alias
+
+    def is_identifier_start_byte(byte : u8) -> bool {
+        return ASCII.is_alpha(byte) or byte == ('_' as u8);
     }
 
-    def is_identifier_start_byte(byte : i8) -> Bool {
-        return ASCII.is_alpha(byte) or byte == ('_' as i8);
-    }
-
-    def is_identifier_continue_byte(byte : i8) -> Bool {
+    def is_identifier_continue_byte(byte : u8) -> bool {
         return self.is_identifier_start_byte(byte) or ASCII.is_digit(byte);
-    }
-
-    def is_digit_or_underscore(byte : i8) -> Bool {
-        return ASCII.is_digit(byte) or byte == ('_' as i8);
-    }
-
-    def is_hex_digit_or_underscore(byte : i8) -> Bool {
-        return ASCII.is_hex(byte) or byte == ('_' as i8);
     }
 
     def record_error(message : String, line : i32, column : i32) {
         if @cursor == @last_error_cursor { return; }
         @last_error_cursor = @cursor;
         @errors.append(ParseError{message, line, column});
-    }
+    } ~> { @errors$elems holds message }
 
 }
 
@@ -873,7 +1079,7 @@ class PaulTalkParser {
 
     def init(@tokens : Array[Token]) {
         @cursor = 0;
-        @errors = [] of ParseError;
+        @errors = [];
         @last_error_cursor = -1;
     }
 
@@ -923,10 +1129,32 @@ class PaulTalkParser {
     def parse_import_statement() -> ParseNode {
         start = self.previous();
         node = ImportStmt{start.line(), start.column()};
-        first = "Expected module name.";
-        node.add(self.parse_qualified_name(first));
+        node.add(self.parse_import());
+        while self.match_lexeme(",") { node.add(self.parse_import()); }
         self.expect_lexeme(";", "Expected ';' after import statement.");
         return node;
+    }
+
+    def parse_import() -> ParseNode {
+        source = self.parse_qualified_name("Expected module name.");
+        if not self.match_lexeme(".") { return self.import_alias(source); }
+        self.expect_lexeme("{", "Expected '{' before selected names.");
+        group = ImportGroup{source.line(), source.column()}.add(source);
+        group.add(self.import_member());
+        while self.match_lexeme(",") { group.add(self.import_member()); }
+        self.expect_lexeme("}", "Expected '}' after selected names.");
+        return group;
+    }
+
+    def import_member() -> ParseNode {
+        member = self.expect_identifier("Expected an imported name.");
+        return self.import_alias(PathSegment{member.lexeme(), member.line(), member.column()});
+    }
+
+    def import_alias(source : ParseNode) -> ParseNode {
+        if not self.match_lexeme("as") { return source; }
+        name = self.expect_identifier("Expected a name after 'as'.");
+        return ImportAlias{name.lexeme(), name.line(), name.column()}.add(source);
     }
 
     def parse_export_statement() -> ParseNode {
@@ -960,7 +1188,8 @@ class PaulTalkParser {
         first = self.expect_identifier(first_msg);
         node = QualifiedName{first.line(), first.column()};
         node.add(PathSegment{first.lexeme(), first.line(), first.column()});
-        while self.match_lexeme(".") {
+        while self.check_lexeme(".") and self.token_at(@cursor + 1).lexeme() != "{" {
+            self.advance();
             segment = self.expect_identifier("Expected identifier after '.'.");
             node.add(PathSegment{segment.lexeme(), segment.line(), segment.column()});
         }
@@ -1006,20 +1235,12 @@ class PaulTalkParser {
         node.add(self.parse_type_primary());
 
         if self.match_lexeme("extends") {
-            extends_node = Extends{};
-            extends_node.add(self.parse_type());
-            ext = extends_node;
-            while self.match_lexeme(",") { ext.add(self.parse_type()); }
-            node.add(extends_node);
+            parents = Extends{}.add(self.parse_parent());
+            while self.match_lexeme(",") { parents.add(self.parse_parent()); }
+            node.add(parents);
         }
 
-        if self.match_lexeme("where") {
-            where_node = Where{};
-            where_node.add(self.parse_where_item());
-            w = where_node;
-            while self.match_lexeme(",") { w.add(self.parse_where_item()); }
-            node.add(where_node);
-        }
+        if self.match_lexeme("where") { node.add(self.parse_bounds()); }
 
         self.expect_lexeme("{", "Expected '{' to begin class body.");
         body = ClassBody{};
@@ -1048,6 +1269,20 @@ class PaulTalkParser {
         return error_node.add(node);
     }
 
+    def parse_parent() -> ParseNode {
+        if not self.match_lexeme("(") { return self.parse_type(); }
+        open = self.previous();
+        parent = ConditionalParent{open.line(), open.column()}.add(self.parse_type());
+        self.expect_lexeme("where", "Expected 'where' after conditional parent.");
+        parent.add(self.parse_bounds());
+        self.expect_lexeme(")", "Expected ')' after parent bounds.");
+        return parent;
+    }
+    def parse_bounds() -> ParseNode {
+        bounds = Where{}.add(self.parse_where_item());
+        while self.match_lexeme(",") { bounds.add(self.parse_where_item()); }
+        return bounds;
+    }
     def parse_where_item() -> ParseNode {
         token = self.expect_identifier("Expected type variable.");
         bound = WhereBound{token.line(), token.column()};
@@ -1132,12 +1367,13 @@ class PaulTalkParser {
 
         self.parse_optional_generic_parameters(node);
         self.parse_parameters(node, true);
+        if self.match_lexeme("where") { node.add(self.parse_bounds()); }
         self.add_method_block(node, is_abstract, name);
         self.parse_optional_constraints(node);
         return node;
     }
 
-    def add_method_block(node : ParseNode, is_abstract : Bool, name : Token) {
+    def add_method_block(node : ParseNode, is_abstract : bool, name : Token) {
         if self.match_lexeme("{") {
             node.add(self.parse_block_after_open(self.previous()));
             return;
@@ -1365,7 +1601,10 @@ class PaulTalkParser {
             node.add(expr);
             return node;
         }
-        return self.parse_postfix();
+        base = self.parse_postfix();
+        if not self.match_lexeme("^") { return base; }
+        op = self.previous();
+        return Power{op.lexeme(), op.line(), op.column()}.add(base).add(self.parse_unary());
     }
 
     def parse_postfix() -> ParseNode {
@@ -1471,16 +1710,16 @@ class PaulTalkParser {
         if lexeme.byte_length() < 2 { return literal; }
         start = 1;
         finish = lexeme.byte_length() - 1;
-        text = lexeme.bytes().slice(start, finish);
+        text = lexeme.slice_bytes(start, finish);
         if not text.contains("\${") { return literal; }
 
         node = InterpolatedString{token.line(), token.column()};
-        size = text.size();
+        size = text.byte_length();
         cursor = 0;
         chunk_start = 0;
         found_interp = false;
         while cursor < size {
-            is_escape = text.get_unchecked(cursor) == ('\\' as i8);
+            is_escape = text.byte_at(cursor) == ('\\' as u8);
             if is_escape { cursor = cursor + 2; }
             if is_escape { continue; }
             is_open = self.is_interp_open(text, cursor);
@@ -1496,7 +1735,7 @@ class PaulTalkParser {
             if bad_interp { return node; }
 
             found_interp = true;
-            expr = text.slice(expr_start, expr_end).to_string();
+            expr = text.slice_bytes(expr_start, expr_end).to_string();
             node.add(self.parse_string_interp(expr, token));
             cursor = expr_end + 1;
             chunk_start = cursor;
@@ -1507,13 +1746,13 @@ class PaulTalkParser {
         return node;
     }
 
-    def find_interp_end(text : StringBytes, start : i32) -> i32 {
-        size = text.size();
+    def find_interp_end(text : Text, start : i32) -> i32 {
+        size = text.byte_length();
         depth = 1;
         cursor = start;
         while cursor < size {
-            byte = text.get_unchecked(cursor);
-            is_escape = byte == ('\\' as i8);
+            byte = text.byte_at(cursor);
+            is_escape = byte == ('\\' as u8);
             if is_escape { cursor = cursor + 2; }
             if is_escape { continue; }
             quote_skip = self.quote_skip_target(text, cursor, byte);
@@ -1524,11 +1763,11 @@ class PaulTalkParser {
             has_comment = comment_skip >= 0;
             if has_comment { cursor = comment_skip; }
             if has_comment { continue; }
-            is_open = byte == ('{' as i8);
+            is_open = byte == ('{' as u8);
             if is_open { depth = depth + 1; }
             if is_open { cursor = cursor + 1; }
             if is_open { continue; }
-            is_close = byte == ('}' as i8);
+            is_close = byte == ('}' as u8);
             if not is_close { cursor = cursor + 1; }
             if not is_close { continue; }
             depth = depth - 1;
@@ -1538,49 +1777,49 @@ class PaulTalkParser {
         return -1;
     }
 
-    def is_interp_open(text : StringBytes, cursor : i32) -> Bool {
-        if text.get_unchecked(cursor) != ('$' as i8) { return false; }
-        size = text.size();
+    def is_interp_open(text : Text, cursor : i32) -> bool {
+        if text.byte_at(cursor) != ('$' as u8) { return false; }
+        size = text.byte_length();
         if cursor + 1 >= size { return false; }
-        return text.get_unchecked(cursor + 1) == ('{' as i8);
+        return text.byte_at(cursor + 1) == ('{' as u8);
     }
 
-    def add_chunk(n : ParseNode, s : StringBytes, a : i32, b : i32, t : Token) {
+    def add_chunk(n : ParseNode, s : Text, a : i32, b : i32, t : Token) {
         if a >= b { return; }
-        chunk = s.slice(a, b).to_string();
+        chunk = s.slice_bytes(a, b).to_string();
         n.add(StringText{chunk, t.line(), t.column()});
     }
 
-    def quote_skip_target(text : StringBytes, cursor : i32, byte : i8) -> i32 {
-        if byte == ('"' as i8) {
-            return self.skip_quoted(text, cursor, '"' as i8);
+    def quote_skip_target(text : Text, cursor : i32, byte : u8) -> i32 {
+        if byte == ('"' as u8) {
+            return self.skip_quoted(text, cursor, '"' as u8);
         }
-        if byte == ('\'' as i8) {
-            return self.skip_quoted(text, cursor, '\'' as i8);
+        if byte == ('\'' as u8) {
+            return self.skip_quoted(text, cursor, '\'' as u8);
         }
         return -1;
     }
 
-    def comment_skip_target(text : StringBytes, cursor : i32) -> i32 {
-        size = text.size();
+    def comment_skip_target(text : Text, cursor : i32) -> i32 {
+        size = text.byte_length();
         if cursor + 1 >= size { return -1; }
-        if text.get_unchecked(cursor) != ('/' as i8) { return -1; }
-        next = text.get_unchecked(cursor + 1);
-        if next == ('/' as i8) {
+        if text.byte_at(cursor) != ('/' as u8) { return -1; }
+        next = text.byte_at(cursor + 1);
+        if next == ('/' as u8) {
             return self.skip_line_comment(text, cursor + 2);
         }
-        if next == ('*' as i8) {
+        if next == ('*' as u8) {
             return self.skip_block_comment(text, cursor + 2);
         }
         return -1;
     }
 
-    def skip_quoted(text : StringBytes, start : i32, quote : i8) -> i32 {
-        size = text.size();
+    def skip_quoted(text : Text, start : i32, quote : u8) -> i32 {
+        size = text.byte_length();
         cursor = start + 1;
         while cursor < size {
-            byte = text.get_unchecked(cursor);
-            is_escape = byte == ('\\' as i8);
+            byte = text.byte_at(cursor);
+            is_escape = byte == ('\\' as u8);
             if is_escape { cursor = cursor + 2; }
             if is_escape { continue; }
             if byte == quote { return cursor + 1; }
@@ -1589,23 +1828,23 @@ class PaulTalkParser {
         return size;
     }
 
-    def skip_line_comment(text : StringBytes, start : i32) -> i32 {
-        size = text.size();
+    def skip_line_comment(text : Text, start : i32) -> i32 {
+        size = text.byte_length();
         cursor = start;
         while cursor < size {
-            if text.get_unchecked(cursor) == ('\n' as i8) { return cursor; }
+            if text.byte_at(cursor) == ('\n' as u8) { return cursor; }
             cursor = cursor + 1;
         }
         return size;
     }
 
-    def skip_block_comment(text : StringBytes, start : i32) -> i32 {
-        size = text.size();
+    def skip_block_comment(text : Text, start : i32) -> i32 {
+        size = text.byte_length();
         cursor = start;
         while cursor + 1 < size {
-            left = text.get_unchecked(cursor);
-            right = text.get_unchecked(cursor + 1);
-            is_end = left == ('*' as i8) and right == ('/' as i8);
+            left = text.byte_at(cursor);
+            right = text.byte_at(cursor + 1);
+            is_end = left == ('*' as u8) and right == ('/' as u8);
             if is_end { return cursor + 2; }
             cursor = cursor + 1;
         }
@@ -1825,7 +2064,7 @@ class PaulTalkParser {
         return node;
     }
 
-    def parse_parameters(node : ParseNode, allow_fields : Bool) {
+    def parse_parameters(node : ParseNode, allow_fields : bool) {
         self.expect_lexeme("(", "Expected '(' in callable signature.");
         node.add(self.parse_parameter_list(allow_fields));
         self.expect_lexeme(")", "Expected ')' after callable parameters.");
@@ -1851,7 +2090,7 @@ class PaulTalkParser {
         node.add(generics);
     }
 
-    def parse_parameter_list(allow_field_params : Bool) -> ParseNode {
+    def parse_parameter_list(allow_field_params : bool) -> ParseNode {
         params = Params{};
         while not self.check_lexeme(")") {
             params.add(self.parse_parameter(allow_field_params));
@@ -1860,7 +2099,7 @@ class PaulTalkParser {
         return params;
     }
 
-    def parse_parameter(allow_field_params : Bool) -> ParseNode {
+    def parse_parameter(allow_field_params : bool) -> ParseNode {
         token = self.peek();
         allow_field = allow_field_params and token is Field;
         if allow_field { self.advance(); }
@@ -1951,7 +2190,7 @@ class PaulTalkParser {
         return node;
     }
 
-    def add_region_tail(node : RegionVar) -> Bool {
+    def add_region_tail(node : RegionVar) -> bool {
         if self.match_lexeme(".") {
             next_segment = self.expect_region_segment("Expected identifier.");
             self.add_region_segment(node, next_segment);
@@ -1970,7 +2209,7 @@ class PaulTalkParser {
         node.add(Segment{text, line, col});
     }
 
-    def looks_like_function_literal() -> Bool {
+    def looks_like_function_literal() -> bool {
         if not self.check_lexeme("(") { return false; }
         closing = nil;
         depth = 0;
@@ -2002,40 +2241,41 @@ class PaulTalkParser {
         if index < 0 { return @tokens.[0]; }
         if index >= @tokens.size() { return @tokens.[@tokens.size() - 1]; }
         return @tokens.[index];
-    }
+    } ~> { ret.lexeme$bytes holds @tokens$elems }
 
     def peek() -> Token { return self.token_at(@cursor); }
+    ~> { ret.lexeme$bytes holds @tokens$elems }
 
     def previous() -> Token { return self.token_at(@cursor - 1); }
 
-    def is_at_end() -> Bool { return self.peek() is EOF; }
+    def is_at_end() -> bool { return self.peek() is EOF; }
 
     def advance() -> Token {
         token = self.peek();
         if not self.is_at_end() { @cursor = @cursor + 1; }
         return token;
-    }
+    } ~> { ret.lexeme$bytes holds @tokens$elems }
 
-    def check_lexeme(lexeme : String) -> Bool {
+    def check_lexeme(lexeme : String) -> bool {
         if self.is_at_end() { return false; }
         return self.peek().lexeme() == lexeme;
-    }
+    } ~> no_alias
 
-    def match_lexeme(lexeme : String) -> Bool {
+    def match_lexeme(lexeme : String) -> bool {
         if not self.check_lexeme(lexeme) { return false; }
         self.advance();
         return true;
     }
 
-    def match_any(lexemes : Array[String]) -> Bool {
+    def match_any(lexemes : Array[String]) -> bool {
         for lexeme in lexemes { if self.match_lexeme(lexeme) { return true; } }
         return false;
     }
 
-    def check_any_lexeme(lexemes : Array[String]) -> Bool {
+    def check_any_lexeme(lexemes : Array[String]) -> bool {
         for lexeme in lexemes { if self.check_lexeme(lexeme) { return true; } }
         return false;
-    }
+    } ~> no_alias
 
     def ensure_progress(start : i32) {
         if @cursor != start { return; }
@@ -2043,7 +2283,7 @@ class PaulTalkParser {
         self.advance();
     }
 
-    def consume_semicolon() -> Bool {
+    def consume_semicolon() -> bool {
         if not self.check_lexeme(";") { return false; }
         self.advance();
         return true;
@@ -2125,8 +2365,8 @@ class PaulTalkParser {
         return EOF{fallback, 0, 0};
     }
 
-    def is_method_operator_lexeme(text : String) -> Bool {
-        operators = ["+","-","*","/","==","!=","<=",">=","<",">","[]","[]="];
+    def is_method_operator_lexeme(text : String) -> bool {
+        operators = ["+","-","*","/","^","==","!=","<=",">=","<",">","[]","[]="];
         for op in operators { if op == text { return true; }}
         return false;
     }
@@ -2156,7 +2396,7 @@ def parse_paultalk(source : String) -> ParseNode {
 
 def parse_paultalk_strict(source : String) -> ParseNode {
     result = parse_paultalk_resilient(source);
-    if result.has_errors() { yield(result.errors().[0]); }
+    if result.has_errors() { err.raise(result.errors().[0]); }
     return result.tree();
 }
 

@@ -1,0 +1,151 @@
+import file_system, file_system.error.FSErr, swiss, diagnostics.suggestions;
+import project.directory_index;
+
+// Files implementing the same logical module on different operating systems.
+class ModuleSources {
+    @directory : Path
+    @name : Text
+    @variants : Map[String, Path]
+    @matches : i32
+    getters @variants, @matches
+
+    def init(@directory : Path, @name : Text, @matches : i32, @variants : Map[String, Path]) {}
+    def folder() -> bool { return (@matches bit_and 1) != 0; }
+    def has_files() -> bool { return @matches > 1; }
+
+    def Self.suffixes() -> Array[String] { return ["", "windows", "linux", "darwin", "posix"]; }
+
+    def path() -> Path {
+        common = @variants.get("");
+        if common is Path { return common; }
+        return @directory / @name;
+    }
+    def alternatives(selected : Path, paths : Array[String]) {
+        if @variants.size() < 2 or not paths.is_empty() { return; }
+        for other in @variants.values() {
+            if other != selected { paths.append(other.to_string()); }
+        }
+    }
+    def select(system : String) -> Path {
+        file = @variants.get(system);
+        if file is Path { return file; }
+        if system == "linux" or system == "darwin" { file = @variants.get("posix"); }
+        if file is Path { return file; }
+        file = @variants.get("");
+        if file is Path { return file; }
+        err.raise("No ${system} implementation of ${self.path()}.");
+    }
+}
+
+// The contents can be shared across a batch. Each plan records just the
+// names its own import resolution consulted, including unsuccessful lookups.
+class DirectoryListing {
+    @contents : DirectoryContents
+    @modules : Map[Text, ModuleSources]
+    getter @modules
+    forwards @contents
+
+    def init(@contents : DirectoryContents) { @modules = SwissMap{}; }
+
+    def sources(name : Text) -> ModuleSources {
+        saved = @modules.get(name);
+        if saved is ModuleSources { return saved; }
+        family = @contents.sources(name);
+        @modules.[name] = family;
+        return family;
+    }
+}
+
+// Walking up the package hierarchy usually needs just one lookup per directory.
+// Ask the filesystem directly until a second module needs the same directory.
+class DirectoryContents {
+    @path : Path
+    @index : DirectoryIndex?
+    @suffixes : Array[String]
+    @modules : Map[Text, ModuleSources]
+    @loaded : bool
+    getter @path
+
+    def init(@path : Path) {
+        @suffixes = ModuleSources.suffixes();
+        @modules = SwissMap{};
+        @loaded = false;
+    }
+    def read() {
+        if @loaded { return; }
+        @loaded = true;
+        begin self.collect() with err (e : Exception) => {
+            // An unrelated filename can be invalid UTF-8 on POSIX.
+            if e is not FSErr and e is not InvalidUnicodeError { err.raise(e); }
+        };
+    } ~> all_alias
+    def collect() {
+        if FileSystem.get_entry(@path) is DirEntry { @index = DirectoryIndex.scan(@path); }
+    } ~> all_alias
+    def sources(name : Text) -> ModuleSources {
+        saved = @modules.get(name);
+        if saved is ModuleSources { return saved; }
+        if not @modules.is_empty() { self.read(); }
+        mask = self.matches(name);
+        sources = ModuleSources{@path, name, mask, self.variants(name, mask)};
+        @modules.[name] = sources;
+        return sources;
+    }
+    def variants(name : Text, mask : i32) -> Map[String, Path] {
+        files = SwissMap[String, Path]{};
+        if mask < 2 { return files; }
+        path = @path / name;
+        for (i, suffix) in @suffixes.enumerate() {
+            if (mask bit_and (2 << i)) == 0 { continue; }
+            file = path;
+            if not suffix.is_empty() { file = path.with_extension(".${suffix}.mini"); }
+            files.[suffix] = file;
+        }
+        return files;
+    }
+    def suggest(names : Suggestions) {
+        begin self.suggest_entries(names) with err (e : Exception) => {
+            if e is not FSErr { err.raise(e); }
+        };
+    } ~> all_alias
+    def suggest_entries(names : Suggestions) {
+        if FileSystem.get_entry(@path) is not DirEntry { return; }
+        taking entries = FileSystem.names(@path) {
+            for entry in entries { Self.suggest_entry(names, entry); }
+        }
+    } ~> all_alias
+    def Self.suggest_entry(names : Suggestions, entry : DirItem) {
+        name = entry.name();
+        if entry.is_directory() { names.consider(name); }
+        if not entry.is_file() or not name.ends_with(".mini") { return; }
+        split = name.split_once(".");
+        if split is Pair[TextView, TextView] { names.consider(split.first().to_string()); }
+    }
+
+    // A directory and its file variants compete for the same import.
+    // The low bit records the directory; each suffix has one further bit.
+    def matches(name : Text) -> i32 {
+        index = @index;
+        if index is DirectoryIndex and not index.has_stem(name) { return 0; }
+        stem = Path.stem_of(name.slice_bytes(0, name.byte_length()));
+        mask = 0;
+        if self.contains(stem, true) { mask = 1; }
+        for (i, suffix) in @suffixes.enumerate() {
+            file = name;
+            if not suffix.is_empty() { file = "${stem}.${suffix}.mini"; }
+            if self.contains(file, false) { mask = mask bit_or (2 << i); }
+        }
+        return mask;
+    }
+    def contains(name : Text, folder : bool) -> bool {
+        index = @index;
+        if index is DirectoryIndex {
+            known = index.matches(name, folder);
+            if known is bool { return known; }
+        }
+        entry = FileSystem.get_entry(@path / name);
+        if folder { return entry is DirEntry; }
+        return entry is FileEntry;
+    }
+}
+

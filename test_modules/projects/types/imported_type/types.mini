@@ -1,0 +1,6 @@
+class Hidden {
+
+    def init() {}
+    def answer() -> i32 { return 42; }
+
+}

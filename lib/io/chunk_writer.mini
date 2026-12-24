@@ -1,0 +1,56 @@
+import error, iteration.buffer_writer;
+
+no_export native_address, native_bytes;
+
+extern def native_address(buffer : Buffer[u8]) -> i64
+extern def native_bytes(address : i64) -> Buffer[u8]
+
+def bytes_at(buffer : Buffer[u8], start : i32) -> Buffer[u8] {
+    return native_bytes(native_address(buffer) + start as i64);
+} ~> { ret == buffer }
+
+class ChunkWriter extends Writer[u8] {
+
+    abstract def write_native(buffer : Buffer[u8], start : i32, count : i32) -> i32 ~> no_alias
+
+    def chunk_size() -> i32 { return 4096; }
+
+    def failure() -> Exception {
+        return "Output write made no progress." into IOError;
+    } ~> no_alias
+
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        if count <= 0 { return 0; }
+        written = self.write_native(source, start, count);
+        if written <= 0 or written > count { err.raise(self.failure()); }
+        return written;
+    }
+
+    def write(value : u8) {
+        self.prepare(1);
+        buffer = Buffer[u8]{1};
+        buffer.[0] = value;
+        self.transfer(buffer, 0, 1);
+    }
+
+    def receive(source : Iterator[u8], limit : i32) -> i32 {
+        if limit <= 0 { return 0; }
+        capacity = self.chunk_size();
+        if limit < capacity { capacity = limit; }
+        buffer = BufferWriter[u8]{capacity};
+        total = 0;
+        while total < limit {
+            if capacity > limit - total { capacity = limit - total; }
+            count = source.copy_to(buffer, capacity);
+            self.write_from(buffer.iterator(), count);
+            total = total + count;
+            if count == 0 or count < capacity { break; }
+            buffer.clear();
+        }
+        return total;
+    }
+
+    def receive(source : BulkIterator[u8], limit : i32) -> i32 {
+        return source.copy_to(self, limit);
+    }
+}

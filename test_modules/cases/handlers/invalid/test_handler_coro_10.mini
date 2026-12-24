@@ -1,0 +1,1 @@
+class Step {} def work() uses (step : Step) {} job = Coro{work};

@@ -1,0 +1,24 @@
+import cached_pages;
+import io;
+
+class Numbers extends PageSource[i32] {
+    @calls : i32
+    getter @calls
+
+    def init() { @calls = 0; }
+
+    def read(index : i32) -> i32 {
+        @calls = @calls + 1;
+        if @calls == 2 { err.raise("interrupted"); }
+        return index;
+    }
+}
+
+numbers = Numbers{};
+cache = CachedPages[i32]{35};
+begin cache.get_or_load(0, numbers) with err (e : Exception) => { IO.print(e.message()); };
+if cache.get_or_load(0, numbers) != 0 or numbers.calls() != 34 { err.raise("Incomplete retry."); }
+if cache.get_or_load(31, numbers) != 31 or numbers.calls() != 34 { err.raise("Reloaded page."); }
+if cache.get_or_load(34, numbers) != 34 or numbers.calls() != 37 { err.raise("Tail range."); }
+begin cache.get_or_load(35, numbers) with err (e : Exception) => { IO.print("bounds"); };
+IO.print("passed");

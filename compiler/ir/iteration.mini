@@ -1,0 +1,184 @@
+import loop, frames.cells, declarations.signature;
+
+class ControlScope {
+    @outer : ControlScope?
+
+    def init(@outer : ControlScope?) {}
+
+    def close(code : Emitter) {
+        self.finish(code);
+        outer = @outer;
+        if outer is ControlScope { outer.close(code); }
+    }
+
+    def finish(code : Emitter) {}
+
+    def protects(slot : i32) -> bool {
+        parent = @outer;
+        return parent is ControlScope and parent.protects(slot);
+    }
+    def in_loop() -> bool {
+        outer = @outer;
+        return outer is ControlScope and outer.in_loop();
+    }
+    def jump(restart : bool) -> Statement {
+        outer = @outer;
+        if outer is ControlScope { return ScopeJump{self, outer.jump(restart)}; }
+        err.raise("Missing loop target.");
+    }
+}
+
+class ScopeJump extends Statement {
+    @scope : ControlScope
+    @jump : Statement
+
+    def init(@scope : ControlScope, @jump : Statement) {}
+
+    def emit(code : Emitter) -> bool {
+        @scope.finish(code);
+        return @jump.emit(code);
+    }
+}
+
+class LoopScope extends ControlScope {
+    @target : LoopTarget
+    getter @target
+
+    def init(@target : LoopTarget, @outer : ControlScope?) {}
+
+    def in_loop() -> bool { return true; }
+
+    def jump(restart : bool) -> Statement {
+        if restart { return @target.restart(); }
+        return @target.exit();
+    }
+}
+
+class LeavingValue extends Expr {
+    @value : Expr
+    @scope : ControlScope
+
+    def init(@value : Expr, @scope : ControlScope) {}
+    def width() -> i32 { return @value.width(); }
+    def typ() -> ValueType { return @value.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        @scope.close(code);
+        return raw;
+    }
+}
+
+class ScopedReturn extends Statement {
+    @scope : ControlScope
+    @value : Expr?
+
+    def init(@scope : ControlScope, @value : Expr?) {}
+
+    def emit(code : Emitter) -> bool {
+        value = @value;
+        if value is Expr { return Exit{LeavingValue{value, @scope}}.emit(code); }
+        @scope.close(code);
+        return Exit{nil}.emit(code);
+    }
+}
+
+class LoopStorage extends TrackedRegion {
+    @loop : LoopTarget
+    getter @loop
+
+    def init(@loop : LoopTarget, @parent : Destination?) {
+        @cell = 0;
+        @spec = 0;
+    }
+
+    def same_root(other : Destination) -> bool {
+        return other is LoopStorage and other.loop().id() == @loop.id();
+    }
+    // Calls in the loop share its cell. An object placed there lives until
+    // the scope that owns the cell releases it, possibly outside the loop.
+    def lifetime() -> Destination {
+        owner = @owner;
+        if owner is LoopStorage { return owner.lifetime(); }
+        if owner is Destination { return owner; }
+        return self;
+    }
+    // A loop can use a still-live private region that already owns the input.
+    // The enclosing scope remains responsible for its release.
+    def share(storage : Destination) -> bool {
+        if storage is not TrackedRegion or not self.within(storage) { return false; }
+        if not self.same_root(storage) { @owner = storage; }
+        return true;
+    }
+}
+
+class ForScope extends LoopScope {
+    @first : i32
+    @storage : LoopStorage
+    @allocates : bool
+    getter @storage
+    setter @allocates
+
+    def init(@target : LoopTarget, @outer : ControlScope?, @first : i32, parent : Destination?) {
+        @storage = LoopStorage{@target, parent};
+        @allocates = false;
+    }
+
+    def protects(slot : i32) -> bool { return slot < @first; }
+
+
+    def enter(code : Emitter) { @storage.enter(code, @allocates); }
+    def finish(code : Emitter) { @storage.release(code); }
+
+}
+
+class NextItem {
+    @call : Expr
+    @item : Variable
+    getters @call, @item
+
+    def init(@call : Expr, @item : Variable) {}
+
+    def advance(code : Emitter, target : LoopTarget) {
+        out = code.out();
+        value = @call.emit(code);
+        abi = @call.typ().ir_type();
+        ptr = code.next_value();
+        out << "%v${ptr} = \"mid.wrap\"(%v${value}) : (${abi}) -> !ptr\n";
+        empty = nil_value(code, ptr);
+        out << "cf.cond_br %v${empty}, ^${target.end()}, ^${target.body()}\n^${target.body()}:\n";
+        self.bind(code, ptr, value);
+    }
+    def bind(code : Emitter, ptr : i32, value : i32) {
+        typ = @item.typ();
+        storage = @call.typ();
+        if typ.ir_type() != storage.ir_type() {
+            if typ.width() > 0 { value = numeric_member(code, value, storage, typ); }
+            else { value = reference_payload(code, ptr, storage, typ); }
+        }
+        code.store_local(@item.slot(), value, typ.ir_type());
+    }
+}
+
+class Iteration extends Statement {
+    @loop : ForScope
+    @start : Assignment
+    @step : NextItem
+    @body : Array[Statement]
+
+    def init(@loop : ForScope, @start : Assignment, @step : NextItem, @body : Array[Statement]) {}
+
+    def emit(code : Emitter) -> bool {
+        @loop.enter(code);
+        @start.emit(code);
+        out = code.out();
+        target = @loop.target();
+        head = target.head();
+        out << "cf.br ^${head}\n^${head}:\n";
+        @step.advance(code, target);
+        if not emit_block(code, @body) { out << "cf.br ^${head}\n"; }
+        out << "^${target.end()}:\n";
+        @loop.finish(code);
+        return false;
+    }
+}

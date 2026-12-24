@@ -1,0 +1,9 @@
+class Step {
+
+    def pause(next : Coro) { next.call(); }
+
+}
+def f(ok : bool) -> i32 uses also (step : Step) {
+    if ok { return 1; }
+    step.pause();
+}

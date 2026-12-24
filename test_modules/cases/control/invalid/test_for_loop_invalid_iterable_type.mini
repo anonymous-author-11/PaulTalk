@@ -1,0 +1,4 @@
+def test() {
+    x : i32 = 5;
+    for i in x {} // Invalid iterable type
+}

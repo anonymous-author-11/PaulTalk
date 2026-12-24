@@ -1,0 +1,117 @@
+import types.specialization;
+import types.class_index;
+import declarations.imports.spellings;
+import types.lookup_costs;
+
+class ModuleEnvironment {
+    @files : ModuleFiles
+    @shapes : RegionShapes
+    @classes : ClassIndex
+    @instances : Slots[Specialization]
+    @selectors : Map[i32, Selectors]
+    @methods : Slots[DeclaredMethods]
+    @names : Spellings
+    @descendants : Descendants
+    @lookups : LookupCosts
+    getters @files, @lookups
+
+    def init(@files : ModuleFiles) {
+        @lookups = LookupCosts{};
+        @shapes = RegionShapes{@files.modules()};
+        @classes = ClassIndex{@files.modules()};
+        @instances = Slots{64};
+        @selectors = SwissMap{};
+        @methods = Slots{64};
+        @names = Spellings{};
+        @descendants = Descendants{};
+    }
+
+    def imports() -> Imports { return @files.modules(); }
+
+    def selectors(typ : NamedType) -> Selectors {
+        index = self.imports().number(typ);
+        saved = @selectors.get(index);
+        if saved is Selectors { return saved; }
+        start = Clock.nanoseconds();
+        layout = Selectors{self.imports(), typ};
+        @lookups.index(start);
+        @selectors.[index] = layout;
+        @descendants.track(index, layout.order(typ.symbol()));
+        return layout;
+    }
+    def refresh(typ : NamedType) {
+        self.discard(self.imports().number(typ));
+        children = @descendants.of(typ.symbol());
+        if children is Nil { return; }
+        for id in children { self.discard(id); }
+    }
+    def discard(index : i32) {
+        if index < @methods.size() { @methods.[index] = nil; }
+        removed = @classes.forget(index);
+        if removed is Array[ClassRow] {
+            for row in removed { @instances.[row.index()] = nil; }
+        }
+        @selectors.remove(index);
+    }
+    def methods(typ : NamedType) -> DeclaredMethods {
+        id = self.imports().number(typ);
+        saved = @methods.get(id);
+        if saved is not Nil { return saved; }
+        fresh = DeclaredMethods{};
+        @methods.[id] = fresh;
+        return fresh;
+    }
+    def field(typ : NamedType, name : String) -> FieldAccess {
+        if typ is ReceiverType { typ = typ.bound(); }
+        key = @names.intern(name);
+        receiver = self.get(typ);
+        locations = receiver.fields().locations();
+        saved = locations.get(key);
+        if saved is FieldAccess { return saved; }
+        item = self.selectors(typ).field(name);
+        if item.node().label() != "field" { err.raise("Missing data field '${name}'."); }
+        view = receiver.views().[item.owner()];
+        owner = view.typ();
+        declared = locations;
+        if item.owner() != typ.symbol() { declared = self.get(owner).fields().locations(); }
+        value = declared.get(key);
+        if value is Nil {
+            offset = self.selectors(owner).field_start();
+            value = field_access(view, item.node(), offset + item.index());
+            declared.[key] = value;
+        }
+        locations.[key] = value;
+        return value;
+    }
+    def get(typ : NamedType) -> Specialization {
+        index = @classes.number(typ);
+        item = @instances.get(index);
+        if item is not Nil { return item; }
+        item = Specialization{typ, @shapes};
+        // A live key can still match its row after its arguments have changed.
+        // The row number survives that change. Its elaborated fields and methods do not.
+        if index == @instances.size() {
+            if typ.fixed_shape() { @instances.append(item); }
+            else { @instances.append(nil); }
+        }
+        return item;
+    }
+}
+
+class Descendants {
+    @descendants : Map[String, SwissSet[i32]]
+
+    def init() { @descendants = SwissMap{}; }
+
+    def of(symbol : String) -> Set[i32]? { return @descendants.get(symbol); }
+
+    def track(id : i32, order : Indexed[String]) {
+        empty = (symbol : String) => { SwissSet[i32]{}; };
+        for i in 1..order.size() {
+            ancestor = order.get_unchecked(i);
+            children = @descendants.get_or_insert_with(ancestor, empty);
+            children.insert(id);
+        }
+    }
+
+}

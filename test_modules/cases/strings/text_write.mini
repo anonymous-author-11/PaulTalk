@@ -1,0 +1,56 @@
+import io, unicode.utf8;
+
+def check(name : String, ok : bool) {
+    if not ok { err.raise(name); }
+    IO.print(name);
+}
+
+buffer = Buffer[u8]{4};
+written = Character{955}.write_into(buffer, 1);
+check("character", written == 2 and buffer.[1] == 0xce and buffer.[2] == 0xbb);
+bytes = [] of u8;
+written = '\n'.write_into(bytes.writer());
+check("ASCII writer", written == 1 and bytes.[0] == 10);
+begin ASCIICharacter{128}.n_bytes() with err (e : Exception) => { IO.print(e.message()); };
+
+text = String{1};
+text.append('a').append_codepoint(128512);
+check("codepoints", text == "a\U0001f600" and text.byte_length() == 5 and text.size() == 2);
+written = text.write_bytes([0xe2, 0x82, 0xac] of u8);
+check("bytes", written == 3 and text.size() == 3);
+written = text.write_bytes("x\u03bbz".slice_bytes(1, 3).bytes());
+check("view", written == 2 and text.size() == 4);
+view = text.to_view();
+text.extend(text);
+check("self", text == view.repeat(2) and text.size() == 8 and view.size() == 4);
+
+class BadBytes extends Iterator[u8] {
+    @step : i32
+
+    def init() { @step = 0; }
+
+    def next() -> u8? {
+        @step = @step + 1;
+        if @step == 1 { return 'a' as u8; }
+        if @step == 2 { err.raise("stop"); }
+        return nil;
+    }
+}
+
+text = "old";
+begin text.write_bytes(BadBytes{}) with err (e : Exception) => {
+    IO.print("input error");
+};
+check("error", text == "old" and text.size() == 3);
+begin text.write_bytes([0xe2, 0x82] of u8) with err (e : Exception) => {
+    IO.print("decode error");
+};
+check("truncated", text == "old" and text.size() == 3);
+
+bad = [0xe2, 63, 0xff] of u8;
+decoded = String.from_bytes_lossy(bad);
+check("lossy", decoded == "\ufffd?\ufffd" and decoded.size() == 3 and decoded.byte_length() == 7);
+text = "";
+count = text.write_codepoints(UTF8Decoder{bad.iterator(), (byte : u8) => { 33; }});
+check("replacement", count == 3 and text == "!?!");
+

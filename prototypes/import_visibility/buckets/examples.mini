@@ -1,0 +1,36 @@
+import buckets;
+import compact;
+import swiss.multimap;
+import io;
+
+rows = Buckets[String]{};
+absent = rows.values(5);
+rows.add(8, "eight");
+gap = rows.values(5);
+rows.add(5, "a");
+present = rows.values(5);
+rows.add(5, "b");
+rows.add(5, "a");
+if present != ["a", "b", "a"] { err.raise("Lost order or duplicates in held row."); }
+if not absent.is_empty() or not gap.is_empty() { err.raise("Changed an earlier miss."); }
+if not rows.values(1000000).is_empty() { err.raise("Unseen ID."); }
+begin rows.add(-1, "bad") with err (e : Exception) => { IO.print(e.message()); };
+
+compact = CompactBuckets[String]{};
+old = compact.values(5);
+compact.add(8, "eight");
+compact.add(5, "a");
+held = compact.values(5);
+compact.add(5, "b");
+compact.add(5, "a");
+if not old.is_empty() or held != present { err.raise("Compact row mismatch."); }
+
+groups = MultiMap[i32, String]{};
+missing = groups.values(-5);
+groups.add(-5, "a");
+bucket = groups.get(-5);
+if bucket is Nil { err.raise("Missing existing bucket."); }
+bucket.append("b");
+groups.add(-5, "a");
+if not missing.is_empty() or groups.values(-5) != present { err.raise("Bucket alias mismatch."); }
+IO.print("passed");

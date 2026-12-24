@@ -1,0 +1,67 @@
+import checksums.keys, file_system, unicode.wide.wide_c_string, project.cache_record;
+
+no_export CreateFileW, GetFileInformationByHandleEx, GetFileSizeEx, CloseHandle;
+
+extern def CreateFileW(
+    name : Buffer[u8], access : u32, share : u32, security : i64,
+    creation : u32, flags : u32, template : i64
+) -> i64
+extern def GetFileInformationByHandleEx(
+    file : i64, info : i32, data : Buffer[i64], length : u32
+) -> i32
+extern def GetFileSizeEx(handle : i64, size : Buffer[i64]) -> i32
+extern def CloseHandle(handle : i64) -> i32
+
+// A tool can be replaced in place, or a different file can be renamed over it.
+// FileIdInfo supplies the volume and 128-bit file ID. FileBasicInfo includes
+// the change time, which advances even when a copy restores the write time.
+def image_version(path : Path) -> String? {
+    id = Buffer[i64]{3};
+    times = Buffer[i64]{5};
+    length = Buffer[i64]{1};
+    file = CreateFileW(wide_c_string(path.to_string()), 0x80, 1, 0, 3, 0, 0);
+    if file == -1 { return nil; }
+    named = GetFileInformationByHandleEx(file, 18, id, 24);
+    dated = GetFileInformationByHandleEx(file, 0, times, 40);
+    sized = GetFileSizeEx(file, length);
+    closed = CloseHandle(file);
+    if closed == 0 { err.raise("Failed to close '${path}'."); }
+    if named == 0 or dated == 0 or sized == 0 or times.[3] == 0 { return nil; }
+    owner = "${id.[0]}:${id.[1]}:${id.[2]}";
+    return "${owner}:${length.[0]}:${times.[0]}:${times.[2]}:${times.[3]}";
+}
+
+def tool_digest(path : Path, directory : Path) -> String {
+    version = image_version(path);
+    if version is Nil { return KeyWriter.file(path); }
+    file = directory / KeyWriter.text(path.to_string());
+    cached = ImageDigest.read(file, version);
+    if cached is String { return cached; }
+    key = KeyWriter.file(path);
+    current = image_version(path);
+    if current is String and current == version {
+        publish_record(file, ImageDigest{version, key});
+    }
+    return key;
+}
+
+class ImageDigest extends FileContents {
+    @version : String
+    @key : String
+    getter @key
+
+    def init(@version : String, @key : String) {}
+
+    def Self.read(file : Path, version : String) -> String? {
+        if not FileSystem.exists(file) { return nil; }
+        text = FileSystem.read(file);
+        if text.byte_length() != 128 { return nil; }
+        digest = ImageDigest{version, text.slice_bytes_from(64).to_string()};
+        if digest.checksum() != text.slice_bytes(0, 64) { return nil; }
+        return digest.key();
+    }
+
+    def checksum() -> String { return KeyWriter.text("${@version}:${@key}"); }
+    def write_to(out : Writer[u8]) { TextWriter{out} << self.checksum() << @key; }
+
+}

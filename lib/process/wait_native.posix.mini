@@ -1,0 +1,37 @@
+import io.event_native, wait_sys, types;
+
+no_export wait_sys, waitid, close, ptalk_errno, process_check;
+
+extern def waitid(kind : i32, pid : u32, info : Buffer[i32], flags : i32) -> i32
+extern def close(handle : i32) -> i32
+extern def ptalk_errno() -> i32
+
+def process_check(handle : i64, blocking : bool) -> bool {
+    info = Buffer[i32]{32};
+    for i in 0..32 { info.[i] = 0; }
+    flags = process_wait_flags();
+    if not blocking { flags = flags bit_or 1; }
+    status = waitid(1, handle as u32, info, flags);
+    while status < 0 and ptalk_errno() == 4 { status = waitid(1, handle as u32, info, flags); }
+    if status < 0 {
+        code = ptalk_errno();
+        err.raise("waitid failed with error ${code}." into ProcErr);
+    }
+    return info.[process_pid_word()] != 0;
+}
+
+def process_ready(handle : i64) -> bool { return process_check(handle, false); }
+
+def process_wait(handle : i64) { process_check(handle, true); }
+
+def process_watch(handle : i64, port : i64) -> i64 {
+    descriptor = process_descriptor(handle as i32);
+    if descriptor < 0 {
+        code = -descriptor;
+        if process_ready(handle) { return 0; }
+        err.raise("Process notification failed with error ${code}." into ProcErr);
+    }
+    request = event_watch_start(port, descriptor as i64, false);
+    close(descriptor);
+    return request;
+}

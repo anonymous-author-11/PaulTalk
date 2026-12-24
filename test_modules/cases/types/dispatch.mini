@@ -1,0 +1,47 @@
+class A {}
+class B {}
+class Both extends A, B { def init() {} }
+class Holder {
+    @value : B?
+    getter @value
+    def init() {}
+}
+
+class Pick {
+    def init() {}
+    def pick(first : A, second : i32 | Nil) -> i32 { return 1; }
+    def pick(first : B, second : B) -> i32 { return 2; }
+    def pick(first : B, second : i64) -> i32 { return 3; }
+}
+
+class Box {
+    @data : Buffer[i32]
+    def init(value : i64) {
+        @data = Buffer{1};
+        @data.[0] = value as i32;
+    }
+    def Self.make(value : i64) -> Box { return Box{value}; }
+    def value() -> i32 { return @data.[0]; }
+}
+
+pick = Pick{};
+print(pick.pick(Both{}, 3));
+print(pick.pick(Both{}, Both{}));
+print(pick.pick(Both{}, 3 as i64));
+print(pick.pick(Both{}, Holder{}.value()));
+print(Box.make(42).value());
+
+class Choice {
+    def init() {}
+    def pick(value : A) -> A { return value; }
+    def pick(value : Both) -> Both { return value; }
+}
+class Refined extends Choice {
+    def pick(value : A) -> A { return value; }
+}
+def chosen(choice : Choice, value : Both) -> Both { return choice.pick(value); }
+def check(value : Object) -> i32 {
+    if value is Both { return 1; }
+    return 0;
+}
+print(check(chosen(Refined{}, Both{})));

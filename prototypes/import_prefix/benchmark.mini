@@ -1,0 +1,32 @@
+import reference;
+import time;
+import scalar_tables;
+import program_args;
+import file_system;
+
+args = ProgramArgs{} into Array;
+paths = FileSystem.read(args.[0]).lines() into Array;
+count = paths.size();
+sources = Buffer[Source].new(count);
+for (i, path) in paths.enumerate() {
+    name = path.to_string();
+    source = Source{name, FileSystem.read(name)};
+    sources.[i] = source;
+}
+language = Language{make_parser()};
+reference = args.[1] == "old";
+headers = Buffer[ImportSection].new(count);
+start = Clock.nanoseconds();
+for i in 0..count {
+    if reference { headers.[i] = ReferenceSection{sources.[i], language}; }
+    else { headers.[i] = ImportSection{sources.[i], language}; }
+}
+elapsed = Clock.nanoseconds() - start;
+for i in 0..count {
+    header = headers.[i];
+    module = header.module();
+    if module is String { IO.print(module); }
+    else { IO.print(""); }
+    IO.print("|".join(header.names()));
+}
+IO.print(elapsed);

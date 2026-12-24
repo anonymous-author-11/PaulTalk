@@ -1,0 +1,5 @@
+import io;
+
+def posix_monotonic_nanos(clock : i32) -> i64 { return i64.max() - (clock as i64); }
+
+def posix_sleep_millis(milliseconds : i64) { IO.print(milliseconds); }

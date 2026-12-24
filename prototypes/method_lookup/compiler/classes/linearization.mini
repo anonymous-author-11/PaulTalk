@@ -1,0 +1,36 @@
+import array;
+
+// C3 chooses a head only after every class that must precede it has been emitted.
+def linearize(symbol : String, lists : Array[Array[String]]) -> Array[String] {
+    result = [symbol];
+    positions = Array[i32].filled(lists.size(), 0);
+    remaining = 0;
+    for list in lists { remaining = remaining + list.size(); }
+    while remaining > 0 {
+        head : String? = nil;
+        for (i, list) in lists.enumerate() {
+            if positions.[i] == list.size() { continue; }
+            candidate = list.[positions.[i]];
+            if in_tail(candidate, lists, positions) { continue; }
+            head = candidate;
+            break;
+        }
+        if head is Nil { err.raise("Inconsistent inheritance order for '${symbol}'."); }
+        result.append(head);
+        for (i, list) in lists.enumerate() {
+            pos = positions.[i];
+            if pos == list.size() or list.[pos] != head { continue; }
+            positions.[i] = pos + 1;
+            remaining = remaining - 1;
+        }
+    }
+    return result;
+}
+
+def in_tail(name : String, lists : Array[Array[String]], positions : Array[i32]) -> Bool {
+    for (i, list) in lists.enumerate() {
+        if positions.[i] == list.size() { continue; }
+        for j in (positions.[i] + 1)..list.size() { if list.[j] == name { return true; } }
+    }
+    return false;
+}

@@ -1,0 +1,270 @@
+import routines.contracts.retention;
+import calls.lookup.CallInputs;
+import frames.inputs.initializer;
+import frames.results.fields;
+import calls.selection.SelectedMember;
+
+def copied_parameter(p : Variable, rules : RegionRules) -> Variable {
+    if p.name().starts_with("@") { return p; }
+    for edge in rules {
+        if edge is not Equality { continue; }
+        field = edge.other(p.name());
+        if field is String and field.starts_with("@") and not field.contains(".") {
+            return Variable{field, p.slot(), p.typ()};
+        }
+    }
+    return p;
+}
+
+// Field parameters copy their inputs before the initializer body. When a class
+// equates two such fields, the constructor call must already satisfy that equality.
+class FieldParameters {
+    @params : Locals
+
+    def init(@params : Locals) {}
+
+    def index(path : String) -> i32? {
+        for (i, p) in @params.enumerate() {
+            name = p.name();
+            if not name.starts_with("@") or p.typ().is_value() { continue; }
+            if path == name or path.starts_with("${name}.") { return i; }
+        }
+        return nil;
+    }
+    def connects(edge : RegionRelation) -> Bool {
+        if edge is not Equality { return false; }
+        left = self.index(edge.left());
+        right = self.index(edge.right());
+        return left is i32 and right is i32 and left != right;
+    }
+    def check(m : ModuleReader, cls : NamedType, args : CallInputs, known : CallRelations) {
+        count = 0;
+        for p in @params {
+            if p.name().starts_with("@") and not p.typ().is_value() { count = count + 1; }
+        }
+        if count < 2 { return; }
+        edges = [] of RegionRelation;
+        input_relations(m, cls, "self", edges);
+        for edge in edges {
+            if not self.connects(edge) { continue; }
+            left = self.actual(edge.left(), args);
+            right = self.actual(edge.right(), args);
+            if left is String and right is String and known.permits(left, right, true) { continue; }
+            if self.colocated(edge, args) { continue; }
+            m.fail(args.site(), "Constructor requires ${edge.left()} == ${edge.right()}.");
+        }
+    }
+    def has_object_field() -> Bool {
+        for p in @params { if p.name().starts_with("@") and p.typ() is NamedType { return true; } }
+        return false;
+    }
+    def field_result(m : ModuleReader, cls : ClassDef, field : Field) -> Destination {
+        owner = cls.typ();
+        declared = nominal(m, cls.node(), field.typ().region_type());
+        base = nested_field(m, owner, declared, field.name());
+        typ = field.typ();
+        if typ is not NamedType or not self.has_object_field() { return base; }
+        shape = m.specialization(typ).shape();
+        if not shape.fixed() { return base; }
+        paths = m.specialization(owner).shape().paths();
+        layout = m.types().storage(owner, paths);
+        groups = layout.groups();
+        sources = SwissMap[i32, StoredRegion]{};
+        for (i, path) in paths.enumerate() {
+            if path == "" { continue; }
+            name = "@${path.remove_prefix(".")}";
+            if self.index(name) is Nil or name == field.name() { continue; }
+            if name.starts_with("${field.name()}.") { continue; }
+            stored = layout.sources().get_unchecked(i);
+            if stored is StoredRegion { sources.[groups.root(i)] = stored; }
+        }
+        found = false;
+        bindings = Array[StoredRegion?]{shape.paths().size()};
+        for suffix in shape.paths() {
+            path = ".${field_spelling(field.name())}${suffix}";
+            i = groups.indices().get(path);
+            if i is Nil { return base; }
+            cell = sources.get(groups.root(i));
+            found = found or cell is StoredRegion;
+            bindings.append(cell);
+        }
+        if found { return InitializedField{base, bindings}; }
+        return base;
+    }
+    def colocated(edge : RegionRelation, args : CallInputs) -> Bool {
+        left = self.index(edge.left());
+        right = self.index(edge.right());
+        if left is Nil or right is Nil { return false; }
+        if @params.[left].name() != edge.left() or @params.[right].name() != edge.right() {
+            return false;
+        }
+        a = args.values().[left];
+        b = args.values().[right];
+        if a is not PlacedResult or b is not PlacedResult { return false; }
+        if a.value() is not Construction or b.value() is not Construction { return false; }
+        return a.shares_root(b.destination());
+    }
+    def layout(m : ModuleReader, layout : NamedType, slot : MethodSlot) -> InitializerLayout? {
+        if layout is ReceiverType { layout = layout.bound(); }
+        fields = self.projections(m, layout, slot);
+        if not self.has_object_field() {
+            if fields is InitializerFields { return fields.layout(); }
+            return nil;
+        }
+        rules = [] of RegionRelation;
+        input_relations(m, layout, "self", rules);
+        aliases = ClassRegions{rules};
+        paths = SwissSet[String]{};
+        for edge in rules {
+            if edge is not Equality { continue; }
+            paths.insert(edge.left());
+            paths.insert(edge.right());
+        }
+        for path in paths {
+            index = self.index(path);
+            if index is Nil or not self.connects_field(aliases, path) { continue; }
+            p = @params.[index];
+            if p.typ() is not NamedType { continue; }
+            if fields is Nil { fields = InitializerFields{m, layout}; }
+            suffix = path.remove_prefix(p.name()).to_string();
+            fields.bind(index, p, suffix, slot.argument_ir(index));
+        }
+        if fields is InitializerFields { return fields.layout(); }
+        return nil;
+    }
+    def projections(m : ModuleReader, typ : NamedType, slot : MethodSlot) -> InitializerFields? {
+        rules = MemberLookup{m, typ}.copied_fields(slot.signature());
+        fields : InitializerFields? = nil;
+        for edge in rules {
+            if edge is not Equality { continue; }
+            (left, right) = (edge.left(), edge.right());
+            projection = initializer_projection(left, right, @params);
+            if projection is Nil { projection = initializer_projection(right, left, @params); }
+            if projection is Nil { continue; }
+            if fields is Nil { fields = InitializerFields{m, typ}; }
+            self.bind_projection(fields, projection, slot);
+        }
+        return fields;
+    }
+    def bind_projection(fields : InitializerFields, projection : Projection, slot : MethodSlot) {
+        for (i, p) in @params.enumerate() {
+            typ = p.typ();
+            if p.name() != projection.input() or typ is not NamedType { continue; }
+            fields.project(i, typ, projection, slot.argument_ir(i));
+            return;
+        }
+    }
+    def connects_field(aliases : ClassRegions, path : String) -> Bool {
+        for other in aliases.equivalents(path) {
+            if other != "self" and not other.starts_with("@") { continue; }
+            if self.index(other) is Nil { return true; }
+        }
+        return false;
+    }
+    def actual(path : String, args : CallInputs) -> String? {
+        i = self.index(path);
+        if i is Nil { return nil; }
+        value = args.values().[i];
+        root = value.region_path();
+        if root is Nil { return nil; }
+        suffix = path.remove_prefix(@params.[i].name()).to_string();
+        return projected_path(root, suffix);
+    }
+}
+
+def constrains_field(rules : RegionRules, name : String) -> Bool {
+    prefix = "${name}.";
+    for rule in rules {
+        if rule is not Equality { continue; }
+        if rule.left().starts_with(prefix) or rule.right().starts_with(prefix) { return true; }
+    }
+    return false;
+}
+
+// Resolve each destination against the enclosing declaration. If a supplied
+// type doesn't expose an equivalent path, this placement cannot be used.
+class FieldTarget {
+    @path : String
+    @root : Destination
+    getters @path, @root
+
+    def init(@path : String, @root : Destination) {}
+
+}
+
+class FieldPlacement {
+    @scope : ModuleReader
+    @out : NamedType
+    @field : FieldTarget
+    @rules : RegionRules
+    getters @scope, @field
+
+    def init(@scope : ModuleReader, @out : NamedType, @field : FieldTarget, @rules : RegionRules) {}
+
+    def frame(member : SelectedMember) -> FieldOutput? {
+        node = member.source();
+        if node is not Tree { return nil; }
+        rules = MethodDecl{node}.regions(@scope).rules();
+        if rules is Nil { return nil; }
+        return CallOutput{self, member, rules}.build();
+    }
+    def destination(key : String) -> Destination? {
+        if key.is_empty() { return @field.root(); }
+        wanted = "${@field.path()}${key}";
+        for path in @scope.specialization(@out).shape().parts() {
+            if not regions_permit(@rules, "ret${path}", wanted, true) { continue; }
+            return field_region(@scope, @out, path, 0);
+        }
+        return nil;
+    }
+}
+
+class CallOutput {
+    @target : FieldPlacement
+    @member : SelectedMember
+    @shape : RegionShape
+    @rules : RegionRules
+
+    def init(@target : FieldPlacement, @member : SelectedMember, @rules : RegionRules) {
+        result = @member.slot().signature().result().region_type();
+        if result is not NamedType { err.raise("Expected an object result for field placement."); }
+        scope = @target.scope();
+        @shape = scope.specialization(result).shape();
+    }
+
+    def build() -> FieldOutput? {
+        keys = @shape.parts();
+        parts = Array[OutputPart]{keys.size()};
+        for key in keys {
+            part = self.part(key);
+            if part is Nil { return nil; }
+            parts.append(part);
+        }
+        width = @target.scope().types().region_width(@shape, nil);
+        return FieldOutput{@target.field().root(), width, parts};
+    }
+    def part(key : String) -> OutputPart? {
+        scope = @target.scope();
+        offset = scope.types().region_width(@shape, key);
+        transfer = CellTransfer{offset, nil, nil};
+        element = @shape.parameter(key);
+        rooted = @shape.paths().contains(key);
+        part = OutputPart{transfer, rooted};
+        for edge in @rules {
+            if edge is not Equality { continue; }
+            source = edge.other("ret${key}");
+            if source is Nil { continue; }
+            if not source.starts_with("@") and not source.starts_with("$") { return nil; }
+            if element is ValueType { return nil; }
+            part.borrow_from(stored_region(scope, @member.owner(), ".${field_spelling(source)}"));
+            return part;
+        }
+        dest = @target.destination(key);
+        if dest is Nil { return nil; }
+        if element is ValueType {
+            transfer.expand(scope.descriptor(element), rooted, true);
+        }
+        part.read_from(dest);
+        return part;
+    }
+}

@@ -1,0 +1,83 @@
+import file;
+import bindings;
+
+// Direct lookup follows a module's own imports, including implicit imports.
+// Beyond the first edge only publicly reexported imports remain visible.
+class ImportEdges {
+    @files : Array[ImportFile]
+    @reader : HeaderReader
+    @bindings : NameBindings
+    @first : Buffer[i32]
+    @ready : Buffer[Bool]
+    @links : Buffer[i32]
+    getters @bindings, @first, @ready, @links
+
+    def init(@files : Array[ImportFile], @reader : HeaderReader) {
+        size = @files.size();
+        if size >= i32.max() / 2 { err.raise("Too many import files."); }
+        @bindings = NameBindings{size};
+        @first = Buffer.new(size + 1);
+        @ready = Buffer.new(size);
+        count = 0;
+        for file in @files {
+            @first.[file.index()] = 2 * count;
+            width = file.edges().size();
+            if width >= i32.max() / 2 - count { err.raise("Too many imports."); }
+            count = count + 1 + width;
+        }
+        @first.[size] = 2 * count;
+        @links = Buffer.new(2 * count);
+        for file in @files { self.index_edges(file); }
+    }
+    def index_edges(file : ImportFile) {
+        pos = @first.[file.index()];
+        // A public lookup starts at the module itself. A direct lookup starts
+        // at the following edge and sees all of that module's imports.
+        @links.[pos] = file.index();
+        @links.[pos + 1] = -1;
+        pos = pos + 2;
+        for edge in file.edges() {
+            entity = edge.entity();
+            filter = -1;
+            if entity is String { filter = @bindings.number(entity); }
+            @links.[pos] = edge.target().index();
+            if edge.spelling().is_empty() { @links.[pos] = -1 - @links.[pos]; }
+            @links.[pos + 1] = filter;
+            pos = pos + 2;
+        }
+    } ~> no_alias
+    def prepare(id : i32) {
+        file = @files.get_unchecked(id);
+        header = file.header(@reader);
+        for name in header.locals() { @bindings.record(name, id, 1); }
+        for name in header.types() { @bindings.record(name, id, 2); }
+        for name in header.hidden() { @bindings.record(name, id, 4); }
+        for path in header.qualified_exclusions() { self.index_exclusion(path, id); }
+        if not header.hidden().is_empty() { self.hide_edges(file, header); }
+        @ready.[id] = true;
+    }
+    def hide_edges(file : ImportFile, header : Header) {
+        pos = @first.[file.index()] + 2;
+        for edge in file.edges() {
+            spelling = edge.spelling();
+            if header.hidden().contains(spelling) { @links.[pos] = -1 - edge.target().index(); }
+            pos = pos + 2;
+        }
+    }
+    def index_exclusion(name : String, file : i32) {
+        bytes = name.c_string();
+        for i in 0..name.byte_length() {
+            if bytes.[i] != ('.' as u8) { continue; }
+            @bindings.record(name.slice_bytes_from(i + 1).to_string(), file, 8);
+        }
+    }
+    def check(id : i32, name : String, local : Bool) {
+        file = @files.get_unchecked(id);
+        paths = file.header(@reader).exclusions(name);
+        if paths is Nil { return; }
+        for path in paths {
+            if local and file.has_import(@reader, path, name) { continue; }
+            err.raise("Unsupported exclusion: ${path}");
+        }
+    }
+}

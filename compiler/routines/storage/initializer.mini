@@ -1,0 +1,259 @@
+import routines.storage.locals, routines.contracts.field_parameters, frames.layout;
+import routines.storage.arguments.ArgumentRegion;
+
+class InitializerInputs extends RoutineInputs {
+    @allocations : InitializerStorage
+    getter @allocations
+
+    def init(@source : RoutineSource, @allocations : InitializerStorage) {
+        @implicit = false;
+    }
+
+}
+
+// A field store requires equality. A retaining call only requires the value
+// to live long enough. Both obligations apply to every reaching definition.
+class FieldUse {
+    @site : Syntax
+    @path : String
+    @exact : bool
+    getters @site, @path, @exact
+
+    def init(@site : Syntax, @path : String, @exact : bool) {}
+
+    def child(field : String) -> FieldUse {
+        if not @exact { return self; }
+        return FieldUse{@site, "${@path}.${field_spelling(field)}", true};
+    }
+}
+
+// A constructor copies an operand into a particular field. A control-flow
+// join forwards the whole value of a predecessor.
+class FieldLink {
+    @owner : i32
+    @input : i32
+    @field : String?
+    getters @owner, @input, @field
+
+    def init(@owner : i32, @input : i32, @field : String?) {}
+    def forwards_value() -> bool { return @field is Nil; }
+
+    def project(use : FieldUse) -> FieldUse {
+        field = @field;
+        if field is String { return use.child(field); }
+        return use;
+    }
+}
+
+// A call can keep its receiver or an argument in the result. Allocate that
+// input for the lifetime of the field, without assuming a direct copy.
+class FieldRetention extends FieldLink {
+
+    def init(@owner : i32, @input : i32) {}
+    def forwards_value() -> bool { return false; }
+
+    def project(use : FieldUse) -> FieldUse {
+        return FieldUse{use.site(), use.path(), false};
+    }
+}
+
+// A simple field copy only retains the arguments in the new object.
+// A stronger constructor contract can also let the inputs retain the object.
+def copies_inputs(scope : ModuleReader, typ : NamedType, sig : InitSignature) -> bool {
+    if not MemberLookup{scope, typ}.private_initializer(sig) { return false; }
+    fields = sig.copied_fields(scope);
+    for p in sig.params() {
+        if p.typ().is_value() { continue; }
+        if not copied_parameter(p, fields).name().starts_with("@") { return false; }
+    }
+    return true;
+}
+
+class InitializerStorage {
+    @scope : ModuleReader
+    @allocations : Array[FieldAllocation]
+    @demands : Array[Pair[i32, FieldUse]]
+    @direct : i32
+    @links : Array[FieldLink]
+    @placed : Array[i32]
+
+    def init(@scope : ModuleReader) {
+        @allocations = [];
+        @demands = [];
+        @direct = 0;
+        @links = [];
+        @placed = [];
+    }
+    def buffer(site : Syntax, dest : Destination) -> FieldAllocation {
+        return self.allocate(site, dest, nil);
+    }
+    def allocate(site : Syntax, dest : Destination, typ : NamedType?) -> FieldAllocation {
+        place = FieldAllocation{site, dest, typ};
+        @allocations.append(place);
+        return place;
+    }
+    def retained(id : i32, receiver : Expr, arg : ArgumentRegion) {
+        if id <= 0 { return; }
+        root = receiver.region_path();
+        if root is Nil or not root.starts_with("@") { return; }
+        holder = arg.owner();
+        if holder is Nil { return; }
+        path = projected_path(root, ".${holder.remove_prefix("@")}");
+        self.store(id, FieldUse{arg.site(), path, false});
+    }
+    def store(id : i32, use : FieldUse) {
+        if id > 0 { @demands.append(Pair{id, use}); }
+    }
+    def link(owner : i32, input : i32, field : String?) {
+        if input >= 0 { @links.append(FieldLink{owner, input, field}); }
+    }
+    def retain(owner : i32, input : i32) {
+        if owner > 0 and input > 0 { @links.append(FieldRetention{owner, input}); }
+    }
+    def binding(site : Syntax, typ : ValueType, dest : Destination) -> FieldAllocation? {
+        if dest is FieldAllocation { return dest; }
+        if dest is LocalPlacement and dest.owner() is Nil { dest = dest.chosen(); }
+        if dest is not TrackedRegion or typ is not NamedType { return nil; }
+        return self.allocate(site, dest, typ);
+    }
+    def bind(id : i32, typ : ValueType, dest : Destination, owned : bool) -> FieldAllocation? {
+        field : FieldAllocation? = nil;
+        for (source, use) in @demands {
+            if source != id { continue; }
+            // A field can keep a factory's allocations alive. Placing those
+            // allocations does not prove equality with a borrowed result.
+            if use.exact() and not owned { return nil; }
+            if field is Nil { field = self.binding(use.site(), typ, dest); }
+            if field is Nil { return nil; }
+            field.require(use.path(), use.exact());
+        }
+        if owned and field is FieldAllocation { @placed.append(id); }
+        return field;
+    }
+    // Every incoming value must have received the requested storage.
+    // A borrowed argument on either arm cannot discharge this obligation.
+    def assigned(id : i32) -> bool {
+        if id == 0 { return false; }
+        if @placed.contains(id) { return true; }
+        found = false;
+        for edge in @links {
+            if edge.owner() != id or not edge.forwards_value() { continue; }
+            if not self.assigned(edge.input()) { return false; }
+            found = true;
+        }
+        if found { @placed.append(id); }
+        return found;
+    }
+    // The initial entries represent actual stores. Their predecessors need
+    // storage too, but a single predecessor cannot prove the original store.
+    def propagate() {
+        @direct = @demands.size();
+        if @links.is_empty() { return; }
+        i = 0;
+        while i < @demands.size() {
+            (id, use) = @demands.[i];
+            i = i + 1;
+            for link in @links { self.forward(link, id, use); }
+        }
+    } ~> all_alias
+    def forward(link : FieldLink, owner : i32, use : FieldUse) {
+        id = link.input();
+        if link.owner() != owner or id == 0 { return; }
+        next = link.project(use);
+        for (source, previous) in @demands {
+            if source != id or previous.exact() != next.exact() { continue; }
+            if previous.path() == next.path() { return; }
+        }
+        self.store(id, next);
+    }
+    def copies(inputs : Array[Expr], typ : NamedType, sig : InitSignature) -> bool {
+        for input in inputs {
+            if input.typ().is_value() { continue; }
+            local = input.underlying();
+            if local is Variable { local = local.binding(); }
+            if local is not BufferLocal { return false; }
+            if local.storage() is not FieldAllocation { return false; }
+        }
+        return copies_inputs(@scope, typ, sig);
+    }
+    def resolve(owner : NamedType, proof : CallRelations, calls : CallSites?) {
+        for place in @allocations {
+            path = place.resolve(@scope, owner, proof);
+            if path is Nil or calls is Nil or place.typ() is NamedType { continue; }
+            calls.at(place.site()).place(path);
+        }
+        if calls is Nil or not calls.needs_proof() { return; }
+        for i in 0..@direct {
+            (id, use) = @demands.[i];
+            if use.exact() and self.assigned(id) { calls.checked(use.site(), use.path()); }
+        }
+    }
+}
+
+class FieldAllocation extends LocalPlacement {
+    @site : Syntax
+    @typ : NamedType?
+    @copies : Array[String]
+    @holders : Array[String]
+    getters @site, @typ
+
+    def init(@site : Syntax, @chosen : Destination, @typ : NamedType?) {
+        @copies = [];
+        @holders = [];
+    }
+    def resolve(scope : ModuleReader, owner : NamedType, proof : CallRelations) -> String? {
+        path = self.destination(scope, proof);
+        if path is Nil or @chosen is SharedField { return path; }
+        dest = self.storage(scope, owner, path);
+        if not self.use(path, dest) { scope.fail(@site, "Conflicting regions."); }
+        return path;
+    }
+    def storage(scope : ModuleReader, owner : NamedType, path : String) -> Destination {
+        typ = @typ;
+        if typ is NamedType and @copies.is_empty() {
+            field = field_region(scope, owner, ".${field_spelling(path)}", 0);
+            return ResultRegion{field, 0};
+        }
+        if typ is NamedType { return nested_field(scope, owner, typ, path); }
+        return field_region(scope, owner, ".${field_spelling(path)}", 0);
+    }
+    def require(path : String, exact : bool) {
+        paths = @holders;
+        if exact { paths = @copies; }
+        if not paths.contains(path) { paths.append(path); }
+    }
+    def missing(path : String, proof : ContractGraph) -> String? {
+        for copy in @copies {
+            if not proof.permits(copy, path, true) { return "${copy} == ${path}"; }
+        }
+        for holder in @holders {
+            if not proof.permits(holder, path, false) { return "${holder} holds ${path}"; }
+        }
+        return nil;
+    }
+    def destination(scope : ModuleReader, proof : CallRelations) -> String? {
+        count = @copies.size() + @holders.size();
+        if count == 0 { return nil; }
+        // A call may already have placed its receiver in a field. Check
+        // every store and retention against that field's actual storage.
+        fixed = @chosen;
+        if count == 1 and fixed is not SharedField {
+            if @copies.is_empty() { return @holders.[0]; }
+            return @copies.[0];
+        }
+        names = Array[String]{count + 1};
+        if fixed is SharedField { names.append(fixed.path()); }
+        names.extend(@copies).extend(@holders);
+        graph = proof.graph(names);
+        path = names.[0];
+        // Only a pure retention requirement leaves us free to choose a holder.
+        if fixed is not SharedField and @copies.is_empty() {
+            for holder in @holders { if graph.permits(path, holder, false) { path = holder; } }
+        }
+        missing = self.missing(path, graph);
+        if missing is Nil { return path; }
+        prefix = "Missing retention contract";
+        if @typ is Nil { prefix = "Missing buffer retention contract"; }
+        err.raise(scope.error(@site, "${prefix}: ${missing}."));
+    }
+}

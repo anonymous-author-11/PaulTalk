@@ -1,0 +1,81 @@
+import classes.override;
+import classes.dispatch.selectors;
+
+// Selector order is shared with method lookup. Each inherited view keeps its own
+// slots, but calls the implementation selected for the most-derived class.
+class InheritedMethods {
+    @layout : Selectors
+    @order : Array[String]
+    @methods : Methods
+    @symbols : Set[String]
+    @families : MultiMap[String, i32]
+
+    def init(@layout : Selectors, @order : Array[String]) {
+        @methods = [];
+        @symbols = SwissSet{};
+        @families = MultiMap{};
+    }
+
+    def add(fn : Signature) {
+        if @symbols.contains(fn.symbol()) { return; }
+        for i in @families.values(fn.name()) {
+            prior = @methods.[i];
+            if not prior.same_selector(fn) { continue; }
+            if not prior.params().corresponds(fn.params(), same_type) { continue; }
+            if self.rank(fn) >= self.rank(prior) { return; }
+            @symbols.remove(prior.symbol());
+            @symbols.insert(fn.symbol());
+            @methods.[i] = fn;
+            return;
+        }
+        @families.add(fn.name(), @methods.size());
+        @symbols.insert(fn.symbol());
+        @methods.append(fn);
+    }
+    def rank(fn : Signature) -> i32 {
+        if fn is MethodSignature {
+            index = @order.index_of(fn.owner_symbol());
+            if index is i32 { return index; }
+        }
+        err.raise("Missing declaring class for '${fn.symbol()}'.");
+    }
+    def selector(fn : Signature) -> i32 {
+        name = fn.name();
+        if not fn.has_receiver() { name = "Self.${name}"; }
+        return @layout.slot(name, fn.params().size());
+    }
+    def ordered() -> Methods {
+        groups = SwissMap[i32, Methods]{};
+        for fn in @methods {
+            group = groups.get_or_insert_with(self.selector(fn), (slot : i32) => { Methods{}; });
+            self.insert(group, fn);
+        }
+        order = groups.keys() into Array;
+        result = Methods{@methods.size()};
+        for slot in order.sort() { result.extend(groups.[slot]); }
+        return result;
+    }
+    def insert(result : Methods, fn : Signature) {
+        at = result.size();
+        result.append(fn);
+        while at > 0 {
+            previous = result.[at - 1];
+            if not self.precedes(fn, previous) { break; }
+            result.[at] = previous;
+            at = at - 1;
+        }
+        result.[at] = fn;
+    }
+    def precedes(left : Signature, right : Signature) -> Bool {
+        if left is not MethodSignature or right is not MethodSignature { return false; }
+        return self.rank(left) < self.rank(right);
+    }
+}
+
+def shares_field(bases : Array[MethodTable], other : Array[MethodTable], name : String) -> Bool {
+    for a in bases {
+        if not has_field(a.fields(), name) { continue; }
+        for b in other { if a.symbol() == b.symbol() { return true; } }
+    }
+    return false;
+}

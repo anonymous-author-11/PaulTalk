@@ -2,6 +2,6 @@ import posix;
 
 no_export posix;
 
-def monotonic_nanos() -> i64 { return posix_monotonic_nanos(1); } ~> no_alias
+def monotonic_nanos() -> i64 { return posix_monotonic_nanos(1); }
 
-def sleep_millis(milliseconds : i64) { posix_sleep_millis(milliseconds); } ~> no_alias
+def sleep_millis(milliseconds : i64) { posix_sleep_millis(milliseconds); }

@@ -1,0 +1,3 @@
+import util;
+co = Coroutine.new(work);
+co.call(1);

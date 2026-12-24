@@ -1,0 +1,26 @@
+import std;
+
+def say_apple() {
+    IO.print("apple");
+}
+
+def say_banana() {
+    IO.print("banana");
+}
+
+def say_coconut() {
+    IO.print("coconut");
+}
+
+fmap = {"a":say_apple, "b":say_banana, "c":say_coconut};
+func = fmap.["c"];
+func.call();
+
+pending = CircleQueue[()]{};
+pending.enqueue(say_apple);
+local = say_banana;
+pending.enqueue(local);
+for i in 0..2 {
+    next = pending.dequeue();
+    if next is () { next.call(); }
+}

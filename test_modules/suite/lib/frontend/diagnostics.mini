@@ -1,0 +1,143 @@
+import frontend.messages;
+
+class DiagnosticTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def diagnostics() {
+        self.recovery();
+        self.contracts();
+        self.reporters();
+    } ~> all_alias
+    def language() {
+        self.lifetimes();
+        self.conversions();
+    } ~> all_alias
+    def recovery() {
+        self.cli("body_recovery", BodyRecovery{});
+        nested = Details{4, ["missing", "another", "unrelated", "outside"]};
+        self.cli("nested_errors", nested.excluding("print(x)"));
+        names = ["Did you mean '@name'?", "UnknownResult", "UnknownInput"];
+        self.cli("member_errors", Details{3, names});
+        cycle = Details{1, ["A -> B -> C -> A", "problem.mini:4:"]};
+        self.cli("cycle_location", cycle.excluding("Extra"));
+        args = ["problem.mini:2:17", "i32 and String", "api.mini:4:28"];
+        self.cli("inference_error", Details{args});
+        syntax = ["Missing ';'", "problem.mini:1:10", "expression after '='", "Missing ')'",
+            "opened here", "problem.mini:3:8"];
+        self.cli("syntax_recovery", Details{syntax});
+        self.cli("syntax_recovery", "unclosed", Unclosed{});
+        self.cli("punctuation", Details{2, ["'->'", "'=='"]});
+        indexing = Details{["indexing", "brackets.mini:1:9", "condition"]};
+        self.cli("punctuation", "brackets", indexing);
+        literals = ["hex digit", "Unterminated string", "Unexpected character 'π'"];
+        self.cli("literal_errors", Details{3, literals});
+        self.cli("literal_errors", "limit", LiteralLimit{});
+        imports = ["Did you mean 'array'?", "Did you mean 'string'?"];
+        self.cli("import_errors", Details{imports});
+        selection = ["selection.mini:1:15", "Did you mean 'Array'?", "Missing"];
+        self.cli("import_errors", "selection", Details{selection});
+    } ~> all_alias
+    def contracts() {
+        aliases = ["'value.last'", "'left' and 'right'", "touch", "together"];
+        self.cli("alias_groups", Details{2, aliases});
+        fields = ["problem.mini:4:", "'items' retain", "The result may retain 'items'",
+            "problem.mini:6:"];
+        self.cli("buffer_retention", Details{fields});
+        base = ["problem.mini:4:29", "no_alias", "api.mini:1:"];
+        self.cli("inherited_contract", Details{base});
+        path = Details{["retain 'b'", "'@slot' can retain 'b'", "self holds a"]};
+        self.cli("region_path", path.excluding("share a region"));
+        parts = ["'a' and 'b'", "share a region", "'a' and '@slot'", "alias.mini:13:",
+            "alias.mini:14:"];
+        self.cli("region_path", "alias", Details{parts});
+        projection = ["'ret' can retain 'b'", "'ret.value.entry' can retain 'b'", "ret holds a"];
+        self.cli("projected_retention", Details{projection}.excluding("merged"));
+        self.cli("region_notes", RegionNotes{});
+    } ~> all_alias
+    def reporters() {
+        self.cli("diagnostics", Colors{});
+        self.cli("error_limit", ErrorLimit{});
+        errors = ["missing_alpha", "missing_beta"];
+        self.cli("parallel_errors", ParallelErrors{errors, 0});
+        items = ["alpha.mini:3:", "beta.mini:3:", "'x' retain 'y'", "no_alias"];
+        self.cli("region_workers", ParallelErrors{items, 2});
+    } ~> all_alias
+    def lifetimes() {
+        contract = ["Batch.send", "@output$elems holds value"];
+        self.reject("factory_storage", "regions/invalid/factory_storage", Details{1, contract});
+        getter = ["wrong()", "@left.item", "ret == @right.items"];
+        self.reject("getter_contract", "regions/invalid/getter_contract", Details{1, getter});
+        view = Details{["append"]}.excluding("split_once");
+        self.reject("init_view", "regions/invalid/init_view", view);
+        implicit = Details{["@record.value", "default contract"]};
+        self.reject("implicit_alias", "regions/invalid/implicit_alias", implicit);
+        item = Details{["Unproven result lifetime"]};
+        self.reject("borrowed_item", "borrowing/invalid/borrowed_item", item);
+        missing = Details{["Undeclared"]};
+        for file in ["native_buffer_retention", "indirect_store"] {
+            self.reject("native_buffer_retention", "regions/invalid/${file}", missing);
+        }
+        retained = ["result.extend", "to retain 'other.$elems'"];
+        self.reject("borrowed_element", "borrowing/invalid/borrowed_element", Details{retained});
+        direct = Details{["element lifetime"]};
+        self.reject("borrowed_element", "regions/invalid/direct_element", direct);
+        remove = MissingContract{"{ @items holds value }", "no_alias", "retain 'value'"};
+        @catalog.example("test_unbound_store", "regions/initial_store", true, remove);
+        rule = " ~> { @rows$elems holds @empty.data }";
+        check = MissingContract{rule, "", "Missing buffer retention contract"};
+        file = "test_modules/cases/regions/constructor_buffer.mini";
+        @catalog.check("test_constructor_buffer_contract", file, true, check);
+    } ~> all_alias
+    def conversions() {
+        for name in ["i16", "i32", "u64"] {
+            self.reject("precision", "integers/invalid/lossy_${name}", Rejection{"Cannot apply"});
+            lanes = Details{["Cannot apply"]};
+            self.reject("precision", "vectors/invalid/lossy_lanes_${name}", lanes);
+        }
+        self.conversion("interpolation", "result = \"name: \${label}\";");
+        self.conversion("into", "result = label into String;");
+        self.conversion("return", "def show() -> String { return Label{} into String; }");
+        wrong = Details{["Expected i32, got Label"]};
+        self.reject("missing_conversion", "types/invalid/conversion_init", wrong);
+        bound = ["problem.mini:3:11", "requires i32 <: Character", "Bound declared here"];
+        file = "test_modules/projects/contracts/conversion_bound/problem.mini";
+        @catalog.check("test_conversion_bound", file, true, Details{bound});
+    } ~> all_alias
+    def conversion(name : String, source : String) {
+        items = ["Cannot convert Label to String", "to_string() -> String", source];
+        check = Details{items}.excluding("Parameter '");
+        self.reject("missing_conversion", "types/invalid/conversion_${name}", check);
+    }
+    def cli(name : String, check : Scenario) {
+        self.cli(name, "problem", check);
+    } ~> all_alias
+    def cli(name : String, source : String, check : Scenario) {
+        id = "test_modules.contracts.CompilerCliContractTests.test_${name}";
+        @catalog.check(id, "test_modules/projects/diagnostics/${name}/${source}.mini", true, check);
+    }
+    def reject(name : String, file : String, check : ErrorCheck) {
+        @catalog.example("test_${name}", "${file}", true, check);
+    }
+}
+
+class MissingContract extends Scenario {
+    @rule : String
+    @replacement : String
+    @problem : String
+
+    def init(@rule : String, @replacement : String, @problem : String)
+
+    def check(test : Test, project : Project) {
+        self.edit(project);
+        test.contains(project.reject().text(), @problem);
+    }
+    def edit(project : Project) {
+        code = FileSystem.read_text(project.source());
+        if not code.contains(@rule) { err.raise("Missing declaration ${@rule}"); }
+        project.source() = project.directory() / "missing.mini";
+        FileSystem.write(project.source(), code.replace(@rule, @replacement));
+    } ~> all_alias
+}

@@ -1,0 +1,115 @@
+import optimization, linkage, partitions;
+
+// Keep one context from library selection through the last whole-program pass.
+// Release it before starting the parallel optimizers.
+class ReleaseProgram extends Resource {
+    @optimizer : Optimizer
+    @work : Path
+    @plan : ReleasePipeline
+    @ctx : LLVMContext
+    @imported : bool
+
+    def init(@optimizer : Optimizer, @plan : ReleasePipeline) {
+        @work = @optimizer.work();
+        @ctx = LLVMContext{};
+        @imported = false;
+    } ~> { @work == @optimizer.work }
+
+    def release() { @ctx.release(); }
+
+    def prepare(main : Path, files : Indexed[Path]) -> LLVMModule {
+        taking program = self.link(main, files) {
+            program.run("verify");
+            path = @work / "program.bc";
+            if @optimizer.save() or not @imported { program.save(path); }
+            if @imported { return self.import_methods(program); }
+            live = @optimizer.reachable(@optimizer.prelink(path));
+            return @ctx.open(@optimizer.attributes(live, @plan));
+        }
+    }
+    def link(main : Path, files : Indexed[Path]) -> LLVMModule {
+        taking program = @ctx.module("llvm-link"), library = @ctx.module("archive") {
+            taking unit = @ctx.open(main) { unit.merge_into(program); }
+            taking linker = LLVMLinker{library} { linker.include(@ctx, files); }
+            @imported = program.can_import() and library.can_import();
+            if @imported { self.roots(program, library); }
+            library.resolve_into(program);
+            return LLVMModule{program.take()};
+        }
+    }
+    // The importer reads only the names of definitions in this copy.
+    // Preserve the original definition order in the program it optimizes.
+    def roots(entry : LLVMModule, library : LLVMModule) {
+        taking roots = LLVMModule{LLVMCloneModule(entry.handle())} {
+            LibraryLinkage.keep_entries(roots, library);
+            roots.save(@work / "roots.bc");
+        }
+    }
+    def import_methods(program : LLVMModule) -> LLVMModule {
+        library = LibraryLinkage{};
+        library.expose(program);
+        attributed = @optimizer.import_calls(program, @plan);
+        taking entry = @ctx.open(@optimizer.inline_selection(attributed)) {
+            // Bring back only bodies still referenced after optimizing the entry.
+            Optimizer.discard_stores(entry);
+            entry.strip_constant_invariants();
+            program.resolve_into(entry);
+            if @optimizer.save() { entry.save(@work / "restored.bc"); }
+            return self.restore(entry, library);
+        }
+    }
+    def restore(entry : LLVMModule, library : LibraryLinkage) -> LLVMModule {
+        taking live = @optimizer.reachable(@ctx, entry) {
+            library.restore(live);
+            live.save(@work / "live.bc");
+            return LLVMModule{live.take()};
+        }
+    }
+    def schedule(object : bool) -> ReleasePasses {
+        if object { return @plan.schedule(1); }
+        return @plan.schedule(ParallelCodegen.partitions(@work / "live.bc"));
+    }
+    def optimize(input : LLVMModule, code : ParallelCodegen) -> bool {
+        passes = code.passes();
+        taking entry = self.finish(input, passes), live = self.prune(entry) {
+            ptalkHoistAllocas(live.handle());
+            // Folding LLVM's late constant queries exposes direct calls. Inline
+            // while every definition is visible, then simplify each function.
+            live.run(passes.finish_calls());
+            // The importer already protected linkonce symbols before extracting
+            // the library globals. Whole-program builds bypass that step.
+            if not @imported and passes.count() > 1 { LibraryLinkage.preserve(live); }
+            if code.split(live) { return true; }
+            live.run(passes.local());
+            live.preserve_frames();
+            live.save(@work / "final.bc");
+            return false;
+        }
+    }
+    def finish(input : LLVMModule, passes : ReleasePasses) -> LLVMModule {
+        pipeline = "hotcoldsplit,${passes.program()}";
+        taking machine = TargetMachine{@optimizer.target(), 2} {
+            if machine.handle() == 0 { return self.external(input, pipeline); }
+            // LLVM's option registry is process-wide. The final inliner below
+            // must use its usual defaults, independent of the O3 thresholds.
+            ptalkResetOptions();
+            configure_llvm(@optimizer.program_flags());
+            input.disable_tail_calls();
+            input.run(pipeline, machine.handle());
+            ptalkResetOptions();
+            if @imported { configure_llvm(Optimizer.store_limits()); }
+            return LLVMModule{input.take()};
+        }
+    }
+    def external(input : LLVMModule, pipeline : String) -> LLVMModule {
+        source = @work / "target.bc";
+        input.save(source);
+        flags = @optimizer.release_flags(pipeline);
+        path = @optimizer.optimize(source, "release", flags);
+        return @ctx.open(path);
+    }
+    def prune(entry : LLVMModule) -> LLVMModule {
+        if @optimizer.save() { entry.save(@work / "release.bc"); }
+        return @optimizer.reachable(@ctx, entry);
+    }
+}

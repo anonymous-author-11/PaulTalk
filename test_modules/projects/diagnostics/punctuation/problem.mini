@@ -1,0 +1,4 @@
+def flag(i : i32) : bool {
+    if i = 1 { return true; }
+    return false;
+}

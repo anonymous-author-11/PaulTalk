@@ -1,0 +1,613 @@
+--- a/compiler/calls/inference.mini
++++ b/compiler/calls/inference.mini
+@@ -142,10 +142,10 @@
+             expected = bindings.value_type(node);
+             if not self.accepts(value, expected) { return; }
+         }
+-        parent = AppliedType{view.typ(), types};
++        parent = bound_application(view.typ(), types);
+         args = @layout.infer(parent);
+         if args is Nil { return; }
+-        target = AppliedType{@head, args};
++        target = bound_application(@head, args);
+         found = @scope.specialization(target).views().get(parent.symbol());
+         if found is Nil or found.typ() != parent { return; }
+         if not satisfies_bounds(found, method.node().children().[11]) { return; }
+--- a/compiler/calls/lookup.mini
++++ b/compiler/calls/lookup.mini
+@@ -450,7 +450,7 @@
+         for sign in parameter_signs(decl, decl.node()) { if sign != 0 { return; } }
+         args = @scope.selectors(target).infer(actual);
+         if args is Nil or params.size() != args.size() { return; }
+-        trial = AppliedType{target, args};
++        trial = bound_application(target, args);
+         view = @scope.specialization(trial).views().get(actual.symbol());
+         if view is Nil or view.typ() != actual { return; }
+         for (i, arg) in params.enumerate() { self.match(arg, args.[i]); }
+--- a/compiler/calls/type_context.mini
++++ b/compiler/calls/type_context.mini
+@@ -18,7 +18,7 @@
+     def capture(scope : ModuleReader, param : TypeParameter, site : Tree, facts : TypeBounds?) {
+         if not mentions(site, param.name()) { return; }
+         for saved in @formals { if saved.name() == param.name() { return; } }
+-        local = MethodParameter{param.name(), param.owner(), param.index()};
++        local = MethodParameter{param.name(), param.origin(), param.index()};
+         bounds = param.bounds();
+         if facts is TypeBounds { bounds = facts.bounds(param); }
+         local.bounds().extend(bounds);
+--- a/compiler/calls/members.mini
++++ b/compiler/calls/members.mini
+@@ -327,7 +327,8 @@
+         if names is Array[String] {
+             formals = Array[MethodParameter]{names.size()};
+             symbol = owner.symbol();
+-            for (i, name) in names.enumerate() { formals.append(MethodParameter{name, symbol, i}); }
++            origin = BoundSpelling{symbol};
++            for (i, name) in names.enumerate() { formals.append(MethodParameter{name, origin, i}); }
+             reader = MethodDeclaration{view, symbol, formals};
+         }
+         native = reader.value_type(node);
+--- a/compiler/classes/scope.mini
++++ b/compiler/classes/scope.mini
+@@ -96,7 +96,7 @@
+     for (i, formal) in names.enumerate() {
+         first = names.index_of(formal);
+         if first is i32 and first != i { r.fail(cls, "Duplicate class parameter."); }
+-        args.append(ClassParameter{formal, base.symbol(), i});
++        args.append(ClassParameter{formal, base.qualified().identity(), i});
+     }
+-    return AppliedType{base, args};
++    return bound_application(base, args);
+ }
+--- a/compiler/classes/variance.mini
++++ b/compiler/classes/variance.mini
+@@ -4,10 +4,10 @@
+ // An invariant position stays invariant under either sign.
+ class Variance {
+     @imports : Imports
+-    @parameters : Array[ValueType]
++    @parameters : Indexed[ValueType]
+     @signs : Array[i32]
+ 
+-    def init(@imports : Imports, @parameters : Array[ValueType], @signs : Array[i32]) {}
++    def init(@imports : Imports, @parameters : Indexed[ValueType], @signs : Array[i32]) {}
+ 
+     def check(typ : ValueType, position : i32) {
+         if typ is ClassParameter {
+--- a/compiler/classes/layout/regions.mini
++++ b/compiler/classes/layout/regions.mini
+@@ -245,10 +245,10 @@
+         for (i, next) in @paths.enumerate() { if next > path { return i; } }
+         return @paths.size();
+     }
+-    def width(formals : Array[ValueType], before : String?) -> RegionCount {
++    def width(formals : Indexed[ValueType], before : String?) -> RegionCount {
+         return self.width(formals, before, nil);
+     }
+-    def width(formals : Array[ValueType], before : String?, start : String?) -> RegionCount {
++    def width(formals : Indexed[ValueType], before : String?, start : String?) -> RegionCount {
+         if @ambiguous { err.raise("Conflicting symbolic result regions."); }
+         fixed = @paths.size();
+         if before is String { fixed = self.offset(before); }
+@@ -317,7 +317,7 @@
+ 
+ // A field contributes its root and the addressable region paths beneath it.
+ // Distinct names still occupy distinct frame slots when they name the same region.
+-def formal_index(types : Array[ValueType], t : ValueType) -> i32 {
++def formal_index(types : Indexed[ValueType], t : ValueType) -> i32 {
+     for (i, p) in types.enumerate() { if p == t { return i; } }
+     err.raise("Missing argument for symbolic region width.");
+ }
+@@ -532,7 +532,7 @@
+     if typ is not AppliedType or not has_union_argument(typ) { return typ; }
+     args = Array[ValueType]{typ.arguments().size()};
+     for arg in typ.arguments() { args.append(layout_argument(arg)); }
+-    return AppliedType{typ, args};
++    return bound_application(typ, args);
+ }
+ 
+ def has_union_argument(typ : ValueType) -> Bool {
+--- a/compiler/declarations/module.mini
++++ b/compiler/declarations/module.mini
+@@ -116,7 +116,7 @@
+         if formals.is_empty() { return base; }
+         args = layout.infer(formals, expected);
+         if args is Nil { return base; }
+-        typ = AppliedType{base, args};
++        typ = bound_application(base, args);
+         actual = self.specialization(typ).views().get(expected.symbol());
+         if actual is Nil or actual.typ() != expected {
+             self.fail(site, "Constructor type arguments do not match the expected class view.");
+--- a/compiler/declarations/reader.mini
++++ b/compiler/declarations/reader.mini
+@@ -205,10 +205,11 @@
+         (@source, @grammar) = (@base.source(), @base.grammar());
+     }
+     def prepare(method : MethodDecl, names : Array[Syntax]) {
++        origin = BoundSpelling{@owner};
+         for (i, item) in names.enumerate() {
+             name = self.name(item);
+             if self.formal(name) is MethodParameter { self.fail(item, "Duplicate parameter."); }
+-            @formals.append(MethodParameter{name, @owner, i});
++            @formals.append(MethodParameter{name, origin, i});
+         }
+         parts = method.node().children();
+         self.tree(parts.[9], "no_yields");
+@@ -496,7 +497,7 @@
+         base = nominal(self, generic, self.named_type(generic, name, items.size(), aliases));
+         args = Array[ValueType]{items.size()};
+         for arg in items { args.append(self.read_type(arg, aliases)); }
+-        return self.application(generic, AppliedType{base, args});
++        return self.application(generic, bound_application(base, args));
+     }
+     def coroutine_type(fn : Tree, aliases : Array[String]) -> CoroutineType {
+         args = callback_parameters(self, fn);
+--- a/compiler/declarations/scope.mini
++++ b/compiler/declarations/scope.mini
+@@ -1,10 +1,12 @@
+ import declarations.reader;
+ import syntax.imports;
+ import declarations.imports;
++import declarations.imports.spellings;
+ 
+ class Imports {
+     @ids : Map[String, Declarations]
+-    @names : Catalog[String]
++    @names : declarations.imports.spellings.Spellings
++    @space : Buffer[u8]
+     @owners : Map[String, String]
+     @bindings : Map[String, MultiMap[String, Declarations]]
+     @types : Map[String, SwissMap[String, NamedType]]
+@@ -12,7 +14,8 @@
+ 
+     def init() {
+         @ids = SwissMap{};
+-        @names = Catalog{};
++        @names = declarations.imports.spellings.Spellings{};
++        @space = Buffer.new(1);
+         @owners = SwissMap{};
+         @bindings = SwissMap{};
+         @types = SwissMap{};
+@@ -29,14 +32,15 @@
+         known = types.get(name);
+         if known is NamedType { return known; }
+         symbol = class_symbol(name, module);
+-        typ = NamedType{ClassName{name, symbol, module, @names.intern(symbol)}};
++        ordinal = ClassOrdinal{@space, @names.intern(symbol)};
++        typ = NamedType{ClassName{name, BoundSpelling{symbol}, module, ordinal}};
+         types.[name] = typ;
+         return typ;
+     }
+     def number(typ : NamedType) -> i32 {
+-        index = typ.qualified().index();
+-        if index is i32 { return index; }
+-        return @names.intern(typ.symbol());
++        index = typ.qualified().number_in(@space);
++        if index >= 0 { return index; }
++        return typ.qualified().identity().number(@names);
+     }
+     def owner(typ : NamedType) -> Declarations {
+         module_id = typ.qualified().module();
+--- a/compiler/declarations/signature.mini
++++ b/compiler/declarations/signature.mini
+@@ -376,11 +376,6 @@
+ class MethodParameter extends TypeParameter {
+     @descriptor : Descriptor?
+     getter @descriptor
+-
+-    def init(@name : String, @owner : String, @index : i32) {
+-        @width = 0;
+-        @bounds = [];
+-    }
+ 
+     def bind(descriptor : Descriptor) { @descriptor = descriptor; }
+ 
+--- a/compiler/declarations/imports/spellings.mini
++++ b/compiler/declarations/imports/spellings.mini
+@@ -24,7 +24,9 @@
+     def find(name : String) -> i32 { return self.search(name, false); } ~> no_alias
+ 
+     def search(name : String, insert : Bool) -> i32 {
+-        (data, length) = (name.c_string(), name.byte_length());
++        return self.search(name.c_string(), name.byte_length(), insert);
++    } ~> no_alias
++    def search(data : Buffer[u8], length : i32, insert : Bool) -> i32 {
+         hash = 2166136261 as u32;
+         i = 0;
+         while i < length {
+--- a/compiler/routines/reader.mini
++++ b/compiler/routines/reader.mini
+@@ -1094,7 +1094,7 @@
+             values.append(value);
+         }
+         if element is Nil { err.raise("An empty array needs an element type."); }
+-        typ = AppliedType{base, [element]};
++        typ = bound_application(base, [element]);
+         calls = self.calls();
+         if calls is ResolvedCalls { calls.array(node, typ); }
+         if expected is Nil { dest = self.intermediate(node, typ, dest); }
+@@ -1186,7 +1186,7 @@
+         }
+         types = [self.literal_type(node, keys), self.literal_type(node, values)];
+         base = nominal(self, node, @module.named_type(node, "DefaultMap", 2, [] of String));
+-        typ = AppliedType{base, types};
++        typ = bound_application(base, types);
+         @module.check_visible(node, typ);
+         self.application(node, typ);
+         empty = CallInputs{node, [] of Syntax, [] of Expr};
+--- /dev/null
++++ b/compiler/types/spelling.mini
+@@ -0,0 +1,47 @@
++import string;
++import bytes.equal_bytes;
++import declarations.imports.spellings;
++
++class Spelling {
++    @text : String
++    getter @text
++
++    def init(text : String) { @text = text; } ~> { @text == text }
++    def fixed() -> Bool { return false; }
++    def number(names : Spellings) -> i32 { return names.intern(@text); }
++    def ==(other : Spelling) -> Bool { return other.matches(@text); } ~> no_alias
++    def matches(text : String) -> Bool { return @text == text; } ~> no_alias
++
++    def matches(bytes : Buffer[u8], size : i32) -> Bool {
++        return @text.byte_length() == size and equal_bytes(@text.c_string(), bytes, size);
++    } ~> no_alias
++}
++
++// An owner is bound to the complete spelling at declaration time.
++class BoundSpelling extends Spelling {
++    @bytes : Buffer[u8]
++    @size : i32
++
++    def init(text : String) {
++        @size = text.byte_length();
++        @text = String.from_bytes(text.bytes());
++        @bytes = Buffer.new(@size);
++        @text.copy_into(@bytes, 0);
++    }
++
++    def fixed() -> Bool { return true; }
++    def number(names : Spellings) -> i32 { return names.search(@bytes, @size, true); }
++    def ==(other : Spelling) -> Bool { return other.matches(@bytes, @size); }
++
++    def matches(text : String) -> Bool {
++        return text.byte_length() == @size and equal_bytes(@bytes, text.c_string(), @size);
++    }
++    def matches(bytes : Buffer[u8], size : i32) -> Bool {
++        return @size == size and equal_bytes(@bytes, bytes, size);
++    }
++}
++
++def spelling(source : String | Spelling) -> Spelling {
++    if source is Spelling { return source; }
++    return Spelling{source};
++}
+--- a/compiler/types/parameters.mini
++++ b/compiler/types/parameters.mini
+@@ -3,40 +3,58 @@
+ // Type parameters use the same boxed representation in method and class signatures.
+ class TypeParameter extends ValueType {
+     @name : String
+-    @owner : String
++    @origin : Spelling
+     @index : i32
+     @bounds : Array[ValueType]
+-    getters @name, @owner, @index, @bounds
++    getters @name, @origin, @index, @bounds
+ 
+-    def init(@name : String, @owner : String, @index : i32) {
++    def init(@name : String, source : String | Spelling, @index : i32) {
++        @origin = spelling(source);
+         @width = 0;
+         @bounds = [];
+     }
+ 
++    def owner() -> String { return @origin.text(); }
+     def symbol() -> String { return "any_typ"; }
+     def dispatch_payload() -> String? { return "i192"; }
+     def payload_width() -> i32 { return 192; }
+     def ir_type() -> String { return "!llvm.struct<(ptr, i192)>"; }
+     def is_void() -> Bool { return false; }
+-    def descriptor_base() -> String { return "${@owner}_${@name}_subtype"; }
++    def descriptor_base() -> String { return "${self.owner()}_${@name}_subtype"; }
+ 
+     def ==(other : ValueType) -> Bool {
+-        return other is TypeParameter and @owner == other.owner() and @index == other.index();
++        return other is TypeParameter and @index == other.index() and @origin == other.origin();
+     }
++
++    def fixed_shape() -> Bool { return @origin.fixed(); }
++
+ }
+ 
+ class ClassParameter extends TypeParameter {}
+ 
+ class AppliedType extends NamedType {
+-    @arguments : Array[ValueType]
++    @arguments : Indexed[ValueType]
+     getter @arguments
+ 
+-    def init(base : NamedType, @arguments : Array[ValueType]) {
++    def init(base : NamedType, @arguments : Indexed[ValueType]) {
+         @qualified = base.qualified();
++        (@lookup_tag, @lookup_slot) = (0 as i64, -1);
+         @width = 0;
+     } ~> { @qualified == base.qualified }
+ 
+     def is_class_name() -> Bool { return false; }
++
++    def fixed_shape() -> Bool {
++        args = @arguments;
++        return @qualified.fixed() and args is TypeArguments and args.fixed();
++    }
++    def argument_hint() -> i32 {
++        args = @arguments;
++        if args is TypeArguments { return args.bucket(); }
++        return 0;
++    }
++
++    def argument(i : i32) -> ValueType { return @arguments.get_unchecked(i); }
+     def child_count() -> i32 { return @arguments.size(); }
+     
+     def visit_children(visitor : TypeVisitor) {
+@@ -44,9 +62,48 @@
+     }
+ 
+     def same_shape(other : ValueType) -> Bool {
+-        return other is AppliedType and @arguments == other.arguments();
++        if other is not AppliedType { return false; }
++        (left, count) = (@arguments, @arguments.size());
++        if count != other.child_count() { return false; }
++        i = 0;
++        while i < count {
++            if not (left.get_unchecked(i) == other.argument(i)) { return false; }
++            i = i + 1;
++        }
++        return true;
+     }
+ 
++}
++
++class TypeArguments extends Indexed[ValueType] {
++    @items : Array[ValueType]
++    @fixed : Bool
++    @bucket : i32
++    regions { $elems == @items$elems }
++    getters @fixed, @bucket
++
++    def init(args : Array[ValueType]) {
++        @items = Array{args.size()};
++        @fixed = true;
++        @bucket = 17;
++        for i in args.indices() {
++            arg = args.get_unchecked(i);
++            @items.append(arg);
++            if not arg.fixed_shape() { @fixed = false; }
++            code = arg.width();
++            if arg is NamedType { code = arg.qualified().hint(); }
++            if arg is TypeParameter { code = -1 - arg.index(); }
++            @bucket = (@bucket * 31 + code) bit_and 63;
++        }
++    } ~> { @items$elems holds args$elems }
++
++    def size() -> i32 { return @items.size(); }
++    def get_unchecked(i : i32) -> ValueType { return @items.get_unchecked(i); }
++
++}
++
++def bound_application(base : NamedType, args : Array[ValueType]) -> AppliedType {
++    return AppliedType{base, TypeArguments{args}};
+ }
+ 
+ // Self has the dynamic class of the receiver. Its bound supplies the declared members,
+@@ -59,8 +116,13 @@
+         return Self{bound, bound.qualified()};
+     }
+ 
+-    def init(@bound : NamedType, @qualified : ClassName) { @width = 0; }
++    def init(@bound : NamedType, @qualified : ClassName) {
++        @width = 0;
++        (@lookup_tag, @lookup_slot) = (0 as i64, -1);
++    }
++
+     def is_class_name() -> Bool { return false; }
++    def fixed_shape() -> Bool { return @bound.fixed_shape(); }
+ 
+     def same_shape(other : ValueType) -> Bool {
+         return other is ReceiverType and @bound == other.bound();
+--- a/compiler/types/substitution.mini
++++ b/compiler/types/substitution.mini
+@@ -9,7 +9,7 @@
+         if typ is UnionType { return UnionType{self.apply(typ.left()), self.apply(typ.right())}; }
+         if typ is TypeParameter { return self.parameter(typ); }
+         if typ is AppliedType {
+-            return AppliedType{typ, self.list(typ.arguments())};
++            return bound_application(typ, self.list(typ.arguments()));
+         }
+         if typ is BufferType { return BufferType{self.apply(typ.element())}; }
+         if typ is NullableType { return NullableType{self.apply(typ.element())}; }
+@@ -23,7 +23,7 @@
+         }
+         return typ;
+     }
+-    def list(types : Array[ValueType]) -> Array[ValueType] {
++    def list(types : Indexed[ValueType]) -> Array[ValueType] {
+         result = Array[ValueType]{types.size()};
+         for typ in types { result.append(self.apply(typ)); }
+         return result;
+--- a/compiler/types/union_type.mini
++++ b/compiler/types/union_type.mini
+@@ -37,6 +37,7 @@
+     getters @left, @right
+ 
+     def init(@left : ValueType, @right : ValueType) { @width = 0; }
++    def fixed_shape() -> Bool { return @left.fixed_shape() and @right.fixed_shape(); }
+     def symbol() -> String { return "union_typ"; }
+     def is_value() -> Bool { return @left.is_value() and @right.is_value(); }
+ 
+@@ -99,6 +100,7 @@
+ 
+ class NilType extends ValueType {
+ 
++    def fixed_shape() -> Bool { return true; }
+     def init() { @width = 0; }
+     def is_value() -> Bool { return true; }
+     def name() -> String { return "Nil"; }
+@@ -126,6 +128,7 @@
+     getter @element
+ 
+     def init(@element : ValueType) { @width = 0; }
++    def fixed_shape() -> Bool { return @element.fixed_shape(); }
+     def is_value() -> Bool { return @element.is_value(); }
+     def region_type() -> ValueType { return @element; }
+     def payload_width() -> i32 { return 64 + self.bits(); }
+--- a/compiler/types/value.mini
++++ b/compiler/types/value.mini
+@@ -1,5 +1,9 @@
+ import string;
+ import array;
++import types.spelling;
++
++no_export native_address;
++extern def native_address(owner : Buffer[u8]) -> i64 ~> no_alias
+ 
+ alias TypeArgs = Array[ValueType];
+ 
+@@ -11,6 +15,7 @@
+ 
+     def init(@width : i32) {}
+     def is_value() -> Bool { return @width > 0; }
++    def fixed_shape() -> Bool { return @width > 0; }
+     def region_type() -> ValueType { return self; }
+     def is_bool() -> Bool { return @width == 1; }
+ 
+@@ -52,6 +57,7 @@
+ 
+ class AnyType extends ValueType {
+ 
++    def fixed_shape() -> Bool { return true; }
+     def init() { @width = 0; }
+     def name() -> String { return "Any"; }
+     def ==(other : ValueType) -> Bool { return other is AnyType; }
+@@ -169,23 +175,78 @@
+ }
+ 
+ // An ordinal belongs to the import graph that bound the declaration.
++class ClassOrdinal {
++    @space : Buffer[u8]
++    @index : i32
++    getters @space, @index
++
++    def init(@space : Buffer[u8], @index : i32) {}
++
++    def number_in(space : Buffer[u8]) -> i32 {
++        if native_address(@space) == native_address(space) { return @index; }
++        return -1;
++    } ~> no_alias
++}
++
+ class ClassName {
+     @name : String
+-    @symbol : String
++    @identity : Spelling
+     @module : String?
+-    @index : i32?
+-    getters @name, @symbol, @module, @index
+-
+-    def init(@name : String, @symbol : String) {}
+-    def init(@name : String, @symbol : String, @module : String, @index : i32) {}
+-
++    @ordinal : ClassOrdinal?
++    getters @name, @identity, @module
++
++    def init(@name : String, symbol : String | Spelling) { @identity = spelling(symbol); }
++    def init(@name : String, @identity : Spelling, @module : String, @ordinal : ClassOrdinal) {}
++    def symbol() -> String { return @identity.text(); }
++    def fixed() -> Bool { return @identity.fixed(); }
++
++    def hint() -> i32 {
++        ordinal = @ordinal;
++        if ordinal is ClassOrdinal { return ordinal.index(); }
++        return @name.byte_length();
++    }
++    def number_in(space : Buffer[u8]) -> i32 {
++        ordinal = @ordinal;
++        if ordinal is ClassOrdinal { return ordinal.number_in(space); }
++        return -1;
++    } ~> no_alias
++    def ==(other : ClassName) -> Bool {
++        ordinal = @ordinal;
++        if ordinal is ClassOrdinal {
++            index = other.number_in(ordinal.space());
++            if index >= 0 { return ordinal.index() == index; }
++        }
++        return @identity == other.identity();
++    } ~> no_alias
+ }
+ 
+ class NamedType extends ValueType {
+     @qualified : ClassName
++    @lookup_tag : i64
++    @lookup_slot : i32
++    @lookup_key : Buffer[u8]?
+     getter @qualified
+ 
+-    def init(@qualified : ClassName) { @width = 0; }
++    def init(@qualified : ClassName) {
++        @width = 0;
++        (@lookup_tag, @lookup_slot) = (0 as i64, -1);
++    }
++
++    def lookup_hint() -> Tuple[i64, i32] { return (@lookup_tag, @lookup_slot); }
++
++    def lookup_key() -> Buffer[u8] {
++        key = @lookup_key;
++        if key is Nil {
++            key = Buffer[u8].new(1);
++            @lookup_key = key;
++        }
++        return key;
++    }
++    def cache_lookup(key : Buffer[u8], slot : i32) {
++        @lookup_key = key;
++        (@lookup_tag, @lookup_slot) = (native_address(key), slot);
++    } ~> { @lookup_key == key }
++
+     def name() -> String { return @qualified.name(); }
+     def symbol() -> String { return @qualified.symbol(); }
+     def payload_width() -> i32 { return 192; }
+@@ -194,9 +255,11 @@
+     def descriptor_base() -> String { return @qualified.symbol(); }
+     def dispatch_payload() -> String? { return "!ptr"; }
+     def is_class_name() -> Bool { return true; }
+-
+-    def ==(other : ValueType) -> Bool {
+-        return other is NamedType and self.symbol() == other.symbol() and self.same_shape(other);
++    def fixed_shape() -> Bool { return self.is_class_name() and @qualified.fixed(); }
++    def argument_hint() -> i32 { return 0; }
++
++    def ==(other : ValueType) -> Bool {
++        return other is NamedType and @qualified == other.qualified() and self.same_shape(other);
+     }
+     def same_shape(other : ValueType) -> Bool {
+         return other is NamedType and other.is_class_name();
+@@ -205,7 +268,7 @@
+ }
+ 
+ def external_class(name : String, module : String) -> NamedType {
+-    return NamedType{ClassName{name, class_symbol(name, module)}};
++    return NamedType{ClassName{name, BoundSpelling{class_symbol(name, module)}}};
+ }
+ 
+ def class_symbol(name : String, module : String) -> String {
+@@ -227,6 +290,7 @@
+     getter @element
+ 
+     def init(@element : ValueType) { @width = 0; }
++    def fixed_shape() -> Bool { return @element.fixed_shape(); }
+     def name() -> String { return "Buffer"; }
+     def descriptor_base() -> String { return self.symbol(); }
+     def child_count() -> i32 { return 1; }

@@ -1,0 +1,14 @@
+class Leaf {
+    @value : i32
+    getter @value
+
+    def init() { @value = 40; }
+
+}
+
+class Parent {
+
+    def init()
+    def copy() -> Self { return self; }
+
+}

@@ -1,0 +1,29 @@
+import ir.expression, ir.emitter, types.value, text.output, capture_writer;
+
+def make_width(width : i32) -> ValueType { return ValueType{width}; }
+def forward_width(width : i32) -> ValueType { return make_width(width); }
+
+class WidthFactory {
+
+    def init() {}
+    def small() -> ValueType { return forward_width(5); }
+    def choice() -> ValueType | WidthFactory { return ValueType{19}; }
+
+    def from_choice() -> ValueType {
+        value = self.choice();
+        if value is ValueType { return forward_width(value.width()); }
+        return forward_width(0);
+    }
+}
+
+def width_of(value : Expr) -> i32 { return value.typ().width(); }
+
+def local_width(value : Expr) -> i32 {
+    typ = value.typ();
+    return typ.width();
+}
+
+def send(output : TextWriter, code : Emitter) -> i32 {
+    count = mark(output);
+    return count + mark(code.out());
+}

@@ -1,0 +1,7 @@
+import ir.emitter, types.value;
+
+class Bad {
+
+    def get() -> Emitter { return ValueType{32}; }
+
+}

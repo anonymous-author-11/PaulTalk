@@ -1,0 +1,110 @@
+import routines.storage.locals, routines.storage.placement, routines.contracts.returned_fields;
+import handlers.owner;
+
+// The declared result determines the default storage. A private expression or
+// an explicitly placed construction can override it while reading the body.
+class RoutineResult {
+    @returned : bool
+    @fields : ResultFields?
+    @members : ReturnedLocals?
+    @shared : Destination?
+    @independent : Destination?
+    @declared_result : bool
+    @field : String?
+    @local : String?
+    @incoming : IncomingRegion?
+    @escape : ReturnedGetter?
+    getters @returned, @fields, @members, @declared_result, @field, @local, @incoming, @escape
+
+    def init() {
+        @returned = false;
+        @declared_result = false;
+    }
+
+    def mark_return() { @returned = true; }
+
+    def coro_region(owner : String) -> IncomingRegion {
+        saved = @incoming;
+        if saved is IncomingRegion { return saved; }
+        region = IncomingRegion{owner};
+        @incoming = region;
+        return region;
+    }
+
+    def plan_method(source : RoutineSource, cls : ClassDef) {
+        (r, decl, fn) = (source.module(), source.decl(), source.signature());
+        clause = MethodDecl{decl}.contract();
+        term = contract_term(r, clause);
+        if term is Tree and term.label() == "no_contract" and not scalar_result(fn.result()) {
+            inherited = inherited_contract(r, cls, fn);
+            if inherited is Tree { term = inherited; }
+        }
+        // A list of relations is exhaustive. Omitting ret from it makes the
+        // result independent, even if the method retains other inputs.
+        regions = RegionClause{r, term};
+        @declared_result = regions.list() is Syntax;
+        if is_independent(term) { @escape = ReturnedGetter.find(source); }
+        explicit = term is Tree and term.label() == "contract";
+        if fn.separate_factory() or is_independent(term) or explicit {
+            @local = source.references().returned_local(@declared_result);
+            search = @local is Nil and @declared_result and fn.result() is NullableType;
+            if search { @local = lookup_result(r, source.references(), fn.result()); }
+        }
+        if @declared_result or @local is String or is_independent(term) {
+            @members = field_locals(source);
+        }
+        // A shared constructor result must keep its arguments alive even
+        // when an argument is itself returned by another function.
+        if regions.all_alias() and not fn.has_receiver() { @shared = ResultRoot{}; }
+        if regions.list() is Syntax { @field = regions.result().returned_field(); }
+    }
+    def prepare(source : RoutineSource, owner : ClassDef?) {
+        (r, decl, fn) = (source.module(), source.decl(), source.signature());
+        stmts = source.statements();
+        @returned = false;
+        if fn is AliasFreeFunction or fn.result().region_type() is TypeParameter {
+            @escape = ReturnedGetter.find(source);
+        }
+        if owner is ClassDef and fn.has_context() and result_object(fn.result()) is NamedType {
+            self.plan_method(source, owner);
+        }
+        fresh = fn is AliasFreeFunction or (fn is EffectFunction and fn.retains_in_fields());
+        if fresh and fn.result() is NamedType {
+            refs = source.references();
+            @local = refs.returned_local(false);
+            @members = field_locals(source);
+        }
+        name = @local;
+        if name is String { for arg in fn.params() { if arg.name() == name { @local = nil; } } }
+        generic = fn.result().region_type() is TypeParameter;
+        if @local is Nil and generic and fn.has_context() {
+            @local = source.references().returned_binding();
+        }
+        if fn is CoroFactory or (fn is EffectFunction and fn.uniform_result()) {
+            @local = source.references().returned_binding();
+        }
+        captured = fn is BorrowedBuffer and returns_in_continuation(fn.effects());
+        buffer = fn.allocates_buffer() or captured;
+        if buffer and not fn.has_context() and decl.label() != "function_literal" {
+            @local = returned_buffer(r, source.references(), stmts);
+        }
+        if fn is FieldFunction {
+            fields = ResultFields{fn.projection(), fn.result()};
+            fields.plan(r, stmts);
+            @fields = fields;
+            return;
+        }
+        if fn.result_binding() is Nil { return; }
+        if stmts.size() != 1 { r.fail(decl, "A projected return must forward one call."); }
+        r.tree(stmts.[0], "return");
+        nominal(r, decl, fn.result());
+    }
+    def storage(isolated : bool) -> Destination? {
+        if isolated { return @independent; }
+        return @shared;
+    }
+    def remember(isolated : bool, dest : Destination) {
+        if isolated { @independent = dest; }
+        else { @shared = dest; }
+    }
+}

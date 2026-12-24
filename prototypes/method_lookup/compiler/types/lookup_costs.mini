@@ -1,0 +1,46 @@
+import time;
+
+class LookupCosts {
+    @candidates : i64
+    @elaboration : i64
+    @calls : i32
+    @fresh : i32
+    @preparation : i64
+    @prepared : i32
+    @directory : i64
+    @hits : i32
+    @selectors : i64
+    getters @candidates, @elaboration, @calls, @fresh, @preparation, @prepared, @directory, @hits
+
+    def init() {
+        (@candidates, @elaboration) = (0 as i64, 0 as i64);
+        (@calls, @fresh) = (0, 0);
+        (@preparation, @prepared) = (0 as i64, 0);
+        (@directory, @hits) = (0 as i64, 0);
+        @selectors = 0;
+    }
+
+    def selectors() -> i64 { return @selectors; }
+
+    def index(start : i64) {
+        @selectors = @selectors + Clock.nanoseconds() - start;
+    }
+    def prepare(start : i64) {
+        elapsed = Clock.nanoseconds() - start;
+        @preparation = @preparation + elapsed;
+        @candidates = @candidates + elapsed;
+        @prepared = @prepared + 1;
+    }
+    def lookup(start : i64, hit : Bool) {
+        @directory = @directory + Clock.nanoseconds() - start;
+        if hit { @hits = @hits + 1; }
+    }
+    def finish(start : i64) {
+        @candidates = @candidates + Clock.nanoseconds() - start;
+        @calls = @calls + 1;
+    }
+    def declared(start : i64) {
+        @elaboration = @elaboration + Clock.nanoseconds() - start;
+        @fresh = @fresh + 1;
+    }
+}

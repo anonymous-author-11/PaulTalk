@@ -1,0 +1,39 @@
+import document;
+import lr.codec;
+import file_system;
+import time;
+
+class Accesses {
+    @source : Source
+    @table : Tables
+    @tree : SyntaxBuffer
+    @edges : Buffer[i32]
+    @count : i32
+    getters @source, @table, @tree
+
+    def init(@source : Source, @table : Tables, @tree : SyntaxBuffer, trace : Decoder) {
+        @count = trace.count();
+        @edges = Buffer.new(@count);
+        for i in 0..@count { @edges.[i] = trace.count(); }
+        if not trace.done() { err.raise("Extra child requests."); }
+    }
+    def read(document : SyntaxDocument) -> i64 {
+        (edges, count) = (@edges, @count);
+        total = 0 as i64;
+        for i in 0..count {
+            node = document.child(edges.[i]);
+            total = total + (node.start() as i64) + (node.end() as i64);
+        }
+        return total;
+    }
+    def packed() -> i64 {
+        (requests, count) = (@edges, @count);
+        (edges, nodes) = (@tree.children(), @tree.nodes());
+        total = 0 as i64;
+        for i in 0..count {
+            pos = 4 * edges.[requests.[i]];
+            total = total + (nodes.[pos + 1] as i64) + (nodes.[pos + 2] as i64);
+        }
+        return total;
+    }
+}

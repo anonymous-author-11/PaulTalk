@@ -1,0 +1,35 @@
+import transfer_state;
+
+no_export transfer_state;
+no_export pread, pwrite, write, ptalk_errno, posix_io;
+
+extern def pread(handle : i32, data : Buffer[u8], count : i64, offset : i64) -> i64
+extern def pwrite(handle : i32, data : Buffer[u8], count : i64, offset : i64) -> i64
+extern def write(handle : i32, data : Buffer[u8], count : i64) -> i64
+extern def ptalk_errno() -> i32
+
+def file_transfer(address : i64, offset : i64) {
+    state = native_words(address);
+    data = native_bytes(state.[7]);
+    result = posix_io(state.[0], offset, data, state.[1], state.[4] != 0);
+    if result < 0 { transfer_done(address, 0, ptalk_errno()); }
+    else { transfer_done(address, result, 0); }
+}
+
+def posix_direct(file : i64, offset : i64, data : Buffer[u8], size : i32, writing : bool) -> i32 {
+    result = posix_io(file, offset, data, size as i64, writing);
+    if result < 0 { err.raise(FSErr{"transfer file data", ptalk_errno()}); }
+    return result as i32;
+} ~> no_alias
+
+def posix_io(file : i64, offset : i64, data : Buffer[u8], size : i64, writing : bool) -> i64 {
+    owner = native_words(file);
+    handle = owner.[0] as i32;
+    while true {
+        result = 0 as i64;
+        if not writing { result = pread(handle, data, size, offset); }
+        if writing and owner.[4] != 0 { result = write(handle, data, size); }
+        if writing and owner.[4] == 0 { result = pwrite(handle, data, size, offset); }
+        if result >= 0 or ptalk_errno() != 4 { return result; }
+    }
+} ~> no_alias

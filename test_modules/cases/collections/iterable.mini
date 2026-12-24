@@ -1,0 +1,122 @@
+import range, io, array, iteration.iteration.Chained;
+
+class Batch[T] extends Iterable[T] {
+    $before : Region
+    $label : Region
+    regions { $before == $elems }
+}
+
+class JoinedBatch[T] extends Chained[T], Batch[T] {}
+
+class Words extends Array[String] {
+
+    def joined(other : Array[String]) -> Batch[String] { return JoinedBatch[String]{self, other}; }
+    ~> { ret holds (self, other), ret$elems holds ($elems, other$elems) }
+
+    def collected(other : Array[String]) -> Array[String] {
+        result = [] of String;
+        for word in self.joined(other) { result.append(word); }
+        return result;
+    } ~> { ret$elems holds ($elems, other$elems) }
+}
+
+def collect(source : Iterable[String]) -> Array[String] {
+    result = [] of String;
+    for word in source { result.append(word); }
+    return result;
+} ~> { ret$elems holds source$elems }
+
+class Cursor extends ClosableIterator[i32] {
+    @position : i32
+    @gets : i32
+    @closed : bool
+    getters @gets, @closed
+
+    def init() {
+        @position = 0;
+        @gets = 0;
+        @closed = false;
+    }
+    def next() -> i32? {
+        if @closed or @position == 4 { return nil; }
+        value = @position;
+        @position = @position + 1;
+        return value;
+    }
+
+    def iterator() -> Iterator[i32] { return (99..100).iterator(); }
+
+    def get() -> Iterator[i32] {
+        @gets = @gets + 1;
+        return self;
+    } ~> { ret == self }
+
+    def close() { @closed = true; }
+
+}
+
+IO.print("chain");
+{
+    add = (a : i32, b : i32) => { a + b; };
+    v = (1...15).map((x : i32) => { x * x; })
+        .filter((x : i32) => { x % 2 == 0; }).reduce(0, add);
+    IO.print(v);
+}
+IO.print("find");
+{
+    numbers = 1...10;
+    first_even = numbers.find((x : i32) => { x % 2 == 0; });
+    if first_even is i32 { IO.print(first_even); }
+    missing = numbers.find((x : i32) => { x > 20; });
+    if missing is Nil { IO.print("nil"); }
+}
+IO.print("first");
+{
+    numbers = 1...5;
+    first = numbers.first();
+    if first is i32 { IO.print(first); }
+    else { IO.print("nil"); }
+    empty = (1...5).filter((x : i32) => { x > 10; });
+    first_empty = empty.first();
+    if first_empty is Nil { IO.print("nil"); }
+    else { IO.print("bad"); }
+}
+IO.print("last");
+{
+    numbers = 1...5;
+    last_num = numbers.last();
+    if last_num is i32 { IO.print(last_num); }
+    else { IO.print("nil"); }
+    empty = (1...5).filter((x : i32) => { x > 10; });
+    last_empty = empty.last();
+    if last_empty is Nil { IO.print("nil"); }
+    else { IO.print("bad"); }
+    doubled_last = (1...5).map((x : i32) => { x * 2; }).last();
+    if doubled_last is i32 { IO.print(doubled_last); }
+    else { IO.print("nil"); }
+}
+
+IO.print("cursor");
+cursor = Cursor{};
+IO.print(cursor.next());
+taking opened = cursor {
+    for value in opened.get() {
+        if value == 1 { continue; }
+        IO.print(value);
+        break;
+    }
+    IO.print(not opened.closed());
+    IO.print(opened.next());
+    for value in opened { IO.print(value); }
+}
+IO.print(cursor.closed());
+IO.print(cursor.gets());
+for (i, value) in (7..9).enumerate().iterator() { IO.print(i + value); }
+IO.print(Array[i32]{}.extend((3..6).iterator()).size());
+words = Words{};
+words.append("a");
+last_word = "b";
+joined = collect(words.collected([last_word]));
+last_word.extend("c");
+IO.print(joined.[0]);
+IO.print(joined.[1]);

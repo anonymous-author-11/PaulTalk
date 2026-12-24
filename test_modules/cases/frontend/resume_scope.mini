@@ -1,0 +1,21 @@
+import io, io.notifier;
+
+extern def argc() -> i32
+
+class Gate extends Notifier {
+
+    def init() {}
+    def attach(port : i64) -> bool { return false; }
+    def ready() -> bool { return false; }
+    def wait() {}
+
+}
+
+def work() {
+    data = Buffer[i32]{262144};
+    data.[0] = argc();
+    Gate{}.await();
+    IO.print(data.[0]);
+}
+
+begin work() with err (e : Exception) => { IO.print(-1); };

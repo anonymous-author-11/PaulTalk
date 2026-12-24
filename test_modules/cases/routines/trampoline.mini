@@ -1,0 +1,15 @@
+def increment(value : i32) -> i32 uses () { return value + 1; }
+def invoke(callback : (i32) -> Any uses ()) -> Any { return callback.call(41); }
+
+value = invoke(increment);
+if value is i32 { print(value); }
+
+class Width[T] {
+    def init() {}
+    def size() -> i64 {
+        size = () => { sizeof(T); };
+        return size.call();
+    }
+}
+
+print(Width[i32]{}.size());

@@ -1,0 +1,10 @@
+class A { def init() {} }
+class B extends A {}
+class C extends B {}
+class Pick {
+
+    def pick(value : A) -> A { return value; }
+    def pick(value : B) -> B { return value; }
+
+}
+class Child extends Pick { def pick(value : C) -> A { return A{}; } }

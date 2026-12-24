@@ -1,0 +1,318 @@
+import declarations.module;
+import calls.generic_slot;
+import classes.member_signature;
+
+class SelectedMember {
+    @slot : MethodSlot
+    @source : Syntax
+    @owner : NamedType
+    getters @slot, @source, @owner
+
+    def init(@slot : MethodSlot, @source : Syntax, @owner : NamedType) {}
+
+
+}
+
+class SelectedGetter extends SelectedMember {}
+
+class ReceiverBinding {}
+
+class BoundReceiverField extends ReceiverBinding {
+    @field : String
+    @input : String
+    getters @field, @input
+
+    def init(@field : String, @input : String) {}
+
+}
+
+class LocalReceiver extends ReceiverBinding {
+    @storage : Destination
+    getter @storage
+
+    def init(@storage : Destination) {}
+
+}
+
+class ReceiverPlacement extends ReceiverBinding {
+    @owner : String
+    @exact : Bool
+    @locals : Array[String]?
+    getters @owner, @exact, @locals
+
+    def init(@owner : String, @exact : Bool) {}
+
+    def capture(name : String) {
+        names = @locals;
+        if names is Nil { names = [] of String; }
+        names.append(name);
+        @locals = names;
+    }
+}
+
+class ResolvedCall {
+    @member : SelectedMember
+    @methods : Signatures
+    @arguments : Array[Expr]
+    @aligned : Bool
+    @placements : Map[i32, String]?
+    @borrows : Map[i32, String]?
+    @receiver : ReceiverBinding?
+    @fields : Array[String]?
+    @result_owner : String?
+    @backing : String?
+    getters @member, @methods, @arguments, @aligned, @receiver, @fields, @result_owner, @backing
+
+    def init(@member : SelectedMember, @methods : Signatures, @arguments : Array[Expr]) {
+        @aligned = false;
+    }
+
+    def align_receiver() { @aligned = true; }
+    def retain_receiver(owner : String) { @receiver = ReceiverPlacement{owner, false}; }
+    def place_receiver(value : ReceiverBinding) { @receiver = value; } ~> { @receiver == value }
+    def local_receiver(storage : Destination) { @receiver = LocalReceiver{storage}; }
+    def place_result(owner : String) { @result_owner = owner; } ~> { @result_owner == owner }
+    def retain_result(backing : String) { @backing = backing; } ~> { @backing == backing }
+    def retain_fields(fields : Array[String]) { @fields = fields; } ~> { @fields == fields }
+
+    def feasible(files : Imports) -> Signatures {
+        if @methods.size() == 1 { return @methods; }
+        matches = Signatures{@methods.size()};
+        for method in @methods {
+            if possible_arguments(files, method.params(), @arguments) { matches.append(method); }
+        }
+        if matches.is_empty() { return @methods; }
+        return matches;
+    }
+    def borrows_literal(m : ModuleReader, typ : ValueType) -> Bool {
+        if @arguments.size() != 1 or typ is not NamedType { return false; }
+        for method in @methods {
+            if method.params().[0].typ() != typ { continue; }
+            node = method.source();
+            if node is not Tree { return false; }
+            return borrows_argument(m, MethodDecl{node}.contract());
+        }
+        return false;
+    }
+
+    def place(inputs : Map[i32, String]?) { @placements = inputs; } ~> { @placements == inputs }
+
+    def borrow(i : i32, owner : String) {
+        borrows = @borrows;
+        if borrows is Nil { borrows = SwissMap[i32, String]{}; }
+        borrows.[i] = owner;
+        @borrows = borrows;
+    }
+    def borrowed(i : i32) -> String? {
+        borrows = @borrows;
+        if borrows is Nil { return nil; }
+        return borrows.get(i);
+    }
+    def placement(i : i32) -> String? {
+        inputs = @placements;
+        if inputs is Nil { return nil; }
+        return inputs.get(i);
+    }
+
+
+}
+
+// A runtime object can implement unrelated interfaces. A primitive argument
+// has a known list of interfaces, so an unrelated object arm cannot run.
+def possible_arguments(files : Imports, params : Locals, args : Array[Expr]) -> Bool {
+    for (i, arg) in args.enumerate() {
+        actual = arg.typ();
+        formal = params.[i].typ();
+        if actual.width() > 0 and formal is NamedType and not satisfies(files, actual, formal) {
+            return false;
+        }
+        if formal.width() > 0 and actual is NamedType and not satisfies(files, formal, actual) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A stored value can keep a resource, or a named part of a call's result.
+class RetainedStorage {
+    @owner : String
+    @result : String?
+    getters @owner, @result
+
+    def init(@owner : String) {}
+    def init(@owner : String, @result : String) {}
+
+}
+
+class ResolvedCalls {
+    @sites : Map[String, ResolvedCall]
+    @constructors : Map[i32, NamedType]
+    @arrays : Map[i32, AppliedType]?
+    @installations : Map[i32, LocalHandler]?
+    @channels : Map[i32, String]?
+    @resources : Map[i32, RetainedStorage]?
+    @pending : Map[String, Syntax]?
+    @independent : Set[i32]?
+    @fields : Map[String, String]?
+    @stores : Map[i32, String]?
+
+    def init() {
+        @sites = SwissMap{};
+        @constructors = SwissMap{};
+    }
+
+    def construction(site : Syntax, typ : NamedType) { @constructors.[site.end()] = typ; }
+    def constructor_at(site : Syntax) -> NamedType? { return @constructors.get(site.end()); }
+
+    def array(site : Syntax, typ : AppliedType) {
+        arrays = @arrays;
+        if arrays is Nil { arrays = SwissMap[i32, AppliedType]{}; }
+        arrays.[site.start()] = typ;
+        @arrays = arrays;
+    }
+    def array_type(site : Syntax) -> AppliedType? {
+        arrays = @arrays;
+        if arrays is Nil { return nil; }
+        return arrays.get(site.start());
+    }
+
+    def install(site : Syntax, handler : LocalHandler) {
+        installed = @installations;
+        if installed is Nil { installed = SwissMap[i32, LocalHandler]{}; }
+        installed.[site.end()] = handler;
+        @installations = installed;
+    }
+    def installed(site : Syntax) -> LocalHandler? {
+        installed = @installations;
+        if installed is Nil { return nil; }
+        return installed.get(site.end());
+    }
+    def channel(site : Syntax, name : String) {
+        channels = @channels;
+        if channels is Nil { channels = SwissMap[i32, String]{}; }
+        channels.[site.start()] = name;
+        @channels = channels;
+    }
+    def channel(site : Syntax) -> String? {
+        channels = @channels;
+        if channels is Nil { return nil; }
+        return channels.get(site.start());
+    }
+
+    def retain(site : Syntax, owner : String) { self.retain(site, RetainedStorage{owner}); }
+
+    def retain(site : Syntax, owner : RetainedStorage) {
+        resources = @resources;
+        if resources is Nil { resources = SwissMap[i32, RetainedStorage]{}; }
+        resources.[site.start()] = owner;
+        @resources = resources;
+    }
+    def retained(site : Syntax) -> RetainedStorage? {
+        resources = @resources;
+        if resources is Nil { return nil; }
+        return resources.get(site.start());
+    }
+    def retaining(site : Syntax) -> String? {
+        owner = self.retained(site);
+        if owner is Nil { return nil; }
+        return owner.owner();
+    }
+    def place_call(site : Tree, field : String) {
+        self.placement(site, field);
+        resources = @resources;
+        if resources is not Nil { resources.remove(site.children().[2].start()); }
+    }
+    def placement(site : Syntax, path : String) {
+        fields = @fields;
+        if fields is Nil { fields = SwissMap[String, String]{}; }
+        fields.[self.key(site, "")] = path;
+        @fields = fields;
+    }
+    def placement(site : Syntax) -> String? {
+        fields = @fields;
+        if fields is Nil { return nil; }
+        return fields.get(self.key(site, ""));
+    }
+    def store(site : Syntax, source : String) {
+        paths = @stores;
+        if paths is Nil { paths = SwissMap[i32, String]{}; }
+        paths.[site.start()] = source;
+        @stores = paths;
+    }
+    def stored(site : Syntax) -> String? {
+        paths = @stores;
+        if paths is Nil { return nil; }
+        return paths.get(site.start());
+    }
+
+    def key(site : Syntax, name : String) -> String {
+        return "${site.start()}:${site.end()}:${name}";
+    }
+    def record(site : Syntax, name : String, call : ResolvedCall) {
+        @sites.[self.key(site, name)] = call;
+    }
+    def get(site : Syntax, name : String) -> ResolvedCall? {
+        return @sites.get(self.key(site, name));
+    }
+    def defer(site : Syntax, name : String) {
+        pending = @pending;
+        if pending is Nil { pending = SwissMap[String, Syntax]{}; }
+        pending.[self.key(site, name)] = site;
+        @pending = pending;
+    }
+    def checked(site : Syntax, name : String) {
+        pending = @pending;
+        if pending is Map[String, Syntax] { pending.remove(self.key(site, name)); }
+    }
+    def finish(reader : SyntaxReader) {
+        pending = @pending;
+        if pending is Nil { return; }
+        for (key, site) in pending {
+            end = key.last_index_of(":");
+            name = key;
+            if end is i32 { name = key.slice_bytes_from(end + 1).to_string(); }
+            reader.fail(site, "Unverified region contract for '${name}'.");
+        }
+    }
+    def independent(site : Syntax) {
+        calls = @independent;
+        if calls is Nil { calls = SwissSet[i32]{}; }
+        calls.insert(site.start());
+        @independent = calls;
+    }
+    def borrows(site : Syntax) -> Bool {
+        calls = @independent;
+        return calls is Set[i32] and calls.contains(site.start());
+    }
+    def unresolved_in(node : Syntax) -> Bool {
+        pending = @pending;
+        if pending is Nil { return false; }
+        for site in pending.values() {
+            if node.start() <= site.start() and site.end() <= node.end() { return true; }
+        }
+        return false;
+    }
+    def needs_proof() -> Bool {
+        pending = @pending;
+        return pending is Map[String, Syntax] and not pending.is_empty();
+    }
+}
+
+def borrows_argument(reader : SyntaxReader, contract : Syntax) -> Bool {
+    rule = contract_term(reader, contract);
+    if rule is not Tree or rule.label() != "contract" { return false; }
+    term = rule.children().[1];
+    if term is not Tree { return false; }
+    if term.label() == "contract_no_alias" { return true; }
+    if term.label() != "contract_relations" { return false; }
+    list = term.children().[1];
+    if list is not Tree or list.label() != "one_relation" { return false; }
+    eq = list.children().[0];
+    if eq is not Tree or eq.label() != "equality" { return false; }
+    tail = eq.children().[1];
+    if tail is not Tree or tail.label() != "equal_path" { return false; }
+    a = reader.inner(eq.children().[0]);
+    b = reader.inner(tail.children().[1]);
+    if a is not Token or b is not Token { return false; }
+    return (a.text() == "ret" and b.text() == "self") or (a.text() == "self" and b.text() == "ret");
+}

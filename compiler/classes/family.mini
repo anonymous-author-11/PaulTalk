@@ -1,0 +1,301 @@
+import types.conformance, classes.layout.regions, classes.method_variables, types.bounds;
+import name_index;
+
+// Overloads occupy the position of their last declaration. Keep that position
+// and declaration order together while building the table.
+class MethodFamily {
+    @members : Methods
+    @first : i32
+    @last : i32
+    getters @members, @first, @last
+
+    def init(method : Signature, @first : i32) {
+        @members = [method];
+        @last = @first;
+    } ~> { @members$elems holds method }
+    def add(method : Signature, index : i32) {
+        @members.append(method);
+        @last = index;
+    }
+    def grouped() -> bool {
+        return @members.size() > 1 and @members.[0] is not ScalarOverload;
+    }
+    def declared_by(owner : String) -> bool {
+        for fn in @members {
+            if fn is MethodSignature and fn.owner_symbol() == owner { return true; }
+        }
+        return false;
+    }
+    def check_initializers(imports : Imports) {
+        for (i, method) in @members.enumerate() {
+            for j in 0..i { check_init_names(imports, method.params(), @members.[j].params()); }
+        }
+    }
+}
+
+class MethodFamilies {
+    @methods : Methods
+    @by_name : NameIndex[MethodFamily]
+    @slots : Array[MethodFamily]
+
+    def init(@methods : Methods, @by_name : NameIndex[MethodFamily], @slots : Array[MethodFamily])
+
+    def Self.new(methods : Methods) -> Self {
+        index = NameIndex[MethodFamily]{};
+        slots = Array[MethodFamily]{methods.size()};
+        for (i, method) in methods.enumerate() {
+            key = method.selector_key();
+            group = index.get(key);
+            if group is Nil { group = MethodFamily{method, i}; }
+            else { group.add(method, i); }
+            if group.first() == i { index.[key] = group; }
+            slots.append(group);
+        }
+        return Self{methods, index, slots};
+    }
+
+    def find(method : Signature) -> MethodFamily? { return @by_name.get(method.selector_key()); }
+    def groups() -> Indexed[MethodFamily] { return @by_name.values(); }
+    def is_empty() -> bool { return @methods.is_empty(); }
+
+    def ordered() -> Methods {
+        ordered = Methods{@methods.size()};
+        for (i, family) in @slots.enumerate() {
+            if not family.grouped() { ordered.append(@methods.[i]); }
+            else { if family.last() == i { ordered.extend(family.members()); } }
+        }
+        return ordered;
+    }
+}
+
+def add_method(r : DeclarationReader, at : Syntax, methods : Methods, sig : Signature) -> bool {
+    if sig is InitSignature {
+        r.add_signature(at, sig, methods);
+        for other in methods {
+            if other.symbol() != sig.symbol() and init_pair(sig, other) { return true; }
+        }
+        return false;
+    }
+    found = false;
+    variants = 0;
+    for other in methods {
+        if not other.same_family(sig) { continue; }
+        same = same_handlers(sig.handlers(), other.handlers());
+        if not same { overload_error(r, at, other, "Overloads require the same handlers."); }
+        if other is ScalarOverload { r.fail(at, "Overlapping scalar overload groups."); }
+        if other.params().corresponds(sig.params(), same_type) {
+            check_variant(r, at, sig, other);
+            variants = variants + 1;
+        }
+        for (i, param) in sig.params().enumerate() {
+            previous = other.params().[i];
+            if param.name() != previous.name() { name_error(param, previous, "Overloads"); }
+        }
+        found = true;
+    }
+    if variants > 0 and sig is MethodSignature { sig.distinguish(variants); }
+    methods.append(sig);
+    return found;
+}
+
+def check_variant(r : DeclarationReader, at : Syntax, sig : Signature, other : Signature) {
+    duplicate = "Duplicate method '${sig.name()}'.";
+    if sig is not MethodSignature or other is not MethodSignature {
+        overload_error(r, at, other, duplicate);
+        return;
+    }
+    (a, b) = (sig.bounds(), other.bounds());
+    if a is Nil and b is Nil { overload_error(r, at, other, duplicate); }
+    if a is Syntax and b is Syntax and same_declarations(a, b) {
+        overload_error(r, at, other, duplicate);
+    }
+    if sig.result() != other.result() {
+        overload_error(r, at, other, "Bounded alternatives must agree on the result type.");
+    }
+}
+
+def prepare_families(imports : Imports, methods : Methods, owner : String) {
+    prepare_grouped(imports, MethodFamilies{methods}, owner);
+}
+
+def prepare_grouped(imports : Imports, families : MethodFamilies, owner : String) {
+    for family in families.groups() {
+        group = family.members();
+        fn = group.[0];
+        if fn is not MethodSignature or fn is ScalarOverload { continue; }
+        if group.size() < 2 { continue; }
+        if fn is InitSignature { family.check_initializers(imports); }
+        if not family.declared_by(owner) { continue; }
+        inputs = family_inputs(imports, group);
+        result = family_result(imports, group);
+        for method in group {
+            if method is not MethodSignature or method.owner_symbol() != owner { continue; }
+            method.share_inputs(inputs);
+            if result is UnionType { method.broaden_result(result); }
+        }
+    }
+}
+
+def overload_error(r : DeclarationReader, at : Syntax, prior : Signature, title : String) {
+    if at is Tree { at = at.children().[3]; }
+    r.explain(at, title, Advice{"Previous declaration here.", prior.site()});
+}
+
+def check_init_names(imports : Imports, left : Locals, right : Locals) {
+    for (i, param) in left.enumerate() {
+        if param.name() == right.[i].name() { continue; }
+        if separate_domains(imports, left, right) { return; }
+        name_error(param, right.[i], "Overlapping initializers");
+    }
+}
+
+def name_error(param : Variable, previous : Variable, group : String) {
+    reason = "${group} must use the same name for parameter ${param.slot() + 1}.";
+    if param is not Parameter or previous is not Parameter { err.raise(reason); }
+    at = param.site();
+    if at is Nil { err.raise(reason); }
+    note = Advice{"Named '${previous.name()}' here.", previous.site()};
+    err.raise(Diagnostic{at, reason, note});
+}
+
+def family_order(methods : Array[Signature]) -> Array[Signature] {
+    inits = 0;
+    overloaded = false;
+    for fn in methods {
+        if fn is InitSignature { inits = inits + 1; }
+        if grouped_method(fn) { overloaded = true; }
+    }
+    if inits < 2 and not overloaded { return methods; }
+    return MethodFamilies{methods}.ordered();
+}
+
+// The native signature belongs to the entire overload family. Individual bodies
+// use their declared parameter types after conversion at the method entry.
+def family_result(imports : Imports, group : Methods) -> ValueType {
+    head = group.[0];
+    broad = head.declared_result();
+    for fn in group {
+        result = fn.declared_result();
+        if fn is GenericMethod and head is GenericMethod {
+            same = fn.formals().size() == head.formals().size();
+            if same { result = MethodVariables{fn, head}.apply(result); }
+        }
+        if result == broad { continue; }
+        wide = shared_reference(imports, result, broad);
+        if wide is NamedType { broad = wide; }
+        else { broad = UnionType{broad, result}; }
+    }
+    return broad;
+}
+
+def family_inputs(imports : Imports, group : Methods) -> Array[String] {
+    head = group.[0];
+    inputs = Array[String]{head.params().size()};
+    for i in head.params().indices() {
+        types = Array[ValueType]{group.size()};
+        for fn in group {
+            if fn is not MethodSignature { err.raise("Expected an overload declaration."); }
+            // Each overload binds its own method variables, even when both are named T.
+            types.append(fn.domain().[i].typ());
+        }
+        inputs.append(input_abi(imports, types).ir());
+    }
+    return inputs;
+}
+
+// All arms selected through one view receive the same native call signature.
+def family_entry(files : Imports, table : MethodTable, at : i32, arm : Signature) -> NativeEntry {
+    group = [] of Signature;
+    declarations = table.declarations();
+    for j in at..table.methods().size() {
+        method = table.methods().[j];
+        if not method.same_family(arm) { break; }
+        group.append(declarations.[j]);
+    }
+    if group.size() <= 1 {
+        inputs = Array[String]{arm.params().size()};
+        for i in 0..arm.params().size() { inputs.append(arm.argument_abi(i)); }
+        return NativeEntry{inputs, arm.native_result()};
+    }
+    inputs = family_inputs(files, group);
+    out = arm.native_result();
+    for member in group {
+        if member.native_result().ir_type() == out.ir_type() { continue; }
+        out = family_result(files, group);
+        break;
+    }
+    return NativeEntry{inputs, out};
+}
+
+def shared_reference(imports : Imports, a : ValueType, b : ValueType) -> NamedType? {
+    if a is not NamedType or b is not NamedType { return nil; }
+    wide : NamedType? = nil;
+    if conforms(imports, a, b) { wide = b; }
+    else { if conforms(imports, b, a) { wide = a; } }
+    if wide is Nil { return nil; }
+    layout = FieldLayout{imports};
+    if not layout.shape(a).matches(layout.shape(b)) { return nil; }
+    return wide;
+}
+
+def all_same(types : Array[ValueType]) -> bool {
+    for t in types { if t != types.[0] { return false; } }
+    return true;
+}
+
+// An inherited object parameter keeps its layout across different generic
+// bindings. Dispatch still checks the complete type, including its arguments.
+def input_abi(imports : Imports, types : Array[ValueType]) -> ArgumentLayout {
+    if all_same(types) { return DirectLayout{types.[0]}; }
+    objects = Array[NamedType]{types.size()};
+    for typ in types {
+        if typ is not NamedType { return parameter_abi(imports, types); }
+        objects.append(typ);
+    }
+    for base in objects {
+        if common_base(imports, base, objects) { return DirectLayout{base}; }
+    }
+    return TaggedLayout{192};
+}
+
+def common_base(imports : Imports, base : NamedType, types : Array[NamedType]) -> bool {
+    for typ in types { if not class_source(imports, typ).derives(typ, base) { return false; } }
+    return true;
+}
+
+def parameter_abi(imports : Imports, types : Array[ValueType]) -> ArgumentLayout {
+    if all_same(types) { return DirectLayout{types.[0]}; }
+    widest = 0;
+    objects = [] of NamedType;
+    arms = Array[ValueType]{types.size()};
+    for typ in types { type_arms(typ, arms); }
+    for typ in arms {
+        if typ is NamedType { objects.append(typ); }
+        if typ.payload_width() > widest { widest = typ.payload_width(); }
+    }
+    if objects.is_empty() { return TaggedLayout{widest}; }
+    if objects.size() != arms.size() { return TaggedLayout{widest}; }
+    for candidate in objects {
+        if covers_types(imports, candidate, objects) { return DirectLayout{candidate}; }
+    }
+    return TaggedLayout{192};
+}
+
+def type_arms(typ : ValueType, arms : Array[ValueType]) {
+    if typ is NullableType {
+        type_arms(typ.element(), arms);
+        arms.append(NilType{});
+    }
+    else {
+        if typ is UnionType {
+            type_arms(typ.left(), arms);
+            type_arms(typ.right(), arms);
+        }
+        else { arms.append(typ); }
+    }
+}
+
+def covers_types(imports : Imports, candidate : NamedType, types : Array[NamedType]) -> bool {
+    for typ in types { if not conforms(imports, typ, candidate) { return false; } }
+    return true;
+}

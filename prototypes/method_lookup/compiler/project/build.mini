@@ -1,0 +1,103 @@
+import frontend;
+import backend.bitcode;
+import backend.link;
+import project.cache;
+import project.request;
+import project.jobs;
+import project.manifest;
+
+class Compilation {
+    @parser : () -> Parser
+    @tools : Toolchain
+    @request : BuildRequest
+
+    def init(@parser : () -> Parser, @tools : Toolchain, @request : BuildRequest) {}
+
+    def search() -> SourceSearch {
+        here = FileSystem.current_dir();
+        search = SourceSearch{@tools.home() / "lib"};
+        for path in [here / "lib", @request.entry().dirname() / "lib"] {
+            if FileSystem.get_entry(path) is DirEntry { search.add(path); }
+        }
+        packages = Environment.get("PTALK_PATH");
+        if packages is Nil { return search; }
+        for name in packages.split(Path.list_separator()) {
+            path = Environment.get(name.to_string());
+            if path is Nil { err.raise("Package '${name}' has no source directory."); }
+            search.add(here / path);
+        }
+        return search;
+    }
+    def cache_key(target : Target) -> String {
+        key = SHA256{};
+        writer = TextWriter{key};
+        writer << target.triple() << "\0";
+        if @request.debug() { writer << "debug"; }
+        key << @tools.identity();
+        data = @tools.home() / "data_files";
+        for name in ["lowering.mlir", "patterns.mlir", "outline.mlir"] {
+            key << SHA256.digest(data / name);
+        }
+        key << @tools.mlir_digest();
+        return key.hex();
+    }
+    def run() {
+        FileSystem.create_dirs(@request.directory());
+        FileSystem.create_dirs(@request.output().dirname());
+        saved = @request.intermediates();
+        if saved is String {
+            directory = FileSystem.current_dir() / saved;
+            FileSystem.create_dirs(directory);
+            self.build(directory);
+            return;
+        }
+        taking work = TempDir{@request.directory()} { self.build(work.path()); }
+    }
+    def build(work : Path) {
+        search = self.search();
+        target = Target{@tools, @request.triple()};
+        key = self.cache_key(target);
+        saved = PlanCache{@request.directory(), @request.entry(), search, key};
+        link = NativeLink{@tools, target, work, @request};
+        plan = saved.load();
+        if plan is BuildPlan {
+            link.build(plan.inputs());
+            return;
+        }
+        headers = self.headers();
+        FileSystem.create_dirs(headers.directory());
+        frontend = Frontend{FileParser{@parser.call(), headers}};
+        project = frontend.discover(search, target.system(), @request.entry());
+        directory = @request.directory() / "modules";
+        FileSystem.create_dirs(directory);
+        cache = BitcodeCache{directory, project, key};
+        fresh = BuildPlan{project, cache, @request.entry()};
+        self.compile(frontend, project, fresh, work);
+        link.build(fresh.inputs());
+        saved.store(fresh, frontend.inputs());
+    }
+    def headers() -> DeclarationCache {
+        return DeclarationCache{@request.directory() / "headers", SHA256{@tools.identity()}.hex()};
+    }
+    def compile(frontend : Frontend, project : SourceProject, plan : BuildPlan, work : Path) {
+        data = @tools.home() / "data_files";
+        pending = plan.pending();
+        count = Math.min(@request.jobs(), pending.jobs().size());
+        if count == 1 { pending.run(frontend, data, @request.debug()); }
+        if count > 1 {
+            workers = Workers{Process.current_executable(), data, self.headers(), @request.debug()};
+            workers.run(project, pending.split(project, count), work);
+        }
+    }
+}
+
+def compile_program(parser : () -> Parser, words : Iterator[String]) {
+    options = Options{}.value("output", 'o').value("target").value("backend", "region");
+    options.value("build-dir", "temp_build").value("sdk").value("save-temps").flag("debug");
+    options.value("jobs", 'j');
+    args = options.parse(words);
+    home = Environment.get("PTALK_HOME");
+    if home is Nil { home = "."; }
+    tools = Toolchain{FileSystem.current_dir() / args.get_or("sdk", home)};
+    Compilation{parser, tools, BuildRequest{args}}.run();
+}

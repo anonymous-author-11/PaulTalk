@@ -1,0 +1,21 @@
+import swiss_map, array;
+
+// A key's values retain insertion order and may contain duplicates.
+class MultiMap[K, V] where K <: Hashable, K <: Equatable[K] {
+    @buckets : SwissMap[K, Array[V]]
+
+    def init() { @buckets = SwissMap{}; }
+
+    def add(key : K, value : V) {
+        bucket = @buckets.get_or_insert_with(key, (k : K) => { [] of V; });
+        bucket.append(value);
+    }
+
+    def get(key : K) -> Array[V]? { return @buckets.get(key); }
+
+    def values(key : K) -> Indexed[V] {
+        bucket = self.get(key);
+        if bucket is not Nil { return bucket; }
+        return [] of V;
+    }
+}

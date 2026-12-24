@@ -1,0 +1,277 @@
+import routines.objects.records;
+
+// Check a returned view against the caller's field and input bindings.
+class ReturnedViews {
+    @records : RecordBuilder
+    @reader : ExpressionReader
+    @module : ModuleReader
+
+    def init(@records : RecordBuilder) {
+        (@reader, @module) = (@records.reader(), @records.module());
+    } ~> { @reader == @records.reader, @module == @records.module }
+
+    def projected_return(node : Syntax, typ : ValueType, binding : Projection) -> Expr {
+        root = @reader.inner(node);
+        fields = @reader.returns().fields();
+        if fields is Nil { return self.forward_view(root, binding); }
+        if root is Token and root.text() == "nil" and typ is NullableType {
+            @module.require_vtable("nil_typ");
+            return PlacedResult{NilResult{typ}, CallerResult{}};
+        }
+        if result_object(typ) is Nil {
+            @reader.fail(node, "Expected an object with the declared field.");
+        }
+        if root is Tree and root.label() == "call" {
+            callee = @reader.resolve(root.children().[0]);
+            if callee is FieldFunction { return self.forward_field(root, callee, binding, typ); }
+            @reader.fail(root, "Missing returned-field contract.");
+        }
+        return @reader.coerce(node, self.field_constructor(root, fields), typ);
+    }
+    def field_constructor(node : Syntax, fields : ResultFields) -> Expr {
+        base = result_object(fields.result());
+        if base is not NamedType { err.raise("Expected an object result."); }
+        ctor = @reader.tree(node, "construct");
+        actual = @records.construction_type(ctor, base);
+        args = @reader.call_inputs(ctor.children().[2]);
+        @records.require_result(ctor, actual, base);
+        layout = @module.selectors(actual);
+        arity = args.values().size();
+        if layout.has("Self.new", arity) { @reader.fail(ctor, "Unproven factory result field."); }
+        slot = @records.classes().init_slot(actual, arity, args.site());
+        if slot is InitChoice { @reader.fail(ctor, "Expected a single field initializer."); }
+        method = slot.initializer();
+        if not method.fields_only() {
+            @reader.fail(ctor, "Expected an initializer with field parameters.");
+        }
+        stored = false;
+        p = fields.projection();
+        for (i, formal) in method.params().enumerate() {
+            if formal.typ().width() > 0 { continue; }
+            // Call arguments can still be waiting for a destination at this point.
+            pending = args.values().[i];
+            if pending is Result { args.values().[i] = @reader.place(args.nodes().[i], pending); }
+            origin = self.field_origin(fields, formal, args.input(i));
+            if origin.is_empty() { continue; }
+            if origin != p.result() { @reader.fail(args.nodes().[i], "Wrong returned field."); }
+            stored = true;
+        }
+        if not stored { @reader.fail(ctor, "Initializer does not store the declared input."); }
+        if actual != base { check_field_layout(@module, ctor, actual, base); }
+        init = @records.classes().build(actual, slot, args);
+        value = PlacedResult{init, CallerResult{}};
+        return ObjectView{value, base};
+    }
+    def field_origin(fields : ResultFields, param : Variable, input : ValueSite) -> String {
+        (site, value) = (input.site(), input.value());
+        if value is not Variable { return self.place_field(fields, param, input); }
+        name = value.name();
+        if name == fields.projection().input() { return ".${field_spelling(param.name())}"; }
+        place = fields.places().get(name);
+        if place is Variable and place.name() != param.name() {
+            @reader.fail(site, "Wrong field destination.");
+        }
+        origin = fields.origins().get(name);
+        if origin is String { return origin; }
+        err.raise(@reader.error(site, "Unproven result field."));
+    }
+    def placed_local(name : String, node : Syntax, fields : ResultFields) -> Expr? {
+        param = fields.local(@module, node, name);
+        if param is Nil { return nil; }
+        if @reader.local(name) is Variable { @reader.fail(node, "Reassigned result field."); }
+        value = @reader.expression(node);
+        fields.origins().[name] = self.place_field(fields, param, ValueSite{node, value});
+        return value;
+    }
+    def place_field(fields : ResultFields, param : Variable, input : ValueSite) -> String {
+        base = result_object(fields.result());
+        if base is Nil { err.raise("Expected an object result."); }
+        (site, value) = (input.site(), input.value());
+        if @records.classes().place_member(base, param, value, nil) { return ""; }
+        origin = self.nested_input(value, fields.projection());
+        if origin is String and value is PlacedResult and value.typ() == param.typ() {
+            typ = nominal(@reader, site, param.typ());
+            value.place(nested_field(@module, base, typ, param.name()));
+            return ".${field_spelling(param.name())}${origin}";
+        }
+        err.raise(@reader.error(site, "Unproven result field."));
+    }
+    def nested_input(value : Expr, outer : Projection) -> String? {
+        if value is not PlacedResult { return nil; }
+        call = value.value();
+        if call is not DirectCall { return nil; }
+        fn = call.callee();
+        if fn is not FieldFunction { return nil; }
+        nested = fn.projection();
+        source = call.argument(nested.input());
+        if source is not Variable or source.name() != outer.input() { return nil; }
+        return nested.result();
+    }
+
+    def forward_call(call : Tree, typ : NamedType, dest : Destination) -> Expr {
+        saved = @reader.temporary();
+        @reader.place_in(ResultRoot{});
+        member = @reader.tree(@reader.inner(call.children().[0]), "member").children();
+        rec = @reader.expression(member.[0]);
+        value = @reader.member_call(rec, @reader.name(member.[2]), call.children().[2], dest);
+        @reader.place_in(saved);
+        @reader.check_sources(call, value);
+        actual = nominal(@reader, call, value.typ());
+        @records.require_result(call, actual, typ);
+        if actual == typ { return value; }
+        return ObjectView{value, typ};
+    }
+    def forward_view(node : Syntax, contract : Projection) -> Expr {
+        call = @reader.tree(node, "call").children();
+        member = @reader.tree(@reader.inner(call.[0]), "member").children();
+        var = @reader.incoming_member(member.[0]);
+        if var.name() != contract.input() {
+            @reader.fail(node, "The view must borrow the declared input.");
+        }
+        rec = nominal(@reader, node, var.typ());
+        nodes = @reader.argument_nodes(call.[2]);
+        lookup = MemberLookup{@module, rec};
+        selected = lookup.select(@module.selectors(rec), @reader.name(member.[2]), nodes.size());
+        method = selected.slot().signature();
+        if @reader.signature().result() != method.result() {
+            @reader.fail(node, "Wrong view result.");
+        }
+        decl = MethodDecl{@reader.tree(selected.source(), "method")};
+        view = borrowed_view(decl.regions(@reader).rules());
+        if view is Nil { err.raise(@reader.error(node, "Expected a borrowed view.")); }
+        matches = view.input() == "self" and view.source() == contract.source();
+        if not matches or view.result() != contract.result() {
+            @reader.fail(node, "Different view.");
+        }
+        values = Array[Argument]{nodes.size()};
+        for (i, arg) in nodes.enumerate() {
+            values.append(self.view_argument(arg, method.params().[i]));
+        }
+        output = CallerOutput{CallerResult{}};
+        return @reader.graph().bind(MethodCall{var, selected.slot(), values, output});
+    }
+    def forward_field(node : Tree, fn : FieldFunction, p : Projection, typ : ValueType) -> Expr {
+        backing = fn.projection();
+        if backing.result() != p.result() { @reader.fail(node, "Different returned field."); }
+        args = @reader.argument_nodes(node.children().[2]);
+        for formal in fn.params() {
+            if formal.name() != backing.input() { continue; }
+            if formal.slot() >= args.size() { @reader.fail(node, "Missing backing argument."); }
+            source = @reader.spelling(args.[formal.slot()]);
+            if source != p.input() { @reader.fail(node, "Different backing input."); }
+        }
+        call = @reader.direct_call(node, CallerResult{});
+        return @reader.coerce(node, PlacedResult{call, CallerResult{}}, typ);
+    }
+    def view_argument(arg : Syntax, param : Variable) -> Argument {
+        formal = param.typ();
+        if formal.is_value() { return @reader.argument(arg, @reader.member_argument(arg), param); }
+        actual = @reader.inner(arg);
+        if actual is Tree and actual.label() == "string" {
+            value = read_string(@reader, actual);
+            @reader.coerce(arg, value, formal);
+            return temporary_argument(@module, arg, value);
+        }
+        input = @reader.incoming_member(arg);
+        return TypedArgument{@reader.coerce(arg, input, formal), @module.descriptor(input.typ())};
+    }
+    def forwarding_receiver(node : Syntax, inherited : bool) -> Expr {
+        root = @reader.inner(node);
+        if root is Token {
+            if root.text() == "self" { return @reader.leaf(root); }
+            field = @reader.words().is_field(root);
+            if field { return self.forwarded_field(root, inherited); }
+            var = @reader.local(root.text().to_string());
+            if var is Nil { err.raise(@reader.error(root, "Unknown receiver '${root.text()}'.")); }
+            if var.slot() < @reader.signature().params().size() { return var; }
+            // A local can hold a narrowed copy of a field. Keep the checked
+            // value rather than reloading a possibly reassigned field.
+            path = var.retained_path();
+            if not inherited and path is String and receiver_path(path) { return var; }
+            @reader.fail(root, "Expected a receiver backed by a field or parameter.");
+        }
+        if root is Tree and root.label() == "index" {
+            owner = @reader.owner();
+            require_shared_result(@module, owner, @reader.signature());
+            parts = root.children();
+            receiver = self.forwarding_receiver(parts.[0], true);
+            key = @reader.tree(parts.[3], "expressions").children().[0];
+            arg = @reader.tree(key, "one_expression").children().[0];
+            @reader.operand(arg, 32);
+            return @reader.member_call(receiver, "[]", parts.[3], ResultRoot{});
+        }
+        site = @reader.tree(root, "call");
+        call = site.children();
+        head = @reader.inner(call.[0]);
+        if head is Token {
+            fn = @reader.resolve(head);
+            if fn is not FieldFunction { @reader.fail(node, "Expected an input-backed result."); }
+            saved = @reader.temporary();
+            @reader.place_in(ResultRoot{});
+            result = @reader.direct_call(site, @reader.temporary());
+            @reader.place_in(saved);
+            return PlacedResult{result, ResultRoot{}};
+        }
+        member = @reader.tree(head, "member").children();
+        receiver = self.forwarding_receiver(member.[0], inherited);
+        owner = nominal(@reader, node, receiver.typ());
+        args = @reader.argument_nodes(call.[2]);
+        if not args.is_empty() {
+            previous = @reader.temporary();
+            @reader.place_in(ResultRoot{});
+            for arg in args { self.forwarded_input(arg); }
+            name = @reader.name(member.[2]);
+            value = @reader.member_call(receiver, name, call.[2], @reader.temporary());
+            @reader.place_in(previous);
+            return value;
+        }
+        selected = @reader.select_at(call.[2], owner, @reader.name(member.[2]));
+        if selected.source() is not Token {
+            name = @reader.name(member.[2]);
+            lookup = MemberLookup{@module, owner};
+            methods = lookup.check_reads(node, name, 0);
+            plan = @records.classes().results().declared_output(selected, methods);
+            // A generic receiver can declare the backing region even when its
+            // caller must supply the result frame.
+            borrowed = plan is ReturnSources or returned_region(@module, selected) is String;
+            if not borrowed { @reader.fail(node, "Expected an input-backed view."); }
+            return @reader.member_call(receiver, name, call.[2], ResultRoot{});
+        }
+        result = nominal(@reader, node, selected.slot().signature().result());
+        @module.check_visible(node, result);
+        return @records.classes().results().getter_call(receiver, selected, nil);
+    }
+    def forwarded_field(root : Token, inherited : bool) -> Expr {
+        field = @reader.field(root, @reader.field_token(root));
+        owner = @reader.owner();
+        if inherited and field.slot() < owner.fields().size() - owner.bases().[0].field_count() {
+            @reader.fail(root, "Indexed result refers to a child-only field.");
+        }
+        return @reader.leaf(root);
+    }
+
+    def forwarded_input(arg : Syntax) {
+        value = @reader.inner(arg);
+        if value is Token and @reader.expression(arg).typ().is_value() { return; }
+        calls = @reader.calls();
+        if value is not Tree or value.label() != "function_literal" {
+            if calls is Nil { err.raise("Separate regions for forwarded inputs."); }
+            calls.defer(arg, "argument");
+            return;
+        }
+        if value is Tree and @reader.literal_argument(value).context() is Nil { return; }
+        if calls is CallSites { calls.at(value).place("ret"); }
+        else { @reader.fail(arg, "The returned callback needs a checked allocation destination."); }
+    }
+}
+
+def check_field_layout(m : ModuleReader, site : Tree, actual : NamedType, base : NamedType) {
+    views = m.specialization(actual).views();
+    for name in m.selectors(actual).order(actual.symbol()) {
+        if name == base.symbol() { return; }
+        decl = views.[name].node();
+        m.tree(decl.children().[6], "no_fields");
+        m.tree(decl.children().[7], "no_class_regions");
+    }
+    m.fail(site, "Missing base result layout.");
+}

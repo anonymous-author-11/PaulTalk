@@ -1,0 +1,65 @@
+import syntax.nodes;
+import file_system;
+
+// A build-local stream of little-endian i32s. The index is a list of byte offsets.
+// The file owner can dispatch any individual record to any worker.
+class TreePack {
+    @file : File
+    @offset : i64
+    getter @offset
+
+    def init(@file : File, @offset : i64) {}
+
+    def put(tree : SyntaxBuffer) {
+        header = Buffer[i32].new(3);
+        header.[0] = 0x50545331;
+        header.[1] = tree.count();
+        header.[2] = tree.edges();
+        self.write(header, 3);
+        self.write(tree.nodes(), tree.count() * 4);
+        self.write(tree.children(), tree.edges());
+    } ~> no_alias
+    def get() -> SyntaxBuffer {
+        header = Buffer[i32].new(3);
+        self.read(header, 3);
+        if header.[0] != 0x50545331 { err.raise("Unknown syntax pack format."); }
+        (nodes, edges) = (header.[1], header.[2]);
+        if nodes <= 0 or nodes > i32.max() / 16 { err.raise("Invalid syntax node count."); }
+        if edges != nodes - 1 { err.raise("Invalid syntax edge count."); }
+        size = (nodes as i64) * 16 + (edges as i64) * 4;
+        if size > @file.byte_length() - @offset { err.raise("Truncated syntax pack."); }
+        tree = SyntaxBuffer{nodes, edges};
+        self.read(tree.nodes(), nodes * 4);
+        self.read(tree.children(), edges);
+        return tree;
+    }
+    def write(words : Buffer[i32], count : i32) {
+        bytes = Buffer[u8].new(count * 4);
+        for i in 0..count {
+            word = words.[i];
+            pos = i * 4;
+            bytes.[pos] = word as u8;
+            bytes.[pos + 1] = (word >> 8) as u8;
+            bytes.[pos + 2] = (word >> 16) as u8;
+            bytes.[pos + 3] = (word >> 24) as u8;
+        }
+        pos = 0;
+        while pos < count * 4 {
+            wrote = @file.write(@offset, bytes_at(bytes, pos), count * 4 - pos);
+            if wrote <= 0 { err.raise("Incomplete syntax pack write."); }
+            pos = pos + wrote;
+            @offset = @offset + wrote;
+        }
+    } ~> no_alias
+    def read(words : Buffer[i32], count : i32) {
+        bytes = Buffer[u8].new(count * 4);
+        if not @file.read_exact(@offset, bytes, count * 4) { err.raise("Truncated syntax pack."); }
+        @offset = @offset + count * 4;
+        for i in 0..count {
+            pos = i * 4;
+            low = (bytes.[pos] as i32) bit_or ((bytes.[pos + 1] as i32) << 8);
+            high = ((bytes.[pos + 2] as i32) << 16) bit_or ((bytes.[pos + 3] as i32) << 24);
+            words.[i] = low bit_or high;
+        }
+    } ~> no_alias
+}

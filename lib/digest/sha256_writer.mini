@@ -1,0 +1,159 @@
+import array, span, iteration, text.hex;
+
+class SHA256Writer extends Writer[u8] {
+    @state : Buffer[u32]
+    @words : Buffer[u32]
+    @rounds : Buffer[u32]
+    @length : u64
+
+    def Self.new() -> Self {
+        state = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+        ] of u32;
+        words = Array[u32].filled(64, 0);
+        return Self{state, words, 0};
+    }
+
+    def Self.new(source : Iterable[u8] | Iterator[u8]) -> Self {
+        if source is not Iterator[u8] { source = source.iterator(); }
+        result = Self{};
+        while result.write_from(source) == i32.max() {}
+        return result;
+    } ~> no_alias
+
+    def init(state : Indexed[u32], words : Indexed[u32], @length : u64) {
+        if state.size() != 8 or words.size() != 64 { err.raise("Invalid SHA-256 state."); }
+        @state = Buffer{8};
+        @words = Buffer{64};
+        @rounds = Buffer{64};
+        for i in 0..8 { @state.[i] = state.[i]; }
+        for i in 0..64 { @words.[i] = words.[i]; }
+        rounds = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+            0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+            0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+            0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+            0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+            0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+            0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+            0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ] of u32;
+        for i in 0..64 { @rounds.[i] = rounds.[i]; }
+    }
+
+    def Self.rotate(value : u32, count : i32) -> u32 {
+        count = count as u32;
+        return (value >> count) bit_or (value << (32 - count));
+    }
+
+    def write(value : u8) {
+        if @length == (u64.max() >> 3) { err.raise("SHA-256 input is too long."); }
+        offset = (@length bit_and 63) as i32;
+        index = offset / 4;
+        if offset % 4 == 0 { @words.[index] = 0; }
+        @words.[index] = (@words.[index] << 8) bit_or value;
+        @length = @length + 1;
+        if offset == 63 { self.compress(); }
+    }
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        if count <= 0 { return 0; }
+        if count as u64 > (u64.max() >> 3) - @length { err.raise("SHA-256 input is too long."); }
+        offset = 0;
+        while offset < count and (@length bit_and 63) != 0 {
+            self.write(source.[start + offset]);
+            offset = offset + 1;
+        }
+        while count - offset >= 64 {
+            self.compress(source, start + offset);
+            offset = offset + 64;
+        }
+        while offset < count {
+            self.write(source.[start + offset]);
+            offset = offset + 1;
+        }
+        return count;
+    }
+    def compress(source : Buffer[u8], start : i32) {
+        words = @words;
+        for i in 0..16 {
+            word = ((source.[start] as u32) << 8) bit_or (source.[start + 1] as u32);
+            word = (word << 8) bit_or (source.[start + 2] as u32);
+            words.[i] = (word << 8) bit_or (source.[start + 3] as u32);
+            start = start + 4;
+        }
+        @length = @length + 64;
+        self.compress();
+    } ~> no_alias
+
+    def compress() {
+        for i in 16..64 {
+            left = @words.[i - 15];
+            right = @words.[i - 2];
+            low = Self.rotate(left, 7) bit_xor Self.rotate(left, 18) bit_xor (left >> 3);
+            high = Self.rotate(right, 17) bit_xor Self.rotate(right, 19) bit_xor (right >> 10);
+            @words.[i] = @words.[i - 16] + low + @words.[i - 7] + high;
+        }
+        a = @state.[0];
+        b = @state.[1];
+        c = @state.[2];
+        d = @state.[3];
+        e = @state.[4];
+        f = @state.[5];
+        g = @state.[6];
+        h = @state.[7];
+        for i in 0..64 {
+            low = Self.rotate(a, 2) bit_xor Self.rotate(a, 13) bit_xor Self.rotate(a, 22);
+            high = Self.rotate(e, 6) bit_xor Self.rotate(e, 11) bit_xor Self.rotate(e, 25);
+            choice = (e bit_and f) bit_xor ((e bit_xor u32.max()) bit_and g);
+            majority = (a bit_and b) bit_xor (a bit_and c) bit_xor (b bit_and c);
+            first = h + high + choice + @rounds.[i] + @words.[i];
+            second = low + majority;
+            h = g;
+            g = f;
+            f = e;
+            e = d + first;
+            d = c;
+            c = b;
+            b = a;
+            a = first + second;
+        }
+        @state.[0] = @state.[0] + a;
+        @state.[1] = @state.[1] + b;
+        @state.[2] = @state.[2] + c;
+        @state.[3] = @state.[3] + d;
+        @state.[4] = @state.[4] + e;
+        @state.[5] = @state.[5] + f;
+        @state.[6] = @state.[6] + g;
+        @state.[7] = @state.[7] + h;
+    }
+
+    def digest() -> Array[u8] {
+        // The copied state only needs the partial-block count while padding.
+        copy = Self{Span{@state, 8}, Span{@words, 64}, @length bit_and 63};
+        return copy.finish(@length << 3);
+    } ~> no_alias
+
+    def finish(bits : u64) -> Array[u8] {
+        self.write(0x80);
+        while (@length bit_and 63) != 56 { self.write(0); }
+        for i in 0..8 { self.write((bits >> ((56 - i * 8) as u64)) as u8); }
+        result = Array[u8]{32};
+        for j in 0..8 {
+            word = @state.[j];
+            for i in 0..4 { result.append((word >> ((24 - i * 8) as u32)) as u8); }
+        }
+        return result;
+    } ~> no_alias
+
+    def hex() -> String { return Hex.encode(self.digest()); } ~> no_alias
+
+}

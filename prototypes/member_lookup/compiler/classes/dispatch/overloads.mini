@@ -1,0 +1,297 @@
+import classes.slots;
+import types.conformance;
+import frames.results.frame;
+import types.bounds;
+
+class OverloadDispatch {
+    @code : Emitter
+    @table : MethodTable
+    @positions : Array[i32]
+    @arity : i32
+    @instance : Bool
+    @arms : Array[String]?
+    @group : Methods
+    @imports : Imports
+
+    def init(@code : Emitter, @table : MethodTable, @group : Methods, @imports : Imports) {
+        @positions = [];
+        method = @group.[0];
+        @arity = method.params().size();
+        @instance = method.has_receiver();
+    }
+
+    def adapters(arms : Array[String]) { @arms = arms; }
+
+    def load(name : String, position : i32, base : String) {
+        out = @code.out();
+        out << "%p_${name} = llvm.getelementptr %${base}[${position}] : ";
+        out << "(!ptr) -> !ptr, !ptr\n%${name} = llvm.load %p_${name} : ";
+        out << "!ptr -> !ptr\n";
+    }
+    def emit(name : String) {
+        @positions = dispatch_positions(@group);
+        out = @code.out();
+        fat = receiver_type();
+        out << "func.func " << name << "(";
+        if @instance { out << "%receiver: ${fat}, "; }
+        out << "%args: !ptr) -> !ptr attributes {passthrough = [\"alwaysinline\"]} {\n";
+        if @instance {
+            out << "%self = \"mid.wrap\"(%receiver) : (${fat}) -> !ptr\n";
+            owner = @table.symbol();
+            out << "\"mid.set_offset\"(%self) {to_typ = \"${owner}\"} : (!ptr) -> ()\n";
+            out << "%vt = llvm.extractvalue %receiver[0] : ${fat}\n";
+        }
+        self.load("context", @arity * 2, "args");
+        context = "context";
+        if not @instance {
+            out << "%actuals = \"mid.context_part\"(%context) {index = 0 : i32} : ";
+            out << "(!ptr) -> !ptr\n";
+            context = "actuals";
+        }
+        for axis in @positions {
+            self.load("declared${axis}", axis, context);
+            self.load("tag${axis}", axis, "args");
+            self.load("value${axis}", @arity + axis, "args");
+        }
+        out << "%zero = arith.constant 0 : i32\n%false = arith.constant false\n";
+        out << "%true = arith.constant true\n";
+        for (i, method) in @group.enumerate() { self.candidate(i, method); }
+        out << "func.return %best${@group.size() - 1} : !ptr\n}\n";
+    }
+    def candidate(i : i32, method : Signature) {
+        self.address(i, method);
+        out = @code.out();
+        targets = Array[i32]{@positions.size()};
+        for (j, pos) in @positions.enumerate() {
+            typ = method.params().[pos].typ();
+            target = match_type(@code, typ);
+            targets.append(target);
+            key = "${i}_${j}";
+            ArgumentRank{@code, pos}.emit(typ, target, "%rank${key}");
+            out << "%ok${key} = arith.cmpi sge, %rank${key}, %zero : i32\n";
+            prior = "%true";
+            if j > 0 { prior = "%applicable${i}_${j - 1}"; }
+            out << "%applicable${key} = arith.andi ${prior}, %ok${key} : i1\n";
+            if i > 0 { self.compare(i, j, target); }
+        }
+        last = "${i}_${@positions.size() - 1}";
+        take = "%true";
+        prior = "%method0";
+        if i > 0 {
+            self.choose(i, last);
+            take = "%take${i}";
+            prior = "%best${i - 1}";
+        }
+        else { out << "%present0 = arith.ori %false, %applicable${last} : i1\n"; }
+        out << "%best${i} = arith.select ${take}, %method${i}, ${prior} : !ptr\n";
+        for (j, target) in targets.enumerate() { self.select_scores(i, j, take, target); }
+    }
+    def address(i : i32, method : Signature) {
+        out = @code.out();
+        arms = @arms;
+        symbol = method.symbol();
+        adapted = arms is Array[String] and arms.[i] != "";
+        if arms is Array[String] and adapted { symbol = arms.[i]; }
+        if @instance and not adapted { self.load("method${i}", self.slot(method), "vt"); }
+        if not @instance and method.is_abstract() {
+            out << "%method${i} = llvm.mlir.zero : !ptr\n";
+        }
+        if adapted or (not @instance and not method.is_abstract()) {
+            out << "%method${i} = llvm.mlir.addressof " << symbol << " : !ptr\n";
+        }
+    }
+    def compare(i : i32, j : i32, target : i32) {
+        key = "${i}_${j}";
+        old = "${i - 1}_${j}";
+        out = @code.out();
+        axis = @positions.[j];
+        self.relation("%sub${key}", "%v${target}", "%pattern${old}", self.subtype(i, axis, false));
+        self.relation("%sup${key}", "%pattern${old}", "%v${target}", self.subtype(i, axis, true));
+        out << "%lt${key} = arith.cmpi ult, %rank${key}, %score${old} : i32\n";
+        out << "%eq${key} = arith.cmpi eq, %rank${key}, %score${old} : i32\n";
+        before = "${i}_${j - 1}";
+        narrow = "%true";
+        broad = "%true";
+        equal = "%true";
+        earlier = "%false";
+        if j > 0 { narrow = "%narrow${before}"; }
+        if j > 0 { broad = "%broad${before}"; }
+        if j > 0 { equal = "%equal${before}"; }
+        if j > 0 { earlier = "%earlier${before}"; }
+        out << "%narrow${key} = arith.andi ${narrow}, %sub${key} : i1\n";
+        out << "%broad${key} = arith.andi ${broad}, %sup${key} : i1\n";
+        out << "%first${key} = arith.andi ${equal}, %lt${key} : i1\n";
+        out << "%earlier${key} = arith.ori ${earlier}, %first${key} : i1\n";
+        out << "%equal${key} = arith.andi ${equal}, %eq${key} : i1\n";
+    }
+    def relation(name : String, left : String, right : String, known : Bool?) {
+        out = @code.out();
+        if known is Bool {
+            out.flag(name, known);
+            return;
+        }
+        out << "${name} = \"mid.type_match\"(${left}, ${right}, %false) : ";
+        out << "(!ptr, !ptr, i1) -> i1\n";
+    }
+    def subtype(index : i32, axis : i32, reverse : Bool) -> Bool? {
+        current = @group.[index].params().[axis].typ();
+        if not closed_pattern(current) { return nil; }
+        answer : Bool? = nil;
+        for i in 0..index {
+            prior = @group.[i].params().[axis].typ();
+            if not closed_pattern(prior) { return nil; }
+            match = false;
+            if reverse { match = satisfies(@imports, prior, current); }
+            else { match = satisfies(@imports, current, prior); }
+            if answer is Bool and answer != match { return nil; }
+            answer = match;
+        }
+        return answer;
+    }
+    def choose(i : i32, key : String) {
+        out = @code.out();
+        out << "%specific${i} = arith.xori %broad${key}, %true : i1\n";
+        out << "%order${i} = arith.ori %narrow${key}, %earlier${key} : i1\n";
+        out << "%wins${i} = arith.andi %specific${i}, %order${i} : i1\n";
+        out << "%absent${i} = arith.xori %present${i - 1}, %true : i1\n";
+        out << "%prefer${i} = arith.ori %absent${i}, %wins${i} : i1\n";
+        out << "%take${i} = arith.andi %applicable${key}, %prefer${i} : i1\n";
+        out << "%present${i} = arith.ori %present${i - 1}, %applicable${key} : i1\n";
+    }
+    def select_scores(i : i32, j : i32, take : String, target : i32) {
+        key = "${i}_${j}";
+        pattern = "%v${target}";
+        rank = "%rank${key}";
+        if i > 0 { pattern = "%pattern${i - 1}_${j}"; }
+        if i > 0 { rank = "%score${i - 1}_${j}"; }
+        out = @code.out();
+        out << "%pattern${key} = arith.select ${take}, %v${target}, ${pattern} : !ptr\n";
+        out << "%score${key} = arith.select ${take}, %rank${key}, ${rank} : i32\n";
+    }
+    def slot(method : Signature) -> i32 {
+        for (i, candidate) in @table.methods().enumerate() {
+            if method.symbol() == candidate.symbol() { return 10 + @table.implementation(i); }
+        }
+        err.raise("Missing overload implementation.");
+    }
+}
+
+def dispatch_positions(group : Methods) -> Array[i32] {
+    positions = Array[i32]{group.[0].params().size()};
+    for (i, p) in group.[0].params().enumerate() {
+        for fn in group {
+            if fn.params().[i].typ() == p.typ() { continue; }
+            positions.append(i);
+            break;
+        }
+    }
+    if positions.is_empty() { err.raise("No distinguishing overload parameter."); }
+    return positions;
+}
+
+// The dispatch record holds runtime tags, argument values, then the call context.
+// Rank is the argument's inheritance position. A strictly narrower formal wins first.
+class TypePattern extends TypeVisitor {
+    @code : Emitter
+    @parts : Array[i32]
+
+    def init(@code : Emitter, tag : i32, count : i32) {
+        @parts = Array{count + 2};
+        @parts.append(tag);
+    }
+
+    def visit(typ : ValueType) { @parts.append(match_type(@code, typ)); }
+
+    def address() -> i32 {
+        end = @code.next_value();
+        @code.out() << "%v${end} = llvm.mlir.zero : !ptr\n";
+        @parts.append(end);
+        return cell_table(@code, @parts);
+    }
+}
+
+def match_type(code : Emitter, typ : ValueType) -> i32 {
+    if typ is ClassParameter { return code.parameter(typ.index()); }
+    if typ is MethodParameter {
+        bound = pattern_bound(typ);
+        tag = pattern_symbol(code, "type_wildcard");
+        pattern = TypePattern{code, tag, 1};
+        pattern.visit(bound);
+        return pattern.address();
+    }
+    tag = pattern_symbol(code, typ.symbol());
+    pattern = TypePattern{code, tag, typ.child_count()};
+    if not nominal_pattern(typ) { typ.visit_children(pattern); }
+    return pattern.address();
+}
+
+def pattern_symbol(code : Emitter, symbol : String) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out.require_type(symbol);
+    out << "%v${id} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+    return id;
+}
+
+def pattern_bound(p : MethodParameter) -> ValueType {
+    bounds = p.bounds();
+    if bounds.is_empty() { return AnyType{}; }
+    if bounds.size() != 1 { err.raise("An overload pattern has multiple bounds."); }
+    bound = bounds.[0];
+    if bound is MethodParameter or bound.child_count() > 0 {
+        err.raise("An overload pattern requires a compound method bound.");
+    }
+    return bound;
+}
+
+def nominal_pattern(typ : ValueType) -> Bool {
+    if typ is not AppliedType { return false; }
+    seen = [] of i32;
+    for p in typ.arguments() {
+        if p is not MethodParameter { return false; }
+        if not p.bounds().is_empty() or seen.contains(p.index()) { return false; }
+        seen.append(p.index());
+    }
+    return true;
+}
+
+class ArgumentRank {
+    @code : Emitter
+    @pos : i32
+
+    def init(@code : Emitter, @pos : i32) {}
+
+    def emit(typ : ValueType, pattern : i32, name : String) {
+        if typ is NullableType {
+            self.either(typ.element(), NilType{}, name);
+            return;
+        }
+        if typ is UnionType {
+            self.either(typ.left(), typ.right(), name);
+            return;
+        }
+        out = @code.out();
+        out << "${name} = \"mid.type_rank\"(%tag${@pos}, %value${@pos}, ";
+        out << "%declared${@pos}, %v${pattern}) : (!ptr, !ptr";
+        out << ", !ptr, !ptr) -> i32\n";
+    }
+    def either(left : ValueType, right : ValueType, name : String) {
+        a = self.branch(left);
+        b = self.branch(right);
+        @code.out() << "${name} = arith.minui %v${a}, %v${b} : i32\n";
+    }
+    def branch(typ : ValueType) -> i32 {
+        value = @code.next_value();
+        self.emit(typ, match_type(@code, typ), "%v${value}");
+        return value;
+    }
+}
+
+def closed_pattern(typ : ValueType) -> Bool {
+    if typ is TypeParameter or typ is ReceiverType { return false; }
+    if typ is AppliedType {
+        for arg in typ.arguments() { if not closed_pattern(arg) { return false; } }
+        return true;
+    }
+    return typ is NamedType or typ.width() > 0;
+}

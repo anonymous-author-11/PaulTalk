@@ -1,0 +1,56 @@
+import declarations.interface;
+
+// Child indices precede their parent. Mark the declaration nodes backwards,
+// then encode them in reduction order, skipping the contents of statement blocks.
+class ReferenceOutline extends Encoder {
+    @tree : SyntaxBuffer
+    @rules : InterfaceRules
+    @sizes : Buffer[i32]
+
+    def init(@tree : SyntaxBuffer, @rules : InterfaceRules, @sizes : Buffer[i32]) { @data = ""; }
+
+    def encode() -> String {
+        count = @tree.count();
+        kept = Buffer[Bool].new(count);
+        kept.[count - 1] = true;
+        i = count;
+        nodes = 0;
+        while i > 0 {
+            i = i - 1;
+            if not kept.[i] { continue; }
+            self.mark_children(i, kept);
+            nodes = nodes + 1;
+            if @tree.nodes().[i * 4] == @rules.block() { nodes = nodes + 3; }
+        }
+        self.number(nodes);
+        for id in 0..count { if kept.[id] { self.write_node(id); } }
+        return @data;
+    }
+    def mark_children(id : i32, kept : Buffer[Bool]) {
+        kind = @tree.nodes().[id * 4];
+        if kind < 0 or kind == @rules.block() { return; }
+        for i in 0..@sizes.[kind] { kept.[@tree.child(id, i)] = true; }
+    }
+    def write_node(id : i32) {
+        data = @tree.nodes();
+        pos = id * 4;
+        kind = data.[pos];
+        if kind == @rules.block() { self.block(id); }
+        self.number(kind);
+        if kind >= 0 and @sizes.[kind] != 0 { return; }
+        self.number(data.[pos + 1]);
+        if kind < 0 { self.number(data.[pos + 2] - data.[pos + 1]); }
+    }
+    def block(id : i32) {
+        (open, body, close) = (@tree.child(id, 0), @tree.child(id, 1), @tree.child(id, 2));
+        data = @tree.nodes();
+        self.write_node(open);
+        if data.[body * 4] == @rules.empty() { self.number(@rules.empty()); }
+        else {
+            self.number(i32.min());
+            self.number(data.[open * 4 + 2]);
+        }
+        self.number(data.[close * 4 + 1]);
+        self.write_node(close);
+    }
+}

@@ -1,0 +1,2 @@
+class Check { def Self.number[T](value : T) -> i32 where T <: i32 { return value; } }
+Check.number(1 as i8);

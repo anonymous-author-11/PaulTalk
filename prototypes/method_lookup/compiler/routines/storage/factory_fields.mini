@@ -1,0 +1,56 @@
+import routines.storage.locals;
+import frames.layout.BoundField;
+import calls.class_method.ClassCall;
+
+// A later call can require that a new object's field share storage with an
+// input. Only bind fields the factory leaves under its caller's control.
+class FactoryLocal extends Variable {
+    @result : PlacedResult
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @result : PlacedResult) {}
+
+    def bind_field(scope : ModuleReader, field : String, dest : Destination) -> Bool {
+        typ = @typ;
+        factory = @result.value();
+        if typ is not NamedType or factory is not ClassCall { return false; }
+        if @result.destination() is BoundField { return false; }
+        layout = scope.specialization(typ);
+        if not layout.shape().fixed() or not layout.paths().contains(field) { return false; }
+        if not self.free_field(scope, typ, factory.slot().signature(), field) { return false; }
+        slots = layout.groups().subtree(field);
+        for (i, path) in layout.paths().enumerate() {
+            if slots.[i] >= 0 and path != field and not contains_path(field, path) { return false; }
+        }
+        @result.place(BoundField{@result.destination(), dest, slots});
+        return true;
+    }
+    def free_field(scope : ModuleReader, typ : NamedType, fn : Signature, field : String) -> Bool {
+        layout = scope.selectors(typ);
+        name = fn.name();
+        if not name.starts_with("Self.") { name = "Self.${name}"; }
+        arity = fn.params().size();
+        lookup = MemberLookup{scope, typ};
+        if not layout.has(name, arity) { return false; }
+        if lookup.generic(layout, "${name}/${arity}") { return false; }
+        for method in contracts(scope, lookup.group(layout, name, arity)) {
+            if not free_result_field(scope, method, "ret${field}") { return false; }
+        }
+        return true;
+    }
+}
+
+def free_result_field(scope : ModuleReader, method : MemberSignature, field : String) -> Bool {
+    site = method.source();
+    if site is not Tree { return false; }
+    clause = MethodDecl{site}.regions(scope);
+    if clause.independent() { return true; }
+    rules = clause.rules();
+    if rules is Nil { return false; }
+    for rule in rules {
+        for path in [rule.left(), rule.right()] {
+            overlap = contains_path(path, field) or contains_path(field, path);
+            if path == field or overlap { return false; }
+        }
+    }
+    return true;
+}

@@ -1,0 +1,2 @@
+class Base { def init() {} def copy() -> Self { return self; } }
+class Child extends Base { def copy() -> Child { return Child{}; } }

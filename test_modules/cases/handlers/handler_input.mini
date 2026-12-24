@@ -1,0 +1,21 @@
+import io;
+
+class Prompt {
+    def init() {}
+    def ask() -> i32 { return 3; } ~> no_alias
+    def ask(continuation : Coro[i32]) -> bool {
+        continuation.call(42 as i8);
+        IO.print(99);
+        return true;
+    } ~> no_alias
+}
+
+def work() uses also (prompt : Prompt) {
+    answer = prompt.ask();
+    IO.print(answer + 1);
+} ~> no_alias
+
+prompt = Prompt{};
+begin work() with prompt prompt;
+IO.print(prompt.ask());
+IO.print(17);

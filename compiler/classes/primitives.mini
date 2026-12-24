@@ -1,0 +1,36 @@
+import classes.vtable;
+
+// Supply a leaf descriptor only for builtins without a class declaration.
+def builtin_tables(out : IRWriter, declared : Spellings) {
+    empty = "!llvm.array<0 x i8>";
+    pointer = "!llvm.struct<(ptr)>";
+    leaf_table(out, declared, "bool_typ", "i1");
+    leaf_table(out, declared, "f16_typ", "f16");
+    leaf_table(out, declared, "f32_typ", "f32");
+    leaf_table(out, declared, "f64_typ", "f64");
+    leaf_table(out, declared, "nil_typ", empty);
+    leaf_table(out, declared, "nothing_typ", empty);
+    leaf_table(out, declared, "any_typ", receiver_type());
+    leaf_table(out, declared, "coro_typ", receiver_type());
+    leaf_table(out, declared, "coroutine_typ", "!llvm.struct<(ptr, ptr)>");
+    leaf_table(out, declared, "buffer_typ", pointer);
+    leaf_table(out, declared, "function_typ", pointer);
+    leaf_table(out, declared, "tuple_typ", "!llvm.struct<()>");
+    leaf_table(out, declared, "union_typ", "!llvm.struct<(ptr, i8)>");
+}
+
+def leaf_table(out : IRWriter, declared : Spellings, name : String, type : String) {
+    if not declared.insert(name) { return; }
+    views = Array[Ancestor]{3};
+    header = vtable_header();
+    views.append(Ancestor{name, header, nil});
+    if name != "nil_typ" and name != "any_typ" { views.append(Ancestor{"Object", header, nil}); }
+    if name != "any_typ" { views.append(Ancestor{"any_typ", header, nil}); }
+    out << "\"mid.typedef\"() {class_name = \"${name}\", methods = [], ";
+    Ancestors{views}.emit(out);
+    match = "type_leaf";
+    if name == "union_typ" { match = "type_union"; }
+    layout = PrimitiveLayout{name, type};
+    layout.header(out, match, 0);
+    layout.helpers(out);
+}

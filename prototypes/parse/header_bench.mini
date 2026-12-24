@@ -1,0 +1,21 @@
+import syntax.prefix;
+import scalar_tables;
+import time;
+import program_args;
+import file_system;
+
+args = ProgramArgs{} into Array;
+paths = FileSystem.read(args.[0]).lines() into Array;
+language = Language{make_parser()};
+total = 0 as i64;
+count = 0;
+for path in paths {
+    name = path.to_string();
+    source = Source{name, FileSystem.read(name)};
+    start = Clock.nanoseconds();
+    header = ImportSection{source, language};
+    total = total + Clock.nanoseconds() - start;
+    count = count + header.names().size();
+    if args.size() > 1 { IO.print("|".join(header.names())); }
+}
+IO.print("headers ${paths.size()} ${count} ${total}");

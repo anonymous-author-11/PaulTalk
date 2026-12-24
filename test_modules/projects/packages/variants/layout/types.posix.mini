@@ -1,0 +1,7 @@
+class Box {
+    @value : i64
+
+    def init(@value : i64)
+    def get() -> i32 { return 1; }
+
+}

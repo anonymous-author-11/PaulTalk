@@ -1,0 +1,133 @@
+import syntax.imports;
+
+class ImportFile {
+    @name : String
+    @path : String
+    @index : i32
+    @header : Header?
+    @edges : Array[ImportEdge]
+    @renames : Array[ImportEdge]
+    @required : Set[String]
+    @variants : Array[String]
+    getters @name, @path, @index, @edges, @renames, @required, @header, @variants
+
+    def init(@name : String, @path : String, @index : i32) {
+        @edges = [];
+        @renames = [];
+        @required = SwissSet{};
+        @variants = [];
+    }
+
+    def reset(path : String) {
+        @path = path;
+        @header = nil;
+        @edges.clear();
+        @renames.clear();
+        @required.clear();
+        @variants.clear();
+    }
+    def require(item : Origin) {
+        if item.module() != @name { @required.insert(item.module()); }
+    }
+    def imports(id : i32) -> bool {
+        for edge in @edges { if edge.target().index() == id { return true; } }
+        return false;
+    }
+    def imports_variants() -> bool {
+        if not @variants.is_empty() { return false; }
+        for edge in @edges { if not edge.target().variants().is_empty() { return true; } }
+        return false;
+    }
+    def header(reader : HeaderReader) -> Header {
+        saved = @header;
+        if saved is Header { return saved; }
+        result = reader.header(@path);
+        @header = result;
+        return result;
+    }
+    def add(spec : ImportSpec, target : ImportFile) -> bool {
+        for edge in @edges {
+            if edge.target().index() != target.index() { continue; }
+            if edge.spec() == spec { return false; }
+        }
+        edge = ImportEdge{spec, target};
+        @edges.append(edge);
+        if spec.rename() is String { @renames.append(edge); }
+        return true;
+    }
+}
+
+class ImportEdge {
+    @spec : ImportSpec
+    @target : ImportFile
+    getters @spec, @target
+
+    def init(@spec : ImportSpec, @target : ImportFile) {}
+    def spelling() -> String { return @spec.path(); }
+    def entity() -> String? { return @spec.member(); }
+
+    def member_name() -> String {
+        name = @spec.member();
+        if name is String { return name; }
+        return "";
+    }
+    def rename() -> String {
+        name = @spec.rename();
+        if name is String { return name; }
+        return "";
+    }
+    def local_name() -> String {
+        name = @spec.rename();
+        if name is String { return name; }
+        member = @spec.member();
+        if member is String { return member; }
+        return @spec.path();
+    }
+
+    def namespace() -> bool { return @spec.member() is Nil; }
+    def qualified_only() -> bool { return self.namespace() and @spec.rename() is String; }
+
+    def lookup(prefix : String?, name : String) -> String? {
+        if prefix is String {
+            if self.namespace() and self.local_name() == prefix { return name; }
+            return nil;
+        }
+        if self.qualified_only() { return nil; }
+        if self.namespace() { return name; }
+        if self.local_name() == name { return self.member_name(); }
+        return nil;
+    }
+
+    def exported(header : Header, name : String, local : bool) -> bool {
+        if self.spelling().is_empty() { return false; }
+        if not self.namespace() and self.local_name() != name { return false; }
+        path = "${self.local_name()}.${name}";
+        if self.namespace() and header.exports().contains(path) { return true; }
+        if local or self.qualified_only() or header.hidden().contains(self.spelling()) {
+            return false;
+        }
+        return not header.hidden().contains(path);
+    }
+    def description() -> String {
+        name = @spec.path();
+        member = @spec.member();
+        if member is String and not name.ends_with(".${member}") { name = "${name}.${member}"; }
+        alias_name = @spec.rename();
+        if alias_name is String { return "${name} as ${alias_name}"; }
+        return name;
+    }
+}
+
+// A binding may reach a definition through several re-exports and renames.
+class Origin extends Equatable[Origin] {
+    @module : String
+    @name : String
+    @is_type : bool
+    getters @module, @name, @is_type
+
+    def init(@module : String, @name : String, @is_type : bool) {}
+
+    def ==(other : Origin) -> bool {
+        return @module == other.module() and @name == other.name() and @is_type == other.is_type();
+    } ~> no_alias
+}

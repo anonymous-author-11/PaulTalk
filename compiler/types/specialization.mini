@@ -1,0 +1,123 @@
+import classes.layout.regions, classes.candidates, classes.dispatch.selectors, frames.access;
+import frames.groups, swiss.swiss_map, slots;
+
+class Specialization {
+    @typ : NamedType
+    @shapes : RegionShapes
+    @shape : RegionShape?
+    @views : ClassScopes?
+    @declared : Map[u64, MemberSignature]
+    @families : Slots[CandidateGroup]
+    @fields : InstanceFields
+    @groups : RegionGroups?
+    @storage : StorageGroups?
+    @rules : SlotRules?
+    getters @typ, @declared, @fields, @storage
+
+    def init(@typ : NamedType, @shapes : RegionShapes) {
+        @declared = SwissMap{};
+        @families = Slots{0};
+        @fields = InstanceFields{};
+    }
+
+    def paths() -> Array[String] {
+        return self.shape().paths();
+    }
+    def declarations(layout : Selectors, key : String) -> MemberDeclarations {
+        return self.family(layout, key).declarations();
+    }
+    def family(layout : Selectors, key : String) -> CandidateGroup {
+        slot = layout.index(key);
+        if slot < 0 { return CandidateGroup{}; }
+        saved = @families.get(slot);
+        if saved is not Nil { return saved; }
+        family = CandidateGroup{};
+        views = self.views();
+        for (symbol, nodes) in layout.contributors(slot) {
+            family.add(views.[symbol], nodes);
+            extra = views.additional(symbol);
+            if extra is Nil { continue; }
+            for view in extra { family.add(view, nodes); }
+        }
+        @families.[slot] = family;
+        return family;
+    }
+
+    def result_shape(typ : NamedType) -> RegionShape { return @shapes.get(typ); }
+    def bind_storage(layout : StorageGroups) { @storage = layout; }
+
+    def rules() -> SlotRules {
+        saved = @rules;
+        if saved is SlotRules { return saved; }
+        rules = SlotRules{self.views()};
+        @rules = rules;
+        return rules;
+    }
+    def groups() -> RegionGroups {
+        saved = @groups;
+        if saved is RegionGroups { return saved; }
+        groups = region_groups(self.views(), self.paths());
+        @groups = groups;
+        return groups;
+    }
+    def shape() -> RegionShape {
+        saved = @shape;
+        if saved is RegionShape { return saved; }
+        shape = self.result_shape(@typ);
+        @shape = shape;
+        return shape;
+    }
+    def views() -> ClassScopes {
+        saved = @views;
+        if saved is ClassScopes { return saved; }
+        views = ClassScopes{@shapes.imports(), @typ};
+        @views = views;
+        return views;
+    }
+}
+
+class InstanceFields {
+    @locations : Map[i32, FieldAccess]
+    @projections : Map[String, StoredRegion]
+    @regions : Map[i32, RegionGetter]
+    getters @projections, @locations, @regions
+
+    def init() {
+        @locations = SwissMap{};
+        @regions = SwissMap{};
+        @projections = SwissMap{};
+    }
+}
+
+class RegionShapes {
+    @entries : Map[i32, Array[ShapeEntry]]
+    @layout : FieldLayout
+    @imports : Imports
+    getter @imports
+
+    def init(@imports : Imports) {
+        @entries = SwissMap{};
+        @layout = FieldLayout{@imports};
+    }
+
+    def get(typ : NamedType) -> RegionShape {
+        if not typ.fixed_shape() { return @layout.shape(typ); }
+        key = @imports.number(typ);
+        entries = @entries.get_or_insert_with(key, (id : i32) => { [] of ShapeEntry; });
+        for item in entries { if item.first().same_shape(typ) { return item.second(); } }
+        shape = @layout.shape(typ);
+        entries.append(ShapeEntry{typ, shape});
+        return shape;
+    }
+}
+
+alias ShapeEntry = Pair[NamedType, RegionShape];
+
+def field_access(view : ClassScope, field : Tree, slot : i32) -> FieldAccess {
+    parts = field.children();
+    node = view.inner(parts.[3]);
+    declared = view.value_type(node);
+    if node is Tree and node.label() == "nullable" { node = node.children().[0]; }
+    name = field_spelling(view.spelling(parts.[1])).to_string();
+    return FieldAccess{view.typ(), name, slot, declared, view.erased(node)};
+}

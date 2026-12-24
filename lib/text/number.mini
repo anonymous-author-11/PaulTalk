@@ -1,0 +1,97 @@
+import ascii, number_native;
+
+no_export number_native, native_address;
+
+extern def native_address(memory : Buffer[u8]) -> i64
+
+// Return two's-complement bits after checking the destination range.
+def parse_integer(bytes : Buffer[u8], size : i32, radix : i32, bits : i32, signed : bool) -> u128? {
+    if radix < 2 or radix > 36 { return nil; }
+    if bits < 1 or bits > 128 { return nil; }
+    if size == 0 { return nil; }
+    byte = bytes.[0];
+    negative = byte == 45;
+    if negative and not signed { return nil; }
+    start = 0;
+    if negative or byte == 43 { start = 1; }
+    if start == size { return nil; }
+    limit = u128.max() >> ((128 - bits) as u128);
+    if signed { limit = limit >> 1; }
+    if negative { limit = limit + 1; }
+    base = radix as u128;
+    cutoff = limit / base;
+    last = limit % base;
+    value = 0 as u128;
+    while start < size {
+        digit = ASCII.digit_value(bytes.[start] as i32, radix);
+        if digit < 0 { return nil; }
+        next = digit as u128;
+        if value > cutoff or (value == cutoff and next > last) { return nil; }
+        value = value * base + next;
+        start = start + 1;
+    }
+    if negative { return (0) - value; }
+    return value;
+}
+
+// The native parser needs a terminator. Validate decimal syntax before calling it,
+// so whitespace, hex floats, infinity, NaN, and embedded NULs cannot slip through.
+class Decimal {
+    @bytes : Buffer[u8]
+    @count : i32
+    @nonzero : bool
+
+    def init(@bytes : Buffer[u8], @count : i32) {
+        @nonzero = false;
+    }
+
+    def digits(start : i32, significand : bool) -> i32 {
+        i = start;
+        while i < @count {
+            byte = @bytes.[i];
+            if byte < 48 or byte > 57 { break; }
+            if significand and byte != 48 { @nonzero = true; }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    def sign(start : i32) -> i32 {
+        byte = @bytes.[start];
+        if byte == 43 or byte == 45 { return start + 1; }
+        return start;
+    }
+
+    def validate() -> bool {
+        start = self.sign(0);
+        i = self.digits(start, true);
+        digits = i - start;
+        if @bytes.[i] == 46 {
+            start = i + 1;
+            i = self.digits(start, true);
+            digits = digits + i - start;
+        }
+        if digits == 0 { return false; }
+        if @bytes.[i] == 101 or @bytes.[i] == 69 {
+            start = self.sign(i + 1);
+            i = self.digits(start, false);
+            if i == start { return false; }
+        }
+        return i == @count;
+    }
+
+    def parse(single : bool) -> f64? {
+        if not self.validate() { return nil; }
+        locale = number_locale();
+        if native_address(locale) == 0 { return nil; }
+        end = Buffer[Buffer[u8]]{1};
+        value = 0.0;
+        if single { value = read_f32(@bytes, end, locale) as f64; }
+        else { value = read_f64(@bytes, end, locale); }
+        free_number_locale(locale);
+        if native_address(end.[0]) != native_address(@bytes) + @count { return nil; }
+        if value > f64.max() or value < f64.min() { return nil; }
+        if value == 0.0 and @nonzero { return nil; }
+        return value;
+    }
+}

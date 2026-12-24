@@ -1,0 +1,4 @@
+import facade, common;
+
+box = Box{};
+value();

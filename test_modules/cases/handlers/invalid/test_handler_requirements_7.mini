@@ -1,0 +1,1 @@
+class Bad { abstract def bad(cont : Coro) }

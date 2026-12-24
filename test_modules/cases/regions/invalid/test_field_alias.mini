@@ -1,0 +1,12 @@
+class Item { def init() {} }
+
+class Record {
+    @left : Item
+    @right : Item
+
+    def init() {
+        item = Item{};
+        @left = item;
+        @right = item;
+    }
+}

@@ -1,0 +1,28 @@
+import io;
+
+def keep(input : Buffer[i32]) -> Buffer[i32] yields i32 {
+    yield(input.[0]);
+    return input;
+}
+
+def read_back(input : Buffer[i32]) -> i32 {
+    co = Coroutine.new(keep, input);
+    co.call();
+    co.call();
+    result = co.result();
+    if result is Buffer[i32] { return result.[0]; }
+    return 0;
+}
+
+input = Buffer[i32]{1};
+input.[0] = 77;
+IO.print(read_back(input));
+co = Coroutine.new(keep, input);
+IO.print(co.call());
+input.[0] = 88;
+co.call();
+result = co.result();
+other = Buffer[i32]{1};
+other.[0] = 99;
+IO.print(other.[0]);
+if result is Buffer[i32] { IO.print(result.[0]); }

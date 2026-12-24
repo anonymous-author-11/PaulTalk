@@ -1,0 +1,55 @@
+import file_system, io, queue_scheduler;
+
+FileSystem.write("artifact", "old");
+temporary = TempDir{"."};
+taking work = temporary {
+    FileSystem.rename(Path{"link"}, work.path().join("link"));
+    taking other = TempDir{Path{"."}} {
+        IO.print(work.path().to_string() != other.path().to_string());
+    }
+    FileSystem.create_dir(work.path().join("nested"));
+    staged = work.path().join("nested/output").to_string();
+    taking file = File{staged, "xb+"} {
+        file.writer().write_from("new".bytes());
+        IO.print(file.read());
+    }
+    begin {
+        taking duplicate = File{staged, "x"} { IO.print("unexpected create"); }
+    } with err (e : Exception) => { IO.print(e is FSErr); };
+    IO.print(FileSystem.read(staged));
+    begin FileSystem.rename(staged, "absent/output") with err (e : Exception) => {
+        IO.print(e is FSErr);
+    };
+    IO.print(FileSystem.read("artifact"));
+    FileSystem.rename(staged, "artifact");
+    IO.print(FileSystem.read("artifact"));
+    FileSystem.write(work.path().join("unused"), "discard");
+}
+IO.print(not FileSystem.exists(temporary.path()));
+temporary.release();
+IO.print(FileSystem.read("artifact"));
+
+failed = TempDir{"."};
+begin {
+    taking work = failed {
+        FileSystem.write(work.path().join("partial"), "discard");
+        err.raise("stop");
+    }
+} with err (e : Exception) => { IO.print("caught"); };
+IO.print(not FileSystem.exists(failed.path()));
+
+cancelled = TempDir{"."};
+taking queue = QueueScheduler{} {
+    begin {
+        taking work = cancelled {
+            FileSystem.write(work.path().join("partial"), "discard");
+            sched.yield();
+            IO.print("unexpected resume");
+        }
+    } with sched queue;
+    IO.print(FileSystem.exists(cancelled.path()));
+    queue.cancel();
+}
+IO.print(not FileSystem.exists(cancelled.path()));
+FileSystem.remove("artifact");
+IO.print(FileSystem.read("outside/keep"));

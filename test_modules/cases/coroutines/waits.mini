@@ -1,0 +1,24 @@
+import io.loop, io.notifier;
+
+extern def argc() -> i32 ~> no_alias
+
+// Complete on the first poll. Reuse the same condition so the only thing
+// growing between runs is the number of waits on one coroutine.
+class Tick extends Notifier {
+
+    def init()
+    def attach(port : i64) -> bool { return false; }
+    def ready() -> bool { return true; }
+    def wait() {}
+
+}
+
+def repeat() {
+    tick = Tick{};
+    for i in 0..(16 * argc()) { sched.wait(tick); }
+}
+
+taking loop = EventLoop{} {
+    begin loop.add(Coro{repeat}) with sched loop;
+    print(loop.run());
+}

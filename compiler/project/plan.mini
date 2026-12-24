@@ -1,0 +1,126 @@
+import project.jobs, project.cache, project.request, project.link_inputs;
+import file_system;
+
+class BuildPlan {
+    @inputs : LinkInputs
+    @pending : ModuleBatch
+    getters @inputs, @pending
+
+    def init(@inputs : LinkInputs, @pending : ModuleBatch) {}
+
+}
+
+class PlanBuilder {
+    @cache : ModuleCache
+    @files : Array[CompiledModule]
+    @pending : ModuleBatch
+    getters @files, @cache
+
+    def init(@cache : ModuleCache, count : i32) {
+        @files = Array{count};
+        @pending = ModuleBatch{};
+    }
+    def take() -> ModuleBatch {
+        batch = @pending;
+        @pending = ModuleBatch{};
+        return batch;
+    }
+    def include(id : String, source : SourceFile, main : bool, groups : Array[RoutineRange]) {
+        for (index, bodies) in groups.enumerate() {
+            part = ModulePart{source, id, main and bodies.declarations(), bodies};
+            part.profile() = @cache.compiler().watches(source);
+            output = @cache.entry(part, index);
+            @files.append(output);
+            if not output.ready() { @pending.add(ModuleJob{part, output}); }
+        }
+    }
+
+    def reuse(files : Indexed[CompiledModule], start : i32, count : i32) {
+        for i in start..(start + count) { @files.append(files.[i]); }
+    }
+
+    // Discovery starts with the entry source, and its declarations own main.
+    def finish() -> BuildPlan {
+        inputs = LinkInputs{@files, nil};
+        return BuildPlan{inputs, @pending};
+    }
+}
+
+// Start with the entry and the runtime's implicit dependencies. Every
+// completed range names the modules that actually supplied declarations.
+// Follow those names to a fixed point, including when the range was cached.
+class BuildSchedule {
+    @builder : PlanBuilder
+    @project : SourceProject
+    @debug : bool
+    @modules : Array[String]
+    @seen : Set[String]
+    @next : i32
+    @processed : i32
+    getters @modules, @debug
+
+    def init(cache : ModuleCache, @project : SourceProject, @debug : bool) {
+        count = @project.paths().size();
+        @builder = PlanBuilder{cache, count};
+        @modules = Array{count};
+        @seen = SwissSet{};
+        (@next, @processed) = (0, 0);
+    }
+    def start() {
+        for path in @project.paths() {
+            id = escape_symbol(@project.name(path));
+            if @modules.is_empty() or @project.implicit(id) { self.require(id); }
+        }
+    } ~> all_alias
+    def require(id : String) {
+        if @seen.insert(id) { @modules.append(id); }
+    }
+    def pending() -> ModuleBatch {
+        // Check the entry before compiling its dependencies. A mistake in a
+        // new program should not require building the whole prelude first.
+        if @next == 0 {
+            self.schedule();
+            entry = @builder.take();
+            if not entry.jobs().is_empty() { return entry; }
+        }
+        while @next < @modules.size() or @processed < @builder.files().size() {
+            // The completed batch can name dependencies that are invisible in
+            // signatures. Include them before splitting the next batch.
+            self.follow();
+            while @next < @modules.size() { self.schedule(); }
+            batch = @builder.take();
+            if not batch.jobs().is_empty() { return batch; }
+        }
+        return ModuleBatch{};
+    }
+    def schedule() {
+        id = @modules.[@next];
+        source = @project.source(id);
+        split = ModulePart.split(@debug, source);
+        summary = @project.interface(id);
+        @builder.include(id, source, @next == 0, summary.ranges(split));
+        @next = @next + 1;
+        if not @project.implicit(id) { self.types(id, summary.references()); }
+    } ~> all_alias
+    def types(id : String, refs : LookupTerms) {
+        graph = @project.files().graph();
+        for name in refs.types().split(" ") {
+            if name.is_empty() or name.contains(".") { continue; }
+            found = graph.origin(id, name.to_string());
+            if found is Origin { self.require(found.module()); }
+        }
+    }
+    def follow() {
+        files = @builder.files();
+        while @processed < files.size() {
+            text = files.[@processed].references();
+            @processed = @processed + 1;
+            if text.is_empty() { continue; }
+            for name in text.split("\0") { self.require(name.to_string()); }
+        }
+    } ~> all_alias
+
+    def finish() -> BuildPlan { return @builder.finish(); }
+    def cache() -> ModuleCache { return @builder.cache(); }
+
+}

@@ -1,0 +1,12 @@
+import swiss, io;
+
+flags = SwissSet[bool]{};
+IO.print(flags.insert(false) and flags.insert(true));
+IO.print(not flags.insert(false) and flags.size() == 2);
+removed = flags.remove(false);
+IO.print(removed is bool and not removed and flags.contains(true));
+scores = SwissMap[bool, i32]{};
+scores.[false] = 3;
+scores.[true] = 7;
+IO.print(scores.[false] + scores.[true]);
+IO.print([false, true] == [false, true] and [false] != [true]);

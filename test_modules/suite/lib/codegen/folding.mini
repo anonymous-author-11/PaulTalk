@@ -1,0 +1,64 @@
+import optimized;
+
+// All operations other than printing the results should fold away.
+class PrintOnly extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        self.check_print(body);
+    }
+    def check_print(body : FunctionBody) {
+        body.only_print(true);
+        body.exclude("alloca ");
+    } ~> no_alias
+}
+
+class TypeCache extends PrintOnly {
+    def inspect(test : Test, body : FunctionBody) {
+        self.check_print(body);
+        body.exclude("@_type_cache_");
+    }
+}
+
+class IntegerTypes extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        body.only_print(true);
+    }
+}
+
+class Constant extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        self.check_constant(body);
+    }
+    def check_constant(body : FunctionBody) {
+        body.limit(2);
+        body.only_print(false);
+        body.constant(@expected into i32);
+    } ~> no_alias
+}
+
+class Comparison extends Constant {
+    def inspect(test : Test, body : FunctionBody) {
+        self.check_constant(body);
+        body.exclude("alloca ");
+        body.exclude("@region_boundary");
+    }
+}
+
+class ArraySum extends Constant {
+
+    def binary_limit() -> i32 { return 36 * 1024; }
+
+}
+
+class HelloWorld extends Codegen {
+
+    def binary_limit() -> i32 { return 16 * 1024; }
+
+    def inspect(test : Test, body : FunctionBody) {
+        body.limit(8);
+        body.forbid_allocations();
+        body.forbid("copy_buffer");
+        for prefix in ["llvm.memcpy", "llvm.memmove", "memcpy", "memmove"] {
+            body.forbid_prefix(prefix);
+        }
+    }
+}

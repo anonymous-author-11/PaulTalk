@@ -1,0 +1,83 @@
+import socket, native, watcher.SocketWatcher, io.event_native, io.event_state;
+
+// Fixed readiness slots. One waiting continuation is resumed when any enabled slot is ready.
+class Selector extends SocketWatcher {
+    @data : Buffer[i64]
+    @size : i32
+    @events : Buffer[i64]
+    @pending : Buffer[i64]
+    @dirty : bool
+
+    getter @size
+
+    def init(@size : i32) {
+        if @size < 1 { err.raise("Selector requires at least one slot." into IOError); }
+        @data = poll_buffer(@size);
+        @events = Buffer{@size};
+        @pending = Buffer{@size};
+        @port = 0;
+        @dirty = false;
+        for i in 0..@size {
+            poll_set(@data, i, -1, false);
+            @events.[i] = 0;
+            @pending.[i] = 0;
+        }
+    }
+
+    def check(index : i32) {
+        if index < 0 or index >= @size { err.raise("Selector slot out of bounds." into IOError); }
+    }
+
+    def set(index : i32, socket : Socket, writing : bool) {
+        self.check(index);
+        poll_set(@data, index, socket.native_handle(), writing);
+        @events.[index] = socket.native_event();
+        @dirty = true;
+    } ~> no_alias
+
+    def clear(index : i32) {
+        self.check(index);
+        poll_set(@data, index, -1, false);
+        @events.[index] = 0;
+        @dirty = true;
+    }
+
+    def ready(index : i32) -> bool {
+        self.check(index);
+        return poll_ready(@data, index);
+    }
+
+    def signalled() -> bool {
+        for i in 0..@size {
+            if @pending.[i] == 0 { continue; }
+            if event_request_ready(@pending.[i]) { @dirty = true; }
+        }
+        return @dirty;
+    }
+
+    def watch(port : i64) {
+        count = 0;
+        for i in 0..@size {
+            handle = poll_handle(@data, i);
+            if handle == (-1) { continue; }
+            socket_event_reset(handle, @events.[i]);
+            @pending.[i] = event_watch_start(port, @events.[i], poll_writing(@data, i));
+            count = count + 1;
+        }
+        if count == 0 { err.raise("Cannot await a selector with no enabled slots." into IOError); }
+    }
+
+    def detach() {
+        for i in 0..@size {
+            if @pending.[i] == 0 { continue; }
+            event_watch_close(@pending.[i]);
+            @pending.[i] = 0;
+        }
+        @port = 0;
+        @dirty = false;
+    }
+
+    // Error and hangup events also wake a slot; the retried socket operation reports them.
+    def wait(timeout : i32) -> i32 { return poll_wait(@data, @size, timeout); }
+
+}

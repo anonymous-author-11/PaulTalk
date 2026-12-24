@@ -1,0 +1,15 @@
+class Parent {
+    @n : i32
+
+    def init(@n : i32)
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+    def reset() { @n = 0; }
+
+}

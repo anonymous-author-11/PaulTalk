@@ -1,0 +1,180 @@
+import signature, syntax.relations;
+
+class AliasFreeFunction extends Signature {
+
+    def independent_inputs() -> bool { return true; }
+    def allocates_buffer() -> bool { return @result is BufferType; }
+
+}
+
+// Explicit effects describe what the call can retain in its result or inputs.
+class EffectFunction extends Signature {
+    @effects : RegionRules
+    getter @effects
+
+    def init(fn : Signature, @effects : RegionRules) {
+        (@name, @symbol, @params, @result) = (fn.name(), fn.symbol(), fn.params(), fn.result());
+    } ~> { @name == fn.name, @symbol == fn.symbol, @params == fn.params, @result == fn.result }
+
+    def independent_inputs() -> bool { return false; }
+
+    def parameter(name : String) -> i32? {
+        return @params.find_index(name, (p : Variable, key : String) => { p.name() == key; });
+    }
+
+    // The caller can choose storage for the record while checking the
+    // lifetime of each input borrowed through a field.
+    def borrows_in_fields() -> bool {
+        if @result is not NamedType { return false; }
+        for rule in @effects {
+            if rule.left() == "ret" or rule.right() == "ret" { return false; }
+            if not rule.involves("ret") { return false; }
+        }
+        return not @effects.is_empty();
+    }
+
+    // A result with only retention edges can also construct its own fields.
+    def retains_in_fields() -> bool {
+        retained = false;
+        for rule in @effects {
+            if not rule.involves("ret") { continue; }
+            if rule is not Retention or not rule.left().starts_with("ret.") { return false; }
+            retained = true;
+        }
+        return retained;
+    }
+
+    def uniform_result() -> bool {
+        if @effects.size() != 1 { return false; }
+        law = @effects.[0];
+        return law is SharedStorage and law.left() == "ret" and law.right() == "ret";
+    }
+
+    def buffer_source() -> String? {
+        if @result is not BufferType or @effects.size() != 1 { return nil; }
+        edge = @effects.[0];
+        if edge is Equality { return edge.other("ret"); }
+        return nil;
+    }
+
+    def captures_handlers_only() -> bool {
+        channels = effective_handlers(self.handlers());
+        for rule in @effects {
+            if rule is not Retention or rule.left() != "cont" { return false; }
+            if handler_index(channels, rule.right()) is Nil { return false; }
+        }
+        return true;
+    }
+
+    def allocates_buffer() -> bool {
+        if @result is not BufferType { return false; }
+        for edge in @effects { if edge is not Retention or edge.left() != "ret" { return false; } }
+        return true;
+    }
+
+    def continuation_owner() -> String? {
+        owner : String? = nil;
+        handlers = effective_handlers(self.handlers());
+        for edge in @effects {
+            source = edge.left();
+            if edge.right() != "cont" and (edge is not Equality or source != "cont") { continue; }
+            if edge.right() != "cont" { source = edge.right(); }
+            if source == "cont" { continue; }
+            if handler_index(handlers, source) is Nil { return nil; }
+            if owner is String and owner != source { err.raise("Two continuation owners."); }
+            owner = source;
+        }
+        return owner;
+    }
+
+}
+
+class CoroFactory extends EffectFunction {
+
+    def captures() -> CoroContract { return CoroContract{@params, @handlers, @effects}; }
+
+}
+
+class CoroContract {
+    @params : Locals
+    @handlers : Handlers?
+    @effects : RegionRules
+    getters @params, @effects
+
+    def init(@params : Locals, @handlers : Handlers?, @effects : RegionRules) {}
+
+    def owner() -> HandlerType? {
+        handlers = effective_handlers(@handlers);
+        for edge in @effects {
+            name = edge.left();
+            if edge is Equality and name == "ret" { name = edge.right(); }
+            else { if edge.right() != "ret" { continue; } }
+            i = handler_index(handlers, name);
+            if i is i32 { return handlers.get(i); }
+        }
+        return nil;
+    }
+}
+
+class BorrowedBuffer extends EffectFunction {
+
+    def independent_inputs() -> bool { return true; }
+
+}
+
+class BorrowedFunction extends Signature {
+    @backing : i32
+
+    def init(fn : Signature, @backing : i32) {
+        (@name, @symbol, @params, @result) = (fn.name(), fn.symbol(), fn.params(), fn.result());
+    } ~> { @name == fn.name, @symbol == fn.symbol, @params == fn.params, @result == fn.result }
+
+    def supports_result() -> bool { return true; }
+    def independent_inputs() -> bool { return true; }
+    def borrowed_input() -> i32? { return @backing; }
+
+}
+
+class ExternalFunction extends Signature {
+
+    def allocates_buffer() -> bool { return false; }
+    def accepts_null_buffer() -> bool { return true; }
+
+    def supports_result() -> bool {
+        return @result is BufferType or reference_result(@result) or scalar_result(@result);
+    }
+}
+
+class IndependentExternal extends ExternalFunction {
+
+    def independent_inputs() -> bool { return true; }
+
+}
+
+class BorrowedExternal extends ExternalFunction {
+    @backing : i32
+
+    def independent_inputs() -> bool { return true; }
+    def borrowed_input() -> i32? { return @backing; }
+
+    def init(fn : ExternalFunction, @backing : i32) {
+        (@symbol, @name, @params, @result) = (fn.symbol(), fn.name(), fn.params(), fn.result());
+    } ~> { @symbol == fn.symbol, @name == fn.name, @params == fn.params, @result == fn.result }
+
+}
+
+class ViewFunction extends Signature {
+    @projection : Projection
+    getter @projection
+
+    def init(fn : Signature, @projection : Projection) {
+        (@name, @symbol, @params, @result) = (fn.name(), fn.symbol(), fn.params(), fn.result());
+    } ~> { @name == fn.name, @symbol == fn.symbol, @params == fn.params, @result == fn.result }
+
+    def independent_inputs() -> bool { return false; }
+    def result_binding() -> Projection? { return @projection; }
+
+}
+
+class FieldFunction extends ViewFunction {}
+

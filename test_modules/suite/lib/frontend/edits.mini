@@ -1,0 +1,77 @@
+import runner.cases;
+
+class CycleEdit extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "42");
+        self.rename(project);
+        errors = project.rejected_edit();
+        test.contains(errors.text(), "provider.mini");
+        test.contains(errors.text(), "declared");
+    }
+    def rename(project : Project) {
+        project.replace("app.mini", "declared", "renamed");
+    } ~> all_alias
+}
+
+class ImportSignature extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "42");
+        self.widen(project);
+        errors = project.rejected_edit();
+        test.contains(errors.text(), "bridge.mini");
+        self.repair(project);
+        test.equal(project.transcript(), "57");
+    }
+    def widen(project : Project) {
+        project.replace("provider.mini", "i32", "i64");
+    } ~> all_alias
+    def repair(project : Project) {
+        project.write("provider.mini", "def number() -> i32 { return 57; }");
+    } ~> all_alias
+}
+
+class InheritedFactoryEdit extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "17");
+        self.construct(project);
+        errors = project.rejected_edit();
+        test.contains(errors.text(), "not properly initialized");
+    }
+    def construct(project : Project) {
+        project.replace("parent.mini", "return self;", "return Self{};");
+    } ~> all_alias
+}
+
+class InferredImport extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "17");
+        self.add_method(project);
+        test.equal(project.transcript(), "42");
+        self.rename(project);
+        errors = project.rejected_edit();
+        test.contains(errors.text(), "value");
+    }
+    def add_method(project : Project) {
+        project.replace("item.mini", "def value", "def other() -> i32 { return 0; } def value");
+        project.replace("item.mini", "17", "42");
+    } ~> all_alias
+    def rename(project : Project) {
+        project.replace("item.mini", "value()", "score()");
+    } ~> all_alias
+}

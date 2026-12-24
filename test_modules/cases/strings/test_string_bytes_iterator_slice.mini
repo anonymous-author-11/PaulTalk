@@ -1,0 +1,9 @@
+import std;
+
+text = "电脑abc电脑";
+it = text.bytes().iterator();
+
+for i in 0..6 { it.next(); }
+IO.print(it.byte_position());
+sub = String.from_bytes(it.slice(3));
+IO.print(sub);

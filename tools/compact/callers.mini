@@ -1,0 +1,102 @@
+import profiling.regions, declarations.signature, swiss.multimap;
+
+// The trace identifies the loop. Even a unique match in this file is only
+// a possible caller, since other modules can invoke the same routine.
+class BorrowedLoop {
+    @routine : Signature
+    @loop : Location
+    @name : String
+    getters @routine, @loop, @name
+
+    def init(@routine : Signature, @loop : Location, @name : String) {}
+
+    def key() -> String { return "${@name}@${@loop.line()}"; }
+
+    def title() -> String {
+        routine = @routine;
+        if routine is not MethodSignature { return routine.name(); }
+        owner = routine.owner_symbol().rsplit_once(".");
+        if owner is Nil { return routine.name(); }
+        return "${owner.second()}.${routine.name()}";
+    }
+    def problem() -> String {
+        return "${self.title()} receives '${@name}' from its caller.";
+    }
+    def excerpt() -> String {
+        line = @loop.line();
+        return "    ${line} | ${@loop.source().line(line).trim()}";
+    }
+    def alternatives(uses : Indexed[LocalUse]) -> String {
+        if uses.is_empty() {
+            return "    Look for a call to ${self.title()} that takes a locally created object.";
+        }
+        lines = Array[String]{uses.size()};
+        for use in uses {
+            lines.append("line ${use.call().line()} in ${use.caller()} uses '${use.name()}'");
+        }
+        return "    Possible calls in this file\n      ${"\n      ".join(lines)}";
+    }
+}
+
+class Callers {
+    @uses : MultiMap[String, LocalUse]
+    @loops : Array[BorrowedLoop]
+    getter @loops
+
+    def init() {
+        @uses = MultiMap{};
+        @loops = [];
+    }
+    def add(target : Signature, input : String, use : LocalUse) {
+        if target.symbol().is_empty() { return; }
+        @uses.add("${target.symbol()}\t${input}", use);
+    }
+    def find(loop : BorrowedLoop) -> Indexed[LocalUse] {
+        return @uses.values("${loop.routine().symbol()}\t${loop.name()}");
+    }
+    def lookup(key : String) -> BorrowedLoop? {
+        found : BorrowedLoop? = nil;
+        for loop in @loops {
+            if loop.key() != key { continue; }
+            if found is BorrowedLoop { return nil; }
+            found = loop;
+        }
+        return found;
+    }
+}
+
+class CallerAdvice {
+    @use : LocalUse
+
+    def init(@use : LocalUse) {}
+
+    def statement() -> String { return "compact ${@use.name()};"; }
+
+    def edit() -> String? {
+        call = @use.call();
+        end = call.end();
+        text = call.source().text();
+        if end == 0 or text.byte_at(end - 1) != 59 { return nil; }
+        return "${text.slice_bytes(0, end)} ${self.statement()}${text.slice_bytes_from(end)}";
+    }
+    def describe(reason : String?) -> String {
+        (caller, call) = (@use.caller(), @use.call());
+        note = "    Possible caller in this file: ${caller}\n";
+        note.extend(self.excerpt(@use.definition())).extend(self.excerpt(call));
+        note.extend("    The loop is over when the call on line ${call.line()} returns.");
+        if reason is String { return self.rejected(note, reason); }
+        note.extend("\n    The compiler accepts '${self.statement()}' there.");
+        note.extend("\n    To compact between batches, move the loop into ${caller}");
+        return note.extend(" and process one batch per call.");
+    }
+    def rejected(note : String, reason : String) -> String {
+        note.extend("\n    The compiler rejected '${self.statement()}' after that call.");
+        note.extend("\n      ${reason}");
+        note.extend("\n    Consider moving the loop into ${@use.caller()}. Keep shared state");
+        return note.extend("\n    in a local object and try compacting it between batches.");
+    }
+    def excerpt(site : Location) -> String {
+        line = site.line();
+        return "      ${line} | ${site.source().line(line).trim()}\n";
+    }
+}

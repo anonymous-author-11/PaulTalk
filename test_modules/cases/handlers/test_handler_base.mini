@@ -1,0 +1,28 @@
+import io;
+class Base {
+
+    def init() {}
+    def change(value : i32, continuation : Coro) { continuation.call(); }
+
+}
+class Counter extends Base {
+    @value : i32
+    getters @value
+
+    def init() { @value = 0; }
+
+    def change(value : i32, continuation : Coro) {
+        @value = value;
+        continuation.call();
+        @value = value + 1;
+    }
+}
+
+def counter() -> Base { return Counter{}; }
+
+instance = counter();
+begin {
+    update.change(42);
+    IO.print(7);
+} with update instance;
+if instance is Counter { IO.print(instance.value()); }

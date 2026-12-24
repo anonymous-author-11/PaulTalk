@@ -1,0 +1,115 @@
+import ir.emitter, array;
+
+// Each entry names a cell in the caller's output table. A missing path takes
+// the caller's root cell, as it does in the native return adapter.
+class OutputMap {
+
+    abstract def output(code : Emitter, name : String) -> String
+    def symbolic() -> bool { return false; }
+
+}
+
+class SlotMap extends OutputMap {
+    @slots : Array[i32]
+
+    def init(@slots : Array[i32]) {}
+
+    def output(code : Emitter, name : String) -> String { return self.emit(code.out(), name); }
+
+    def emit(out : IRWriter, name : String) -> String {
+        all_root = true;
+        for slot in @slots { all_root = all_root and slot == 0; }
+        if all_root {
+            out << "%${name} = \"mid.region_uniform\"(%root) : (!ptr) -> !ptr\n";
+            return "%${name}";
+        }
+        cells = Array[String]{@slots.size()};
+        for (i, slot) in @slots.enumerate() {
+            if slot == 0 { cells.append("%root"); }
+            if slot == 0 { continue; }
+            key = "${name}_${i}";
+            out << "%i_${key} = arith.constant ${slot} : i64\n";
+            out << "%p_${key} = \"mid.region_slice\"(%out, %i_${key}) : ";
+            out << "(!ptr, i64) -> !ptr\n";
+            out << "%c_${key} = \"mid.region_load\"(%p_${key}) : (!ptr) -> !ptr\n";
+            cells.append("%c_${key}");
+        }
+        out << "%${name} = \"mid.region_table\"(";
+        out.separated(cells, ", ") << ") : (";
+        out.pointer_types(cells.size());
+        out << ") -> !ptr\n";
+        return "%${name}";
+    }
+}
+
+class ReturnFrame {
+
+    abstract def emit(out : IRWriter, instance : bool)
+
+}
+
+class ProjectedReturn extends ReturnFrame {
+    @owner : String
+    @slot : i32
+
+    def init(@owner : String, @slot : i32) {}
+
+    def emit(out : IRWriter, instance : bool) {
+        code = Emitter{out, 0};
+        descriptor = describe_receiver(code, @owner, @slot);
+        out << "%object = \"mid.wrap\"(%receiver) : (" << receiver_type() << ") -> !ptr\n";
+        project_object(out, "%v${descriptor}", "%object", "%group");
+    }
+}
+
+def describe_receiver(code : Emitter, owner : String, offset : i32) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    vptr = code.next_value();
+    fat = receiver_type();
+    out << "%v${vptr} = llvm.extractvalue %receiver[0] : ${fat}\n";
+    out << "%v${id} = \"mid.self_call\"(%v${vptr}, %receiver) {bound = \"${owner}\", ";
+    out << "offset = ${offset} : i32} : (!ptr, ${fat}) -> !ptr\n";
+    return id;
+}
+
+def project_object(out : IRWriter, desc : String, object : String, table : String) {
+    out << "%width = \"mid.region_size\"(${desc}) {base = 0 : i64, minimum = 1 : i64}";
+    out << " : (!ptr) -> i64\n%twice = arith.addi %width, %width : i64\n";
+    out << "${table} = \"mid.region_group\"(%width) : (i64) -> !ptr\n";
+    out << "%cells = \"mid.region_group\"(%twice) : (i64) -> !ptr\n";
+    out << "llvm.call @ProjectStored(${desc}, ${object}, ${table}, %cells)";
+    out << " : (!ptr, !ptr, !ptr, !ptr) -> ()\n";
+}
+
+class MappedReturn extends ReturnFrame {
+    @concrete : OutputMap?
+    @declared : OutputMap?
+    @receiver : FrameReceiver
+
+    def init(@concrete : OutputMap?, @declared : OutputMap?, @receiver : FrameReceiver) {}
+
+    def emit(out : IRWriter, instance : bool) {
+        out << "%out = \"mid.region_output\"() : () -> !ptr\n";
+        out << "%root = \"mid.region_load\"(%out) : (!ptr) -> !ptr\n";
+        concrete = "%out";
+        declared = "%out";
+        first = @concrete;
+        second = @declared;
+        code = Emitter{out, 0};
+        dynamic = first is OutputMap and first.symbolic();
+        dynamic = dynamic or second is OutputMap and second.symbolic();
+        if dynamic and instance { @receiver.bind(code, "%receiver"); }
+        if dynamic and not instance {
+            out << "%self = \"mid.context_part\"(%context) {index = 3 : i32}";
+            out << " : (!ptr) -> !ptr\n";
+            out << "%params, %end = \"mid.class_parameters\"(%self)";
+            out << " : (!ptr) -> (!ptr, !ptr)\n";
+            code = DescriptorEmitter{out, 0};
+        }
+        if first is OutputMap { concrete = first.output(code, "concrete"); }
+        if second is OutputMap { declared = second.output(code, "declared"); }
+        out << "%group = \"mid.region_table\"(%root, ${concrete}, ${declared}) ";
+        out << ": (!ptr, !ptr, !ptr) -> !ptr\n";
+    }
+}

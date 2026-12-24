@@ -1,0 +1,112 @@
+import declarations.module;
+import calls.arguments;
+import types.substitution;
+
+// Function literals can refer to the enclosing routine's type parameters.
+// Each saved pointer describes a type for the lifetime of the program.
+class TypeContext {
+    @formals : Array[MethodParameter]
+    @inputs : Array[Descriptor]
+    @enclosing : Array[TypeParameter]
+    getter @formals
+
+    def init(count : i32) {
+        @formals = Array{count};
+        @inputs = Array{count};
+        @enclosing = Array{count};
+    }
+    def capture(scope : ModuleReader, param : TypeParameter, site : Tree, facts : TypeBounds?) {
+        if not mentions(site, param.name()) { return; }
+        for saved in @formals { if saved.name() == param.name() { return; } }
+        local = MethodParameter{param.name(), param.origin(), param.index()};
+        bounds = param.bounds();
+        if facts is TypeBounds { bounds = facts.bounds(param); }
+        local.bounds().extend(bounds);
+        local.bind(ContextType{param.descriptor_base(), @inputs.size()});
+        @enclosing.append(param);
+        @inputs.append(scope.descriptor(param));
+        @formals.append(local);
+    }
+    def reader(scope : ModuleReader) -> DeclarationReader {
+        return MethodDeclaration{scope, "", @formals};
+    }
+
+    def inner() -> TypeSubstitution { return CapturedTypes{@formals, @enclosing, true}; }
+    def outer() -> TypeSubstitution { return CapturedTypes{@formals, @enclosing, false}; }
+
+    def emit(code : Emitter, region : i32) -> i32 {
+        args = Array[i32]{@inputs.size() + 1};
+        args.append(region);
+        for input in @inputs { args.append(input.emit(code)); }
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"mid.capture_types\"(";
+        out.separated(args, ", ", emit_operand);
+        out << ") <{operandSegmentSizes = array<i32: 1, ${@inputs.size()}>}> : (";
+        out.pointer_types(args.size());
+        out << ") -> !ptr\n";
+        return id;
+    }
+}
+
+class CapturedTypes extends TypeSubstitution {
+    @formals : Array[MethodParameter]
+    @enclosing : Array[TypeParameter]
+    @body : Bool
+
+    def init(@formals : Array[MethodParameter], @enclosing : Array[TypeParameter], @body : Bool) {}
+
+    def parameter(typ : TypeParameter) -> TypeParameter {
+        for i in 0..@formals.size() {
+            if @formals.[i] != typ { continue; }
+            if @body { return @formals.[i]; }
+            return @enclosing.[i];
+        }
+        return typ;
+    }
+}
+
+class ContextType extends Descriptor {
+    @name : String
+    @index : i32
+    getter @name
+
+    def init(@name : String, @index : i32) {}
+
+    def emit(code : Emitter) -> i32 {
+        slot = code.next_value();
+        id = code.next_value();
+        out = code.out();
+        out << "%v${slot} = llvm.getelementptr %capture[${@index}]";
+        out << " : (!ptr) -> !ptr, !ptr\n";
+        out << "%v${id} = llvm.load %v${slot} : !ptr -> !ptr\n";
+        return id;
+    }
+}
+
+class CapturedFunction extends Result {
+    @typ : FunctionType
+    @entry : String
+    @context : TypeContext
+    @function : Signature
+    getters @typ, @function
+
+    def init(@typ : FunctionType, @entry : String, @context : TypeContext, @function : Signature) {}
+    def width() -> i32 { return 0; }
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        region = destination.region(code);
+        context = @context.emit(code, region);
+        address = code.next_value();
+        pointer = code.next_value();
+        empty = code.next_value();
+        result = code.next_value();
+        out = code.out();
+        out << "%v${address} = llvm.mlir.addressof " << @entry << " : !ptr\n";
+        out << "%v${pointer} = \"mid.trampoline\"(%v${address}, %v${context}, %v${region}) : ";
+        out << "(!ptr, !ptr, !ptr) -> !ptr\n";
+        out << "%v${empty} = llvm.mlir.undef : !llvm.struct<(ptr)>\n";
+        out << "%v${result} = llvm.insertvalue %v${pointer}, %v${empty}[0] : !llvm.struct<(ptr)>\n";
+        return result;
+    }
+}

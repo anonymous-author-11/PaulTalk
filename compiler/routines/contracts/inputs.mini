@@ -1,0 +1,118 @@
+import routines.contracts.retention, routines.storage.locals;
+
+// A reference argument names a region and a family of regions accessible
+// through its fields. Rebinding one input to another or calling an all_alias
+// method can collapse regions the caller is entitled to keep distinct.
+class InputRegions {
+    @signature : Signature
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @proof : CallRelations
+    @anchor : String?
+
+    def init(@module : ModuleReader, @signature : Signature, @bindings : LocalBindings) {
+        granted = @bindings.aliases(@signature);
+        rules = [] of RegionRelation;
+        if granted is Permissions { rules = granted.rules(); }
+        @proof = CallRelations{"self", rules};
+    } ~> all_alias
+
+    def rebind(site : Syntax, target : Variable, value : Expr) {
+        path = value.region_path();
+        if path is Nil or path == target.name() { return; }
+        if not self.external(path) { return; }
+        if @proof.permits(path, target.name(), true) { return; }
+        title = "This assignment makes regions ${path} and ${target.name()} identical.";
+        advice = Advice{};
+        @bindings.contract_note(advice, "This contract lets the caller keep the inputs separate.");
+        @module.explain(site, title, advice);
+    }
+    def external(path : String) -> bool {
+        if @signature.has_receiver() and receiver_path(path) { return true; }
+        for param in @signature.params() {
+            if path == param.name() or contains_path(param.name(), path) { return true; }
+        }
+        return false;
+    }
+    def capture(site : Syntax, effect : LocalHandler) {
+        if not effect.retains() or effect.private_storage() { return; }
+        source = effect.region_name();
+        if not self.external(source) { return; }
+        path = effect.continuation_path();
+        self.retain(site, path, source);
+        inputs = @bindings.inputs();
+        body = effect.body();
+        if inputs is Nil or body is Nil { return; }
+        refs = inputs.references();
+        for param in @signature.params() {
+            if param.typ().is_value() { continue; }
+            if not self.live(refs.named(param.name()), site, body) { continue; }
+            self.retain(site, path, param.name());
+        }
+    }
+    def live(reads : Reads, site : Syntax, body : Syntax) -> bool {
+        for use in reads {
+            if not use.inside(body) or use.token().start() < site.end() { continue; }
+            return use is not WrittenName;
+        }
+        return false;
+    }
+    def retain(site : Syntax, path : String, input : String) {
+        if @proof.permits(path, input, false) { return; }
+        @module.fail(site, "A saved continuation requires ${path} holds ${input}.");
+    }
+    def check(use : Invocation, method : MemberSignature, receiver : Expr) {
+        conflict = self.share(receiver);
+        for arg in use.call().arguments() {
+            if conflict is Equality { break; }
+            conflict = self.share(arg);
+        }
+        if conflict is Nil { return; }
+        (left, right) = (conflict.left(), conflict.right());
+        title = "Calling '${use.name()}' makes regions ${left} and ${right} identical.";
+        advice = Advice{};
+        self.origin(advice, use.receiver(), left);
+        name = "The all_alias contract";
+        site = method.contract_site();
+        if site is Nil { name = "The default contract of '${use.name()}'"; }
+        why = "${name} includes the receiver, its fields and the arguments.";
+        if contains_path(left, right) {
+            why = "${name} puts '${left}' and its fields in one region.";
+        }
+        advice.add(why, site);
+        @bindings.contract_note(advice, "This contract lets the caller keep them separate.");
+        @module.explain(use.inputs().target(), title, advice);
+    }
+    def origin(advice : Advice, value : Expr, path : String) {
+        inputs = @bindings.inputs();
+        if inputs is Nil or value is not Variable or value.name() == path { return; }
+        origin = value.region_path();
+        if origin is Nil or origin != path { return; }
+        at = inputs.source().definition(value.name());
+        if at is Location { advice.add("'${value.name()}' refers to '${path}' here.", at); }
+    }
+    def share(value : Expr) -> Equality? {
+        typ = value.typ();
+        if typ is not NamedType { return nil; }
+        path = value.region_path();
+        if path is Nil or not self.external(path) { return nil; }
+        anchor = @anchor;
+        if anchor is String and not @proof.permits(anchor, path, true) {
+            return Equality{anchor, path};
+        }
+        if anchor is Nil { @anchor = path; }
+        if @proof.shares(path, path) { return nil; }
+        if value is GetterCall and self.shared_field(value, path) { return nil; }
+        return @proof.unshared(@module, typ, path, path);
+    }
+    // A field's owner can group the field with all its subregions even
+    // when the enclosing routine knows the owner only through another field.
+    def shared_field(getter : GetterCall, path : String) -> bool {
+        receiver = getter.receiver();
+        (owner, root) = (receiver.typ(), receiver.region_path());
+        if owner is not NamedType or root is Nil { return false; }
+        rules = [] of RegionRelation;
+        input_relations(@module, owner, root, rules);
+        return CallRelations{root, rules}.shares(path, path);
+    }
+}

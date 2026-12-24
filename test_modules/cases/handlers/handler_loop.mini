@@ -1,0 +1,99 @@
+import io;
+
+class Stepper {
+    def init() {}
+
+    def step(value : i32, continuation : Coro[i32]) {
+        continuation.call(value);
+        IO.print(-value);
+    } ~> no_alias
+
+    def stop(value : i32) { IO.print(value); } ~> no_alias
+}
+
+def depth() -> i32 uses also (level : i32) { return level; }
+
+stepper = Stepper{};
+begin {
+    total = 0;
+    scratch = Buffer[i32]{4096};
+    for i in 0..6 {
+        if i == 0 { continue; }
+        scratch.[0] = i;
+        value = 0;
+        begin {
+            value = step.step(scratch.[0]);
+            if value == 2 { continue; }
+            if value == 4 { break; }
+        } with err ErrHandler{};
+        j = 0;
+        while j < 3 {
+            j = j + 1;
+            if j == 1 { continue; }
+            if j == 3 { break; }
+            total = total + value;
+        }
+    }
+    IO.print(total);
+    IO.print(scratch.[0]);
+} with step stepper;
+IO.print(17);
+
+for round in 0..3 {
+    if round == 0 { continue; }
+    begin {
+        scratch = Buffer[i32]{4096};
+        for i in 0..5 {
+            if i == 0 { continue; }
+            scratch.[0] = i;
+            if i == 3 { step.stop(scratch.[0]); }
+            IO.print(scratch.[0]);
+        }
+        IO.print("unreachable");
+    } with step stepper;
+    IO.print(18);
+    if round == 1 { continue; }
+    break;
+}
+IO.print(19);
+
+i = 0;
+while i < 4 {
+    i = i + 1;
+    begin {
+        scratch = Buffer[i32]{4096};
+        scratch.[0] = i;
+        begin {
+            if i == 1 { continue; }
+            if i == 3 { break; }
+        } with level 3;
+        IO.print(scratch.[0]);
+        IO.print(depth());
+    } with level 2;
+    IO.print(i);
+}
+IO.print(i);
+
+begin {
+    value = nil;
+    kept = Buffer[i32]{1};
+    while true {
+        begin {
+            value = 42;
+            kept = Buffer[i32]{64};
+            kept.[0] = 17;
+            break;
+        } with level 4;
+    }
+    IO.print(value);
+    IO.print(kept.[0]);
+    IO.print(depth());
+    begin {
+        for j in 0..3 {
+            if j == 0 { continue; }
+            break;
+        }
+        IO.print(depth());
+    } with level 5;
+    IO.print(depth());
+} with level 1;

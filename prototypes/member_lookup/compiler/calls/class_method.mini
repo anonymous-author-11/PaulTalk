@@ -1,0 +1,135 @@
+import calls.method;
+import ir.buffer.unwrap_operand;
+import frames.inputs.cells;
+
+class CalledClass extends Descriptor {
+    @bound : String
+    getter @bound
+
+    abstract def allocate(code : Emitter, descriptor : i32) -> i32
+
+}
+
+class NamedClass extends CalledClass {
+    @info : Descriptor
+
+    def init(@bound : String, @info : Descriptor) {}
+    def name() -> String { return @info.name(); }
+    def emit(code : Emitter) -> i32 { return @info.emit(code); }
+    def for_allocation(code : Emitter) -> i32 { return @info.for_allocation(code); }
+    def call_view(code : Emitter, stable : i32) -> i32 { return @info.call_view(code, stable); }
+
+    def allocate(code : Emitter, descriptor : i32) -> i32 {
+        id = code.next_value();
+        out = code.out();
+        fat = receiver_type();
+        out << "%allocated${id} = func.call @\"_allocate_self_${@bound}\"(%v${descriptor}) : ";
+        out << "(!ptr) -> " << fat << "\n";
+        out << "%class${id} = llvm.mlir.addressof @\"${@bound}\" : !ptr\n";
+        out << "%v${id} = llvm.insertvalue %class${id}, %allocated${id}[0] : ${fat}\n";
+        return id;
+    }
+}
+
+class CurrentClass extends CalledClass {
+    @offset : i32
+    @instance : Bool
+
+    def init(@bound : String, @offset : i32, @instance : Bool) {}
+
+    def name() -> String { return "Self_${@bound}"; }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        out = code.out();
+        if not @instance {
+            out << "%v${id} = \"mid.context_part\"(%context) {index = 3 : i32} ";
+            out << ": (!ptr) -> !ptr\n";
+            return id;
+        }
+        vptr = code.next_value();
+        fat = receiver_type();
+        out << "%v${vptr} = llvm.extractvalue %receiver[0] : ${fat}\n";
+        out << "%v${id} = \"mid.self_call\"(%v${vptr}, %receiver) {bound = \"${@bound}\", ";
+        out << "offset = ${@offset} : i32} : (!ptr, ${fat}) -> !ptr\n";
+        return id;
+    }
+    def allocate(code : Emitter, descriptor : i32) -> i32 {
+        vptr = code.next_value();
+        id = code.next_value();
+        out = code.out();
+        out << "%v${vptr} = llvm.load %v${descriptor} : !ptr -> !ptr\n";
+        out << "%v${id} = \"mid.self_call\"(%v${vptr}, %v${descriptor}) {bound = \"${@bound}\", ";
+        out << "offset = ${@offset - 1} : i32} : (!ptr, !ptr) -> " << receiver_type();
+        out << "\n";
+        return id;
+    }
+}
+
+class ClassCall extends Result {
+    @owner : CalledClass
+    @slot : MethodSlot
+    @args : Array[Argument]
+    @typ : ValueType
+    @cells : ArgumentCells?
+    @independent : Bool
+    @fresh : Bool
+    @storage : Destination?
+    getters @typ, @independent, @storage, @fresh, @slot
+    setter @storage
+
+    def init(@owner : CalledClass, @slot : MethodSlot, @args : Array[Argument], @typ : ValueType) {
+        @independent = false;
+        @fresh = false;
+    }
+
+    def width() -> i32 { return @typ.width(); }
+
+    def project(cells : ArgumentCells, uniform : Destination?) {
+        (@cells, @storage) = (cells, uniform);
+    }
+
+    def independent_result() { @independent = true; }
+    def own_result() { @fresh = true; }
+
+    def owns_storage() -> Bool {
+        if not @fresh or @cells is ArgumentCells { return false; }
+        if @independent { return true; }
+        for arg in @args { if not argument_type(arg).is_value() { return false; } }
+        return true;
+    }
+
+    def emit_at(code : Emitter, dest : Destination) -> i32 {
+        args = Operands{code, @slot, @args};
+        types = descriptor_array(code, args.types());
+        bound = @owner.emit(code);
+        // Dispatch and the class parameter table are consumed during the call.
+        // Only Self itself can escape and needs the persistent descriptor.
+        view = @owner.call_view(code, bound);
+        params = code.next_value();
+        end = code.next_value();
+        context = code.next_value();
+        out = code.out();
+        out << "%v${params}, %v${end} = \"mid.class_parameters\"(%v${view}) ";
+        out << ": (!ptr) -> (!ptr, !ptr)\n";
+        out << "%v${context} = \"mid.class_context\"(%v${types}, %v${params}, ";
+        out << "%v${end}, %v${bound}) ";
+        out << ": (!ptr, !ptr, !ptr, !ptr) -> !ptr\n";
+        site = ClassSite{code, view, context, @owner.bound()};
+        group : i32? = nil;
+        layout = @cells;
+        if layout is ArgumentCells { group = layout.group(code, dest, args.values()); }
+        else { group = dest.group(code); }
+        frame = 0;
+        if group is i32 { frame = install_output(code, group); }
+        else { code.read_output(); }
+        result = site.call(@slot, args, false);
+        if group is i32 { restore_output(code, frame); }
+        args.temps().release(code);
+        if @typ is TypeParameter and @slot.signature().result() is NamedType {
+            packed = wrap_operand(code, result, receiver_type());
+            return unwrap_operand(code, packed, @typ.ir_type());
+        }
+        return result;
+    }
+}

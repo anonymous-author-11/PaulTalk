@@ -1,0 +1,30 @@
+class Copies {
+
+    def Self.copy[T](target : Buffer[T], source : Buffer[T]) { target.copy_from(source, 0, 0, 4); }
+
+}
+source = Buffer[i32]{4};
+target = Buffer[i32]{4};
+for i in 0..4 { source.[i] = i + 1; }
+Copies.copy(target, source);
+target.copy_from(target, 0, 1, 3);
+for i in 0..4 { print(target.[i]); }
+source.copy_from(source, 1, 0, 3);
+source.copy_from(target, 0, 0, 0);
+for i in 0..4 { print(source.[i]); }
+class Item {
+    @value : i32
+
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+def make() -> Buffer[Item] {
+    items = Buffer[Item]{4};
+    saved = Buffer[Item]{4};
+    for i in 0..4 { items.[i] = Item{i}; }
+    Copies.copy(saved, items);
+    return saved;
+}
+print(make().[3].value());

@@ -1,0 +1,337 @@
+import routines.contracts.field_parameters;
+import routines.contracts.projections;
+
+// A fresh receiver can keep inputs until the end of its sole call. A field
+// tied to an initializer argument could expose those inputs to its caller.
+def private_effects(m : ModuleReader, typ : NamedType, fn : Signature, arms : Signatures) -> Bool {
+    aliases = [] of RegionRelation;
+    input_relations(m, typ, "self", aliases);
+    for method in contracts(m, arms) {
+        if not scalar_result(method.result()) { return false; }
+        node = method.source();
+        if node is not Tree or node.label() != "method" { return false; }
+        decl = MethodDecl{node};
+        clause = decl.contract();
+        if clause is Tree and clause.label() == "additive_contract" { return false; }
+        rules = RegionClause{m, decl.term(m)}.rules();
+        if rules is Nil { return false; }
+        for edge in rules {
+            if edge is not Retention or not edge.left().starts_with("@") { return false; }
+            if exposed_field(aliases, fn, edge.left()) { return false; }
+        }
+    }
+    return true;
+}
+
+def exposed_field(aliases : RegionRules, init : Signature, field : String) -> Bool {
+    receiver = CallRelations{"self", aliases};
+    dest = receiver.path(field);
+    for arg in init.params() {
+        if arg.typ().is_value() { continue; }
+        source = receiver.path(arg.name());
+        if receiver.permits(source, dest, false) { return true; }
+    }
+    return false;
+}
+
+
+// A freshly constructed receiver can keep inputs in its own fields while it
+// builds a result. A field reachable through a constructor argument is public.
+class RetainedFields {
+    @aliases : RegionRules
+    @initializer : Signature
+    @fields : Array[String]
+    getter @fields
+
+    def init(@aliases : RegionRules, @initializer : Signature) { @fields = []; }
+
+    def accepts(rules : RegionRules) -> Bool {
+        for edge in rules {
+            if edge is not Retention { return false; }
+            if edge.left() == "ret" and receiver_path(edge.right()) { continue; }
+            field = edge.left();
+            if not field.starts_with("@") { return false; }
+            if exposed_field(@aliases, @initializer, field) { return false; }
+            @fields.append(field);
+        }
+        return true;
+    }
+}
+
+def class_bindings(scope : ModuleReader, cls : ClassDef) -> BindingRules {
+    clauses = cls.node().children().[7];
+    empty = clauses is Tree and clauses.label() == "no_class_regions";
+    aliases = [] of RegionRelation;
+    bindings = [] of RegionRelation;
+    if empty and cls.bases().is_empty() { return BindingRules{bindings, aliases}; }
+    for view in scope.specialization(cls.typ()).views().values() {
+        node = view.node().children().[7];
+        if node is Tree and node.label() == "no_class_regions" { continue; }
+        block = view.tree(node, "class_regions").children().[1];
+        terms = view.tree(view.inner(block), "relations").children().[1];
+        list = view.tree(terms, "some_relations").children().[0];
+        for rule in view.comma_list(list, "one_relation", "more_relations") {
+            holds = rule is Tree and (rule.label() == "holds" or rule.label() == "many_hold");
+            group = rule is Tree and rule.label() == "alias_group";
+            if group and rule is Tree { check_group_names(view, rule); }
+            if (holds or group) and rule is Tree { append_relation(view, rule, aliases); }
+            else { bind_paths(view, rule, aliases, bindings); }
+        }
+    }
+    ClassRegions{aliases}.bind(scope, cls, bindings);
+    return BindingRules{bindings, aliases};
+}
+
+def bind_paths(view : ClassScope, rule : Syntax, aliases : RegionRules, invariants : RegionRules) {
+    paths = equal_paths(view, rule);
+    for i in 1..paths.size() {
+        edge = region_equality(view, paths.[i - 1], paths.[i]);
+        aliases.append(edge);
+        if edge.left().starts_with("$") or edge.right().starts_with("$") { continue; }
+        invariants.append(edge);
+    }
+}
+
+def check_group_names(view : ClassScope, rule : Tree) {
+    for name in region_side(view, rule.children().[1]) {
+        if not name.starts_with("@") { view.fail(rule, "Expected a grouped field."); }
+    }
+}
+
+class BindingRules {
+    @deferred : Bool
+    @invariants : RegionRules
+    @allowed : RegionRules
+    @locals : Set[String]
+    @expanded : Set[String]
+    @elements : Map[String, String]?
+    getters @invariants, @allowed, @locals, @deferred
+
+    def init(@invariants : RegionRules, @allowed : RegionRules) {
+        @deferred = false;
+        @locals = SwissSet{};
+        @expanded = SwissSet{};
+    }
+
+    def require_proof() { @deferred = true; }
+
+    def include(scope : ModuleReader, field : String, typ : NamedType) {
+        if @expanded.insert(field) { input_relations(scope, typ, field, @allowed); }
+    }
+    def element(path : String, owner : String) {
+        elements = @elements;
+        if elements is Nil { elements = SwissMap[String, String]{}; }
+        elements.[path] = owner;
+        @elements = elements;
+        @allowed.append(Retention{owner, path});
+    }
+    def permits_elements(scope : ModuleReader, left : String, right : String) -> Bool {
+        elements = @elements;
+        if elements is Nil { return false; }
+        dot = left.index_of(".");
+        if dot is Nil { return false; }
+        dest = elements.get(left.slice_bytes(0, dot).to_string());
+        source = elements.get(right);
+        if dest is Nil or source is Nil { return false; }
+        if not CallRelations{"self", @allowed}.permits(dest, source, false) { return false; }
+        view = ContractView{scope};
+        view.hide(@locals);
+        return view.produces(@allowed, [Retention{left, right}] of RegionRelation);
+    }
+
+    def with_method(method : RegionRules) -> BindingRules {
+        allowed = method.copy();
+        allowed.extend(@allowed);
+        return BindingRules{@invariants, allowed};
+    }
+}
+
+class ElementRelations extends CallRelations {
+    @bindings : BindingRules
+    @module : ModuleReader
+    @caller : Signature?
+
+    def init(@receiver : String, @bindings : BindingRules, @module : ModuleReader) {
+        @allowed = @bindings.allowed();
+        @inputs = SwissMap{};
+    } ~> { @allowed == @bindings.allowed }
+
+    def confined(caller : Signature) { @caller = caller; } ~> { @caller == caller }
+
+    def retains(left : String, right : String) -> Bool {
+        caller = @caller;
+        if @bindings.permits_elements(@module, left, right) { return true; }
+        if caller is Nil { return false; }
+        if left != @receiver and not contains_path(@receiver, left) { return false; }
+        borrowed = caller_holds(caller, self, right);
+        if borrowed { @bindings.allowed().append(Retention{left, right}); }
+        return borrowed;
+    }
+}
+
+def check_bound_initializers(scope : ModuleReader, cls : ClassDef) {
+    // The caller initializes new nullable fields before entering an inherited
+    // initializer. A group confined to those fields already satisfies its declaration.
+    node = cls.node().children().[7];
+    block = scope.tree(node, "class_regions").children().[1];
+    terms = scope.tree(scope.inner(block), "relations").children().[1];
+    rules = region_relations(scope, scope.tree(terms, "some_relations").children().[0]);
+    layout = scope.selectors(cls.typ());
+    if local_regions(rules, layout, cls.typ().symbol()) { return; }
+    for method in cls.table().methods() {
+        if method.name() != "init" { continue; }
+        own = false;
+        for sig in cls.methods() { if sig.symbol() == method.symbol() { own = true; } }
+        if not own { scope.fail(cls.node(), "Unproven binding in an inherited initializer."); }
+    }
+}
+
+def local_regions(rules : RegionRules, layout : Selectors, owner : String) -> Bool {
+    for rule in rules {
+        if rule is not SharedStorage { return false; }
+        for name in [rule.left(), rule.right()] {
+            if not layout.has_field(name) or layout.field(name).owner() != owner { return false; }
+        }
+    }
+    return not rules.is_empty();
+}
+
+def method_rules(m : ModuleReader, cls : ClassDef, fn : Signature, term : Syntax) -> RegionRules {
+    if fn.name() == "init" and term is Tree and term.label() == "no_contract" {
+        parent = inherited_contract(m, cls, fn);
+        if parent is Tree { term = parent; }
+    }
+    clause = RegionClause{m, term};
+    if clause.omitted() or clause.independent() { return [] of RegionRelation; }
+    if clause.all_alias() { return default_aliases(fn); }
+    rules = clause.rules();
+    if rules is RegionRules { return OverloadContracts{m, fn, rules}.permissions(cls); }
+    m.fail(term, "Expected explicit method region relations.");
+}
+
+// Callers of an overload family already account for the effects of all arms.
+// An arm may use a sibling's extra argument region only if that adds no
+// relationship between paths visible through its own signature.
+class OverloadContracts {
+    @scope : ModuleReader
+    @method : Signature
+    @allowed : RegionRules
+
+    def init(@scope : ModuleReader, @method : Signature, @allowed : RegionRules) {}
+
+    def permissions(cls : ClassDef) -> RegionRules {
+        name = @method.name();
+        arity = @method.params().size();
+        if name == "init" or not @method.has_receiver() or arity == 0 { return @allowed; }
+        matches = 0;
+        for sig in cls.methods() {
+            if sig.name() == name and sig.params().size() == arity { matches = matches + 1; }
+        }
+        if matches < 2 { return @allowed; }
+        @allowed = @allowed.copy();
+        layout = @scope.selectors(cls.typ());
+        for arm in MemberLookup{@scope, cls.typ()}.group(layout, name, arity) { self.include(arm); }
+        return @allowed;
+    }
+    def include(arm : MemberSignature) {
+        node = arm.source();
+        if node is not Tree { return; }
+        rules = MethodDecl{node}.regions(@scope).rules();
+        if rules is Nil { return; }
+        params = @method.params();
+        for (i, input) in arm.params().enumerate() { self.argument(params.[i], input, rules); }
+    }
+    def argument(formal : Variable, input : Variable, rules : RegionRules) {
+        (own, other) = (formal.typ(), input.typ());
+        if own is not NamedType or other is not NamedType or own == other { return; }
+        if input.name() != formal.name() { return; }
+        for edge in rules {
+            if edge is not Retention or not receiver_path(edge.left()) { continue; }
+            path = edge.right();
+            if not path.starts_with("${input.name()}.$") { continue; }
+            tail = path.remove_prefix(input.name()).to_string();
+            if @scope.specialization(own).paths().contains(tail) { continue; }
+            if not @scope.specialization(other).paths().contains(tail) { continue; }
+            view = ContractView{@scope};
+            view.hide_path(path);
+            if not view.object(input.name(), own, other) { continue; }
+            view.given(input.name(), other);
+            if view.produces(@allowed, [edge] of RegionRelation) { @allowed.append(edge); }
+        }
+    }
+}
+
+def override_permissions(m : ModuleReader, cls : ClassDef, fn : Signature, term : Syntax) -> Bool {
+    own = RegionClause{m, term}.rules();
+    if own is Nil { return false; }
+    layout = m.selectors(cls.typ());
+    views = m.specialization(cls.typ()).views();
+    key = fn.selector_key();
+    for base in cls.bases() {
+        view = views.[base.symbol()];
+        decl = declared_contract(view, layout.family(base.symbol(), key), fn);
+        if decl is Nil { continue; }
+        if is_independent(decl) { return false; }
+        inherited = RegionClause{view, decl}.rules();
+        if inherited is Nil { return false; }
+        use = RegionUse{m, view.typ(), fn.params(), fn.result()};
+        inherited = use.filter(inherited);
+        proof = CallRelations{"self", inherited};
+        opaque = m.specialization(view.typ()).paths().size() == 1;
+        covered = true;
+        for edge in own { covered = covered and covered_effect(proof, edge, opaque); }
+        if covered { continue; }
+        declared = base.declarations();
+        matched = false;
+        for (i, impl) in base.methods().enumerate() {
+            if impl.symbol() != fn.symbol() { continue; }
+            interface = ContractView{m};
+            if not interface.object("self", view.typ(), cls.typ()) { return false; }
+            if not interface.object("ret", declared.[i].result(), fn.result()) { return false; }
+            if not interface.parameters(declared.[i].params(), fn.params()) { return false; }
+            projected = result_projections(m, view.typ(), key, declared.[i]);
+            difference = interface.difference(inherited, own, projected);
+            if difference is String { m.fail(term, "Inherited contract: ${difference}"); }
+            matched = true;
+        }
+        if not matched { return false; }
+    }
+    return true;
+}
+
+def result_projections(m : ModuleReader, owner : NamedType, key : String, fn : Signature) -> Paths {
+    roots = [] of String;
+    layout = m.selectors(owner);
+    for (view, nodes) in m.specialization(owner).declarations(layout, key) {
+        if view.typ() is not AppliedType or nodes.size() != 1 { continue; }
+        method = MethodDecl{nodes.[0]};
+        formals = nodes.[0].children().[4];
+        if formals is not Tree or formals.label() != "no_method_types" { continue; }
+        params = view.parameters(method.params(), true);
+        if not fn.params().corresponds(params, same_type) { continue; }
+        open = generic_class(view, view.node(), view.typ());
+        raw = ClassScope{view.module(), view.node(), open};
+        result = method.result();
+        if result is not Tree or result.label() != "result" { continue; }
+        typ = result_object(raw.value_type(result.children().[1]));
+        if typ is Nil { continue; }
+        fields = m.specialization(typ).shape().parameters();
+        if fields is RegionParameters { for path in fields.keys() { roots.append("ret${path}"); } }
+    }
+    return roots;
+}
+
+def covered_effect(proof : CallRelations, edge : RegionRelation, opaque : Bool) -> Bool {
+    (left, right) = (edge.left(), edge.right());
+    if edge is SharedStorage { return proof.shares(left, right); }
+    if proof.permits(left, right, edge is Equality) { return true; }
+    if not opaque { return false; }
+    // A parent without named reference regions can observe only the whole receiver.
+    hidden = left.starts_with("@");
+    other = right.starts_with("@");
+    if hidden and other { return true; }
+    if hidden { return proof.permits("self", right, false); }
+    if other and edge is Equality { return proof.permits("self", left, false); }
+    if other { return proof.permits(left, "self", false); }
+    return false;
+}

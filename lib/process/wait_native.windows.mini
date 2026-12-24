@@ -1,0 +1,27 @@
+import io.event_native, types;
+
+no_export WaitForSingleObject, GetLastError;
+
+extern def WaitForSingleObject(handle : i64, timeout : i32) -> i32
+extern def GetLastError() -> i32
+
+def process_ready(handle : i64) -> bool {
+    status = WaitForSingleObject(handle, 0);
+    if status == 258 { return false; }
+    if status != 0 {
+        code = GetLastError();
+        err.raise("WaitForSingleObject failed with error ${code}." into ProcErr);
+    }
+    return true;
+}
+
+def process_wait(handle : i64) {
+    if WaitForSingleObject(handle, -1) != 0 {
+        code = GetLastError();
+        err.raise("WaitForSingleObject failed with error ${code}." into ProcErr);
+    }
+}
+
+def process_watch(handle : i64, port : i64) -> i64 {
+    return event_watch_start(port, handle, false);
+}

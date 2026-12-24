@@ -1,0 +1,74 @@
+import declarations.module, routines.storage.references;
+
+// One declaration owns its statement order and lexical index. A routine
+// that never queries a name's uses pays no indexing cost.
+class RoutineSource {
+    @module : ModuleReader
+    @decl : Tree
+    @signature : Signature
+    @block : Syntax
+    @statements : Nodes
+    @references : References?
+    getters @module, @decl, @signature, @block, @statements
+
+    def init(@module : ModuleReader, @decl : Tree, @signature : Signature) {
+        @block = routine_body(@module, @decl, @signature);
+        @statements = @module.statements(@block);
+    } ~> all_alias
+    def references() -> References {
+        known = @references;
+        if known is References { return known; }
+        fresh = References{@module, @block, @statements};
+        @references = fresh;
+        return fresh;
+    }
+    def result_type() -> Syntax? {
+        if @decl.label() == "function_literal" { return nil; }
+        index = 5;
+        if @signature.has_context() { index = 8; }
+        result = @decl.children().[index];
+        if result is not Tree or result.label() != "result" { return nil; }
+        return result.children().[1];
+    }
+    def contract_site() -> Location? {
+        if @decl.label() == "function_literal" { return nil; }
+        term = @decl.children().[9];
+        if @signature.has_context() { term = MethodDecl{@decl}.term(@module); }
+        inherited = @signature.inheritance();
+        if @decl is ForwardHeader and inherited is MethodInheritance {
+            return inherited.location();
+        }
+        if term is Tree and term.label() == "contract" { return @module.location(term); }
+        if inherited is Nil { return nil; }
+        return inherited.location();
+    }
+    def definition(name : String) -> Location? {
+        write = self.references().definition(name);
+        if write is Nil { return nil; }
+        return @module.location(write.value());
+    }
+}
+
+// The entry routine consists of the executable statements between declarations.
+class ProgramSource extends RoutineSource {
+
+    def init(@module : ModuleReader, @decl : Tree, @signature : Signature, @statements : Nodes) {
+        @block = @decl;
+    } ~> { @block == @decl }
+
+    def contract_site() -> Location? { return nil; }
+    def result_type() -> Syntax? { return nil; }
+
+}
+
+def routine_body(r : SyntaxReader, decl : Tree, sig : Signature) -> Syntax {
+    if decl.label() == "function_literal" { return decl.children().[-1]; }
+    if not sig.has_context() { return decl.children().[8]; }
+    body = MethodDecl{decl}.body();
+    if body is Tree and body.label() == "no_body" {
+        if sig.has_receiver() and sig.name() == "init" { return body; }
+        hint = Advice{"Supply a body or mark the method 'abstract'."};
+        r.explain(decl.children().[3], "A concrete method needs a body.", hint);
+    }
+    return r.tree(body, "body").children().[0];
+}

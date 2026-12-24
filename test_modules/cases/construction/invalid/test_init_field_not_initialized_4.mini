@@ -1,0 +1,9 @@
+class Test {
+    @x : i32
+    def init(first : bool, second : bool) {
+        while first {
+            @x = 1;
+            break;
+        }
+    }
+}

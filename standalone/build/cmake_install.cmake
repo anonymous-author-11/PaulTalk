@@ -43,6 +43,8 @@ if(NOT CMAKE_INSTALL_LOCAL_ONLY)
   include("C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lib/cmake_install.cmake")
   include("C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/test/cmake_install.cmake")
   include("C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/standalone-opt/cmake_install.cmake")
+  include("C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/cmake_install.cmake")
+  include("C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/cmake_install.cmake")
 
 endif()
 

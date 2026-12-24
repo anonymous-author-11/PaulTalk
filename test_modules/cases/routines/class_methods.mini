@@ -1,0 +1,118 @@
+import builtins, string, array, circle_queue;
+
+class Width {
+
+    abstract def Self.width() -> i32
+    abstract def Self.mix[V](value : V) -> i64
+    abstract def Self.extra[V]() -> i64
+
+}
+
+class Sized[A, B] extends Width {
+
+    def Self.width() -> i32 { return (sizeof(A) * 100 + sizeof(B)) as i32; }
+    def Self.mix[V](value : V) -> i64 { return sizeof(A) * 10000 + sizeof(B) * 100 + sizeof(V); }
+    def Self.extra[V]() -> i64 { return sizeof(A) * 10000 + sizeof(B) * 100 + sizeof(V); }
+
+}
+
+class Swapped[X, Y] extends Sized[Y, X] {}
+class Fixed[Z] extends Sized[i8, Z] {}
+class Nested[Z] extends Sized[Buffer[Z], Z] {}
+
+class Probe[T] where T <: Width {
+
+    def init() {}
+    def read() -> i32 { return T.width(); }
+    def mix[V](value : V) -> i64 { return T.mix(value); }
+    def extra[V]() -> i64 { return T.extra[V](); }
+
+}
+
+class Covariant[+U] {
+
+    def Self.size() -> i64 { return sizeof(U); }
+
+}
+
+class Measure[T] where T <: Covariant[Object] {
+
+    def init() {}
+    def size() -> i64 { return T.size(); }
+
+}
+
+class Maker[A] {
+
+    abstract def Self.make(value : A) -> Self
+    abstract def value() -> A
+
+}
+
+class Box[B] extends Maker[B] {
+    @item : B
+
+    def init(@item : B) {}
+    def Self.make(value : B) -> Self { return Self{value}; }
+    def value() -> B { return @item; }
+
+}
+
+class Constructor[T] where T <: Maker[i32] {
+
+    def init() {}
+    def make(value : i32) -> T { return T.make(value); } ~> no_alias
+
+}
+
+class Custom[U] extends Integer {
+    @bytes : Buffer[u8]
+    getter @bytes
+    def init(bits : u128) {
+        @bytes = Buffer{sizeof(U)};
+        @bytes.[0] = bits as u8;
+    }
+
+    def Self.width() -> i32 { return (sizeof(U) * 8) as i32; }
+    def Self.is_signed() -> bool { return false; }
+    def Self.from_bits(bits : u128) -> Self { return Self{bits}; }
+
+}
+
+class Bits[T] where T <: Integer {
+
+    def init() {}
+    def make(value : u128) -> T { return T.from_bits(value); } ~> no_alias
+
+}
+
+class Builder {
+
+    def Self.empty[T]() -> T where T <: List[i32] { return T.empty(); }
+
+}
+
+def bytes() -> Buffer[u8] { return Bits[Custom[i64]]{}.make(42).bytes(); } ~> no_alias
+def parsed_bytes() -> Buffer[u8] { return ("42" into Custom[i64]).bytes(); } ~> no_alias
+
+extern def memset(bytes : Buffer[u8], value : i32, count : i64)
+
+def churn() { memset(Buffer[u8]{8}, 127, 8); }
+
+print(Probe[Sized[i8, i64]]{}.read());
+print(Probe[Swapped[i8, i64]]{}.read());
+print(Swapped[i8, i64].width());
+print(Probe[Fixed[i16]]{}.read());
+print(Probe[Swapped[i8, i64]]{}.mix(1 as i16));
+print(Probe[Swapped[i8, i64]]{}.extra[u32]());
+print(Constructor[Box[i32]]{}.make(42).value());
+print(Probe[Nested[i16]]{}.read());
+saved = bytes();
+for i in 0..16 { churn(); }
+print(saved.[0] as i32);
+print(Measure[Covariant[i32]]{}.size());
+parsed = parsed_bytes();
+for i in 0..16 { churn(); }
+print(parsed.[0] as i32);
+print(Builder.empty[Array[i32]]().size());
+print(Builder.empty[CircleQueue[i32]]().size());

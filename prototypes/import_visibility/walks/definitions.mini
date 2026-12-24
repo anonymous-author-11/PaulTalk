@@ -1,0 +1,71 @@
+import cursor;
+
+class Visited {
+    @marks : Buffer[i32]
+    @stamp : i32
+    @size : i32
+
+    def init(@size : i32) {
+        @marks = Buffer.new(@size);
+        @stamp = 0;
+    }
+    def reset() {
+        if @stamp == i32.max() {
+            @marks = Buffer.new(@size);
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+    }
+    def insert(file : i32) -> Bool {
+        if @marks.[file] == @stamp { return false; }
+        @marks.[file] = @stamp;
+        return true;
+    }
+}
+
+class ImportSearch {
+    @graph : Reexports
+    @cursor : ImportCursor
+    @visited : Visited
+    @hits : Array[i32]
+
+    def init(@graph : Reexports, @cursor : ImportCursor, @visited : Visited, @hits : Array[i32]) {}
+
+    def run(name : String) -> i32 {
+        cursor = @cursor;
+        @hits.clear();
+        (ready, flags) = (@graph.ready(), @graph.bindings().flags());
+        for id in cursor {
+            if not @visited.insert(id) { continue; }
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 4) != 0 { continue; }
+            local = (mask bit_and 1) != 0;
+            if (mask bit_and 8) != 0 { @graph.check(id, name, local); }
+            if local { @hits.append(id); }
+            else { cursor.descend(id); }
+        }
+        return @hits.size();
+    }
+}
+
+class ExportWalk {
+    @graph : Reexports
+    @visited : Visited
+    @frames : Buffer[i32]
+    @hits : Array[i32]
+    getter @hits
+
+    def init(@graph : Reexports, size : i32) {
+        @visited = Visited{size};
+        @hits = Array{size};
+        @frames = Buffer.new(2 * (size + 1));
+    }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        @visited.reset();
+        cursor = ImportCursor{@graph, @frames};
+        cursor.reset(file, key, exported);
+        search = ImportSearch{@graph, cursor, @visited, @hits};
+        return search.run(name);
+    }
+}

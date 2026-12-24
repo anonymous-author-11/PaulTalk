@@ -1,0 +1,19 @@
+import std;
+
+class Box {
+    @value : i32
+
+    def Self.new(value : i32) -> Self {
+        return Self{value + 10};
+    }
+
+    def Self.new(value : String) -> Self { return Self{value.size()}; }
+
+    def init(@value : i32) {}
+    def value() -> i32 { return @value; }
+
+}
+
+IO.print(Box.new(5).value());
+IO.print(Box{7}.value());
+IO.print(Box{"abc"}.value());

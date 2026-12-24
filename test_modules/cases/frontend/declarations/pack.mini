@@ -1,0 +1,18 @@
+class Item {
+
+    def init()
+
+}
+
+class Box {
+    @item : Item
+    getter @item
+
+    def init(@item : Item)
+
+}
+
+def pack(a : Item) -> Box {
+    local : Item = Item{};
+    return Box{a};
+} ~> { ret.item == a }

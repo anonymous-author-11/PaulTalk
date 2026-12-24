@@ -1,0 +1,147 @@
+import declarations.signature, ir.blocks, handlers.frame, frames.destination.IncomingRegion;
+
+// Facts shared by all bodies defined on the same class.
+class MethodLayout {
+    @owner : String
+    @bytes : i32
+    @params : Array[i32]?
+    @descriptor : i32
+    getters @owner, @bytes, @params, @descriptor
+
+    def init(@owner : String, @bytes : i32, @params : Array[i32]?, @descriptor : i32) {}
+
+}
+
+class Routine {
+    @signature : Signature
+    @locals : Array[Variable]
+    @body : Array[Statement]
+    @position : i32
+    @name : String
+    @incoming : IncomingRegion?
+    @output : EntryOutput?
+
+    def init(@signature : Signature, @locals : Locals, @body : Array[Statement], @position : i32) {
+        @name = @signature.name();
+    } ~> { @name == @signature.name }
+
+    def qualify(owner : String) { @name = "${owner}.${@name}"; }
+    def capture(region : IncomingRegion?) { @incoming = region; }
+    def bind_output(plan : EntryOutput) { @output = plan; }
+
+    def emit_program(out : IRWriter) {
+        out << "func.func private " << @signature.symbol();
+        out << "() attributes {passthrough = [\"alwaysinline\"]} {\n";
+        emit_locals(out, @locals);
+        code = Emitter{out, 0};
+        group = code.next_value();
+        cell = code.next_value();
+        local = code.next_value();
+        out << "%v${group} = \"mid.region_output\"() : () -> !ptr\n";
+        out << "%v${cell} = \"mid.region_load\"(%v${group}) : (!ptr) -> !ptr\n";
+        out << "%v${local} = \"mid.region_uniform\"(%v${cell}) : (!ptr) -> !ptr\n";
+        code.receive_output(local);
+        types = default_handlers();
+        bindings = Array[i32]{types.size()};
+        for i in 0..types.size() { bindings.append(effect_binding(code, i)); }
+        code.receive_program(types, bindings);
+        if not emit_block(code, @body) { out << "func.return\n"; }
+        out << "}";
+        out.end_function(@signature.symbol(), "top level", @position);
+    }
+    def emit(out : IRWriter, layout : MethodLayout?) {
+        table_bytes = 0;
+        if layout is MethodLayout { table_bytes = layout.bytes(); }
+        code = Emitter{out, table_bytes};
+        if @signature.has_receiver() { code = MethodEmitter{out, table_bytes}; }
+        if @signature.has_context() and not @signature.has_receiver() {
+            code = ClassEmitter{out, table_bytes};
+        }
+        if layout is MethodLayout { code.parameters(layout.params()); }
+        @signature.header(out, false);
+        receive_bindings(code, @signature.handlers());
+        method = @signature;
+        if method is GenericMethod { method.capture_types(code); }
+        if @signature.has_receiver() and layout is MethodLayout {
+            owner = layout.owner();
+            out << "%self = \"mid.wrap\"(%receiver) : (" << receiver_type() << ") -> !ptr\n";
+            out.set_offset("%self", owner);
+        }
+        if code is MethodEmitter { code.begin_body(); }
+        incoming = @incoming;
+        if incoming is IncomingRegion { incoming.enter(code); }
+        emit_locals(out, @locals);
+        for (index, param) in @signature.params().enumerate() {
+            out << "llvm.store %arg${index}, %l${index} : ${param.typ().ir_type()}, !ptr\n";
+        }
+        plan = @output;
+        if plan is EntryOutput {
+            code.bind_output(plan);
+            out << "cf.br ^result_storage\n^routine_body:\n";
+        }
+        done = emit_block(code, @body);
+        fallthrough = not done and code is MethodEmitter;
+        if fallthrough { out << "cf.br ^method_end\n"; }
+        code.emit_output();
+        if code is MethodEmitter { code.finish_body(); }
+        if fallthrough { out << "^method_end:\n"; }
+        if method is ScalarOverload {
+            name = method.body_symbol();
+            self.end_body(out, name);
+            emit_scalar_entry(out, method, name);
+            return;
+        }
+        if method.returns_self() and layout is MethodLayout {
+            self.end_self(out, layout, code.reads_output());
+            return;
+        }
+        self.end_body(out, method.symbol());
+        if method is InitSignature {
+            out.initializers().define(method.demand_symbol(), code.reads_output());
+        }
+        if code is MethodEmitter and method is MethodSignature and method.direct_entry() {
+            out.entries().define(method.direct_symbol(), method.symbol(), code.reads_frame());
+        }
+        self.result_entry(out, code.reads_output(), method.symbol());
+    }
+    // Subclasses share this entry when the result is bound to the whole
+    // receiver. A body that never reads the output table is the entry.
+    def end_self(out : IRWriter, layout : MethodLayout, needed : bool) {
+        fn = @signature;
+        native = fn.body_symbol();
+        if fn.has_result_entry() and not needed { native = fn.receiver_entry(); }
+        self.end_body(out, native);
+        adapt_self(out, fn, fn.symbol(), native, nil);
+        if fn.has_result_entry() and needed {
+            source = ProjectedReturn{layout.owner(), layout.descriptor()};
+            adapt_self(out, fn, fn.receiver_entry(), native, source);
+        }
+        self.result_entry(out, needed, native);
+    }
+    def result_entry(out : IRWriter, needed : bool, native : String) {
+        if not @signature.has_result_entry() { return; }
+        name = extend_symbol(@signature.symbol(), "$result_entry");
+        out << "func.func " << name << "(%prepared: !ptr) -> !ptr {\n";
+        if needed { out << "func.return %prepared : !ptr\n}\n"; }
+        else {
+            out << "%direct = llvm.mlir.addressof " << native << " : !ptr\n";
+            out << "func.return %direct : !ptr\n}\n";
+        }
+    }
+    def end_body(out : IRWriter, name : String) {
+        result = @signature.native_result();
+        typ = "!llvm.void";
+        if not result.is_void() { typ = result.ir_type(); }
+        out << "}) {func_name = " << name.remove_prefix("@");
+        out << ", result_type = ${typ}} : () -> ()";
+        out.end_function(name, @name, @position);
+    }
+}
+
+def emit_locals(out : TextWriter, locals : Locals) {
+    if not locals.is_empty() { out << "%one = arith.constant 1 : i32\n"; }
+    for var in locals {
+        typ = var.typ().ir_type();
+        out << "%l${var.slot()} = llvm.alloca %one x ${typ} : (i32) -> !ptr\n";
+    }
+}

@@ -1,0 +1,145 @@
+import project.jobs;
+import lr.codec;
+
+// A completed plan can be used again only while both its sources and the
+// filesystem decisions that selected those sources still agree.
+class PlanCache {
+    @file : Path
+    @modules : Path
+    @search : SourceSearch
+
+    def init(@file : Path, @modules : Path, @search : SourceSearch) {}
+
+    def Self.new(directory : Path, entry : Path, search : SourceSearch, compiler : String) -> Self {
+        key = SHA256{};
+        out = TextWriter{key};
+        out << compiler << "\0" << entry.to_string();
+        for root in search.roots() { out << "\0" << root.to_string(); }
+        plans = directory / "plans";
+        FileSystem.create_dirs(plans);
+        return Self{plans / key.hex(), directory / "modules", search};
+    }
+    def load() -> BuildPlan? {
+        if not FileSystem.exists(@file) { return nil; }
+        text = FileSystem.read(@file);
+        if text.byte_length() < 64 { return nil; }
+        payload = text.slice_bytes_from(64);
+        if SHA256{payload.bytes()}.hex() != text.slice_bytes(0, 64) { return nil; }
+        data = Decoder{payload.to_string()};
+        if not self.sources_match(data) or not self.search_matches(data) { return nil; }
+        entry = @modules / data.text();
+        count = data.count();
+        digest : String? = nil;
+        if data.number() == 1 { digest = data.text().to_string(); }
+        files = Array[String]{count};
+        for i in 0..count {
+            bitcode = @modules / data.text();
+            if FileSystem.get_entry(bitcode) is not FileEntry { return nil; }
+            files.append(bitcode.to_string());
+        }
+        if not data.done() { return nil; }
+        return BuildPlan{LinkInputs{files, entry, digest}, ModuleBatch{}};
+    }
+    def sources_match(data : Decoder) -> Bool {
+        hash = SHA256{};
+        for i in 0..data.count() {
+            path = Path{data.text().to_string()};
+            if FileSystem.get_entry(path) is not FileEntry { return false; }
+            hash << SHA256.digest(path);
+        }
+        return hash.hex() == data.text();
+    }
+    def search_matches(data : Decoder) -> Bool {
+        suffixes = ModuleSources.suffixes();
+        for i in 0..data.count() {
+            path = Path{data.text().to_string()};
+            if not self.variants_match(path, suffixes, data.number()) { return false; }
+        }
+        for i in 0..data.count() {
+            directory = FileSystem.get_entry(data.text().to_string());
+            if (directory is DirEntry) != (data.number() == 1) { return false; }
+        }
+        for i in 0..data.count() {
+            root = Path{data.text().to_string()};
+            if FileSystem.get_entry(root) is not DirEntry { return false; }
+            members = @search.members(root);
+            if members.size() != data.count() { return false; }
+            for path in members { if path.to_string() != data.text() { return false; } }
+        }
+        return true;
+    }
+    def variants_match(path : Path, suffixes : Indexed[String], present : i32) -> Bool {
+        family = @search.sources(path);
+        for (i, suffix) in suffixes.enumerate() {
+            expected = (present bit_and (1 << i)) != 0;
+            if family.variants().has_key(suffix) != expected { return false; }
+        }
+        return true;
+    }
+    def store(plan : BuildPlan, sources : Collection[SourceFile]) {
+        record = PlanRecord{};
+        record.sources(sources);
+        record.search(@search);
+        record.outputs(plan);
+        FileSystem.publish(@file, record);
+    }
+}
+
+class PlanRecord extends FileContents {
+    @data : Encoder
+
+    def init() { @data = Encoder{}; }
+
+    def sources(files : Collection[SourceFile]) {
+        hash = SHA256{};
+        @data.number(files.size());
+        for source in files {
+            @data.text(source.name());
+            hash << SHA256{source.text().bytes()}.digest();
+        }
+        @data.text(hash.hex());
+    }
+    def search(search : SourceSearch) {
+        families = search.families();
+        suffixes = ModuleSources.suffixes();
+        @data.number(families.size());
+        for family in families { self.family(family, suffixes); }
+        @data.number(search.directories().size());
+        for (path, exists) in search.directories() { self.probe(path, exists); }
+        @data.number(search.folders().size());
+        for (root, members) in search.folders() {
+            @data.text(root.to_string());
+            @data.number(members.size());
+            for path in members { @data.text(path.to_string()); }
+        }
+    }
+    def family(family : ModuleSources, suffixes : Array[String]) {
+        present = 0;
+        for (i, suffix) in suffixes.enumerate() {
+            if family.variants().has_key(suffix) { present = present bit_or (1 << i); }
+        }
+        @data.text(family.path().to_string());
+        @data.number(present);
+    }
+    def probe(path : Path, exists : Bool) {
+        @data.text(path.to_string());
+        if exists { @data.number(1); }
+        else { @data.number(0); }
+    }
+    def outputs(plan : BuildPlan) {
+        inputs = plan.inputs();
+        @data.text(inputs.entry().basename());
+        @data.number(inputs.files().size());
+        digest = inputs.digest();
+        if digest is String {
+            @data.number(1);
+            @data.text(digest);
+        }
+        else { @data.number(0); }
+        for name in inputs.files() { @data.text(Path{name}.basename()); }
+    }
+    def write_to(out : Writer[u8]) {
+        text = @data.data();
+        TextWriter{out} << SHA256{text.bytes()}.hex() << text;
+    }
+}

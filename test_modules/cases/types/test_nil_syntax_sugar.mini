@@ -1,0 +1,8 @@
+import core;
+import io;
+
+nilable : String? = nil;
+
+if nilable is not String {
+    IO.print(nilable);
+}

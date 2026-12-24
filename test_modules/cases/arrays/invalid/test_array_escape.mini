@@ -1,0 +1,5 @@
+import array;
+def copied(text : String) -> Array[String] {
+    words = ["one", text];
+    return words;
+} ~> no_alias

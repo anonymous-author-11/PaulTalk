@@ -1,0 +1,28 @@
+import io;
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+class Record {
+    @left : Item
+    @right : Item
+    getters @left, @right
+
+    def init(replace : bool) {
+        item = Item{40};
+        if replace { item = Item{41}; }
+        @left = item;
+        item = Item{42};
+        @right = item;
+    }
+}
+
+record = Record{true};
+IO.print(record.left().value());
+IO.print(record.right().value());
+IO.print(Record{false}.left().value());

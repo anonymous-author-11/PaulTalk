@@ -1,0 +1,181 @@
+import calls.inference;
+
+// Conversion methods are ordinary virtual calls. Select one from the source
+// first, then look for a class method on the destination.
+class Conversion {
+    @scope : ModuleReader
+    @target : NamedType
+
+    def init(@scope : ModuleReader, @target : NamedType) {}
+
+    def result(actual : NamedType) -> NamedType? {
+        if not unapplied(@scope, @target) {
+            if conforms(@scope.imports(), actual, @target) { return @target; }
+            return nil;
+        }
+        view = @scope.specialization(actual).views().get(@target.symbol());
+        if view is ClassScope { return view.typ(); }
+        return nil;
+    }
+    def from_source(source : ValueType) -> SelectedMember? {
+        if source is not NamedType { return nil; }
+        layout = @scope.selectors(source);
+        lookup = ConversionLookup{@scope, source, @target};
+        chosen : SelectedMember? = nil;
+        inferred : NamedType? = nil;
+        exact = false;
+        duplicate = false;
+        for name in layout.names("to_", 0) {
+            call = lookup.conversion(layout, name);
+            if call is Nil { continue; }
+            member = call.member();
+            typ = member.slot().signature().result();
+            if typ is not NamedType { continue; }
+            target = self.result(typ);
+            if target is Nil { continue; }
+            conflict = inferred is NamedType and inferred != target;
+            if conflict { err.raise("Source conversions infer different target types."); }
+            inferred = target;
+            matches = typ == target;
+            if exact and not matches { continue; }
+            duplicate = chosen is SelectedMember and matches == exact;
+            chosen = member;
+            exact = matches;
+        }
+        if duplicate { err.raise("Ambiguous source conversion to '${@target.name()}'."); }
+        return chosen;
+    }
+    def from_target(inputs : CallInputs) -> SelectedMember? {
+        arg = inputs.values().[0].typ();
+        chosen : SelectedMember? = nil;
+        layout = @scope.selectors(@target);
+        open = unapplied(@scope, @target);
+        for name in layout.names("Self.from_", 1) {
+            typ : NamedType? = @target;
+            if open { typ = ClassInference{@scope, @target, layout, inputs}.find(name); }
+            if typ is Nil { continue; }
+            lookup = CallLookup{@scope, typ, inputs.values()};
+            group = lookup.group(layout, name, 1);
+            if not takes_value(@scope.imports(), group, arg) { continue; }
+            if chosen is SelectedMember { @scope.fail(inputs.site(), "Ambiguous conversion."); }
+            chosen = lookup.resolve(layout, name, true).member();
+        }
+        return chosen;
+    }
+    def argument(call : CallInputs, fn : SelectedMember, dest : Destination) -> Expr {
+        at = call.nodes().[0];
+        input = call.values().[0];
+        if input is PlacedResult and input.shares_root(dest) { return input; }
+        value : Result? = nil;
+        if input is Result { value = input; }
+        if input is PlacedResult { value = input.value(); }
+        if value is Nil { return input; }
+        fresh = value is Construction and value.slot().signature().reference_inputs() == 0;
+        if value is not StringLiteral and not fresh {
+            root = @scope.inner(at);
+            if root is not Tree { err.raise("Expected a fresh conversion input."); }
+            if not constructs_object(root) { @scope.fail(at, "Expected a fresh input."); }
+            @scope.tree(root.children().[2], "no_expressions");
+        }
+        slot = input_slot(@scope, fn, fn.slot().signature().params().[0].name());
+        if slot is Nil { return TemporaryInput{value}; }
+        return PlacedResult{value, ResultRegion{dest, slot}};
+    }
+}
+
+// In a zero-argument conversion returning its own T, the destination binds T.
+// Discard a method excluded by that binding before requesting its native slot.
+class ConversionLookup extends MemberLookup {
+    @target : ValueType
+    @arguments : TypeArgs?
+    @facts : TypeBounds?
+
+    def init(@scope : ModuleReader, @owner : NamedType, @target : ValueType) {}
+
+    def under(facts : TypeBounds?) { @facts = facts; }
+
+    def conversion(layout : Selectors, name : String) -> ResolvedCall? {
+        @arguments = nil;
+        group = self.candidates(layout, name, 0);
+        if group.is_empty() { return nil; }
+        args = @arguments;
+        if args is TypeArgs {
+            lookup = ExplicitLookup{@scope, @owner, args};
+            lookup.under(@facts);
+            return ResolvedCall{lookup.resolve(name, 0), group, [] of Expr};
+        }
+        return ResolvedCall{self.select_group(layout, name, group), group, [] of Expr};
+    }
+    def scalar_call() -> ResolvedCall {
+        layout = @scope.selectors(@owner);
+        chosen : ResolvedCall? = nil;
+        exact = false;
+        ambiguous = false;
+        for name in layout.names("to_", 0) {
+            call = self.conversion(layout, name);
+            if call is Nil { continue; }
+            typ = call.member().slot().signature().result();
+            if not accepts_value(@scope.imports(), typ, @target) { continue; }
+            matches = typ == @target;
+            if exact and not matches { continue; }
+            ambiguous = chosen is ResolvedCall and exact == matches;
+            chosen = call;
+            exact = matches;
+        }
+        if ambiguous { err.raise("Ambiguous conversion to '${@target.name()}'."); }
+        if chosen is ResolvedCall { return chosen; }
+        err.raise("No conversion to '${@target.name()}'.");
+    }
+    def add_method(group : Signatures, view : ClassScope, method : MethodDecl) {
+        if not method.generic() {
+            if not applicable(@scope.imports(), view, method) { return; }
+            group.append(method_type(view, method, @owner));
+            return;
+        }
+        target = @target;
+        if target is NamedType and unapplied(@scope, target) { return; }
+        result = method.result();
+        if result is not Tree or result.label() != "result" { return; }
+        parts = method.node().children();
+        list = view.tree(parts.[4], "method_types").children().[1];
+        params = view.comma_list(list, "identifier_list", "more_identifiers");
+        names = Array[String]{params.size()};
+        for param in params { names.append(view.name(param)); }
+        applied = MethodScope{@scope, view, names};
+        applied.match(result.children().[1], target);
+        args = applied.arguments();
+        if args is Nil or not applied.permits(parts.[11], @facts) { return; }
+        previous = @arguments;
+        if previous is TypeArgs { check_type_arguments(previous, args); }
+        @arguments = args;
+        group.append(MemberTypes{applied, view, names}.read(method, @owner));
+    }
+}
+
+def takes_value(imports : Imports, group : Signatures, actual : ValueType) -> Bool {
+    for method in group {
+        if accepts_value(imports, actual, method.params().[0].typ()) { return true; }
+    }
+    return false;
+}
+
+// Locate the part of the returned value that retains a newly constructed input.
+// A no_alias conversion can discard its input as soon as the class call returns.
+def input_slot(scope : ModuleReader, method : SelectedMember, input : String) -> i32? {
+    decl = MethodDecl{scope.tree(method.source(), "method")};
+    term = decl.term(scope);
+    if term is Tree and term.label() == "no_contract" { return 0; }
+    rule = scope.tree(term, "contract").children().[1];
+    if rule is Tree and rule.label() == "contract_no_alias" { return nil; }
+    list = scope.tree(scope.tree(rule, "contract_relations").children().[1], "one_relation");
+    rel = scope.tree(list.children().[0], "holds").children();
+    if scope.spelling(rel.[2]) != input { scope.fail(term, "Expected the conversion input."); }
+    left = scope.inner(rel.[0]);
+    if left is Token and left.text() == "ret" { return 0; }
+    parts = scope.tree(left, "region_virtual").children();
+    if scope.spelling(parts.[0]) != "ret" { scope.fail(left, "Expected a result region."); }
+    path = ".${scope.spelling(parts.[1])}";
+    slot = scope.output_paths(method.owner()).index_of(path);
+    if slot is i32 { return slot; }
+    scope.fail(left, "Missing conversion result region '${path}'.");
+}

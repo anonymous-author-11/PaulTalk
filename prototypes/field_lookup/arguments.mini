@@ -1,0 +1,17 @@
+import frontend;
+import scalar_tables;
+
+parser = FileParser{make_parser(), nil};
+files = ModuleFiles{ImportGraph{parser}, parser.grammar()};
+source = Source{"example", "class Box[T] { @value : T }"};
+decl = Declarations{source, "", "example", files};
+decl.read(parser.parse(source));
+files.modules().append(decl);
+types = ModuleTypes{ModuleEnvironment{files}};
+args = [ValueType{32}];
+query = AppliedType{files.modules().declared("Box", "example"), args};
+before = types.field(query, "@value");
+args.[0] = ValueType{64};
+after = types.field(query, "@value");
+if before.payload().width() != 32 { err.raise("Initial field type."); }
+if after.payload().width() != 64 { err.raise("Changed field type."); }

@@ -1,0 +1,42 @@
+import range;
+
+class Box {
+    @bytes : Buffer[u8]
+    getter @bytes
+    def init() {
+        @bytes = Buffer{1};
+        @bytes.[0] = 42;
+    }
+}
+
+def make() -> Box { return Box{}; } ~> no_alias
+def keep(box : Box) -> Box { return box; } ~> { ret == box }
+
+def check(flag : bool) {
+    box = make();
+    print(box.bytes().[0] as i32);
+    box = make();
+    print(box.bytes().[0] as i32);
+    box = keep(box);
+    print(box.bytes().[0] as i32);
+    if flag { box = make(); }
+    else { box = make(); }
+    print(box.bytes().[0] as i32);
+    for i in 0..2 {
+        box = make();
+        print(box.bytes().[0] as i32);
+    }
+}
+
+def branches(flag : bool) {
+    box = make();
+    if flag { print(box.bytes().[0] as i32); }
+    else { print(box.bytes().[0] as i32); }
+    box = make();
+    print(box.bytes().[0] as i32);
+}
+
+check(true);
+check(false);
+branches(true);
+branches(false);

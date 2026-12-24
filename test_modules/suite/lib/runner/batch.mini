@@ -1,0 +1,127 @@
+import report;
+
+// Each compiler batch occupies one worker. It compiles at most 16 inputs,
+// consumes their outputs, and releases them independently of the other workers.
+class WorkQueue {
+    @report : Report
+    @jobs : i32
+    @root : Path
+    @batch : bool
+    @pending : Array[Trial]
+    @suite : Suite
+
+    def init(@report : Report, @jobs : i32, @root : Path, @batch : bool) {
+        @pending = Array[Trial]{16};
+        @suite = Suite{};
+    }
+
+    def busy() -> i64 { return @suite.worker_ns(); }
+
+    def add(trial : Trial) {
+        if not @batch or not trial.batchable() {
+            @suite.add(trial);
+            return;
+        }
+        @pending.append(trial);
+        if @pending.size() == 16 { self.flush(); }
+    } ~> all_alias
+    def flush() {
+        if @pending.is_empty() { return; }
+        if @pending.size() == 1 { @suite.add(@pending.[0]); }
+        else {
+            path = @root / "batch-${@suite.cases().size()}.jsonl";
+            group = Suite{};
+            for trial in @pending { group.add(trial); }
+            cmd = @pending.[0].project().compiler().batch(path);
+            inputs = BatchRun{path, cmd, @pending};
+            @suite.add(Batch{inputs, group, @report});
+        }
+        @pending = Array[Trial]{16};
+    } ~> all_alias
+    def run() -> bool {
+        self.flush();
+        return @suite.run(@jobs, @report);
+    } ~> all_alias
+}
+
+class Batch extends TestCase {
+    @run : BatchRun
+    @report : Report
+    @suite : Suite
+    regions { all_alias(@run, @report, @suite) }
+
+    def init(@run : BatchRun, @suite : Suite, @report : Report)
+
+    def name() -> String { return @run.manifest().to_string(); }
+
+    def check(test : Test) {
+        @run.compile();
+        @suite.run(1, @report);
+    }
+
+}
+
+class BatchRun {
+    @manifest : Path
+    @command : Command
+    @trials : Array[Trial]
+    @child : Capture
+    getter @manifest
+
+    def init(@manifest : Path, @command : Command, @trials : Array[Trial]) {
+        @child = Capture{0};
+    }
+
+    def compile() {
+        self.prepare();
+        @child.run(@command);
+        self.results();
+    } ~> { all_alias(self), cont holds (@child, err) }
+    def prepare() {
+        inputs = String{};
+        out = TextWriter{inputs};
+        for trial in @trials {
+            project = trial.project();
+            project.journal().start();
+            project.journal().batch(@command, project.source(), project.image());
+            source = quoted(project.source().to_string());
+            image = quoted(project.image().to_string());
+            out << "[${source},${image}]\n";
+        }
+        FileSystem.write(@manifest, inputs);
+    }
+    def results() {
+        child = @child;
+        if not child.errors().is_empty() {
+            err.raise("Compiler batch failed.\n${child.diagnostics()}");
+        }
+        lines = child.text().lines().iterator();
+        status = 0;
+        for trial in @trials {
+            project = trial.project();
+            line = lines.next();
+            if line is Nil { err.raise("Missing compiler result for ${project.source()}."); }
+            result = Self.read(line);
+            project.prepare(result);
+            if result.code() != 0 { status = 1; }
+        }
+        for extra in lines {
+            if not extra.is_empty() { err.raise("Extra output from compiler: ${extra}"); }
+        }
+        if child.code() != status { err.raise("Compiler batch exited with ${child.code()}."); }
+    }
+    def Self.read(line : Text) -> Capture {
+        fields = line.split_once(",");
+        if fields is Nil { err.raise("Missing compiler status."); }
+        rest = fields.second().split_once(",");
+        if rest is Nil { err.raise("Missing compiler timing."); }
+        if not line.starts_with("[") or not line.ends_with("]") {
+            err.raise("Malformed compiler result: ${line}");
+        }
+        code = fields.first().remove_prefix("[") into i32;
+        elapsed = rest.first() into i64;
+        result = Capture{0};
+        result.record(code, elapsed, unquote(rest.second().remove_suffix("]")));
+        return result;
+    }
+}

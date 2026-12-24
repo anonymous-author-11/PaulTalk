@@ -1,0 +1,7 @@
+import array;
+
+def names(input : String) -> Array[String] {
+    result = ["one"];
+    result.extend(["two", input]);
+    return result;
+} ~> no_alias

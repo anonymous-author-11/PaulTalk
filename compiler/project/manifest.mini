@@ -1,0 +1,216 @@
+import checksums.keys, project.revisions, project.cache_record, project.cache_directory;
+import file_system;
+
+// A completed plan can be used again only while both its sources and the
+// filesystem decisions that selected those sources still agree.
+class PlanCache {
+    @file : Path
+    @modules : Path
+    @search : SourceSearch
+    @compiler : BuildKey
+    @sources : SourceSnapshot
+    @lookups : String
+    @resolved : Resolutions?
+    @previous : LinkInputs?
+    getters @search, @modules
+
+    def init(@file : Path, @modules : Path, @search : SourceSearch, @compiler : BuildKey) {
+        @lookups = "";
+        @sources = SourceSnapshot{};
+    }
+    def Self.new(request : BuildRequest, search : SourceSearch, compiler : BuildKey) -> Self {
+        (directory, entry) = (request.directory(), request.entry());
+        key = KeyWriter{};
+        out = TextWriter{key};
+        out << compiler.digest() << "\0" << entry.to_string();
+        scope = compiler.scope();
+        if scope is String { out << "\0profile\0" << scope; }
+        for root in search.roots() { out << "\0" << root.to_string(); }
+        plans = directory / "plans";
+        FileSystem.create_dirs(plans);
+        return Self{plans / key.hex(), directory / "modules" / compiler.digest(), search, compiler};
+    }
+    def load() -> BuildPlan? {
+        data = PlanRecord.read(@file);
+        if data is Nil { return nil; }
+        if not @sources.read(data, @search) { return nil; }
+        @lookups = data.text().to_string();
+        if not ImportChecks{@search}.matches(Decoder{@lookups}) { return nil; }
+        imports = data.text();
+        keys = data.text();
+        count = data.count();
+        digest : String? = nil;
+        if data.number() == 1 { digest = data.text().to_string(); }
+        // Verify both files once. After a signature edit we can still use
+        // the recorded imports for every unit whose key matches again.
+        modules = CacheDirectory{@modules, 2 * count};
+        files = Array[CompiledModule]{count};
+        for i in 0..count {
+            name = data.text().to_string();
+            code = modules.file(data.text().to_string());
+            if code is Nil or not modules.contains(name) { return nil; }
+            files.append(CompiledModule{@modules, name, code, data});
+        }
+        if not data.done() { return nil; }
+        inputs = LinkInputs{files, digest};
+        if @sources.changed().is_empty() { return BuildPlan{inputs, ModuleBatch{}}; }
+        @previous = inputs;
+        @resolved = Resolutions{imports.to_string(), keys.to_string()};
+        return nil;
+    }
+    def revise(frontend : Frontend, debug : bool) -> BuildPlan? {
+        (saved, last) = (@resolved, @previous);
+        if saved is Nil or last is Nil { return nil; }
+        revision = Revision{frontend, last, @sources, debug};
+        plan : BuildPlan? = nil;
+        // A failed edit can also change the import graph. Diagnose the current
+        // project together, including edits to the other files it still uses.
+        begin {
+            plan = revision.plan(@modules, @compiler, saved);
+        } with err (e : Exception) => {
+            if e is not SourceError and e is not Rejected { err.raise(e); }
+        };
+        frontend.reuse(@sources.files());
+        if plan is BuildPlan { frontend.open_project(self.inputs().catalog()); }
+        return plan;
+    }
+    def unchanged(plan : BuildPlan) -> bool {
+        last = @previous;
+        if last is Nil { return false; }
+        for (i, file) in plan.inputs().units().enumerate() {
+            old = last.units().[i];
+            if file.name() == old.name() { continue; }
+            if old.references() != file.references() { return false; }
+        }
+        return true;
+    }
+    def schedule(hashes : DependencyHashes, frontend : Frontend, debug : bool) -> BuildSchedule {
+        cache = ModuleCache{@modules, @compiler, hashes.compute()};
+        last = @previous;
+        if last is LinkInputs { cache.remember(last.units()); }
+        build = BuildSchedule{cache, hashes.project(), debug};
+        build.start();
+        @sources = SourceSnapshot{frontend.inputs()};
+        @lookups = ImportChecks{@search}.encode();
+        return build;
+    }
+    def prepare(project : SourceProject) -> ProjectInputs {
+        return ProjectInputs{"\0".join(project.catalog()), @sources.files()};
+    }
+    def complete(hashes : DependencyHashes, build : BuildSchedule, inputs : ProjectInputs) {
+        @resolved = Resolutions{inputs.imports(), resolution_keys(hashes, build)};
+    }
+    def resolutions() -> Resolutions {
+        saved = @resolved;
+        if saved is Resolutions { return saved; }
+        err.raise("Missing module dependencies.");
+    } ~> { ret == @resolved }
+
+    def inputs() -> ProjectInputs {
+        return ProjectInputs{self.resolutions().imports(), @sources.files()};
+    }
+    def store(plan : BuildPlan) {
+        record = PlanRecord{@sources, @lookups, self.resolutions()};
+        record.outputs(plan);
+        publish_record(@file, record);
+    }
+}
+
+class ImportChecks {
+    @search : SourceSearch
+
+    def init(@search : SourceSearch) {}
+
+    def matches(data : Decoder) -> bool {
+        for i in 0..data.count() {
+            path = Path{data.text().to_string()};
+            if not self.directory_matches(@search.listing(path), data) { return false; }
+        }
+        for i in 0..data.count() {
+            root = Path{data.text().to_string()};
+            if FileSystem.get_entry(root) is not DirEntry { return false; }
+            members = @search.members(root);
+            if members.size() != data.count() { return false; }
+            for path in members { if path.to_string() != data.text() { return false; } }
+        }
+        return true;
+    }
+    def directory_matches(dir : DirectoryListing, data : Decoder) -> bool {
+        count = data.count();
+        if count > 1 { dir.read(); }
+        for i in 0..count {
+            name = data.text();
+            if dir.matches(name) != data.number() { return false; }
+        }
+        return true;
+    }
+
+    def encode() -> String {
+        data = Encoder{};
+        listings = @search.listings();
+        data.number(listings.size());
+        for listing in listings {
+            data.text(listing.path().to_string());
+            self.directory(data, listing);
+        }
+        data.number(@search.folders().size());
+        for (root, members) in @search.folders() {
+            data.text(root.to_string());
+            data.number(members.size());
+            for path in members { data.text(path.to_string()); }
+        }
+        return data.data();
+    }
+    def directory(data : Encoder, listing : DirectoryListing) {
+        data.number(listing.modules().size());
+        for (name, family) in listing.modules() {
+            data.text(name);
+            data.number(family.matches());
+        }
+    }
+}
+
+class PlanRecord extends FileContents {
+    @data : Encoder
+
+    def init(sources : SourceSnapshot, lookups : String, decisions : Resolutions) {
+        @data = Encoder{};
+        sources.write(@data);
+        @data.text(lookups);
+        @data.text(decisions.imports());
+        @data.text(decisions.keys());
+    }
+    // Read the payload directly into the string retained by the decoder.
+    def Self.read(path : Path) -> Decoder? {
+        if not FileSystem.exists(path) { return nil; }
+        taking file = File{path, "rb"} {
+            size = file.size();
+            if size < 64 { return nil; }
+            expected = file.read_text(0, 64);
+            payload = file.read_text(64, size - 64);
+            if payload is Nil or expected is Nil { return nil; }
+            if KeyWriter.text(payload) != expected { return nil; }
+            return Decoder{payload};
+        }
+    }
+    def outputs(plan : BuildPlan) {
+        inputs = plan.inputs();
+        @data.number(inputs.units().size());
+        digest = inputs.digest();
+        if digest is String {
+            @data.number(1);
+            @data.text(digest);
+        }
+        else { @data.number(0); }
+        for file in inputs.units() {
+            @data.text(file.name());
+            @data.text(file.path().basename());
+            @data.text(file.references());
+            @data.text(file.calls());
+        }
+    }
+    def write_to(out : Writer[u8]) {
+        text = @data.data();
+        TextWriter{out} << KeyWriter.text(text) << text;
+    }
+}

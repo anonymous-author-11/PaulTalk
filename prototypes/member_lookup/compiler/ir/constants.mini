@@ -1,0 +1,59 @@
+import text.output;
+import array;
+import swiss.swiss_set;
+
+// A descriptor pointer addresses the vtable. The preceding word holds the region count.
+class StaticType {
+    @name : String
+    @symbol : String
+    @count : i32
+    @children : Array[StaticType]
+    getters @name, @children
+
+    def init(@name : String, @symbol : String, @count : i32) { @children = []; }
+    def init(@name : String, @symbol : String, @count : i32, @children : Array[StaticType]) {}
+
+    def address(out : TextWriter, id : String) { descriptor_address(out, id, @name); }
+
+    def define(out : TextWriter) {
+        type = "!llvm.array<${@children.size() + 3} x ptr>";
+        out << "\"mid.global\"() ({\n%empty = llvm.mlir.zero : ${type}\n";
+        out << "%count = llvm.mlir.constant(${@count} : i64) : i64\n";
+        out << "%regions = llvm.inttoptr %count : i64 to !ptr\n";
+        out << "%a0 = llvm.insertvalue %regions, %empty[0] : ${type}\n";
+        out << "%vt = llvm.mlir.addressof @\"${@symbol}\" : !ptr\n";
+        out << "%a1 = llvm.insertvalue %vt, %a0[1] : ${type}\n";
+        for (i, child) in @children.enumerate() {
+            child.address(out, "%child${i}");
+            out << "%a${i + 2} = llvm.insertvalue %child${i}, %a${i + 1}[${i + 2}] : ${type}\n";
+        }
+        out << "llvm.return %a${@children.size() + 1} : ${type}\n}) ";
+        out << "{sym_name = \"_parameterization_${@name}\", global_type = ${type}, constant, ";
+        out << "linkage = #llvm.linkage<weak_odr>, addr_space = 0 : i32, ";
+        out << "unnamed_addr = 1 : i64} : () -> ()\n";
+    }
+}
+
+def descriptor_address(out : TextWriter, id : String, name : String) {
+    out << "${id}_base = llvm.mlir.addressof @\"_parameterization_${name}\" : !ptr\n";
+    out << "${id} = llvm.getelementptr ${id}_base[1] : (!ptr) -> !ptr, !ptr\n";
+} ~> no_alias
+
+class StaticTypes {
+    @names : Set[String]
+    @types : Array[StaticType]
+
+    def init() {
+        @names = SwissSet{};
+        @types = [];
+    }
+    def declare(typ : StaticType) {
+        if not @names.insert(typ.name()) { return; }
+        for child in typ.children() { self.declare(child); }
+        @types.append(typ);
+    }
+    def write_to(out : TextWriter) {
+        for typ in @types { typ.define(out); }
+    }
+}
+

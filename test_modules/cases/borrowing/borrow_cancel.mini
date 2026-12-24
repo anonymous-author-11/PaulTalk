@@ -1,0 +1,57 @@
+import io, queue_scheduler;
+
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Observer {
+    @seen : i32
+    getter @seen
+
+    def init() { @seen = 0; }
+
+    def observe(buffer : Buffer[i32], pending : Coro) {
+        pending.cancel();
+        check_regions(1);
+        @seen = checked_read(buffer);
+    } ~> no_alias
+}
+
+def work() uses also (worker : Observer) {
+    buffer = Buffer[i32]{262144};
+    buffer.[0] = 42;
+    worker.observe(buffer);
+    print(999);
+}
+
+class Payload {
+    @data : Buffer[i32]
+    @source : String
+
+    def init(@source : String) {
+        @data = Buffer{262144};
+        @data.[0] = @source.byte_length();
+    }
+
+    def read() -> i32 {
+        sched.yield();
+        return checked_read(@data);
+    }
+}
+
+def park(source : String) {
+    payload = Payload{source};
+    print(payload.read());
+}
+
+observer = Observer{};
+begin work() with worker observer;
+check_regions(2);
+IO.print(observer.seen());
+
+queue = QueueScheduler{};
+begin queue.add(Coro{park, "job"}) with sched queue;
+queue.run(1);
+check_regions(3);
+queue.cancel();
+check_regions(4);
+IO.print(queue.is_empty());

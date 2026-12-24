@@ -1,0 +1,9 @@
+class Test {
+    @x : i32
+    def init(first : bool, second : bool) {
+        if first {
+            if second { @x = 1; }
+        }
+        else { @x = 2; }
+    }
+}

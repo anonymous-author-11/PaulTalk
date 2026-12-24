@@ -1,0 +1,289 @@
+import trace, report, checks.Checks, file_system;
+
+// Intervals arrive in increasing cursor order. A nested call and its
+// caller can both observe the same bytes, even through different fields.
+class Coverage {
+    @high : i64
+    @bytes : i64
+    getter @bytes
+
+    def init() { (@high, @bytes) = (0, 0); }
+
+    def include(row : Growth) -> i64 {
+        if row.end() <= @high { return 0; }
+        start = row.start();
+        if start < @high { start = @high; }
+        added = row.end() - start;
+        @high = row.end();
+        @bytes = @bytes + added;
+        return added;
+    }
+}
+
+class LoopGrowth {
+    @loop : Loop
+    @seen : Coverage
+    @share : i64
+    @visits : i64
+    getters @loop, @share
+
+    def init(@loop : Loop) {
+        @seen = Coverage{};
+        (@visits, @share) = (0, 0);
+    }
+
+    def bytes() -> i64 { return @seen.bytes(); }
+
+    def add(row : Growth, share : i64) {
+        @seen.include(row);
+        @visits = @visits + row.visits();
+        @share = @share + share;
+    }
+    def describe(layout : Display) {
+        site = layout.short(@loop.label());
+        detail = "visits: ${@visits}";
+        overlap = self.bytes() - @share;
+        if overlap > 0 { detail = "another ${amount(overlap)} counted elsewhere"; }
+        IO.print("    ${amount(@share)}  ${site}  (${detail})");
+    }
+}
+
+class Lifetime {
+    @binding : String
+    @loops : Map[i32, LoopGrowth]
+    @seen : Coverage
+    @ranked : Array[LoopGrowth]
+    getters @binding, @loops
+
+    def init() {
+        @binding = "";
+        @loops = SwissMap{};
+        @ranked = [];
+        @seen = Coverage{};
+    }
+
+    def bytes() -> i64 { return @seen.bytes(); }
+    def leading() -> Loop { return @ranked.[0].loop(); }
+
+    def group() -> String {
+        if not @binding.is_empty() { return @binding; }
+        return self.leading().label();
+    }
+
+    def measure(rows : Array[Growth]) {
+        rows.sort((a : Growth, b : Growth) => { a.compare(b); });
+        for row in rows {
+            loop = row.loop();
+            if @binding.is_empty() { @binding = loop.binding(); }
+            total = @loops.get(loop.index());
+            if total is Nil { total = self.record(loop); }
+            total.add(row, @seen.include(row));
+        }
+        @ranked = @loops.values() into Array;
+        @ranked.sort((a : LoopGrowth, b : LoopGrowth) => { b.share().compare(a.share()); });
+    }
+    def record(loop : Loop) -> LoopGrowth {
+        total = LoopGrowth{loop};
+        @loops.[loop.index()] = total;
+        return total;
+    }
+    def breakdown(layout : Display) {
+        remaining = self.bytes();
+        shown = 0;
+        for part in @ranked {
+            if part.share() < layout.minimum() or shown == layout.limit() { break; }
+            part.describe(layout);
+            remaining = remaining - part.share();
+            shown = shown + 1;
+        }
+        if remaining > 0 { IO.print("    ${amount(remaining)}  other observations"); }
+        if layout.detail() { self.overlaps(layout); }
+    }
+    def overlaps(layout : Display) {
+        for part in @ranked {
+            if part.share() > 0 { continue; }
+            bytes = amount(part.bytes());
+            IO.print("    Already counted: ${bytes} at ${layout.short(part.loop().label())}");
+        }
+    }
+}
+
+// Evaluate each possible placement independently. An inner loop may
+// be the only legal place to compact even if its caller saw every byte.
+class LoopTotals {
+    @largest : LoopGrowth
+    @count : i32
+    @total : i64
+    getters @largest, @total
+
+    def init(@largest : LoopGrowth) { (@count, @total) = (0, 0); }
+
+    def add(observation : LoopGrowth) {
+        if observation.bytes() > @largest.bytes() { @largest = observation; }
+        @count = @count + 1;
+        @total = @total + observation.bytes();
+    }
+    def summarize(layout : Display, bytes : i64) {
+        if @total < layout.minimum() or @count < 2 { return; }
+        site = layout.short(@largest.loop().label());
+        tenths = (@total * 1000 + bytes / 2) / bytes;
+        percent = "${tenths / 10}.${tenths % 10}%";
+        IO.print("Most growth observed at one loop: ${site}");
+        IO.print("  ${amount(@total)} (${percent} of observed growth) across ${@count} lifetimes");
+    }
+    def describe(layout : Display, lifetimes : i32) {
+        loop = @largest.loop();
+        key = loop.key();
+        if key is Nil { return; }
+        IO.print("  ${key}  ${layout.short(loop.file())}");
+        if lifetimes > 1 {
+            IO.print("    ${amount(@total)} here across ${@count} of ${lifetimes} lifetimes.");
+        }
+        layout.check(loop.file(), key);
+    }
+}
+
+// Without a local binding we can group by the same leading observation,
+// but cannot infer that the regions were allocated by the same caller.
+class RegionGroup {
+    @largest : Lifetime
+    @count : i32
+    @sites : Map[i32, LoopTotals]
+    getter @largest
+
+    def init(@largest : Lifetime) {
+        @count = 0;
+        @sites = SwissMap{};
+    }
+    def add(region : Lifetime) {
+        @count = @count + 1;
+        if region.bytes() > @largest.bytes() { @largest = region; }
+        for (index, entry) in region.loops() {
+            if entry.loop().key() is Nil { continue; }
+            site = @sites.get_or_insert(index, LoopTotals{entry});
+            site.add(entry);
+        }
+    }
+    def describe(layout : Display) {
+        IO.print("");
+        binding = @largest.binding();
+        if not binding.is_empty() { IO.print("First local seen: ${layout.short(binding)}"); }
+        else { self.unbound(); }
+        size = amount(@largest.bytes());
+        if @count == 1 { IO.print("  ${size} observed in this lifetime"); }
+        else { IO.print("  ${size} in the largest of ${@count} lifetimes"); }
+        @largest.breakdown(layout);
+        self.placements(layout);
+    }
+    def unbound() {
+        if @count > 1 { IO.print("Same leading loop, no local binding observed"); }
+        else { IO.print("No local binding observed"); }
+    }
+    def placements(layout : Display) {
+        trials = @sites.values() into Array;
+        trials.sort((a : LoopTotals, b : LoopTotals) => {
+            b.largest().bytes().compare(a.largest().bytes());
+        });
+        if trials.is_empty() or trials.[0].largest().bytes() < layout.minimum() {
+            IO.print("  No local candidate at this scale.");
+            layout.callers(@largest.leading());
+            return;
+        }
+        for trial in trials {
+            if trial.largest().bytes() < layout.minimum() { break; }
+            trial.describe(layout, @count);
+        }
+    }
+}
+
+class Display {
+    @checks : Checks?
+    @prefix : String
+    @minimum : i64
+    @limit : i32
+    getters @minimum, @limit
+
+    def init(@checks : Checks?, detail : bool) {
+        @prefix = "${FileSystem.current_dir()}/";
+        (@minimum, @limit) = (65536, 4);
+        if detail { (@minimum, @limit) = (1, i32.max()); }
+    }
+
+    def short(text : String) -> String { return text.replace(@prefix, ""); }
+    def detail() -> bool { return @minimum == 1; }
+
+    def callers(loop : Loop) {
+        (key, checks) = (loop.input(), @checks);
+        if key is Nil { return; }
+        if checks is Nil {
+            IO.print("  Use --check to look for callers of this loop.");
+            return;
+        }
+        IO.print("  ${checks.decision(loop.file(), key, true)}");
+    }
+    def check(file : String, key : String) {
+        checks = @checks;
+        if checks is Nil {
+            IO.print("    ${key} requires a source check (--check).");
+            return;
+        }
+        IO.print("    ${checks.decision(file, key, false)}");
+    }
+}
+
+class GrowthReport {
+    @groups : Map[String, RegionGroup]
+    @loops : Map[i32, LoopTotals]
+    @count : i32
+    @bytes : i64
+
+    def init() {
+        @groups = SwissMap{};
+        @loops = SwissMap{};
+        (@count, @bytes) = (0, 0);
+    }
+    def read(trace : Trace) {
+        trace.read();
+        for rows in trace.regions().values() {
+            lifetime = Lifetime{};
+            lifetime.measure(rows);
+            group = @groups.get_or_insert(lifetime.group(), RegionGroup{lifetime});
+            group.add(lifetime);
+            self.include(lifetime);
+            @bytes = @bytes + lifetime.bytes();
+            @count = @count + 1;
+        }
+    }
+    def include(region : Lifetime) {
+        for (index, item) in region.loops() {
+            @loops.get_or_insert(index, LoopTotals{item}).add(item);
+        }
+    }
+    def summary(layout : Display) {
+        best : LoopTotals? = nil;
+        for site in @loops.values() {
+            if best is Nil or site.total() > best.total() { best = site; }
+        }
+        if best is LoopTotals { best.summarize(layout, @bytes); }
+    }
+    def describe(layout : Display) {
+        if @groups.is_empty() {
+            IO.print("No growth observed at a monitored loop boundary.");
+            return;
+        }
+        IO.print("Observed growth: ${amount(@bytes)}    Region lifetimes: ${@count}");
+        IO.print("The breakdown counts overlaps once. Run a trial to measure reclaimable bytes.");
+        self.summary(layout);
+        ranking = @groups.values() into Array;
+        ranking.sort((a : RegionGroup, b : RegionGroup) => {
+            b.largest().bytes().compare(a.largest().bytes());
+        });
+        for group in ranking {
+            if group.largest().bytes() < layout.minimum() { break; }
+            group.describe(layout);
+        }
+        if not layout.detail() {
+            IO.print("\nUse --all for growth below 64 KiB and overlapping observations.");
+        }
+    }
+}

@@ -1,0 +1,29 @@
+import ir.emitter;
+import array;
+
+def emit_strings(out : TextWriter, strings : Indexed[String]) {
+    if strings.is_empty() { return; }
+    out << "llvm.func @snprintf(!ptr, i64, !ptr, ...) -> i32\n";
+    for (i, fmt) in strings.enumerate() {
+        out << "llvm.mlir.global private constant @_str_${i}(\"";
+        write_mlir_bytes(out, fmt);
+        out << "\\00\") : !llvm.array<${fmt.byte_length() + 1} x i8>\n";
+    }
+}
+
+def write_mlir_bytes(out : TextWriter, text : String) {
+    start = 0;
+    size = text.byte_length();
+    hex = "0123456789ABCDEF";
+    for i in 0..size {
+        byte = text.byte_at(i);
+        if byte >= 32 and byte < 127 and byte != 34 and byte != 92 { continue; }
+        if start < i { out << text.slice_bytes(start, i); }
+        n = byte as i32;
+        out << '\\' << Character{hex.byte_at(n / 16) as i32};
+        out << Character{hex.byte_at(n % 16) as i32};
+        start = i + 1;
+    }
+    if start == 0 { out << text; }
+    else { if start < size { out << text.slice_bytes_from(start); } }
+}

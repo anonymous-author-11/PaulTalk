@@ -1,0 +1,133 @@
+import io;
+
+class Prompt {
+    @pending : Coro?
+    def init() { @pending = nil; }
+    def stop() {} ~> no_alias
+    def now(c : Coro) {
+        c.call();
+        IO.print(99);
+    } ~> no_alias
+    def wait(c : Coro) { @pending = c; } ~> { @pending == c }
+    def take() -> Coro? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+class Item {
+    @value : i32
+    getters @value
+    setters @value
+    def init(@value : i32) {}
+}
+
+def wait() uses also (p : Prompt) { p.wait(); } ~> { p.pending == cont }
+
+def install(prompt : Prompt, value : i32) {
+    begin {
+        wait();
+        IO.print(value);
+        value = value + 1;
+        IO.print(value);
+    } with p prompt;
+    value = 42;
+    IO.print(value);
+} ~> { cont == prompt == prompt.pending, prompt holds err }
+
+prompt = Prompt{};
+normal = 0;
+begin {
+    normal = 11;
+} with p prompt;
+IO.print(normal);
+aborted = 0;
+begin {
+    aborted = 12;
+    p.stop();
+} with p prompt;
+IO.print(aborted);
+delayed = 0;
+begin {
+    p.wait();
+    IO.print(delayed);
+    delayed = delayed + 1;
+    IO.print(delayed);
+} with p prompt;
+delayed = 42;
+pending = prompt.take();
+if pending is Coro { pending.call(); }
+IO.print(delayed);
+immediate = 0;
+begin {
+    immediate = 7;
+    p.now();
+    IO.print(immediate);
+    immediate = immediate + 1;
+    IO.print(immediate);
+} with p prompt;
+IO.print(immediate);
+
+first = Item{10};
+item = first;
+begin {
+    wait();
+    IO.print(item.value());
+    item.value() = 11;
+    item = Item{20};
+    IO.print(item.value());
+} with p prompt;
+item = Item{42};
+pending = prompt.take();
+if pending is Coro { pending.call(); }
+IO.print(item.value());
+IO.print(first.value());
+
+changed = 0;
+begin {
+    changed = "changed";
+    p.stop();
+} with p prompt;
+IO.print(changed);
+
+nested = 0;
+begin {
+    nested = 1;
+    begin {
+        nested = 2;
+        inner.now();
+        nested = 3;
+    } with inner prompt;
+    IO.print(nested);
+    p.now();
+    nested = 4;
+    IO.print(nested);
+} with p prompt;
+IO.print(nested);
+
+install(prompt, 5);
+pending = prompt.take();
+if pending is Coro { pending.call(); }
+IO.print(17);
+
+typed = 0;
+begin {
+    wait();
+    IO.print(typed);
+    typed = 1;
+} with p prompt;
+typed = "outer";
+pending = prompt.take();
+if pending is Coro { pending.call(); }
+IO.print(typed);
+
+counter = 0;
+begin {
+    for i in 0..3 {
+        p.now();
+        counter = counter + 1;
+        IO.print(counter);
+    }
+} with p prompt;
+IO.print(counter);

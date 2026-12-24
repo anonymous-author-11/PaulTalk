@@ -1,0 +1,70 @@
+import swiss.swiss_set, spellings, file_system;
+
+// Exact names identify files and folders. Folded hashes exclude absent names.
+// Let the filesystem resolve case differences and hash collisions.
+class DirectoryIndex {
+    @files : Spellings
+    @folders : Spellings
+    @names : SwissSet[u32]
+    @stems : SwissSet[u32]
+
+    def init() {
+        @files = Spellings{};
+        @folders = Spellings{};
+        @names = SwissSet{};
+        @stems = SwissSet{};
+    }
+    def Self.scan(path : Path) -> DirectoryIndex? {
+        index = DirectoryIndex{};
+        taking entries = FileSystem.names(path) {
+            for item in entries { if not index.include(item) { return nil; } }
+        }
+        return index;
+    }
+    def include(item : DirItem) -> bool {
+        if not item.is_file() and not item.is_directory() { return false; }
+        name = item.name();
+        return self.include(name.c_string(), name.byte_length(), item.is_directory());
+    }
+    def include(bytes : Buffer[u8], length : i32, folder : bool) -> bool {
+        hash = 5381 as u32;
+        extension = false;
+        for i in 0..length {
+            byte = bytes.[i];
+            if byte >= 128 { return false; }
+            dot = byte == ('.' as u8);
+            if dot and not extension { @stems.insert(hash); }
+            extension = extension or dot;
+            hash = Self.fold(hash, byte);
+        }
+        if not extension { @stems.insert(hash); }
+        @names.insert(hash);
+        if folder { @folders.insert(bytes, length); }
+        else { @files.insert(bytes, length); }
+        return true;
+    } ~> no_alias
+    def matches(name : Text, folder : bool) -> bool? {
+        if not self.possible(name, false) { return false; }
+        if @files.find(name) >= 0 { return not folder; }
+        if @folders.find(name) >= 0 { return folder; }
+        return nil;
+    }
+
+    def has_stem(name : Text) -> bool { return self.possible(name, true); }
+
+    def possible(name : Text, stem : bool) -> bool {
+        hash = 5381 as u32;
+        for byte in name.bytes() {
+            if stem and byte == ('.' as u8) { break; }
+            if byte >= 128 { return true; }
+            hash = Self.fold(hash, byte);
+        }
+        if stem { return @stems.contains(hash); }
+        return @names.contains(hash);
+    }
+    def Self.fold(hash : u32, byte : u8) -> u32 {
+        code = byte as u32;
+        if byte >= 65 and byte <= 90 { code = code + 32; }
+        return (hash * 33) bit_xor code;
+    }
+}

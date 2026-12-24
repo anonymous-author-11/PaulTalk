@@ -1,0 +1,144 @@
+import array, text.output;
+
+def decode_signed(bits : u32) -> i32 {
+    return ((bits >> 1) as i32) bit_xor (-((bits bit_and 1) as i32));
+}
+
+// Keep one contiguous snapshot for numerical reads across all nested records.
+// Text fields remain views of the input.
+class Decoder {
+    @data : String
+    @bytes : Buffer[u8]
+    @start : i32
+    @position : i32
+    @limit : i32
+    getters @data, @bytes, @start, @limit
+
+    def init(@data : String) {
+        @bytes = @data.c_string();
+        (@start, @position) = (0, 0);
+        @limit = @data.byte_length();
+    }
+    def init(source : Decoder, start : i32, end : i32) {
+        if start < source.start() or start > end or end > source.limit() {
+            err.raise("Invalid record bounds.");
+        }
+        (@data, @bytes) = (source.data(), source.bytes());
+        (@start, @position, @limit) = (start, start, end);
+    } ~> { @data == source.data, @bytes == source.bytes }
+
+    def done() -> bool { return @position == @limit; }
+    def remaining() -> i32 { return @limit - @position; }
+    def format() -> String { return "encoded"; } ~> no_alias
+    def overflow() -> String { return "Encoded integer overflow."; } ~> no_alias
+
+    // A record shares the input, with an independent cursor and a hard end.
+    def take(size : i32) -> Decoder {
+        start = @position;
+        self.skip(size);
+        return Decoder{self, start, @position};
+    } ~> { ret.data == @data, ret.bytes == @bytes }
+
+    def record() -> Decoder { return self.take(self.count()); }
+    ~> { ret.data == @data, ret.bytes == @bytes }
+    def copy() -> Decoder { return Decoder{self, @position, @limit}; }
+    ~> { ret.data == @data, ret.bytes == @bytes }
+
+    def skip(size : i32) {
+        if size < 0 or size > self.remaining() { err.raise("Truncated record."); }
+        @position = @position + size;
+    }
+
+    def number() -> i32 {
+        bits = 0 as u32;
+        shift = 0;
+        while true {
+            if @position == @limit { err.raise("Truncated ${self.format()} data."); }
+            byte = (@bytes.[@position] as i32) - 63;
+            @position = @position + 1;
+            if byte < 0 or byte >= 64 { err.raise("Invalid ${self.format()} integer."); }
+            if shift == 30 and byte >= 4 { err.raise(self.overflow()); }
+            bits = bits bit_or (((byte bit_and 0b0_11111) as u32) << (shift as u32));
+            if byte < 0b1_00000 { break; }
+            shift = shift + 5;
+        }
+        return decode_signed(bits);
+    }
+
+    def count() -> i32 {
+        value = self.number();
+        if value < 0 { err.raise("Invalid ${self.format()} data length."); }
+        return value;
+    }
+
+    def text() -> Text {
+        count = self.count();
+        if count > self.remaining() { err.raise("Truncated ${self.format()} text."); }
+        start = @position;
+        @position = @position + count;
+        return @data.slice_bytes(start, @position);
+    } ~> { ret$bytes == @data$bytes, ret holds @data }
+
+    def array() -> Array[i32] {
+        count = self.count();
+        if count > self.remaining() { err.raise("Truncated integer array."); }
+        result = Array[i32]{count};
+        for i in 0..count { result.append(self.number()); }
+        return result;
+    } ~> no_alias
+
+    def texts() -> Array[Text] {
+        count = self.count();
+        if count > self.remaining() { err.raise("Truncated text array."); }
+        result = Array[Text]{count};
+        for i in 0..count { result.append(self.text()); }
+        return result;
+    } ~> { ret$elems holds @data }
+}
+
+// Five payload bits and one continuation bit per ASCII character, starting at '?'.
+class NumberWriter extends GrowingWriter[u8] {
+    def number(value : i32) {
+        if @capacity - @size < 7 { self.reserve_extra(7); }
+        bytes = @buffer;
+        pos = @size;
+        bits = (value as u32 << 1) bit_xor ((value >> 31) as u32);
+        while bits >= 0b1_00000 {
+            bytes.[pos] = (((bits bit_and 0b0_11111) bit_or 0b1_00000) + 63) as u8;
+            pos = pos + 1;
+            bits = bits >> 5;
+        }
+        bytes.[pos] = (bits + 63) as u8;
+        @size = pos + 1;
+    }
+}
+
+class Encoder {
+    @output : NumberWriter
+    @chars : i32
+
+    def init() {
+        @output = NumberWriter{64};
+        @chars = 0;
+    }
+    def number(value : i32) {
+        start = @output.size();
+        @output.number(value);
+        @chars = @chars + (@output.size() - start);
+    }
+    def text(value : Text) {
+        self.number(value.byte_length());
+        value.write_to(@output);
+        @chars = @chars + value.char_length();
+    } ~> no_alias
+    def array(values : Collection[i32]) {
+        self.number(values.size());
+        for value in values { self.number(value); }
+    } ~> no_alias
+    def data() -> String {
+        size = @output.size();
+        bytes = Buffer[u8]{size};
+        bytes.copy_from(@output.buffer(), 0, 0, size);
+        return String{bytes, size, @chars, size};
+    } ~> no_alias
+}

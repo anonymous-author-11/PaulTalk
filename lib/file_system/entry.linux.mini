@@ -1,41 +1,60 @@
-import error;
-import path;
-import info;
-import span;
+import error, path, info, span, posix_info;
 
-no_export error, path, info, span;
-no_export ptalk_errno, statx;
+no_export error, path, info, span, posix_info;
+no_export ptalk_errno, statx, Stat;
 
-extern def ptalk_errno() -> i32 ~> no_alias
-extern def statx(d : i32, path : Buffer[i8], f : i32, m : u32, out : Buffer[u16]) -> i32 ~> no_alias
+// statx: header, four timestamps, then 128 bytes reserved for additional fields.
+alias Stat = Tuple[
+    u32, u32, u64, u32, u32, u32, u16, u16, u64, u64, u64, u64,
+    i64, u32, i32, i64, u32, i32, i64, u32, i32, i64, u32, i32,
+    i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64
+];
 
-def query_path(path : Path) -> PathInfo? {
+extern def ptalk_errno() -> i32
+extern def statx(d : i32, path : Buffer[u8], f : i32, m : u32, out : Buffer[Stat]) -> i32
+
+def query_entry(path : Path) -> Entry? {
     text = path.to_string();
-    status = Buffer[u16].new(128);
-    result = statx(-100, text.c_string(), 0x100 as i32, 1 as u32, status);
-    if result != 0 {
-        code = ptalk_errno();
-        if code == 2 or code == 20 { return nil; }
-        yield(FileSystemError.native("inspect", text, code));
-    }
-    mode = status.[14] bit_and (0xF000 as u16);
-    if mode == (0x8000 as u16) { return FileInfo{path}; }
-    if mode == (0x4000 as u16) { return DirectoryInfo{path}; }
-    if mode == (0xA000 as u16) { return LinkInfo{path}; }
-    return OtherInfo{path};
+    status = Buffer[Stat]{1};
+    result = statx(-100, text.c_string(), 0x100, 1, status);
+    code = ptalk_errno();
+    if not stat_ok(path, result, code) { return nil; }
+    return entry_from_type(path, (status.[0].[6] >> 12) as u8);
 } ~> { ret.path == path }
 
-def entry_name(data : Buffer[i8]) -> String {
+def query_info(path : Path) -> PathInfo? {
+    status = Buffer[Stat]{1};
+    // STATX_TYPE | STATX_SIZE | STATX_MTIME; AT_SYMLINK_NOFOLLOW.
+    result = statx(-100, path.to_string().c_string(), 0x100, 0x241, status);
+    code = ptalk_errno();
+    if not stat_ok(path, result, code) { return nil; }
+    data = status.[0];
+    if (data.[0] bit_and 0x241) != 0x241 {
+        err.raise("The filesystem did not supply size and modification time." into FSErr);
+    }
+    entry = entry_from_type(path, (data.[6] >> 12) as u8);
+    modified = Timestamp{data.[21], data.[22] as i32};
+    return PathInfo{entry, data.[9] as i64, modified};
+} ~> { ret.entry.path == path }
+
+def entry_name(data : Buffer[u8]) -> String {
     length = 0;
-    while length < 256 and data.[19 + length] != (0 as i8) { length = length + 1; }
+    while length < 256 and data.[19 + length] != 0 { length = length + 1; }
     return String.from_bytes(Span{data, length, 19});
 } ~> no_alias
 
-def entry_info(path : Path, data : Buffer[i8]) -> PathInfo? {
+def dot_entry(data : Buffer[u8]) -> bool {
+    if data.[19] != 46 { return false; }
+    return data.[20] == 0 or (data.[20] == 46 and data.[21] == 0);
+} ~> no_alias
+
+def directory_item(data : Buffer[u8]) -> DirItem {
     typ = data.[18];
-    if typ == (8 as i8) { return FileInfo{path}; }
-    if typ == (4 as i8) { return DirectoryInfo{path}; }
-    if typ == (10 as i8) { return LinkInfo{path}; }
-    if typ == (0 as i8) { return query_path(path); }
-    return OtherInfo{path};
+    return DirItem{entry_name(data), typ == 8, typ == 4};
+} ~> no_alias
+
+def entry_info(path : Path, data : Buffer[u8]) -> Entry? {
+    typ = data.[18];
+    if typ == 0 { return query_entry(path); }
+    return entry_from_type(path, typ);
 } ~> { ret.path == path }

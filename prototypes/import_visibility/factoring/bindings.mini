@@ -1,0 +1,39 @@
+import spellings;
+import swiss.multimap;
+
+class NameBindings {
+    @names : Spellings
+    @facts : MultiMap[i32, Tuple[i32, u8]]
+    @flags : Buffer[u8]
+    @selected : i32
+    getter @flags
+
+    def init(files : i32) {
+        @names = Spellings{};
+        @facts = MultiMap{};
+        @flags = Buffer.new(files);
+        @selected = -1;
+    }
+
+    def number(name : String) -> i32 { return @names.intern(name); } ~> no_alias
+
+    def record(name : String, file : i32, flag : u8) {
+        id = self.number(name);
+        @facts.add(id, (file, flag));
+        if @selected == id { @flags.[file] = @flags.[file] bit_or flag; }
+    } ~> no_alias
+    def select(id : i32) {
+        if id == @selected { return; }
+        if @selected >= 0 { self.apply(@selected, false); }
+        self.apply(id, true);
+        @selected = id;
+    }
+    def apply(id : i32, selected : Bool) {
+        flags = @flags;
+        for fact in @facts.values(id) {
+            (file, flag) = fact;
+            if selected { flags.[file] = flags.[file] bit_or flag; }
+            else { flags.[file] = 0; }
+        }
+    }
+}

@@ -1,0 +1,147 @@
+import checksums.keys, project.plan;
+
+// A revision can reuse an import graph even when a changed body needs a
+// different set of names. Reuse the old unit key only for identical lookups.
+class Resolutions {
+    @imports : String
+    @keys : String
+    getters @imports, @keys
+
+    def init(@imports : String, @keys : String) {}
+
+}
+
+def resolution_keys(hashes : DependencyHashes, build : BuildSchedule) -> String {
+    (project, cache) = (hashes.project(), build.cache());
+    data = Encoder{};
+    data.text(hashes.vocabulary());
+    data.text(cache.key("lib.builtins"));
+    independent = project.independent(build.modules().[0]);
+    if independent { data.number(1); }
+    else { data.number(0); }
+    data.number(build.modules().size());
+    for (i, id) in build.modules().enumerate() {
+        source = project.source(id);
+        summary = project.interface(id);
+        data.text(id);
+        data.text(source.name());
+        data.text(cache.key(id));
+        data.text(hashes.queries().[id]);
+        data.text(summary.surface(i == 0 and independent));
+        split = ModulePart.split(build.debug(), source);
+        data.number(summary.ranges(split).size());
+    }
+    return data.data();
+}
+
+class Revision {
+    @frontend : Frontend
+    @files : Indexed[CompiledModule]
+    @sources : SourceSnapshot
+    @keys : Map[String, String]
+    @words : LookupNames
+    @offset : i32
+    @debug : bool
+    @independent : bool
+    @snapshot : String?
+
+    def init(@frontend : Frontend, last : LinkInputs, @sources : SourceSnapshot, @debug : bool) {
+        @files = last.units();
+        @keys = SwissMap{};
+        @offset = 0;
+        @independent = false;
+        @words = LookupNames{};
+    } ~> { @files == last.units }
+    def plan(directory : Path, compiler : BuildKey, saved : Resolutions) -> BuildPlan? {
+        input = Decoder{saved.keys()};
+        @words.read(input.text().to_string());
+        @keys.["lib.builtins"] = input.text().to_string();
+        @independent = input.number() == 1;
+        cache = ModuleCache{directory, compiler, @keys};
+        plan = PlanBuilder{cache, @files.size()};
+        for i in 0..input.count() {
+            if not self.add(plan, input, saved) { return nil; }
+        }
+        if not @sources.changed().is_empty() or @offset != @files.size() { return nil; }
+        return plan.finish();
+    }
+    def add(plan : PlanBuilder, data : Decoder, saved : Resolutions) -> bool {
+        id = data.text().to_string();
+        path = data.text().to_string();
+        key = data.text();
+        witness = data.text();
+        surface = data.text();
+        count = data.count();
+        start = @offset;
+        @offset = @offset + count;
+        digest = @sources.changed().remove(path);
+        if digest is Nil {
+            plan.reuse(@files, start, count);
+            return true;
+        }
+        source = @frontend.source(path);
+        if source.checksum() != digest {
+            err.raise("Source changed during compilation: ${path}");
+        }
+        summary = @frontend.summary(path);
+        names = @words.names_in(summary.references().words());
+        if summary.queries(names) != witness {
+            if summary.surface(start == 0 and @independent) != surface { return false; }
+            key = self.snapshot(saved);
+        }
+        ranges = summary.ranges(ModulePart.split(@debug, source));
+        if ranges.size() != count { return false; }
+        @keys.[id] = key.to_string();
+        plan.include(id, source, start == 0, ranges);
+        return true;
+    }
+    // New lookups can see declarations outside the old key. Qualify the
+    // checked unit by all inputs until we next compute precise dependencies.
+    def snapshot(saved : Resolutions) -> String {
+        ready = @snapshot;
+        if ready is String { return ready; }
+        bytes = Encoder{};
+        bytes.text(saved.imports());
+        @sources.write(bytes);
+        digest = KeyWriter.text(bytes.data());
+        @snapshot = digest;
+        return digest;
+    }
+}
+
+// A revision uses the text it checked. Only edited files need a second
+// lookup, to confirm the text used to make the replacement declaration.
+class SourceSnapshot {
+    @changed : Map[String, String]
+    @files : Array[SourceFile]
+    getters @files, @changed
+
+    def init() {
+        @changed = SwissMap{};
+        @files = [];
+    }
+    def init(sources : Collection[SourceFile]) {
+        @changed = SwissMap{};
+        @files = sources into Array;
+    }
+    def read(data : Decoder, search : SourceSearch) -> bool {
+        count = data.count();
+        @files = Array{count};
+        for i in 0..count {
+            name = data.text().to_string();
+            if not search.file_exists(name) { return false; }
+            source = SourceFile{name, source_text(name)};
+            @files.append(source);
+            digest = source.checksum();
+            if digest != data.text() { @changed.[name] = digest; }
+        }
+        return true;
+    }
+    def write(out : Encoder) {
+        out.number(@files.size());
+        for file in @files {
+            out.text(file.name());
+            out.text(file.checksum());
+        }
+    } ~> no_alias
+}

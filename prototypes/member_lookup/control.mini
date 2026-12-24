@@ -1,0 +1,36 @@
+import swiss.swiss_map;
+import time;
+import io;
+
+class Signature {
+    @inputs : Array[i32]
+    @result : i32
+    getters @inputs, @result
+
+    def init(@inputs : Array[i32], @result : i32) {}
+
+}
+
+def run() -> i64 {
+    saved = SwissMap[i32, Signature]{};
+    sum = 0 as i64;
+    for i in 0..16995 {
+        key = i % 2962;
+        signature = saved.get(key);
+        if signature is Nil {
+            signature = Signature{[key, key + 1, key + 2], key};
+            saved.[key] = signature;
+        }
+        sum = sum + signature.result() as i64;
+    }
+    return sum;
+}
+
+expected = run();
+for trial in 0..7 {
+    start = Clock.nanoseconds();
+    result = run();
+    elapsed = Clock.nanoseconds() - start;
+    if result != expected { err.raise("Signature control changed its result."); }
+    IO.print("${elapsed} ${result}");
+}

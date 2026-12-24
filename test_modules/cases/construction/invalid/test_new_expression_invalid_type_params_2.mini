@@ -1,0 +1,2 @@
+class Box[K] where K <: Hashable { def init() {} }
+box = Box[f64]{};

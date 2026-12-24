@@ -1,0 +1,64 @@
+import io;
+class Cell[T] {
+    @value : T
+    getters @value
+    setters @value
+
+    def init(@value : T) {}
+
+}
+class Middle[U] extends Cell[U] {}
+class Fixed extends Middle[i32] {
+
+    def direct() -> i32 { return @value; }
+    def change(value : i32) { @value = value; }
+
+}
+class More extends Fixed {
+    @extra : i64
+    getters @extra
+    def init(value : i32) {
+        @value = value;
+        @extra = 99 as i64;
+    }
+
+    def own() -> i32 { return @value; }
+
+}
+class Words extends Cell[String] {
+
+    def direct() -> String { return @value; }
+
+}
+alias Action = (i32) -> i32;
+class Actions extends Cell[Action] {
+    def run(value : i32) -> i32 {
+        action = @value;
+        return action.call(value);
+    }
+}
+
+def read(cell : Cell[i32]) -> i32 { return cell.value(); }
+def write(cell : Cell[i32], value : i32) { cell.value() = value; }
+
+fixed = Fixed{64};
+IO.print(fixed.direct());
+IO.print(read(fixed));
+write(fixed, 65);
+IO.print(fixed.direct());
+fixed.change(66);
+IO.print(read(fixed));
+more = More{70};
+IO.print(more.own());
+write(more, 71);
+IO.print(more.direct());
+IO.print(more.own());
+IO.print(more.extra());
+words = Words{"first"};
+IO.print(words.direct());
+words.value() = "second";
+IO.print(words.value());
+actions = Actions{(value : i32) => { value + 1; }};
+IO.print(actions.run(10));
+actions.value() = (value : i32) => { value + 2; };
+IO.print(actions.run(10));

@@ -1,0 +1,42 @@
+import regions, io;
+
+def extend(node : Node) { node.extend(); }
+
+source : Source[i32] = Countdown{2};
+first = source.next();
+second = source.next();
+if first is i32 { IO.print(first); }
+if second is i32 { IO.print(second); }
+IO.print(source.next() is Nil);
+
+data = Buffer[u8]{1};
+data.[0] = 42;
+words = Choice[String]{data};
+IO.print(words.byte());
+IO.print(words.get(words.keep("present"), "missing"));
+IO.print(words.get(words.empty(), "missing"));
+ints = Choice[i64]{data};
+IO.print(ints.present(ints.empty()));
+IO.print(ints.present(ints.keep(42)));
+IO.print(ints.get(ints.keep(4294967301 as i64), 0));
+IO.print(Label{"label"}.text());
+redacted : Label = RedactedLabel{"hidden"};
+IO.print(redacted.text());
+IO.print(length(redacted));
+count = ParsedCount{Label{"0042"}};
+IO.print(count.count());
+IO.print(spelling(count));
+log = MessageLog{};
+source_text = "saved".copy();
+log.raise(Exception{source_text});
+source_text.append('!');
+message = log.message();
+if message is String { IO.print(message); }
+values = Array[i32]{262144};
+values.writer().drain((0..262144).iterator());
+IO.print(values.size());
+
+node = Node{1};
+extend(node);
+child = node.next();
+if child is Node { IO.print(child.id()); }

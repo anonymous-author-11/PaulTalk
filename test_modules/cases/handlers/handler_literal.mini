@@ -1,0 +1,76 @@
+import io;
+
+class Printer {
+    @tag : i32
+    def init(@tag : i32) {}
+    def write(value : i32) { IO.print(@tag + value); } ~> no_alias
+}
+
+class Prompt {
+    @pending : Coro?
+    def init() { @pending = nil; }
+    def ask(value : i32, c : Coro[i32]) {
+        c.call(value);
+        IO.print(99);
+    } ~> no_alias
+    def wait(c : Coro) { @pending = c; } ~> { @pending == c }
+    def take() -> Coro? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+class Item {
+    @value : i32
+    getters @value
+    def init(@value : i32) {}
+}
+
+foo = (a : i32, b : i32) uses also (c : Printer) => {
+    c.write(a + b);
+};
+printer = Printer{0};
+begin {
+    foo.call(20, 22);
+    IO.print("unreachable");
+} with c printer;
+IO.print(17);
+
+other = Printer{100};
+begin {
+    begin foo.call(20, 22) with c other;
+    IO.print(18);
+} with unused 0;
+
+prompt = Prompt{};
+answer = (value : i32) uses also (p : Prompt) => {
+    next = p.ask(value);
+    IO.print(next + 1);
+};
+begin answer.call(41) with p prompt;
+IO.print(19);
+
+saved = () uses also (p : Prompt) => {
+    buffer = Buffer[i32]{4096};
+    buffer.[0] = 64;
+    p.wait();
+    IO.print(buffer.[0]);
+};
+begin saved.call() with p prompt;
+IO.print(20);
+pending = prompt.take();
+if pending is Coro { pending.call(); }
+IO.print(21);
+
+identity = (value : Item) uses also (c : Printer) => {
+    return value;
+};
+begin {
+    item = Item{65};
+    kept = identity.call(item);
+    IO.print(kept.value());
+} with c printer;
+
+constant = () uses also (value : i32) => { value + 1; };
+begin IO.print(constant.call()) with value 41;

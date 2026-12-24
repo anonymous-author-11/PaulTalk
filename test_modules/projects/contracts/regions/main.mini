@@ -1,0 +1,37 @@
+class Box {
+    @data : Buffer[u8]
+
+    def init(@data : Buffer[u8]) {} ~> no_alias
+
+}
+def view(value : Box, owner : Box) -> Box {
+    return value;
+} ~> { ret == value, (ret, ret.data) holds owner }
+
+def size(value : Box) -> i32 { return 1; } ~> no_alias
+def independent(left : Box, right : Box) {} ~> no_alias
+def choose(left : Box, right : Box) -> Box { return left; } ~> all_alias
+def cycle(left : Box, right : Box) {}
+~> { left == right, left holds right, right holds left }
+
+class Empty { def init() {} }
+
+def linked(left : Empty, right : Empty) {} ~> { left == right }
+
+class Generic {
+
+    def Self.same[T](value : T) -> T { return value; } ~> { ret == value }
+
+}
+class Base {
+    @value : Box
+
+    def init(@value : Box) {}
+    def get() -> Box { return @value; } ~> { ret == @value }
+
+}
+class Child extends Base {
+
+    def get() -> Box { return @value; } ~> { ret == @value }
+
+}

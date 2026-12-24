@@ -1,0 +1,43 @@
+import io;
+
+class FullName {
+    @text : String
+    getter @text
+
+    def init(@text : String) {}
+
+    def Self.new(a : String, b : String) -> Self {
+        text = "${a} ${b}";
+        return Self{text};
+    }
+}
+
+class Label {
+    @text : String
+    getter @text
+
+    def init(name : FullName) {
+        @text = name.text();
+    } ~> { @text == name.text }
+}
+
+class Entry {
+    @label : Label
+    getter @label
+
+    def init(@label : Label) {}
+
+}
+
+class Page {
+    @entry : Entry
+    getter @entry
+
+    def init(a : String, b : String) {
+        label = Label{FullName{a, b}};
+        @entry = Entry{label};
+    }
+}
+
+page = Page{"Ada", "Lovelace"};
+IO.print(page.entry().label().text());

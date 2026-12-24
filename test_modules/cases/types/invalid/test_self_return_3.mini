@@ -1,0 +1,8 @@
+class Base {
+
+    def init() {}
+    def Self.take(value : Self) -> Self { return value; }
+
+}
+class Child extends Base {}
+Child.take(Base{});

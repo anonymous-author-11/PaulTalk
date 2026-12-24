@@ -1,0 +1,91 @@
+import iteration, exception, indexed.Range, string, math;
+
+no_export exception, string, math;
+
+// A bounded staging writer. Its iterator exposes the filled prefix for flushing.
+class BufferWriter[T] extends Writer[T] {
+    @buffer : Buffer[T]
+    @size : i32
+    @capacity : i32
+    regions { $dest == @buffer }
+    getters @size, @capacity
+
+    def init(capacity : i32) {
+        if capacity < 0 { err.raise("Negative buffer capacity."); }
+        @capacity = capacity;
+        @buffer = Buffer{@capacity};
+        @size = 0;
+    }
+
+    def init(buffer : Buffer[T], size : i32, capacity : i32) {
+        if size < 0 or capacity < size { err.raise("Invalid buffer bounds."); }
+        @buffer = buffer;
+        @size = size;
+        @capacity = capacity;
+    } ~> { @buffer == buffer }
+
+    def clear() { @size = 0; }
+
+    def iterator() -> BufferIterator[T] { return BufferIterator{@buffer, @size}; }
+    ~> { ret$elems == $dest, ret holds self }
+
+    def write(value : T) {
+        if @size == @capacity { err.raise("Buffer is full."); }
+        @buffer.[@size] = value;
+        @size = @size + 1;
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        if count <= 0 { return 0; }
+        if count > @capacity - @size { count = @capacity - @size; }
+        if count <= 0 { err.raise("Buffer is full."); }
+        @buffer.copy_from(source, start, @size, count);
+        @size = @size + count;
+        return count;
+    }
+}
+
+// Growing contiguous storage. A subsequent write can replace the backing buffer.
+class GrowingWriter[T] extends Writer[T] {
+    @buffer : Buffer[T]
+    @size : i32
+    @capacity : i32
+    regions { $dest == @buffer }
+    getters @buffer, @size, @capacity
+
+    def init(@capacity : i32) {
+        if @capacity < 0 { err.raise("Negative buffer capacity."); }
+        @buffer = Buffer{@capacity};
+        @size = 0;
+    }
+    def init(@buffer : Buffer[T], @size : i32, @capacity : i32) {
+        if @size < 0 or @size > @capacity { err.raise("Invalid buffer bounds."); }
+    }
+
+    def prepare(count : i32) {
+        if count != i32.max() { self.reserve_extra(count); }
+    }
+    def write(value : T) {
+        if @size == @capacity { self.reserve_extra(1); }
+        @buffer.[@size] = value;
+        @size = @size + 1;
+    }
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        if count <= 0 { return 0; }
+        if count > @capacity - @size { self.reserve_extra(count); }
+        @buffer.copy_from(source, start, @size, count);
+        @size = @size + count;
+        return count;
+    }
+    def reserve_extra(extra : i32) {
+        if extra < 0 { err.raise("Negative buffer growth."); }
+        if extra <= @capacity - @size { return; }
+        if extra > i32.max() - @size { err.raise("Buffer is too large."); }
+        capacity = i32.max();
+        if @capacity <= i32.max() / 2 { capacity = Math.max(@capacity * 2, @size + extra); }
+        old = @buffer;
+        @buffer = Buffer{capacity};
+        @buffer.copy_from(old, 0, 0, @size);
+        @capacity = capacity;
+    }
+}

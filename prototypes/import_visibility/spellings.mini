@@ -1,0 +1,83 @@
+import bytes;
+import io.chunk_writer.bytes_at;
+
+// The index owns its UTF-8 keys. Resizing moves buckets, but the number of a
+// spelling stays fixed. Hash matches are always confirmed against the bytes.
+class Spellings {
+    @buckets : Buffer[i32]
+    @keys : Buffer[i32]
+    @bytes : Buffer[u8]
+    @limit : i32
+    @space : i32
+    @count : i32
+    @used : i32
+
+    def init() {
+        (@limit, @space) = (128, 2048);
+        (@count, @used) = (0, 0);
+        @buckets = Buffer.new(2 * @limit);
+        @keys = Buffer.new(3 * @limit);
+        @bytes = Buffer.new(@space);
+    }
+
+    def intern(name : String) -> i32 { return self.search(name, true); } ~> no_alias
+    def find(name : String) -> i32 { return self.search(name, false); } ~> no_alias
+
+    def search(name : String, insert : Bool) -> i32 {
+        (data, length) = (name.c_string(), name.byte_length());
+        hash = 2166136261 as u32;
+        i = 0;
+        while i < length {
+            hash = (hash bit_xor (data.[i] as u32)) * 16777619;
+            i = i + 1;
+        }
+        (keys, bytes, buckets) = (@keys, @bytes, @buckets);
+        mask = 2 * @limit - 1;
+        slot = (hash as i32) bit_and mask;
+        while buckets.[slot] != 0 {
+            id = buckets.[slot] - 1;
+            pos = 3 * id;
+            matches = keys.[pos + 2] == hash as i32 and keys.[pos + 1] == length;
+            if matches and equal_bytes(bytes_at(bytes, keys.[pos]), data, length) { return id; }
+            slot = (slot + 1) bit_and mask;
+        }
+        if not insert { return -1; }
+        if @count == @limit { slot = self.grow(hash as i32); }
+        if length > i32.max() - @used { err.raise("Too many identifier bytes."); }
+        if @used + length > @space { self.reserve(@used + length); }
+        id = @count;
+        @keys.[3 * id] = @used;
+        @keys.[3 * id + 1] = length;
+        @keys.[3 * id + 2] = hash as i32;
+        @bytes.copy_from(data, 0, @used, length);
+        @used = @used + length;
+        @count = id + 1;
+        @buckets.[slot] = id + 1;
+        return id;
+    } ~> no_alias
+    def grow(hash : i32) -> i32 {
+        if @limit > i32.max() / 6 { err.raise("Too many identifiers."); }
+        old = @keys;
+        @limit = 2 * @limit;
+        @keys = Buffer.new(3 * @limit);
+        @keys.copy_from(old, 0, 0, 3 * @count);
+        @buckets = Buffer.new(2 * @limit);
+        mask = 2 * @limit - 1;
+        buckets = @buckets;
+        for i in 0..@count {
+            slot = old.[3 * i + 2] bit_and mask;
+            while buckets.[slot] != 0 { slot = (slot + 1) bit_and mask; }
+            buckets.[slot] = i + 1;
+        }
+        slot = hash bit_and mask;
+        while buckets.[slot] != 0 { slot = (slot + 1) bit_and mask; }
+        return slot;
+    }
+    def reserve(needed : i32) {
+        if @space <= i32.max() / 2 { needed = Math.max(needed, 2 * @space); }
+        old = @bytes;
+        @bytes = Buffer.new(needed);
+        @bytes.copy_from(old, 0, 0, @used);
+        @space = needed;
+    }
+}

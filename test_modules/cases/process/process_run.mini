@@ -1,0 +1,155 @@
+import io, file_system, process, program_args, span;
+import resources, time;
+
+class Source extends Iterator[u8], Resource {
+    @count : i32
+    @fail_at : i32
+    @closed : bool
+    @size : i32
+    getters @count, @closed
+
+    def Self.new(fail_at : i32) -> Self { return Self{fail_at, 131072}; }
+
+    def init(@fail_at : i32, @size : i32) {
+        @count = 0;
+        @closed = false;
+    }
+
+    def next() -> u8? {
+        if @count == 4096 { sched.yield(); }
+        if @count == @fail_at { err.raise("input"); }
+        if @count == @size { return nil; }
+        @count = @count + 1;
+        return 'I' as u8;
+    }
+
+    def release() { @closed = true; }
+
+}
+
+class Sink extends Writer[u8], Resource {
+    @count : i32
+    @sum : i64
+    @fail : bool
+    @closed : bool
+    getters @count, @sum, @closed
+
+    def init(@fail : bool) {
+        @count = 0;
+        @sum = 0 as i64;
+        @closed = false;
+    }
+
+    def write(value : u8) {
+        if @fail and @count == 4096 {
+            sched.yield();
+            err.raise("output");
+        }
+        @count = @count + 1;
+        @sum = @sum + value as i64;
+    }
+
+    def release() { @closed = true; }
+
+}
+
+def run(program : String, fail_at : i32, fail_out : bool, fail_err : bool) {
+    source = Source{fail_at};
+    output = Sink{fail_out};
+    errors = Sink{fail_err};
+    begin {
+        status = Command{program}.arg("child").run(source, output, errors, 60000);
+        IO.print(status.success());
+        IO.print(source.count() == 131072);
+        IO.print(output.count() == 131072 and output.sum() == (131072 as i64) * 79);
+        IO.print(errors.count() == 131072 and errors.sum() == (131072 as i64) * 69);
+    } with err (e : Exception) => { IO.print(e.message()); };
+    IO.print(not source.closed() and not output.closed() and not errors.closed());
+} ~> { cont holds err }
+
+def timed(command : Command, mode : String, limit : Timer) {
+    size = 1;
+    if mode == "input" { size = 131072; }
+    source = Source{-1, size};
+    output = Sink{false};
+    errors = Sink{false};
+    begin {
+        command.run(source, output, errors, limit);
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is Timeout); };
+    IO.print(not source.closed() and not output.closed() and not errors.closed());
+    if mode == "input" { IO.print(source.count() < size); }
+    else { IO.print(source.count() == size); }
+    expected = 0;
+    if mode == "output" { expected = 1; }
+    IO.print(output.count() == expected and errors.count() == 0);
+} ~> { cont holds (err, limit) }
+
+def write_blocks(output : Writer[u8], value : u8) {
+    bytes = Buffer[u8]{8192};
+    for i in 0..8192 { bytes.[i] = value; }
+    for i in 0..16 { output.write_from(Span{bytes, 8192}); }
+}
+
+def files(program : String, path : String, fail : bool) {
+    taking group = Resources{} {
+        output = File{"${path}.out", "wb+"};
+        group.add(output);
+        errors = File{"${path}.err", "wb+"};
+        group.add(errors);
+        fail_at = -1;
+        if fail { fail_at = 4096; }
+        begin {
+            command = Command{program}.arg("child");
+            status = command.run(Source{fail_at}, output.writer(), errors.writer());
+            IO.print(status.success());
+            size = 131072;
+            IO.print(output.byte_length() == size and output.all((v : u8) => { v == 'O' as u8; }));
+            IO.print(errors.byte_length() == size and errors.all((v : u8) => { v == 'E' as u8; }));
+        } with err (e : Exception) => { IO.print(e.message()); };
+        output.writer().write('!' as u8);
+        errors.writer().write('!' as u8);
+        IO.print(output.[0] == '!' as u8 and errors.[0] == '!' as u8);
+    }
+} ~> { cont holds err }
+
+args = ProgramArgs{};
+if args.size() > 0 and args.[0] == "child" {
+    write_blocks(IO.stderr(), 'E' as u8);
+    write_blocks(IO.stdout(), 'O' as u8);
+    input = IO.stdin();
+    count = 0;
+    while true {
+        byte = input.next();
+        if byte is Nil { break; }
+        if byte != 'I' as u8 { err.raise("Wrong input byte."); }
+        count = count + 1;
+    }
+    if count != 131072 { err.raise("Wrong input count."); }
+} else {
+    program = args.program_name();
+    run(program, -1, false, false);
+    run(program, 0, false, false);
+    run(program, 4096, false, false);
+    run(program, -1, true, false);
+    run(program, -1, false, true);
+    files(program, args.[0], false);
+    files(program, args.[0], true);
+    for mode in ["input", "output", "exit", "budget"] {
+        IO.print(mode);
+        command = Command{args.[1]}.arg(args.[2]).arg(mode).arg("${args.[0]}.${mode}");
+        if mode != "budget" { timed(command, mode, Timer{1000}); }
+        else {
+            // Leave 1.8 seconds for process startup and both phases together.
+            // Each phase fits alone. Restarting the timer would let the child finish.
+            limit = Timer{2200};
+            Clock.sleep(400);
+            timed(command, mode, limit);
+        }
+    }
+    missing = Command{"ptalk_missing_executable_7F4A19.exe"};
+    begin {
+        missing.run(Source{-1, 1}, Sink{false}, Sink{false}, 0 as i64);
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is Timeout); };
+}

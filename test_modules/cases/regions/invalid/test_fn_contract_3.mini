@@ -1,0 +1,4 @@
+class Box { def init() {} }
+
+def take(f : (Box) -> Box ~> no_alias) {}
+def pass_on(f : (Box) -> Box) { take(f); }

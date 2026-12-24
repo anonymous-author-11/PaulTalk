@@ -1,0 +1,9 @@
+class Item {}
+
+class Bad {
+    @value : Item
+
+    def init(@value : Item)
+    def store(item : Item) { @value = item; } ~> no_alias
+
+}

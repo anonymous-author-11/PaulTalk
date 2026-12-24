@@ -1,0 +1,252 @@
+import handlers.arguments, routines.expressions;
+
+class FunctionChecks {
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @signature : Signature
+
+    def init(@reader : ExpressionReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+        @signature = @reader.signature();
+    } ~> { @module == @reader.module, @bindings == @reader.bindings,
+           @signature == @reader.signature }
+
+    def check(use : FunctionUse) {
+        (call, site) = (use.call(), use.site());
+        (fn, values) = (call.callee(), call.arguments());
+        if fn is CoroFactory { HandlerCaptures{@reader}.factory(site, fn.captures(), values); }
+        if fn is EffectFunction { self.effects(use, fn); }
+        else {
+            if not fn.independent_inputs() { self.sharing(use); }
+        }
+        for (i, value) in values.enumerate() {
+            table = @reader.argument_table(value, fn.params().[i].typ());
+            if table is InputCells { call.supply(i, table); }
+        }
+    }
+    def sharing(use : FunctionUse) {
+        call = use.call();
+        (fn, values) = (call.callee(), call.arguments());
+        (dest, temp) = (use.scope().target(), use.scope().temporary());
+        binding = fn.result_binding();
+        if binding is Projection and binding.source().is_empty() {
+            if @reader.returns().fields() is not Nil { return; }
+            if temp is TrackedRegion or temp is ResultRoot { return; }
+            if self.forwarded(call, dest) { return; }
+        }
+        if temp is ExpressionRegion { self.share_fresh_inputs(values); }
+        // A constructor's field can outlive every temporary in its body.
+        // A default function contract lets the field keep any reference input.
+        field = @reader.initializing() and dest is Destination and dest.in_field();
+        stored = field and not scalar_result(fn.result());
+        if not stored and not self.needs_proof(values) { return; }
+        local = temp is TrackedRegion and scalar_result(fn.result());
+        if local and private_arguments(values) { return; }
+        if @reader.shared_inputs(fn.params(), values, dest) { return; }
+        if dest is TrackedRegion and self.local_call(values, dest) { return; }
+        title = "Cannot establish no_alias for the call to '${fn.name()}'.";
+        if stored { title = "The field may retain an argument of '${fn.name()}'."; }
+        why = "This function can share storage between its arguments or result.";
+        advice = Advice{why, fn.site()};
+        @bindings.contract_note(advice, "This contract requires separate storage.");
+        @module.explain(use.site(), title, advice);
+    }
+    def forwarded(call : DirectCall, dest : Destination?) -> bool {
+        return dest is CallerResult and @reader.forwarded_record(PlacedResult{call, dest});
+    }
+    def share_fresh_inputs(values : Array[Expr]) {
+        for input in values {
+            owner = input.underlying();
+            if owner is not Variable and owner is not Receiver { continue; }
+            if owner.typ() is not NamedType { continue; }
+            for value in values { @reader.share_temporary(value, owner); }
+            return;
+        }
+    }
+    def needs_proof(values : Array[Expr]) -> bool {
+        if @reader.isolated() { return true; }
+        for value in values { if @reader.expression_local(value) { return true; } }
+        return false;
+    }
+
+    def local_call(args : Array[Expr], dest : Destination) -> bool {
+        if not scalar_result(@signature.result()) { return false; }
+        for arg in args {
+            if arg.typ().is_value() or arg is FunctionAddress { continue; }
+            if arg.typ() is FunctionType and self.callback_input(arg) { continue; }
+            if arg is not PlacedResult or not dest.within(arg.destination()) { return false; }
+            made = arg.value();
+            if made is StringLiteral { continue; }
+            if made is not Construction { return false; }
+            if made.slot().signature().reference_inputs() != 0 { return false; }
+        }
+        return true;
+    }
+    def callback_input(arg : Expr) -> bool {
+        path = arg.region_path();
+        if path is Nil or not @bindings.stable(path) { return false; }
+        var = @reader.local(path);
+        return var is Variable and var.slot() < @signature.params().size();
+    }
+    def local_buffer(fn : EffectFunction, args : Nodes, dest : Destination?) -> bool {
+        if not fn.allocates_buffer() or dest is not TrackedRegion { return false; }
+        if not scalar_result(@signature.result()) { return false; }
+        if args.size() != fn.params().size() { return false; }
+        for (i, arg) in args.enumerate() {
+            if fn.params().[i].typ().is_value() { continue; }
+            node = @reader.inner(arg);
+            if node is not Token { return false; }
+            var = @reader.local(node.text().to_string());
+            if var is Nil { return false; }
+            if survives(var, dest) or @reader.original_input(var) { continue; }
+            incoming = var.slot() < @signature.params().size();
+            if not incoming or not @bindings.stable(var.name()) { return false; }
+        }
+        return true;
+    }
+    def effects(use : FunctionUse, callee : EffectFunction) {
+        (args, site) = (use.nodes(), use.site());
+        if callee is CoroFactory and not @reader.isolated() { return; }
+        if callee is CoroFactory and scalar_result(@signature.result()) { return; }
+        dest = use.scope().target();
+        if self.local_buffer(callee, args, dest) { return; }
+        if callee.uniform_result() and dest is Destination and dest.uniform() { return; }
+        if @reader.is_entry() or callee.buffer_source() is String { return; }
+        perms = @bindings.aliases(@signature);
+        calls = @reader.calls();
+        if perms is Nil and calls is CallSites {
+            self.defer_effects(calls, use, callee);
+            return;
+        }
+        // A local installation can supply the continuation even when the
+        // caller has no inputs or result regions to relate.
+        inputs = @bindings.inputs();
+        if perms is Nil and inputs is RoutineInputs {
+            perms = Permissions{[] of RegionRelation, inputs.references().changes()};
+        }
+        if perms is Nil {
+            @module.fail(site, "Cannot establish the callee's region contract.");
+            return;
+        }
+        proof = @reader.effect_context("", perms.rules());
+        @reader.bind_inputs(proof, args, callee.params());
+        proof.bind_continuation(@bindings.handlers(), callee.effects());
+        params = callee.params();
+        for (i, node) in args.enumerate() {
+            if params.[i].typ().is_value() { continue; }
+            if perms.stable(@reader.region_name(node)) { continue; }
+            @module.fail(node, "Rebound call input.");
+        }
+        types = RegionUse{@module, nil, params, callee.result()};
+        for edge in callee.effects() {
+            problem = proof.unmet(types, edge);
+            if problem is Nil { continue; }
+            if edge is SharedStorage and self.shares_group(edge, use.call(), proof) { continue; }
+            if edge is Retention and @reader.handler_retains(proof, edge) { continue; }
+            if edge is Retention and self.place_bound(edge, params, args, proof) { continue; }
+            if calls is CallSites { self.defer_effects(calls, use, callee); }
+            else { @reader.reject_effect(site, callee, proof.describe(problem)); }
+            return;
+        }
+    }
+    // A freshly constructed argument may already occupy one of the caller's
+    // shared regions. Its constructor inputs must belong to that group too.
+    def shares_group(edge : SharedStorage, call : DirectCall, proof : CallRelations) -> bool {
+        if edge.left() != edge.right() { return false; }
+        local = call.argument(edge.left());
+        if local is UniformLocal { return true; }
+        if local is not ConstructedLocal { return false; }
+        place = local.construction().destination();
+        inputs = @signature.params();
+        if place is not InputResult { return false; }
+        root = inputs.[place.slot()].name();
+        if not proof.shares(root, root) { return false; }
+        pending = [local.slot()];
+        seen = Buffer[bool]{@reader.locals().size()};
+        while not pending.is_empty() {
+            index = pending.pop();
+            if index is Nil or seen.[index] { continue; }
+            seen.[index] = true;
+            incoming = index < inputs.size();
+            if incoming and not proof.shares(root, inputs.[index].name()) { return false; }
+            slot = @reader.locals().[index];
+            if slot is not LocalSlot or slot.unproven() { return false; }
+            pending.extend(slot.sources());
+        }
+        return true;
+    }
+    def defer_effects(calls : CallSites, use : FunctionUse, fn : EffectFunction) {
+        (site, args, values) = (use.site(), use.nodes(), use.call().arguments());
+        calls.defer(site, fn.name());
+        for edge in fn.effects() {
+            if edge is not Retention { continue; }
+            index = fn.parameter(edge.right());
+            if index is Nil { continue; }
+            local = values.[index].underlying();
+            if local is not MethodLocal { continue; }
+            path = edge.left();
+            dot = path.index_of(".");
+            if dot is Nil { continue; }
+            owner = fn.parameter(path.slice_bytes(0, dot).to_string());
+            if owner is Nil { continue; }
+            base = @reader.inner(args.[owner]);
+            if base is not Token { continue; }
+            if not @bindings.stable(base.text().to_string()) { continue; }
+            suffix = path.slice_bytes_from(dot).to_string();
+            target = values.[owner].underlying();
+            if not self.publish_result(local.call(), target, suffix) { continue; }
+            calls.at(args.[index]).retain(projected_path(@reader.region_name(base), suffix));
+        }
+    }
+    def publish_result(call : MethodCall, owner : Expr, suffix : String) -> bool {
+        typ = owner.typ();
+        if typ is not NamedType or @reader.initializing() { return false; }
+        input = owner is Variable and @reader.original_input(owner);
+        if owner is not Field and not input { return false; }
+        root = owner.region_path();
+        frame = call.output();
+        if root is Nil or frame is Nil or not frame.supplies_root() { return false; }
+        storage = call.root_destination();
+        if storage is Nil { return false; }
+        place = projected_path(root, suffix);
+        if storage is not LocalPlacement {
+            if storage is not TrackedRegion and storage is not ReceiverResult { return false; }
+            storage = LocalPlacement{storage};
+            call.place(storage);
+        }
+        if storage is not LocalPlacement { return false; }
+        previous = storage.owner();
+        cls = @reader.enclosing_class();
+        if previous is String and cls is ClassDef {
+            rules = class_bindings(@module, cls).allowed();
+            if CallRelations{"self", rules}.permits(place, previous, true) { return true; }
+        }
+        target = ObjectStorage{owner, stored_region(@module, typ, suffix)};
+        return storage.use(place, target);
+    }
+    def place_bound(edge : Retention, params : Locals, args : Nodes, call : CallRelations) -> bool {
+        for (i, p) in params.enumerate() {
+            if p.name() != edge.right() { continue; }
+            storage = @reader.handler_storage(edge.left(), "");
+            if storage is Nil { return false; }
+            path = call.path(edge.left());
+            if not @reader.place_fresh(args.[i], path, storage) { return false; }
+            call.bind(p.name(), path);
+            return true;
+        }
+        return false;
+    }
+}
+
+// Each string literal is freshly constructed in the active expression region.
+// A callee may relate those arguments to each other without retaining an input
+// of the enclosing routine.
+def private_arguments(args : Array[Expr]) -> bool {
+    for arg in args {
+        if arg.typ().is_value() { continue; }
+        if arg is not PlacedResult or arg.destination() is not TrackedRegion { return false; }
+        if arg.value() is not StringLiteral { return false; }
+    }
+    return true;
+}

@@ -21,13 +21,13 @@ class OpenAddressMap[K,V] extends HashMap[K,V] {
     @size: i32      // number of actual entries (key -> V)
     @load: i32      // number of occupied slots (key -> V or key -> Tombstone)
     @hasher: (K) -> i32
-    @eq: (K, K) -> Bool
+    @eq: (K, K) -> bool
 
     regions { $elems == @entries }
 
-    def init(@hasher: (K) -> i32, @eq : (K, K) -> Bool) {
+    def init(@hasher: (K) -> i32, @eq : (K, K) -> bool) {
         // Ensure initial capacity is a power of 2
-        @entries = Buffer[Entry[K,V]?].new(16);
+        @entries = Buffer{16};
         @entries_len = 16;
         @size = 0;
         @load = 0;
@@ -59,7 +59,7 @@ class OpenAddressMap[K,V] extends HashMap[K,V] {
         // Assume new_capacity is a power of 2
         old_entries = @entries;
         old_len = @entries_len;
-        @entries = Buffer[Entry[K,V]?].new(new_capacity); // Buffer of Nil
+        @entries = Buffer{new_capacity}; // Buffer of Nil
         @entries_len = new_capacity;
         @size = 0; // Reset size and load for the new table
         @load = 0;
@@ -157,7 +157,7 @@ class OpenAddressMap[K,V] extends HashMap[K,V] {
     // Clear the map
     def clear() {
         // Re-initialize with default capacity
-        @entries = Buffer[Entry[K,V]?].new(16);
+        @entries = Buffer{16};
         @size = 0;
         @load = 0;
     }

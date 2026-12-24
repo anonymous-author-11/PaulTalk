@@ -1,0 +1,8 @@
+class Resource {
+
+    def init() uses () {}
+    def acquire() uses () {}
+    def release() uses (extra : i32) {}
+
+}
+begin { taking r = Resource{} {} } with extra 1;

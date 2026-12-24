@@ -1,0 +1,104 @@
+extern def putchar(value : i32) -> i32
+extern def checked_read(data : Buffer[i32]) -> i32
+extern def check_regions(stage : i32)
+extern def borrow_variant() -> i32
+
+class Payload {
+    @data : Buffer[i32]
+    def init() uses () {
+        @data = Buffer{262144};
+        @data.[0] = 65;
+    }
+
+    def value() -> i32 uses () { return checked_read(@data); }
+
+}
+
+class Step {
+
+    abstract def pause(next : Coro) uses (step : Step) ~> { self holds next, step holds next }
+    abstract def keep(next : Coro) uses () ~> { self holds next }
+
+}
+
+class Holder extends Step {
+    @saved : Coro?
+    getter @saved
+
+    def init() uses () { @saved = nil; }
+    def pause(next : Coro) uses (step : Step) { self.keep(next); } ~> { @saved == next }
+    def keep(next : Coro) uses () { @saved = next; } ~> { @saved == next }
+
+}
+
+class Relay extends Step {
+
+    def init() uses () {}
+
+    def pause(next : Coro) uses (step : Step) {
+        parent = step;
+        parent.keep(next);
+    } ~> { step holds next }
+
+    def keep(next : Coro) uses () { next.call(); } ~> no_alias
+
+}
+
+class Paused extends Step {
+
+    def init() uses () {}
+
+    def pause(next : Coro) uses (step : Step) {
+        step.pause();
+        next.call();
+    } ~> no_alias
+
+    def keep(next : Coro) uses () { next.call(); } ~> no_alias
+
+}
+
+def work(payload : Payload) uses (step : Step) {
+    step.pause();
+    value = payload.value();
+    if value < 0 { putchar(88); }
+    else { putchar(value); }
+}
+
+def make(payload : Payload) -> Coro uses (step : Step) {
+    return Coro{work, payload};
+} ~> { ret == step, ret holds payload }
+
+class Factory {
+    def Self.make(payload : Payload) -> Coro uses (step : Step) {
+        return Coro{work, payload};
+    } ~> { ret == step, ret holds payload }
+}
+
+def outlined(payload : Payload) uses (step : Step) {
+    relay = Relay{};
+    begin make(payload).call() with step relay;
+} ~> no_alias
+
+def outer() uses (step : Step) {
+    payload = Payload{};
+    outlined(payload);
+} ~> no_alias
+
+def borrowed(payload : Payload) uses (step : Step) {
+    relay = Paused{};
+    begin make(payload).call() with step relay;
+} ~> { step holds payload }
+
+def temporary() uses (step : Step) {
+    payload = Payload{};
+    borrowed(payload);
+} ~> no_alias
+
+holder = Holder{};
+if borrow_variant() == 0 { begin outer() with step holder; }
+else { begin temporary() with step holder; }
+check_regions(1);
+saved = holder.saved();
+if saved is Coro { saved.call(); }
+putchar(10);
+check_regions(2);

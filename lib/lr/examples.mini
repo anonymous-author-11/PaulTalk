@@ -1,0 +1,227 @@
+import parser;
+
+no_export Phrases, Search;
+
+// A missing derivation has length -1; an empty derivation has length zero.
+class Phrases {
+    @grammar : Grammar
+    @words : Array[Array[i32]]
+    @lengths : Array[i32]
+
+    def init(@grammar : Grammar) {
+        @words = Array{@grammar.symbols().size()};
+        @lengths = Array{@grammar.symbols().size()};
+        for symbol in @grammar.symbols() {
+            @words.append([] of i32);
+            @lengths.append(-1);
+        }
+    }
+
+    def word(symbol : i32) -> Indexed[i32] { return @words.[symbol]; }
+    ~> { ret$elems == @words$elems }
+    def length(symbol : i32) -> i32 { return @lengths.[symbol]; }
+
+    def cost(symbols : Indexed[i32]) -> i32 {
+        cost = 0;
+        for symbol in symbols {
+            length = @lengths.[symbol];
+            if length < 0 { return -1; }
+            cost = cost + length;
+        }
+        return cost;
+    } ~> no_alias
+
+    def spell(symbols : Indexed[i32]) -> Array[i32] {
+        result = Array[i32]{self.cost(symbols)};
+        for symbol in symbols { result.extend(@words.[symbol]); }
+        return result;
+    } ~> no_alias
+
+    def improve(symbol : i32, word : Array[i32]) -> bool {
+        old = @lengths.[symbol];
+        if old >= 0 and old <= word.size() { return false; }
+        @lengths.[symbol] = word.size();
+        @words.[symbol] = word;
+        return true;
+    } ~> { @words$elems holds word }
+
+    def build() {
+        for token in 1..@grammar.terminals() { self.improve(token, [token]); }
+        changed = true;
+        while changed {
+            changed = false;
+            for rule in @grammar.rules() { changed = self.include(rule) or changed; }
+        }
+    }
+
+    def include(rule : Rule) -> bool {
+        cost = self.cost(rule.right());
+        if cost < 0 { return false; }
+        old = @lengths.[rule.left()];
+        if old >= 0 and old <= cost { return false; }
+        return self.improve(rule.left(), self.spell(rule.right()));
+    } ~> no_alias
+
+    // Shortest phrases starting with this token; nullable prefixes contribute no tokens.
+    def starting(token : i32) -> Phrases {
+        result = Phrases{@grammar};
+        result.improve(token, [token]);
+        changed = true;
+        while changed {
+            changed = false;
+            for rule in @grammar.rules() { changed = self.start_rule(rule, result) or changed; }
+        }
+        return result;
+    } ~> { ret.grammar == @grammar }
+
+    def start_rule(rule : Rule, result : Phrases) -> bool {
+        if self.cost(rule.right()) < 0 { return false; }
+        changed = false;
+        right = rule.right();
+        for (i, symbol) in right.enumerate() {
+            changed = self.start_at(rule, i, result) or changed;
+            if self.length(symbol) != 0 { break; }
+        }
+        return changed;
+    } ~> no_alias
+
+    def start_at(rule : Rule, index : i32, result : Phrases) -> bool {
+        right = rule.right();
+        symbol = right.[index];
+        if result.length(symbol) < 0 { return false; }
+        suffix = right.slice(index + 1, right.size());
+        cost = result.length(symbol) + self.cost(suffix);
+        old = result.length(rule.left());
+        if old >= 0 and old <= cost { return false; }
+        word = Array[i32]{cost}.extend(result.word(symbol));
+        word.extend(self.spell(suffix));
+        return result.improve(rule.left(), word);
+    } ~> no_alias
+}
+
+class Examples {
+    @samples : Indexed[Array[i32]]
+
+    def Self.new(parser : Parser) -> Examples { return Search{parser}.run(); } ~> no_alias
+
+    def init(@samples : Indexed[Array[i32]]) {}
+
+    def get(state : i32) -> Indexed[i32]? {
+        sample = @samples.[state];
+        if sample.is_empty() { return nil; }
+        return sample;
+    } ~> { ret$elems == @samples$elems }
+
+    def [](state : i32) -> Indexed[i32] {
+        sample = self.get(state);
+        if sample is Nil { err.raise("No error example was found for this state."); }
+        return sample;
+    } ~> { ret$elems == @samples$elems }
+
+    def count() -> i32 {
+        count = 0;
+        for sample in @samples {
+            if not sample.is_empty() { count = count + 1; }
+        }
+        return count;
+    }
+}
+
+class Search {
+    @parser : Parser
+    @phrases : Phrases
+    @paths : Array[Array[i32]]
+    @costs : Array[i32]
+    @samples : Array[Array[i32]]
+    @targets : Array[bool]
+    regions { @parser.grammar == @phrases.grammar }
+
+    def init(@parser : Parser) {
+        @phrases = Phrases{@parser.grammar()};
+        @paths = Array{@parser.size()};
+        @costs = Array{@parser.size()};
+        @samples = Array{@parser.size()};
+        @targets = Array{@parser.size()};
+        for i in 0..@parser.size() {
+            @paths.append([] of i32);
+            @costs.append(-1);
+            @samples.append([] of i32);
+            @targets.append(i == 0);
+        }
+        @costs.[0] = 0;
+    }
+
+    def run() -> Examples {
+        @phrases.build();
+        pending = [0];
+        for state in pending { self.expand(state, pending); }
+        missing = Array[i32]{@parser.size()};
+        for state in 0..@parser.size() {
+            if not @targets.[state] or @costs.[state] < 0 { continue; }
+            prefix = @phrases.spell(@paths.[state]);
+            if not self.save_example(state, prefix) { missing.append(state); }
+        }
+        for token in 1..@parser.grammar().terminals() {
+            if missing.is_empty() { break; }
+            missing = self.retry(missing, @phrases.starting(token));
+        }
+        return Examples{@samples};
+    } ~> { ret.samples == @samples }
+
+    def expand(state : i32, pending : Array[i32]) {
+        for (symbol, action) in @parser.row(state).entries() {
+            if symbol == 0 or action <= 0 or action == Action.accept() { continue; }
+            target = Action.target(action);
+            if symbol < @parser.grammar().terminals() { @targets.[target] = true; }
+            self.relax(state, symbol, target, pending);
+        }
+    } ~> no_alias
+
+    def relax(state : i32, symbol : i32, target : i32, pending : Array[i32]) {
+        length = @phrases.length(symbol);
+        if length < 0 { return; }
+        cost = @costs.[state] + length;
+        old = @costs.[target];
+        if old >= 0 and old <= cost { return; }
+        @costs.[target] = cost;
+        source = @paths.[state];
+        path = Array[i32]{source.size() + 1}.extend(source);
+        path.append(symbol);
+        @paths.[target] = path;
+        pending.append(target);
+    } ~> no_alias
+
+    def save_example(state : i32, prefix : Array[i32]) -> bool {
+        prefix.append(0);
+        for token in 0..@parser.grammar().terminals() {
+            if @parser.action(state, token) != 0 { continue; }
+            prefix.[-1] = token;
+            failure = rejection(@parser, prefix);
+            if failure is Nil { continue; }
+            if failure.state() != state or failure.index() != prefix.size() - 1 { continue; }
+            @samples.[state] = prefix;
+            return true;
+        }
+        return false;
+    } ~> { @samples$elems holds prefix }
+
+    def retry(states : Indexed[i32], phrases : Phrases) -> Array[i32] {
+        missing = Array[i32]{states.size()};
+        for state in states {
+            if not self.alternative(state, phrases) { missing.append(state); }
+        }
+        return missing;
+    } ~> no_alias
+
+    def alternative(state : i32, phrases : Phrases) -> bool {
+        path = @paths.[state];
+        for (i, symbol) in path.enumerate() {
+            if phrases.length(symbol) < 0 { continue; }
+            word = @phrases.spell(path.slice(0, i));
+            word.extend(phrases.word(symbol));
+            word.extend(@phrases.spell(path.slice(i + 1, path.size())));
+            if self.save_example(state, word) { return true; }
+        }
+        return false;
+    } ~> no_alias
+}

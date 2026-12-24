@@ -1,0 +1,113 @@
+import project.jobs, project.plan, backend.tools, io.loop;
+
+class Workers {
+    @local : BatchCompiler
+    @headers : DeclarationCache
+    @count : i32
+    @work : Path
+    getter @headers
+
+    def init(@local : BatchCompiler, @headers : DeclarationCache, @count : i32, @work : Path) {}
+    def frontend() -> Frontend { return @local.frontend(); }
+
+    def run(inputs : ProjectInputs, pending : ModuleBatch, build : BuildSchedule?) {
+        count = Math.min(@count, pending.jobs().size());
+        if count == 0 { return; }
+        if build is Nil and pending.single_body() { count = 1; }
+        if count == 1 and not pending.multiple_batches() {
+            @local.run(pending);
+            return;
+        }
+        FileSystem.write(@work / "imports", inputs.imports());
+        FileSystem.write(@work / "sources", @headers.manifest(inputs.sources()));
+        files = pending.schedule(self.frontend(), count);
+        count = Math.min(files.size(), count);
+        if count < @count { build = nil; }
+        self.launch(WorkQueue{files.iterator(), build}, count);
+    }
+    def launch(queue : WorkQueue, count : i32) {
+        commands = Array[Command]{count};
+        mode = "release";
+        output = @local.output();
+        options = output.options();
+        if options.debug() { mode = "debug"; }
+        image = Process.current_executable().to_string();
+        limit = "${@local.error_limit()}";
+        headers = @headers.directory();
+        for i in 0..count {
+            errors = @work / "modules-${i}.errors";
+            command = Command{image}.args(["--worker", mode, limit, output.triple()]);
+            command.args([options.directory(), headers, @work, errors]);
+            command.args(output.arguments());
+            if options.heap() { command.arg("--heap"); }
+            commands.append(command.pipe_stdin().capture_stdout());
+        }
+        failed = self.dispatch(commands, queue);
+        if failed.is_empty() { return; }
+        errors = Diagnostics{};
+        for i in failed { errors.read(worker_errors(@work, i)); }
+        errors.finish();
+    }
+    def dispatch(commands : Array[Command], queue : WorkQueue) -> Array[i32] {
+        taking owners = Resources{}, loop = EventLoop{} {
+            jobs = Processes{commands, owners};
+            for child in jobs.children() { begin queue.start(child) with sched loop; }
+            @headers.flush();
+            loop.run();
+            queue.complete(self.frontend(), jobs.children(), loop);
+            for child in jobs.children() { child.stdin().close(); }
+            return jobs.wait();
+        }
+    }
+}
+
+def worker_errors(work : Path, index : i32) -> Decoder {
+    path = work / "modules-${index}.errors";
+    if not FileSystem.exists(path) { err.raise("Worker ${index} stopped without a diagnostic."); }
+    return Decoder{FileSystem.read_text(path)};
+}
+
+// Send a byte count followed by one source's jobs. Only the worker that
+// requests the next file reads its source and constructs its declarations.
+class WorkQueue {
+    @tasks : Iterator[SourceJobs]
+    @plan : BuildSchedule?
+    @failed : bool
+
+    def init(@tasks : Iterator[SourceJobs], @plan : BuildSchedule?) { @failed = false; }
+
+    def complete(frontend : Frontend, children : Array[Process], loop : EventLoop) {
+        while self.refill(frontend, children.size()) {
+            for child in children { begin self.supply(child) with sched loop; }
+            loop.run();
+        }
+    }
+    // Every worker has acknowledged its last job. The driver can now
+    // read the records in source order and follow newly resolved imports.
+    def refill(frontend : Frontend, count : i32) -> bool {
+        build = @plan;
+        if build is Nil or @failed { return false; }
+        next = build.pending();
+        if next.jobs().is_empty() { return false; }
+        @tasks = next.schedule(frontend, count).iterator();
+        return true;
+    }
+    def start(child : Process) {
+        if self.ready(child) { self.supply(child); }
+    }
+    def ready(child : Process) -> bool {
+        signal = child.stdout().next();
+        if signal is Nil or signal == 0 { @failed = true; }
+        return signal is not Nil;
+    }
+    def supply(child : Process) {
+        output = child.stdin();
+        while true {
+            task = @tasks.next();
+            if task is Nil { return; }
+            text = task.encode();
+            output << "${text.byte_length()}\n".bytes() << text.bytes();
+            if not self.ready(child) { return; }
+        }
+    }
+}

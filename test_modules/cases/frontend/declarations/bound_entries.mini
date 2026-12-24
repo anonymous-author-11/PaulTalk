@@ -1,0 +1,22 @@
+import array;
+
+class Entry {
+    @owner : Owner
+
+    def init(@owner : Owner)
+
+}
+
+class Owner {
+    @name : String
+    regions { all_alias(@name) }
+
+    def init(@name : String)
+
+    def entries() -> Array[Entry] {
+        result = [] of Entry;
+        entry = Entry{self};
+        result.append(entry);
+        return result;
+    } ~> { ret$elems holds self }
+}

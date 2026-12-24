@@ -1,0 +1,86 @@
+import calls.shared;
+
+class CallDefinition {
+    @signature : SharedSlot
+    @name : String
+
+    def init(key : String) {
+        input = Decoder{key};
+        @signature = SharedSlot{input};
+        @name = call_symbol(key);
+    }
+    def emit(out : IRWriter) {
+        types = @signature.arguments();
+        out << "llvm.func x86_regcallcc " << @name << "(";
+        for (i, typ) in types.enumerate() {
+            if i > 0 { out << ", "; }
+            out << "%v${i}: " << typ;
+        }
+        out << ")";
+        result = @signature.result();
+        if result != "()" { out << " -> " << result; }
+        out << " {\n";
+        code = Emitter{out, 0, types.size()};
+        value = self.body(code);
+        if result == "()" { out << "llvm.return\n"; }
+        else { out << "llvm.return %v${value} : " << result << "\n"; }
+        out << "}\n";
+    }
+    def body(code : Emitter) -> i32 {
+        shape = @signature.shape();
+        old = 0;
+        if shape.has_output() { old = install_output(code, 3); }
+        receiver = self.receiver(code);
+        if shape.receiver_output() { old = ReceiverFrame{}.install(code, receiver); }
+        context = self.context(code);
+        slot = @signature;
+        args = Array[i32]{slot.arity()};
+        for i in 0..slot.arity() { args.append(shape.arguments_start() + i); }
+        site = CallSite{code, receiver, context};
+        method = site.select(self.load(code, receiver), slot, args);
+        call = IndirectCall{slot, args, receiver, context};
+        value = call.emit(code, method, slot.result_ir());
+        if shape.receiver_output() or shape.has_output() { restore_output(code, old); }
+        if shape.allocates() { return receiver; }
+        return value;
+    }
+    def receiver(code : Emitter) -> i32 {
+        out = code.out();
+        result = code.next_value();
+        if @signature.shape().allocates() {
+            out << "%v${result} = llvm.call %v1(%v0) : !ptr, (!ptr) -> !object\n";
+            return result;
+        }
+        out << "%table = llvm.extractvalue %v0[0] : !object\n";
+        // get_offset reads the type ID from the first word of either a
+        // vtable or the two-word selector record. The second holds its limit.
+        out << "%view = llvm.call @get_offset(%table, %v1) : (!ptr, !ptr) -> i32\n";
+        out << "%v${result} = llvm.insertvalue %view, %v0[3] : !object\n";
+        return result;
+    }
+    def context(code : Emitter) -> i32 {
+        shape = @signature.shape();
+        first = shape.context_start();
+        if shape.getter_context() { return first; }
+        types = Array[i32]{shape.types()};
+        for i in 0..shape.types() { types.append(first + i); }
+        return descriptor_array(code, types);
+    }
+    def load(code : Emitter, receiver : i32) -> i32 {
+        (out, fn) = (code.out(), code.next_value());
+        out << "%vt = llvm.extractvalue %v${receiver}[0] : !object\n";
+        out << "%offset = llvm.extractvalue %v${receiver}[3] : !object\n";
+        if @signature.shape().allocates() {
+            out << "%index = arith.addi %offset, %v2 : i32\n";
+        } else {
+            out << "%end = llvm.getelementptr %v1[1] : (!ptr) -> !ptr, i64\n";
+            out << "%count = llvm.load %end : !ptr -> i64\n";
+            out << "%limit = llvm.trunc %count : i64 to i32\n";
+            out << "%absolute = arith.addi %limit, %v2 : i32\n";
+            out << "%index = arith.addi %offset, %absolute : i32\n";
+        }
+        out << "%address = llvm.getelementptr %vt[%index] : (!ptr, i32) -> !ptr, !ptr\n";
+        out << "%v${fn} = llvm.load %address : !ptr -> !ptr\n";
+        return fn;
+    }
+}

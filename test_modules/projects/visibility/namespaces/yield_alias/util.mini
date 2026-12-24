@@ -1,0 +1,4 @@
+no_export YieldVal;
+alias YieldVal = i32;
+
+def work() yields YieldVal { yield(1); }

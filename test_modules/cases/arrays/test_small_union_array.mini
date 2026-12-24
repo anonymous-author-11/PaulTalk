@@ -1,0 +1,27 @@
+import array;
+import io;
+ary = [] of i32 | f64;
+ary.append(1);
+ary.append(2.0);
+first = ary.[0];
+second = ary.[1];
+if first is i32 { IO.print(first); }
+if second is f64 { IO.print(second); }
+numbers = Buffer[i32?]{1};
+numbers.[0] = nil;
+IO.print(numbers.[0] is Nil);
+numbers.[0] = 9;
+value = numbers.[0];
+numbers.[0] = nil;
+if value is i32 { IO.print(value); }
+IO.print(numbers.[0] is Nil);
+objects = Array[String | Pair[i32, i32]]{};
+objects.append("kept");
+objects.append(Pair{42, 7});
+left = objects.[0];
+right = objects.[1];
+if left is String { IO.print(left); }
+if right is Pair[i32, i32] {
+    IO.print(right.first());
+    IO.print(right.second());
+}

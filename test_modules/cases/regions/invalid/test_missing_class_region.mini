@@ -1,0 +1,5 @@
+class Bad {
+    @value : Object
+
+    regions { self == value }
+}

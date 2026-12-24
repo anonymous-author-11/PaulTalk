@@ -1,0 +1,30 @@
+import array;
+
+class Batch {
+    @output : Array[String]
+    @pending : Array[String]
+
+    def Self.new(output : Array[String]) -> Self {
+        return Self{output, [] of String};
+    } ~> { ret.output == output }
+
+    def init(@output : Array[String], @pending : Array[String]) {}
+
+    def stage(value : String) -> Self {
+        @pending.append(value);
+        return self;
+    } ~> { @pending$elems holds value, ret == self }
+
+    def send(value : String) -> Self {
+        @output.append(value);
+        return self;
+    } ~> { @output$elems holds value, ret == self }
+}
+
+def prepare(out : Array[String], text : String) {
+    Batch{out}.stage(text).stage(text);
+} ~> no_alias
+
+def leak(out : Array[String], text : String) {
+    Batch{out}.stage(text).send(text);
+} ~> no_alias

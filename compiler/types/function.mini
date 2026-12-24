@@ -1,0 +1,114 @@
+import declarations.signature;
+
+// The source signature and the native signature differ when a method parameter is erased.
+class FunctionType extends ValueType {
+    @inputs : Locals
+    @result : ValueType
+    @erased : Array[bool]
+    @erased_result : bool
+    @handlers : Handlers?
+    @independent : bool
+    getters @inputs, @result, @erased, @erased_result, @handlers, @independent
+
+    def init(@inputs : Locals, @result : ValueType, @erased : Array[bool], @erased_result : bool) {
+        @width = 0;
+        @independent = false;
+    }
+
+    def name() -> String { return "function"; }
+    def payload_width() -> i32 { return 64; }
+    def symbol() -> String { return "function_typ"; }
+    def ir_type() -> String { return "!llvm.struct<(ptr)>"; }
+    def is_void() -> bool { return false; }
+    def require(handlers : Handlers?) { @handlers = handlers; }
+    def isolate() { @independent = true; }
+
+    def display(out : String) {
+        out.append('(');
+        display_types(@inputs.map((p : Variable) => { p.typ(); }), out);
+        out.append(')');
+        if not @result.is_void() {
+            out.extend(" -> ");
+            @result.display(out);
+        }
+        self.display_handlers(out);
+        if @independent { out.extend(" ~> no_alias"); }
+    }
+    def display_handlers(out : String) {
+        uses = @handlers;
+        if uses is Nil { return; }
+        out.extend(" uses (");
+        for (i, h) in uses.enumerate() {
+            if i > 0 { out.extend(", "); }
+            out.extend(h.name()).extend(" : ");
+            h.typ().display(out);
+        }
+        out.append(')');
+    } ~> { all_alias(self) }
+    def child_count() -> i32 {
+        count = 1 + @inputs.size();
+        handlers = @handlers;
+        if handlers is Handlers { return count + handlers.size(); }
+        return count + default_handlers().size();
+    }
+
+    def visit_children(visitor : TypeVisitor) {
+        visitor.visit(@result);
+        for input in @inputs { visitor.visit(input.typ()); }
+        for handler in effective_handlers(@handlers) { visitor.visit(handler.typ()); }
+    }
+    def ==(other : ValueType) -> bool {
+        if other is not FunctionType { return false; }
+        if @erased_result != other.erased_result() { return false; }
+        if @erased != other.erased() { return false; }
+        return self.same_signature(other);
+    }
+    def same_signature(other : FunctionType) -> bool {
+        if @independent != other.independent() {
+            signature = Signature{"", "", @inputs, @result};
+            if not signature.independent_inputs() { return false; }
+        }
+        if not same_handlers(@handlers, other.handlers()) { return false; }
+        return @result == other.result() and @inputs.corresponds(other.inputs(), same_type);
+    } ~> no_alias
+
+    def accepts(fn : Signature) -> bool {
+        if fn.has_context() or fn.params().size() != @inputs.size() { return false; }
+        if not same_handlers(@handlers, fn.handlers()) { return false; }
+        actual = fn.result();
+        inline_box = @result is AnyType and actual.width() > 0 and actual.width() <= 128;
+        if not inline_box and @result != actual { return false; }
+        for (i, p) in @inputs.enumerate() {
+            target = fn.params().[i].typ();
+            if p.typ() != target and not widens(p.typ(), target) { return false; }
+        }
+        return true;
+    }
+}
+
+// The vtable caller supplies callbacks in the convention of the declaring
+// class. Keep that convention when the subclass spells the arguments concretely.
+def callback_parameters_match(own : Locals, inherited : Locals) -> bool {
+    return own.corresponds(inherited, compatible_parameter);
+} ~> no_alias
+
+def compatible_parameter(own : Variable, inherited : Variable) -> bool {
+    (a, b) = (own.typ(), inherited.typ());
+    if a == b { return true; }
+    return a is FunctionType and b is FunctionType and a.same_signature(b);
+}
+
+def inherit_callbacks(own : Locals, inherited : Locals) {
+    for (i, p) in own.enumerate() {
+        if p.typ() is not FunctionType { continue; }
+        typ = inherited.[i].typ();
+        if p.typ() != typ { own.[i] = Variable{p.name(), p.slot(), typ}; }
+    }
+}
+
+def callback_type(fn : Signature) -> FunctionType {
+    inputs = fn.params();
+    typ = FunctionType{inputs, fn.result(), Array[bool].filled(inputs.size(), false), false};
+    typ.require(fn.handlers());
+    return typ;
+}

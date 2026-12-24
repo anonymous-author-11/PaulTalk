@@ -1,0 +1,76 @@
+import process, program_args, io;
+
+class Paused extends Scheduler {
+    @next : Coro?
+    getter @next
+
+    def init() { @next = nil; }
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        @next = next;
+    } ~> { @next == next }
+}
+
+class FailedOutput extends Writer[u8] {
+
+    def init() {}
+    def write(value : u8) { err.raise("output failure"); }
+
+}
+
+def command(index : i32) -> Command {
+    args = ProgramArgs{};
+    return Command{args.[0]}.arg(args.[1]).arg(args.[2]).arg("${index}").arg(args.[3]);
+}
+
+def exchange(index : i32) {
+    args = ProgramArgs{};
+    child = command(index);
+    output = String{};
+    errors = String{};
+    if args.[3] == "timeout" {
+        input = "".bytes().iterator();
+        begin {
+            child.run(input, output, errors, 1000);
+            IO.print("unexpected return");
+        } with err (e : Exception) => { IO.print(e is Timeout); };
+        return;
+    }
+    if args.[3] == "failure" {
+        begin {
+            child.run("".bytes().iterator(), FailedOutput{}, errors);
+            IO.print("unexpected return");
+        } with err (e : Exception) => { IO.print(e.message()); };
+        return;
+    }
+    input = "input".bytes().iterator();
+    status = child.run(input, output, errors);
+    good = status.success() and output.byte_length() == 131072 and errors.byte_length() == 131072;
+    good = good and output.bytes().all((b : u8) => { b == 'O' as u8; });
+    good = good and errors.bytes().all((b : u8) => { b == 'E' as u8; });
+    IO.print(good);
+} ~> { cont holds err }
+
+args = ProgramArgs{};
+if args.[3] == "cancel" {
+    paused = Paused{};
+    output = String{};
+    errors = String{};
+    begin {
+        command(0).run("".bytes().iterator(), output, errors);
+        IO.print("unexpected return");
+    } with sched paused;
+    next = paused.next();
+    if next is Nil { err.raise("Exchange did not suspend."); }
+    next.cancel();
+    IO.print("cancelled");
+} else {
+    if args.[3] == "single" { exchange(0); }
+    else {
+        count = 2;
+        if args.[3] == "parallel" { count = 4; }
+        taking loop = EventLoop{} { IO.print(loop.run(exchange, 0..count, 2)); }
+    }
+}

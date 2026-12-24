@@ -1,0 +1,29 @@
+import string;
+
+class Base64 {
+    def Self.encode(bytes : Collection[u8]) -> String {
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        result = String{4 * ((bytes.size() + 2) / 3)};
+        bits = 0;
+        pending = 0;
+        for byte in bytes {
+            bits = (bits << 8) bit_or (byte as i32);
+            // Each byte supplies one digit and two more bits. Every third
+            // byte completes a second digit.
+            pending = pending + 2;
+            Self.digit(result, alphabet, bits >> pending);
+            if pending == 6 { Self.digit(result, alphabet, bits); }
+            pending = pending % 6;
+            bits = bits bit_and ((1 << pending) - 1);
+        }
+        if pending != 0 {
+            Self.digit(result, alphabet, bits << (6 - pending));
+            if pending == 2 { result.append('='); }
+            result.append('=');
+        }
+        return result;
+    } ~> no_alias
+    def Self.digit(out : String, alphabet : String, bits : i32) {
+        out.append_codepoint(alphabet.byte_at(bits bit_and 63) as i32);
+    } ~> no_alias
+}

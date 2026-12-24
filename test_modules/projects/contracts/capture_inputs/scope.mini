@@ -1,0 +1,27 @@
+class Scheduler {
+
+    abstract def pause(pending : Coro) uses () ~> { self holds pending }
+
+}
+class Queue extends Scheduler {
+    @pending : Coro?
+    @other : Coro?
+    regions { self == @other }
+
+    def pause(pending : Coro) uses () { @pending = pending; } ~> { @pending == pending }
+
+    def other(pending : Coro) uses () { @other = pending; } ~> { self == pending }
+
+}
+def work() uses (worker : Scheduler) {
+    worker.pause();
+} ~> { worker holds cont, cont holds worker }
+def install(queue : Queue) uses () {
+    begin work() with worker queue;
+} ~> { queue.pending holds queue }
+
+def idle() uses () {} ~> no_alias
+
+def untouched(queue : Queue) uses () {
+    begin idle() with worker queue;
+} ~> no_alias

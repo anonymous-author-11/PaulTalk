@@ -1,0 +1,62 @@
+import classes.forwarding.fields, types.conformance;
+
+// Keep the individual list nodes. Each field supplies the source location
+// and syntax identity of the methods generated for that target.
+def forwarding_sites(reader : SyntaxReader, cls : Tree) -> Array[Tree] {
+    sites = [] of Tree;
+    node = cls.children().[8];
+    while node is Tree and node.label() != "no_methods" {
+        member = node;
+        node = member.children().[0];
+        if member.label() != "forward" { continue; }
+        word = member.children().[1];
+        if reader.spelling(word) != "forwards" { reader.fail(word, "Expected 'forwards'."); }
+        list = member.children().[2];
+        while list is Tree {
+            sites.append(list);
+            if list.label() == "one_field" { break; }
+            list = list.children().[0];
+        }
+    }
+    return sites.reverse();
+}
+
+// Dispatch and region projections must agree on which interfaces the field supplies.
+def forwarded_parents(view : ClassScope, typ : NamedType) -> Array[NamedType] {
+    bounds = TypeBounds{};
+    bounds.read(view, view.node().children().[4]);
+    clauses = parent_types(view, view.node());
+    matches = Array[NamedType]{clauses.size()};
+    for clause in clauses {
+        parent = nominal(view, clause, view.value_type(clause));
+        if bounds.proves(view.module().modules(), typ, parent) { matches.append(parent); }
+    }
+    return matches;
+}
+
+class ForwardTargets {
+    @reader : ClassScope
+    @fields : Fields
+
+    def init(@reader : ClassScope, @fields : Fields)
+
+    def check(site : Syntax, parent : NamedType) {
+        for field in @fields {
+            if field is not ForwardTarget or not field.parents().contains(parent) { continue; }
+            @reader.fail(site, "Two forwarding targets for ${parent.display()}.");
+        }
+    }
+    def bind(list : Tree) {
+        site = list.children().[-1];
+        field = @reader.named_field(site, @fields);
+        if field is ForwardTarget { @reader.fail(site, "Already forwarding this field."); }
+        typ = field.typ();
+        if typ is not NamedType {
+            err.raise(@reader.error(site, "A forwarding target must have a non-null class type."));
+        }
+        parents = forwarded_parents(@reader, typ);
+        owner = @reader.typ();
+        for parent in parents { self.check(site, parent); }
+        @fields.[field.slot()] = ForwardTarget{field, list, owner.symbol(), parents};
+    }
+}

@@ -1,0 +1,10 @@
+class Plain { def init() }
+class Label { def label() -> i32 { return 1; } }
+class Box[T] extends (Label where T <: Hashable) { def init() }
+
+class Required { abstract def label() -> i32 }
+class Bad[T] extends (Required where T <: Hashable) {
+
+    def label() -> i32 where T <: Comparable[T] { return 0; }
+
+}

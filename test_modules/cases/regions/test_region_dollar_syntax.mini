@@ -1,0 +1,29 @@
+import std;
+
+class Holder {
+    $value : Region
+    @value : String
+
+    regions { $value == @value }
+
+    def init(@value : String) {}
+
+    def get() -> String {
+        return @value;
+    } ~> { ret == $value }
+}
+
+class View {
+    $value : Region
+    @holder : Holder
+
+    regions { $value == @holder$value }
+
+    def init(@holder : Holder) {}
+
+    def get() -> String {
+        return @holder.get();
+    } ~> { ret == $value }
+}
+
+IO.print(View{Holder{"ok"}}.get());

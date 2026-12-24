@@ -1,0 +1,28 @@
+import array;
+
+class Item {
+
+    def init() uses () {}
+    def test(flag : bool) -> bool uses () { return flag; }
+
+}
+class Box {
+    @item : Item
+
+    def init(@item : Item) uses () {}
+
+}
+
+def fresh() -> Item uses () { return Item{}; }
+
+class Holder {
+    @box : Box?
+
+    def init(@box : Box?) uses () {}
+
+    def make() -> Item? uses () {
+        box = @box;
+        return fresh();
+        return nil;
+    } ~> { ret == @box.item }
+}

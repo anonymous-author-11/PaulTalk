@@ -1,0 +1,74 @@
+import runner.cases;
+
+class Language extends Scenario {
+    @examples : Array[String]
+    @invalid : Array[BadSource]
+
+    def init() {
+        @examples = [
+            "test_modules/cases/lr/syntax.mini", "lib/exhibits/parser_gen.mini",
+            "lib/catalog.mini", "lib/text/output.mini", "lib/lr/parser.mini",
+            "lib/lr/generator.mini", "lib/lr/paultalk.mini", "test_modules/cases/lr/forms.mini",
+            "test_modules/cases/lr/unicode.mini"
+        ];
+        @invalid = [];
+    }
+    def prepare(project : Project) {
+        if not @invalid.is_empty() { return; }
+        for line in FileSystem.read_text("test_modules/cases/lr/errors.tsv").lines() {
+            if line.is_empty() { continue; }
+            row = line.split("\t") into Array;
+            if row.size() != 3 { err.raise("Expected a filename, a source and an error."); }
+            @invalid.append(BadSource{row.[0].to_string(), unquote(row.[1]), unquote(row.[2])});
+        }
+        if @invalid.is_empty() { err.raise("Missing parser error cases."); }
+    }
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run(self.command(project), 180000);
+        child.success("Language grammar");
+        self.check_output(test, child);
+        self.tables(test, project);
+    }
+    def command(project : Project) -> Command {
+        here = FileSystem.current_dir();
+        root = here / project.directory();
+        command = project.command().arg(here / "lib/lr/paultalk.grammar");
+        command.arg(here / "lib/lr/paultalk.messages").arg(root / "tables.mini");
+        for name in @examples { command.arg(here / name); }
+        for item in @invalid { command.arg(item.write(root)); }
+        return command;
+    }
+    def check_output(test : Test, child : Capture) {
+        output = child.text().replace("\r\n", "\n");
+        root = FileSystem.current_dir();
+        for path in @examples { test.contains(output, "parsed ${root / path}:"); }
+        for item in @invalid { test.contains(output, item.message()); }
+        test.equal(occurrences(output, "rejected: "), @invalid.size());
+        test.equal(occurrences(output, "source span: "), @invalid.size());
+        test.contains(output, "source span: 8..9");
+    } ~> { all_alias(self, child) }
+    def tables(test : Test, project : Project) {
+        path = project.directory();
+        test.contains(FileSystem.read_text(path / "tables.mini"), "def make_parser()");
+        report = FileSystem.read_text(path / "tables.mini.errors");
+        test.contains(report, "Context ");
+        test.contains(report, "Expected an expression after '='.");
+        test.contains(report, "<uncovered>");
+    } ~> { all_alias(self, project) }
+}
+
+class BadSource {
+    @name : String
+    @source : String
+    @message : String
+    getter @message
+
+    def init(@name : String, @source : String, @message : String)
+
+    def write(root : Path) -> Path {
+        path = root / "${@name}.mini";
+        FileSystem.write(path, @source);
+        return path;
+    } ~> all_alias
+}

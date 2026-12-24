@@ -1,0 +1,349 @@
+import declarations.scope, classes.vtable, classes.family, classes.override;
+import classes.inheritance, classes.contracts, ir.routine;
+import classes.forwarding.methods;
+
+class ClassDef {
+    @node : Tree
+    @typ : NamedType
+    @fields : Fields
+    @members : Array[Syntax]
+    @methods : Array[Signature]
+    @dispatch : Array[Signature]?
+    @bases : Array[MethodTable]
+    @shape : RegionShape?
+    @vtable : Vtable?
+    @generic : ClassDef?
+    getters @node, @typ, @fields, @members, @methods, @bases, @generic
+    setter @generic
+
+    def init(@node : Tree, @typ : NamedType) {
+        @fields = [];
+        @members = [];
+        @methods = [];
+        @bases = [];
+    }
+    def declare(reader : DeclarationReader, module : String, imports : Imports) {
+        @members = reader.members(@node, @fields);
+        self.arrange();
+        self.complete_contracts(imports);
+        // Each signature can be checked on its own. Overloads and method slots
+        // need one valid signature for every declaration, in source order.
+        owner = MethodOwner{module, @typ.name()};
+        signatures = Array[Signature]{@members.size()};
+        errors = Diagnostics{};
+        for decl in @members {
+            begin signatures.append(reader.member(owner, decl, @fields)) with err errors;
+        }
+        errors.finish();
+        @methods.reserve(signatures.size());
+        families = false;
+        for (i, sig) in signatures.enumerate() {
+            decl = @members.[i];
+            if add_scalar_overload(sig, @methods) { continue; }
+            if add_method(reader, decl, @methods, sig) { families = true; }
+        }
+        clauses = forwarding_sites(reader, @node);
+        if not clauses.is_empty() {
+            view = ClassScope{class_source(imports, @typ), @node, @typ};
+            self.forward(view, clauses);
+            families = true;
+        }
+        if families { prepare_families(imports, @methods, @typ.symbol()); }
+    }
+    def forward(view : ClassScope, clauses : Array[Tree]) {
+        methods = ForwardMethods{view, SwissSet[String]{}};
+        for fn in @methods {
+            if fn is not MethodSignature or not fn.has_receiver() { continue; }
+            methods.own().declare(view, InterfaceMethod{fn, nil, nil});
+        }
+        methods.expand(clauses, @fields);
+        for header in methods.headers() {
+            add_method(view, header, @methods, header.method());
+            @members.append(header);
+        }
+    }
+    // Bind the same result contract in the signature and the method body.
+    def complete_contracts(imports : Imports) {
+        for (i, member) in @members.enumerate() {
+            if member is not Tree { continue; }
+            method = MethodDecl{member};
+            clause = method.contract();
+            if clause is not Tree or clause.label() != "additive_contract" { continue; }
+            view = ClassScope{class_source(imports, @typ), @node, @typ};
+            @members.[i] = complete_method(view, method).node();
+        }
+    }
+    def table() -> MethodTable {
+        complete = @vtable;
+        if complete is Vtable { return complete.table(); }
+        methods = @dispatch;
+        if methods is Nil { methods = @methods; }
+        ordered = family_order(methods);
+        return MethodTable{@typ.symbol(), @fields, ordered};
+    }
+    def arrange() {
+        fields = Array[Field]{@fields.size()};
+        for f in @fields { if f is TypeSlot and f is not FixedSlot { fields.append(f); } }
+        for f in @fields { if f is not TypeSlot and f is not RegionField { fields.append(f); } }
+        for f in @fields { if f is FixedSlot { fields.append(f); } }
+        for f in @fields { if f is RegionField { fields.append(f); } }
+        for (i, f) in fields.enumerate() { f.number(i); }
+        @fields = fields;
+    }
+    def target(parent : NamedType) -> ForwardTarget? {
+        for field in @fields {
+            if field is not ForwardTarget or field.owner() != @typ.symbol() { continue; }
+            if field.parents().contains(parent) { return field; }
+        }
+        return nil;
+    }
+    def forwarding() -> ForwardTarget? {
+        for field in @fields {
+            if field is ForwardTarget and field.owner() == @typ.symbol() { return field; }
+        }
+        return nil;
+    }
+    def inherited_field(field : Field, target : ForwardTarget?, parent : NamedType) -> Field {
+        if field is RegionField { return RegionField{field.name(), 0, field.typ()}; }
+        if target is ForwardTarget { return IndirectField{field, target.name(), parent.symbol()}; }
+        if field is IndirectField { return field.inherited(); }
+        if field is ForwardTarget { return field.inherited(); }
+        return Field{field.name(), @fields.size(), field.typ()};
+    }
+    def inherit(base : ClassDef, r : DeclarationReader, env : ModuleEnvironment) -> MethodTable {
+        for fn in base.methods() {
+            if fn is ScalarOverload { r.fail(@node, "Inherited class overload group."); }
+        }
+        target = self.target(base.typ());
+        @fields.reserve(@fields.size() + base.fields().size());
+        for field in base.fields() {
+            if field is TypeSlot { continue; }
+            name = field.name();
+            if field is RegionField and has_field(@fields, name) { continue; }
+            inherited = self.inherited_field(field, target, base.typ());
+            if has_field(@fields, name) { self.shared_field(r, base, inherited); }
+            @fields.append(inherited);
+        }
+        self.arrange();
+        inherited_table = base.table();
+        if not @bases.is_empty() {
+            layout = env.selectors(@typ);
+            order = layout.order(@typ.symbol());
+            inherited = InheritedMethods{layout, order, env.get(@typ).views()};
+            for fn in self.table().methods() { inherited.add(fn); }
+            for fn in self.visible(inherited_table).methods() { inherited.add(fn); }
+            self.dispatch(env, inherited.ordered());
+            chosen = Overrides{env, @typ, self.table().methods()};
+            for i in 0..@bases.size() { @bases.[i] = chosen.apply(@bases.[i]); }
+            impl = chosen.apply(inherited_table);
+            secondary = SecondaryView{impl.symbol(), impl.fields(), impl.methods()};
+            secondary.from_view(impl);
+            @bases.append(secondary);
+            for ancestor in base.bases() { @bases.append(chosen.apply(ancestor)); }
+            return impl;
+        }
+        for method in @methods {
+            if not method.is_abstract() { continue; }
+            if inherited_table.implements(method) { r.fail(@node, "Abstract override."); }
+        }
+        overrides = Overrides{env, @typ, @methods};
+        parent = overrides.apply(inherited_table);
+        for (i, member) in base.members().enumerate() {
+            if member is not Token { continue; }
+            inherited = base.methods().[i];
+            if inherited.result() is not NamedType { continue; }
+            bind_stored_getter(r, self, inherited, member);
+        }
+        self.dispatch(env, self.visible(parent).child_methods(@methods));
+        @bases.reserve(1 + base.bases().size());
+        @bases.append(parent);
+        for ancestor in base.bases() { @bases.append(overrides.apply(ancestor)); }
+        return parent;
+    }
+    def visible(parent : MethodTable) -> MethodTable {
+        if self.forwarding() is Nil { return parent; }
+        methods = Methods{parent.methods().size()};
+        for fn in parent.methods() { if fn.name() != "init" { methods.append(fn); } }
+        return MethodTable{parent.symbol(), parent.fields(), methods};
+    }
+    def dispatch(env : ModuleEnvironment, methods : Methods) {
+        @dispatch = methods;
+        initializers = [] of Signature;
+        for fn in methods { if fn is InitSignature { initializers.append(fn); } }
+        if initializers.size() > 1 { prepare_families(env.imports(), initializers, @typ.symbol()); }
+    }
+    // A concrete parent argument needs a constant accessor instead of a stored descriptor.
+    def check_parent(r : SyntaxReader, at : Syntax, owner : NamedType, parent : AppliedType) {
+        if owner is not AppliedType {
+            for arg in parent.arguments() { if open_layout(arg) { r.fail(at, "Open parent."); } }
+            return;
+        }
+    }
+    def shared_field(r : DeclarationReader, base : ClassDef, field : Field) {
+        for (i, existing) in @fields.enumerate() {
+            if existing.name() != field.name() { continue; }
+            conflict = field is IndirectField or existing is IndirectField;
+            if conflict { r.fail(@node, "Conflicting storage for field '${field.name()}'."); }
+            same = existing.typ() == field.typ();
+            same = same and shares_field(@bases, base.bases(), field.name());
+            if not same { r.fail(@node, "Unsupported field refinement."); }
+            @fields.remove_at(i);
+            return;
+        }
+    }
+
+    def select(name : String, arity : i32, instance : bool) -> MethodSlot {
+        table = self.table();
+        size = table.size(@bases);
+        for (i, sig) in table.methods().enumerate() {
+            if sig.name() != name or sig.has_receiver() != instance { continue; }
+            if sig.params().size() == arity { return MethodSlot{sig, table.selector(i), size}; }
+        }
+        err.raise("Unknown instance method '${name}'.");
+    }
+    // An override with erased parameters has a dispatch signature distinct
+    // from its declaration. Resolve that case through the member family.
+    def direct_initializer(arity : i32) -> MethodSlot? {
+        found = false;
+        for method in self.table().methods() {
+            if method.is_abstract() { return nil; }
+            if method.name() != "init" or method.params().size() != arity { continue; }
+            if found or method is not InitSignature or method.has_native_entry() { return nil; }
+            found = true;
+        }
+        if not found { return nil; }
+        return self.initializer(arity);
+    }
+    def initializer(arity : i32) -> MethodSlot {
+        for sig in self.table().methods() {
+            if sig.is_abstract() { err.raise("Cannot construct an abstract class."); }
+        }
+        init = self.select("init", arity, true);
+        for sig in @methods { if sig.symbol() == init.signature().symbol() { return init; } }
+        if @bases.is_empty() { err.raise("Missing initializer."); }
+        parent = @bases.[0];
+        for field in @fields {
+            if field is TypeSlot or field is RegionField { continue; }
+            if has_field(parent.fields(), field.name()) { continue; }
+            if field.typ() is not NullableType { err.raise("Uninitialized child field."); }
+        }
+        return init;
+    }
+
+    def shape() -> RegionShape {
+        shape = @shape;
+        if shape is RegionShape { return shape; }
+        err.raise("Class regions have not been assigned.");
+    } ~> { ret == @shape }
+
+    def region_count() -> i32 { return self.shape().paths().size(); }
+    def place(shape : RegionShape) { @shape = shape; }
+
+    // Layout is final after inheritance. Calls and emission share its slot order.
+    def finish_layout(views : MethodFrames?) {
+        for fn in @methods {
+            if fn is MethodSignature and self.overrides(fn) { fn.mark_override(); }
+        }
+        @vtable = Vtable{self.table(), @bases, views};
+    }
+    def vtable() -> Vtable {
+        complete = @vtable;
+        if complete is Vtable { return complete; }
+        err.raise("Class layout is incomplete.");
+    }
+
+    def derive_result(view : String, fn : Signature, frame : ResultFrame) {
+        frames = self.vtable().views();
+        if frames is MethodFrames { frames.derive_result(view, fn, frame); }
+        else { err.raise("Missing result layout for this view."); }
+    }
+
+    def overrides(sig : Signature) -> bool {
+        for base in @bases { if base.contains(sig) { return true; } }
+        return false;
+    }
+    def has_secondary() -> bool {
+        for base in @bases { if base is SecondaryView { return true; } }
+        return false;
+    }
+    def method_layout() -> MethodLayout {
+        name = @typ.symbol();
+        bytes = self.vtable().size() * 8;
+        slots = parameter_slots(@fields);
+        return MethodLayout{name, bytes, slots, self.table().size() - 3};
+    }
+}
+
+// Region getters follow the last declaration of each name in inheritance order.
+// Concatenating parent tables puts a diamond's common ancestor too early.
+def order_regions(cls : ClassDef, env : ModuleEnvironment) {
+    fields = cls.fields();
+    start = fields.size();
+    while start > 0 and fields.[start - 1] is RegionField { start = start - 1; }
+    if fields.size() - start < 2 { return; }
+    by_name = SwissMap[String, Field]{};
+    for i in start..fields.size() { by_name.[fields.[i].name()] = fields.[i]; }
+    views = env.get(cls.typ()).views();
+    order = env.selectors(cls.typ()).order(cls.typ().symbol());
+    end = fields.size();
+    for symbol in order.reversed() {
+        view = views.[symbol];
+        node = view.node().children().[6];
+        while node is Tree and node.label() != "no_fields" {
+            field = node;
+            node = field.children().[0];
+            if field.label() != "region" { continue; }
+            name = view.spelling(field.children().[1]);
+            found = by_name.remove(name);
+            if found is Nil { continue; }
+            end = end - 1;
+            found.number(end);
+            fields.[end] = found;
+        }
+    }
+    if end != start { err.raise("Missing inherited region declaration."); }
+}
+
+def open_layout(typ : ValueType) -> bool {
+    if typ is ClassParameter { return true; }
+    if typ is NullableType { return open_layout(typ.element()); }
+    if typ is UnionType { return open_layout(typ.left()) or open_layout(typ.right()); }
+    if typ is AppliedType {
+        for arg in typ.arguments() { if open_layout(arg) { return true; } }
+    }
+    return false;
+}
+def bind_stored_getter(r : SyntaxReader, cls : ClassDef, base : Signature, field : Token) {
+    for (i, sig) in cls.methods().enumerate() {
+        if not sig.same_selector(base) { continue; }
+        if sig.result() != base.result() { r.fail(field, "Different getter type."); }
+        cls.members().[i] = stored_getter(r, cls.members().[i], field);
+    }
+}
+
+def stored_getter(r : SyntaxReader, decl : Syntax, field : Token) -> Syntax {
+    if decl is ForwardHeader and decl.member().contract() is Token { return decl; }
+    if decl is Token and decl.text() == field.text() { return field; }
+    return getter_body(r, r.tree(decl, "method"), field);
+}
+
+def add_scalar_overload(sig : Signature, methods : Array[Signature]) -> bool {
+    if sig is not MethodSignature or sig.has_receiver() or methods.is_empty() { return false; }
+    other = methods.[-1];
+    if other is not MethodSignature or other.has_receiver() { return false; }
+    if other is ScalarOverload { return false; }
+    if sig.name() != other.name() or sig.params().size() != other.params().size() { return false; }
+    if not same_handlers(sig.handlers(), other.handlers()) { err.raise("Different handlers."); }
+    if sig.result().width() == 0 or other.result().width() == 0 { return false; }
+    distinct = false;
+    for (i, p) in sig.params().enumerate() {
+        q = other.params().[i];
+        if p.width() == 0 or q.width() == 0 or p.name() != q.name() { return false; }
+        distinct = distinct or p.typ() != q.typ();
+    }
+    if not distinct { return false; }
+    methods.[-1] = ScalarOverload{other, sig, true};
+    methods.append(ScalarOverload{sig, other, false});
+    return true;
+}
+

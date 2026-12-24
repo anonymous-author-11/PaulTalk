@@ -28,7 +28,7 @@ for i in 0..n {
     }
 }
 
-expected_checksum : i64 = ((3 as i64) * (n as i64) * (n as i64) - (n as i64)) / 2;
+expected_checksum : i64 = ((3) * (n as i64) * (n as i64) - (n as i64)) / 2;
 if checksum == expected_checksum {
     IO.print("ok");
 } else {

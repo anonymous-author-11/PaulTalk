@@ -1,0 +1,9 @@
+class Item {}
+
+class Pair {
+    @a : Item
+    @b : Item
+
+    def init(x : Item, y : Item) { (@a, @b) = (x, y); } ~> { @a == x, @b == y }
+
+}

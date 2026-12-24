@@ -1,0 +1,17 @@
+import io;
+extern def argc() -> i32
+alias Co = Coroutine[(i32?) -> String? yields i32];
+
+def make(n : i32) -> String yields i32 { return "${n}"; }
+
+def read(co : Co, other : Co) {
+    IO.print(co.result());
+    if argc() > 0 { co = other; }
+    IO.print(co.result());
+} ~> { co == other, all_alias(co$ret0, other$ret0) }
+
+first = Coroutine.new(make, 1);
+second = Coroutine.new(make, 2);
+first.call();
+second.call();
+read(first, second);

@@ -1,0 +1,27 @@
+import error;
+
+no_export error;
+
+// Seconds since 1970-01-01 UTC, with a nonnegative fractional second.
+class Timestamp extends Hashable, Equatable[Timestamp], Comparable[Timestamp] {
+    @seconds : i64
+    @nanoseconds : i32
+
+    getters @seconds, @nanoseconds
+
+    def init(@seconds : i64, @nanoseconds : i32) {
+        if @nanoseconds < 0 or @nanoseconds >= 1_000_000_000 {
+            err.raise("Timestamp nanoseconds must be between 0 and 999999999." into TimeErr);
+        }
+    }
+
+    def compare(other : Timestamp) -> i32 {
+        order = @seconds.compare(other.seconds());
+        if order != 0 { return order; }
+        return @nanoseconds.compare(other.nanoseconds());
+    }
+
+    def ==(other : Timestamp) -> bool { return self.compare(other) == 0; }
+    def hash() -> i32 { return @seconds.hash() * 31 + @nanoseconds.hash(); }
+
+}

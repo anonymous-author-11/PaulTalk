@@ -1,0 +1,2 @@
+import pkg.types;
+value : pkg.types.Box[i32] = pkg.types.Box[i32]{1};

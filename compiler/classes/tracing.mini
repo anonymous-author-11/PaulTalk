@@ -1,0 +1,63 @@
+import fields, types.function, classes.forwarding.fields;
+
+// The runtime visits fields in physical order. Each entry gives its operation,
+// size, alignment and total width in words, including any nested entries.
+// Stored type arguments and hidden region handles precede the ordinary fields.
+class TraceLayout {
+    @fields : Fields
+    @offsets : Array[i32]
+    @words : Array[i32]
+
+    def init(@fields : Fields, @offsets : Array[i32]) {
+        @words = Array{2 + 4 * @fields.size()};
+    }
+
+    def emit(out : IRWriter, name : String, prefix : i32) {
+        @words.append(8 * prefix);
+        for field in @fields {
+            if field is TypeSlot or field is RegionField { continue; }
+            if field is IndirectField { continue; }
+            self.entry(field.typ());
+        }
+        @words.append(0);
+        write_indices(out, "\"_trace_${name}\"", @words);
+    }
+    def entry(typ : ValueType) {
+        start = @words.size();
+        (size, alignment) = member_storage(typ);
+        if typ is TypeParameter {
+            slot = @offsets.[stored_type_slot(@fields, typ)];
+            @words.append(4).append(slot).append(0).append(4);
+            return;
+        }
+        @words.append(self.operation(typ)).append(size).append(alignment).append(4);
+        if typ.is_value() or typ is NamedType { return; }
+        if typ is BufferType { self.entry(typ.element()); }
+        if typ is NullableType { self.entry(typ.element()); }
+        if typ is TupleType {
+            for member in typ.elements() { self.member(member); }
+            @words.append(0);
+        }
+        if typ is UnionType {
+            self.entry(typ.left());
+            self.entry(typ.right());
+        }
+        @words.[start + 3] = @words.size() - start;
+    }
+    // A class field or buffer lane with type T is stored unboxed. Inside
+    // a concrete tuple the same T occupies a fixed, tagged value slot.
+    def member(typ : ValueType) {
+        if typ is TypeParameter { @words.append(6).append(32).append(8).append(8); }
+        self.entry(typ);
+    }
+    def operation(typ : ValueType) -> i32 {
+        if typ.is_value() { return 1; }
+        if typ is NamedType { return 2; }
+        if typ is BufferType { return 3; }
+        if typ is TupleType { return 5; }
+        if typ is NullableType or typ is UnionType or typ is AnyType { return 6; }
+        if typ is FunctionType { return 7; }
+        if typ is CoroType or typ is CoroutineType { return 9; }
+        return 8;
+    }
+}

@@ -1,0 +1,7 @@
+class Item { def init() {} }
+
+def make() -> Item {
+    x = Item{};
+    compact x;
+    return x;
+}

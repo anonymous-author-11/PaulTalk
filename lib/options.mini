@@ -1,0 +1,267 @@
+import array, exception, string, swiss;
+
+no_export array, exception, string, swiss, ArgParser, OptionHelp;
+
+class ArgErr extends Exception {}
+
+// Reusable declarations. Both "--verbose" and "-v" resolve to "verbose".
+class Options {
+    @names : SwissMap[String, String]
+    @flags : SwissSet[String]
+    @defaults : SwissMap[String, String]
+    @help : Array[OptionHelp]
+
+    regions { @names$elems == @flags$elems == @defaults$keys == @help$elems.name }
+
+    def init() {
+        @names = SwissMap{};
+        @flags = SwissSet{};
+        @defaults = SwissMap{};
+        @help = [];
+    }
+
+    def flag(name : String) -> Self {
+        canonical = self.register(name, "");
+        @flags.insert(canonical);
+        return self;
+    } ~> { ret == self }
+
+    def flag(name : String, short : Character) -> Self {
+        canonical = self.register(name, "${short}");
+        @flags.insert(canonical);
+        return self;
+    } ~> { ret == self }
+
+    def value(name : String) -> Self {
+        self.register(name, "");
+        return self;
+    } ~> { ret == self }
+
+    def value(name : String, value : Character) -> Self {
+        self.register(name, "${value}");
+        return self;
+    } ~> { ret == self }
+
+    def value(name : String, value : String) -> Self {
+        canonical = self.register(name, "");
+        @defaults.insert(canonical, value.copy());
+        return self;
+    } ~> { ret == self }
+
+    def value(name : String, short : Character, fallback : String) -> Self {
+        canonical = self.register(name, "${short}");
+        @defaults.insert(canonical, fallback.copy());
+        return self;
+    } ~> { ret == self }
+
+    def parse(source : Iterable[String]) -> Arguments { return self.parse(source.iterator()); }
+    ~> { ret$elems holds (self, source) }
+
+    def parse(source : Iterator[String]) -> Arguments {
+        result = ArgParser{self, source}.parse();
+        for (name, value) in @defaults {
+            if not result.has(name) { result.add_value(name, value.copy()); }
+        }
+        return result;
+    } ~> { ret$elems holds (self, source) }
+
+    // Describe the immediately preceding declaration.
+    def describe(text : String) -> Self {
+        option = @help.last();
+        if option is Nil { err.raise("Declare an option before describing it." into ArgErr); }
+        option.description() = text.copy();
+        return self;
+    } ~> { ret == self }
+
+    def help() -> String {
+        lines = [] of String;
+        for option in @help {
+            name = option.name();
+            spelling = "--${name}";
+            short = option.short();
+            if not short.is_empty() { spelling = "-${short}, ${spelling}"; }
+            if not self.is_flag(name) { spelling = "${spelling} VALUE"; }
+            line = "  ${spelling}";
+            description = option.description();
+            if not description.is_empty() { line = "${line}  ${description}"; }
+            fallback = @defaults.get(name);
+            if fallback is String { line = "${line} (default: ${fallback})"; }
+            lines.append(line);
+        }
+        return "\n".join(lines);
+    } ~> { all_alias(ret) }
+
+    def resolve(spelling : String) -> String {
+        name = @names.get(spelling);
+        if name is String { return name; }
+        err.raise("Unknown option ${spelling}." into ArgErr);
+    } ~> { ret$bytes holds @names$values }
+
+    def is_flag(name : String) -> bool { return @flags.contains(name); } ~> no_alias
+
+    def register(name : String, short : String) -> String {
+        if name.is_empty() { err.raise("An option name cannot be empty." into ArgErr); }
+        if name.starts_with("-") { err.raise("Register option names without dashes." into ArgErr); }
+        if name.contains("=") { err.raise("An option name cannot contain =." into ArgErr); }
+        long_key = "--${name}";
+        self.check_spelling(long_key);
+        valid = short.is_empty() or (short.byte_length() == 1
+            and short.byte_at(0) >= 33 and short.byte_at(0) <= 126 and short != "-");
+        if not valid {
+            err.raise("A short option must be one printable ASCII character except -." into ArgErr);
+        }
+        short_key = "-${short}";
+        if not short.is_empty() { self.check_spelling(short_key); }
+        canonical = name.copy();
+        @names.insert(long_key, canonical);
+        if not short.is_empty() { @names.insert(short_key, canonical); }
+        @help.append(OptionHelp{canonical, short.copy()});
+        return canonical;
+    } ~> { @names$values holds ret }
+
+    def check_spelling(spelling : String) {
+        if not @names.has_key(spelling) { return; }
+        err.raise("Option ${spelling} is already declared." into ArgErr);
+    } ~> no_alias
+}
+
+class OptionHelp {
+    @name : String
+    @short : String
+    @description : String
+    getters @name, @short, @description
+    setter @description
+
+    def init(@name : String, @short : String) { @description = ""; }
+
+}
+
+// Private state for one parse, so the same Options can be reused independently.
+class ArgParser {
+    @options : Options
+    @source : Iterator[String]
+    @result : Arguments
+
+    regions { @result$elems holds (@options, @source) }
+
+    def init(@options : Options, @source : Iterator[String]) { @result = Arguments{}; }
+
+    def parse() -> Arguments {
+        for word in @source {
+            if word == "--" { return self.parse_tail(); }
+            self.parse_word(word);
+        }
+        return @result;
+    } ~> { ret == @result }
+
+    def parse_tail() -> Arguments {
+        @result.positionals().extend(@source);
+        return @result;
+    } ~> { ret == @result }
+
+    def parse_word(word : String) {
+        if word == "-" or not word.starts_with("-") {
+            @result.positionals().append(word);
+            return;
+        }
+        if word.starts_with("--") {
+            self.parse_long(word);
+            return;
+        }
+        self.parse_short(word);
+    } ~> { @result$elems holds word }
+
+    def parse_long(word : String) {
+        pair = word.split_once("=");
+        if pair is Nil {
+            self.parse_option(word);
+            return;
+        }
+        (spelling, attached) = pair;
+        self.parse_option(spelling.to_string(), attached.to_string());
+    } ~> no_alias
+
+    def parse_short(word : String) {
+        byte = word.byte_at(1);
+        if byte < 33 or byte > 126 {
+            err.raise("Unknown option ${word}." into ArgErr);
+        }
+        if word.byte_length() == 2 {
+            self.parse_option(word);
+            return;
+        }
+        spelling = word.slice_bytes(0, 2).to_string();
+        attached = word.slice_bytes_from(2).to_string();
+        self.parse_option(spelling, attached);
+    } ~> no_alias
+
+    def parse_option(spelling : String) {
+        name = @options.resolve(spelling);
+        if @options.is_flag(name) {
+            @result.add_flag(name);
+            return;
+        }
+        value = @source.next();
+        if value is not String { err.raise("Missing value for --${name}." into ArgErr); }
+        @result.add_value(name, value);
+    } ~> no_alias
+
+    def parse_option(spelling : String, value : String) {
+        name = @options.resolve(spelling);
+        if @options.is_flag(name) {
+            err.raise("Option --${name} takes no value." into ArgErr);
+        }
+        @result.add_value(name, value);
+    } ~> { @result$elems holds value }
+}
+
+class Arguments {
+    $elems : Region
+    @flags : SwissSet[String]
+    @values : SwissMap[String, String]
+    @positionals : Array[String]
+
+    regions { $elems == @flags$elems == @values$elems == @positionals$elems }
+
+    getter @positionals
+
+    def init() {
+        @flags = SwissSet{};
+        @values = SwissMap{};
+        @positionals = [];
+    }
+
+    def has(name : String) -> bool {
+        return @flags.contains(name) or @values.has_key(name);
+    } ~> no_alias
+
+    def get(name : String) -> String? { return @values.get(name); }
+    ~> { ret$bytes holds $elems }
+
+    def [](name : String) -> String {
+        value = self.get(name);
+        if value is String { return value; }
+        if self.has(name) { err.raise("Option --${name} takes no value." into ArgErr); }
+        err.raise("Missing option --${name}." into ArgErr);
+    } ~> { ret$bytes holds $elems }
+
+    def get_or(name : String, fallback : String) -> String {
+        value = self.get(name);
+        if value is String { return value; }
+        return fallback;
+    } ~> { ret == fallback, ret$bytes holds $elems }
+
+    def add_flag(name : String) {
+        self.check_duplicate(name);
+        @flags.insert(name);
+    } ~> { $elems holds name }
+
+    def add_value(name : String, value : String) {
+        self.check_duplicate(name);
+        @values.insert(name, value);
+    } ~> { $elems holds (name, value) }
+
+    def check_duplicate(name : String) {
+        if self.has(name) { err.raise("Repeated option --${name}." into ArgErr); }
+    } ~> no_alias
+}

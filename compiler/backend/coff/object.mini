@@ -1,0 +1,107 @@
+import sections;
+
+// Keep each piece's code, data and unwind sections. A single object has one
+// symbol table and one pair of CodeView sections. Reserve slots 1 and 2 for
+// those sections and assign all other numbers as the pieces arrive.
+class ObjectBuilder {
+    @out : BinaryWriter
+    @symbols : BinaryWriter
+    @names : BinaryWriter
+    @constants : Spellings
+    @debug : CodeView
+    @sections : i32
+
+    def init(size : i32, headers : i32) {
+        if headers < 2 or headers > 32767 { err.raise(UnknownLayout{}); }
+        @out = BinaryWriter{size};
+        @symbols = BinaryWriter{size / 16};
+        @names = BinaryWriter{size / 8};
+        @constants = Spellings{};
+        @debug = CodeView{size / 8};
+        @sections = 2;
+        @out.reserve(20 + 40 * headers);
+        @out.field16(0, 0x8664);
+        @names.emit(0);
+    }
+    def Self.combine(files : Array[Path], target : Path) {
+        parts = Array[Fragment]{files.size()};
+        (size, headers) = (0, 0);
+        for file in files {
+            data = BinaryWriter.read(file);
+            if data.size() > 512 * 1024 * 1024 - size { err.raise(UnknownLayout{}); }
+            part = Fragment{data};
+            parts.append(part);
+            size = size + data.size();
+            headers = headers + part.sections();
+        }
+        result = Self{size, headers};
+        for part in parts { result.add(part); }
+        result.finish(target);
+    } ~> no_alias
+    def add(part : Fragment) {
+        data = part.data();
+        @debug.begin_part();
+        base = @symbols.size() / 18;
+        for i in 0..part.sections() {
+            id = i + 1;
+            section = Section{data, id};
+            section.relocate(base);
+            part.assign(id, self.emit(section));
+        }
+        part.translate(base, @names.size() - 4, @constants);
+        @symbols.append(data, part.symbols(), 18 * part.count());
+        @names.append(data, part.strings() + 4, data.field32(part.strings()) - 4);
+    } ~> no_alias
+    def emit(section : Section) -> i32 {
+        if section.named(".debug$S") {
+            section.symbols(@out, @debug);
+            return 1;
+        }
+        if section.named(".debug$T") {
+            section.types(@out, @debug);
+            return 2;
+        }
+        section.copy_to(@out, 20 + 40 * @sections);
+        @sections = @sections + 1;
+        return @sections;
+    } ~> no_alias
+    def finish(path : Path) {
+        if @out.field32(20) == 0 or @out.field32(60) == 0 { err.raise(UnknownLayout{}); }
+        @debug.finish();
+        (types, symbols, refs) = (@debug.types(), @debug.symbols(), @debug.relocations());
+        if refs.size() / 10 >= 65535 { err.raise(UnknownLayout{}); }
+        self.write_section(20, symbols);
+        @out.field32(20 + 24, @out.append(refs));
+        @out.field16(20 + 32, refs.size() / 10);
+        self.write_section(60, types);
+        self.section_records();
+        @out.field16(2, @sections);
+        @out.field32(8, @out.append(@symbols));
+        @out.field32(12, @symbols.size() / 18);
+        @names.field32(0, @names.size());
+        @out.append(@names);
+        @out.save(path);
+    } ~> no_alias
+    def write_section(header : i32, data : BinaryWriter) {
+        @out.field32(header + 16, data.size());
+        @out.field32(header + 20, @out.append(data));
+    } ~> no_alias
+    // The section symbols also carry a copy of the size and relocation
+    // count. COFF ignores the checksum for these non-COMDAT sections.
+    def section_records() {
+        pos = 0;
+        while pos < @symbols.size() {
+            id = @symbols.field16(pos + 12);
+            aux = @symbols.byte(pos + 17);
+            if id == 1 or id == 2 { self.debug_record(pos, id, aux); }
+            pos = pos + 18 * (aux + 1);
+        }
+    }
+    def debug_record(pos : i32, id : i32, aux : i32) {
+        if @symbols.byte(pos + 16) != 3 or aux != 1 { err.raise(UnknownLayout{}); }
+        header = 20 + 40 * (id - 1);
+        @symbols.field32(pos + 18, @out.field32(header + 16));
+        @symbols.field16(pos + 22, @out.field16(header + 32));
+        @symbols.field32(pos + 26, 0);
+    }
+}

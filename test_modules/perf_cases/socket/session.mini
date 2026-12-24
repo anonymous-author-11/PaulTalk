@@ -1,0 +1,138 @@
+import std, net;
+
+class SessionStats {
+    @latencies : Array[i64]
+    @reads : i64
+    @writes : i64
+    @blocked_reads : i64
+    @blocked_writes : i64
+
+    def init(rounds : i32) {
+        @latencies = Array{rounds};
+        @reads = 0 as i64;
+        @writes = 0 as i64;
+        @blocked_reads = 0 as i64;
+        @blocked_writes = 0 as i64;
+    }
+
+    def count_read() { @reads = @reads + 1; }
+    def count_write() { @writes = @writes + 1; }
+    def count_blocked_read() { @blocked_reads = @blocked_reads + 1; }
+    def count_blocked_write() { @blocked_writes = @blocked_writes + 1; }
+    def finish_round(start : i64) { @latencies.append(Clock.nanoseconds() - start); }
+
+    def print() {
+        IO.print(@reads);
+        IO.print(@writes);
+        IO.print(@blocked_reads);
+        IO.print(@blocked_writes);
+        IO.print(@latencies.size());
+        for latency in @latencies { IO.print(latency); }
+    }
+}
+
+class Session {
+    @index : i32
+    @socket : TcpSocket
+    @output : Buffer[u8]
+    @input : Buffer[u8]
+    @block : i32
+    @size : i32
+    @rounds : i32
+    @stats : SessionStats
+    getters @index, @socket, @size, @rounds, @stats
+
+    def init(@index : i32, port : i32, @size : i32, @rounds : i32) {
+        @socket = TcpSocket{"127.0.0.1", port};
+        @socket.nodelay(true);
+        @block = Math.min(@size, 65536);
+        @output = Buffer{@block};
+        @input = Buffer{@block};
+        for i in 0..@block { @output.[i] = 42; }
+        @stats = SessionStats{@rounds};
+    }
+
+    def write(remaining : i32) -> i32? {
+        @stats.count_write();
+        sent = @socket.write(@output, Math.min(@block, remaining));
+        if sent is Nil {
+            @stats.count_blocked_write();
+            return nil;
+        }
+        if sent == 0 { err.raise("Socket write made no progress." into IOError); }
+        return sent;
+    }
+
+    def read(remaining : i32) -> i32? {
+        @stats.count_read();
+        received = @socket.read(@input, Math.min(@block, remaining));
+        if received is Nil {
+            @stats.count_blocked_read();
+            return nil;
+        }
+        if received == 0 { err.raise("Peer closed before completing its reply." into IOError); }
+        for i in 0..received {
+            if @input.[i] != 42 { err.raise("Incorrect reply byte." into IOError); }
+        }
+        return received;
+    }
+
+    def exchange() {
+        start = Clock.nanoseconds();
+        sent = 0;
+        while sent < @size {
+            count = self.write(@size - sent);
+            if count is Nil { err.raise("Blocking write returned would-block." into IOError); }
+            sent = sent + count;
+        }
+        received = 0;
+        while received < @size {
+            count = self.read(@size - received);
+            if count is Nil { err.raise("Blocking read returned would-block." into IOError); }
+            received = received + count;
+        }
+        @stats.finish_round(start);
+    }
+}
+
+class Clients {
+    @sessions : Array[Session]
+    getter @sessions
+
+    def init(port : i32, count : i32, size : i32, rounds : i32) {
+        @sessions = Array{count};
+        for i in 0..count { @sessions.append(Session{i, port, size, rounds}); }
+    }
+
+    def connect() {
+        events = Selector{@sessions.size()};
+        pending = 0;
+        for (i, session) in @sessions.enumerate() {
+            if session.socket().connected() { continue; }
+            events.set(i, session.socket(), true);
+            pending = pending + 1;
+        }
+        while pending > 0 {
+            if events.wait(5000) == 0 { err.raise("Connect timed out." into IOError); }
+            pending = pending - self.finish_connections(events);
+        }
+    }
+
+    def finish_connections(events : Selector) -> i32 {
+        completed = 0;
+        for (i, session) in @sessions.enumerate() {
+            if not events.ready(i) { continue; }
+            session.socket().finish_connect();
+            events.clear(i);
+            completed = completed + 1;
+        }
+        return completed;
+    } ~> no_alias
+
+    def close() { for session in @sessions { session.socket().close(); } }
+
+    def print() {
+        IO.print(@sessions.size());
+        for session in @sessions { session.stats().print(); }
+    }
+}

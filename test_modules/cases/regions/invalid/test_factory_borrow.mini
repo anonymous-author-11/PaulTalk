@@ -1,0 +1,12 @@
+import path, lr.codec;
+
+class Paths {
+    @items : Array[Path]
+
+    def init(source : String) {
+        data = Decoder{source};
+        count = data.count();
+        @items = Array{count};
+        for i in 0..count { @items.append(Path{source}); }
+    }
+}

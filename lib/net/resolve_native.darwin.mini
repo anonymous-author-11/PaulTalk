@@ -1,0 +1,130 @@
+import io.error;
+import io.event_state.{native_alloc, native_free, native_words};
+
+no_export dlsym, kqueue, kevent, fcntl, close, ptalk_errno, mach_msg, freeaddrinfo, memcpy;
+no_export atomic_load32, resolution_receiver, resolution_receive;
+
+extern def dlsym(module : i64, name : Buffer[u8]) -> i64
+extern def kqueue() -> i32
+extern def kevent(
+    queue : i32, changes : Buffer[i64], count : i32,
+    events : Buffer[i64], capacity : i32, timeout : Buffer[i64]
+) -> i32
+extern def fcntl(handle : i32, command : i32, value : i32) -> i32
+extern def close(handle : i32) -> i32
+extern def ptalk_errno() -> i32
+extern def mach_msg(
+    message : Buffer[i32], options : u32, send_size : u32, capacity : u32,
+    port : u32, timeout : u32, notify : u32
+) -> i32
+extern def freeaddrinfo(result : i64)
+extern def memcpy(target : Buffer[u16], source : i64, size : i64) -> Buffer[u16]
+    ~> { ret == target }
+extern def atomic_load32(address : i64) -> i64
+extern def resolution_receiver() -> i64
+
+// Header: queue, result, error, done; then reply port and start/reply/cancel addresses.
+def resolution_open(host : String, port : i32) -> i64 {
+    start = dlsym(-2, "getaddrinfo_async_start".c_string());
+    reply = dlsym(-2, "getaddrinfo_async_handle_reply".c_string());
+    cancel = dlsym(-2, "getaddrinfo_async_cancel".c_string());
+    if start == 0 or reply == 0 or cancel == 0 {
+        err.raise("Asynchronous system resolver is unavailable." into IOError);
+    }
+    name = host.c_string();
+    service = "${port}".c_string();
+    hints = Buffer[i64]{6};
+    hints.[0] = 0x1000;
+    hints.[1] = (6 as i64 << 32) bit_or 1;
+    address = native_alloc(64);
+    if address == 0 { err.raise("Could not allocate resolver storage." into IOError); }
+    queue = kqueue();
+    if queue < 0 {
+        code = ptalk_errno();
+        native_free(address);
+        err.raise(IOError{"create resolver queue", code});
+    }
+    if fcntl(queue, 2, 1) < 0 {
+        code = ptalk_errno();
+        close(queue);
+        native_free(address);
+        err.raise(IOError{"configure resolver queue", code});
+    }
+    state = native_words(address);
+    state.[0] = queue as i64;
+    state.[5] = start;
+    state.[6] = reply;
+    state.[7] = cancel;
+    send = start as (Buffer[i64], Buffer[u8], Buffer[u8], Buffer[i64], i64, i64) -> i32 uses ();
+    receiver = resolution_receiver();
+    code = send.call(native_words(address + 32), name, service, hints, receiver, address);
+    if code != 0 {
+        close(queue);
+        native_free(address);
+        err.raise(IOError{"start host resolution", code});
+    }
+    change = Buffer[i64]{4};
+    change.[0] = state.[4];
+    change.[1] = (0x15 as i64 << 16) bit_or 65528; // EVFILT_MACHPORT, add/enable/oneshot.
+    if kevent(queue, change, 1, nil, 0, nil) < 0 {
+        code = ptalk_errno();
+        resolution_close(address);
+        err.raise(IOError{"watch resolver reply", code});
+    }
+    return address;
+}
+
+def resolution_receive(address : i64, wait : bool) -> bool {
+    state = native_words(address);
+    if state.[3] != 0 { return true; }
+    // Six-word header plus the default two-word trailer; grow if the message is larger.
+    words = 8;
+    message = Buffer[i32]{words};
+    options = 6;
+    if not wait { options = options bit_or 0x100; }
+    code = 0;
+    while true {
+        code = mach_msg(message, options as u32, 0, (words * 4) as u32,
+            state.[4] as u32, 0, 0);
+        if code != 0x10004004 { break; }
+        size = message.[1];
+        if size < 24 or size > i32.max() - 11 {
+            err.raise("Invalid resolver reply size." into IOError);
+        }
+        words = (size + 3) / 4 + 2;
+        message = Buffer[i32]{words};
+    }
+    if code == 0x10004003 { return false; }
+    if code != 0 { err.raise(IOError{"receive resolver reply", code}); }
+    reply = state.[6] as (Buffer[i32]) -> i32 uses ();
+    code = reply.call(message);
+    if code != 0 { err.raise(IOError{"decode resolver reply", code}); }
+    if state.[3] == 0 { err.raise("Resolver reply did not produce a result." into IOError); }
+    return true;
+}
+
+def resolution_ready(address : i64) -> bool { return resolution_receive(address, false); }
+def resolution_wait(address : i64) { resolution_receive(address, true); }
+def resolution_timeout(address : i64) -> i32 { return -1; }
+
+def resolution_close(address : i64) {
+    state = native_words(address);
+    close(state.[0] as i32);
+    if state.[3] == 0 {
+        cancel = state.[7] as (u32) uses ();
+        cancel.call(state.[4] as u32);
+    }
+    if state.[1] != 0 { freeaddrinfo(state.[1]); }
+    native_free(address);
+}
+
+def resolution_next(entry : i64) -> i64 { return native_words(entry).[5]; }
+
+def resolution_copy(entry : i64, target : Buffer[u16]) -> bool {
+    family = atomic_load32(entry + 4);
+    if family != 2 and family != 30 { return false; }
+    size = 16;
+    if family == 30 { size = 28; }
+    memcpy(target, native_words(entry).[4], size as i64);
+    return true;
+}

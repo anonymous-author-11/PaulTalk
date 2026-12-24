@@ -1,0 +1,17 @@
+import array;
+
+no_export BCryptHash;
+
+extern def BCryptHash(
+    algorithm : i64, secret : i64, secret_length : u32, source : Buffer[u8],
+    length : u32, digest : Buffer[u8], size : u32
+) -> i32 ~> no_alias
+
+def hash_bytes(bytes : Buffer[u8], count : i32) -> Array[u8] {
+    // BCRYPT_SHA256_ALG_HANDLE is the provider's predefined SHA-256 handle.
+    algorithm = 0x41 as i64;
+    digest = Buffer[u8]{32};
+    code = BCryptHash(algorithm, 0, 0, bytes, count as u32, digest, 32);
+    if code != 0 { err.raise("BCryptHash failed (${code})."); }
+    return Array[u8]{digest, 32, 32};
+} ~> no_alias

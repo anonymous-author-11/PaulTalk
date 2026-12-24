@@ -18,7 +18,7 @@
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/ToolOutputFile.h"
-#include "C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/lib/Standalone/custom_rewrites.cpp"
+#include "Standalone/Rewrites.h"
 
 #include "Standalone/StandaloneDialect.h"
 #include "Standalone/StandaloneOpsDialect.cpp.inc"

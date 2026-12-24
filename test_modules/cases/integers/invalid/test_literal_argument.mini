@@ -1,0 +1,1 @@
+def put(value : u8) {} put(256);

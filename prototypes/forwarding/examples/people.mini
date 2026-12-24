@@ -1,0 +1,13 @@
+import string;
+
+class Person {
+    @name : String
+    getter @name
+    setter @name
+
+    def init(@name : String)
+
+}
+
+def read(person : Person) -> String { return person.name(); } ~> { ret == person.name }
+def rename(person : Person, text : String) { person.name() = text; } ~> { person.name == text }

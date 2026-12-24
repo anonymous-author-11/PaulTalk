@@ -1,0 +1,104 @@
+import bootstrap.programs, performance.compiler;
+import runner.session, program_args, checks, benchmarks, peers.children;
+
+extern def exit(code : i32)
+
+class TestPlan {
+    @request : Request
+    @args : Arguments
+    @cases : Catalog
+    @benchmarks : Catalog
+    @log : BenchmarkLog?
+    @names : SwissSet[String]
+
+    def init(@request : Request) {
+        @args = @request.args();
+        selection = TestFilter{@request};
+        @cases = Catalog{@args.["mode"], selection, @args.has("python")};
+        @benchmarks = Catalog{@args.["mode"], selection, @args.has("python")};
+        if @request.groups().contains("interop") or @args.has("stage-checks") {
+            stage = StageChecks{@cases, @args};
+            if @args.has("stage-checks") { stage.register(); }
+            else { stage.interop(); }
+        }
+        else {
+            Checks{@cases}.register();
+            if not @args.has("list-checks") { @cases.load(); }
+            if @benchmarks.enter("perf") { @log = Benchmarks{@benchmarks, @args}.load(); }
+        }
+        @names = SwissSet{};
+        @names.insert(@cases.found());
+        @names.insert(@benchmarks.found());
+        selection.validate(@names);
+    } ~> all_alias
+    def run() -> bool {
+        if @args.has("list") or @args.has("list-checks") {
+            names = @names into Array;
+            for name in names.sort() { IO.print(test_id(name)); }
+            return true;
+        }
+        if @names.is_empty() {
+            IO.print("No failed tests to rerun.");
+            return true;
+        }
+        if @cases.examples().is_empty() and @benchmarks.examples().is_empty() {
+            err.raise("No checks can run in the selected mode.");
+        }
+        here = FileSystem.current_dir();
+        path = @args.get_or("report-dir", "artifacts/tests/run-${Clock.nanoseconds()}");
+        root = here / setting("PTALK_TEST_BIN_DIR", "temp_bin");
+        FileSystem.create_dirs(root);
+        taking work = TempDir{root}, session = Session{@args, here / path, work.path()} {
+            session.start(@request.groups(), @cases);
+            workers = @args.["jobs"] into i32;
+            ok = session.execute(@cases, "cases", workers);
+            perf = self.measure(session, here / path);
+            passed = ok and perf;
+            if session.skipped() == @names.size() - @cases.aliases().size() { passed = false; }
+            session.finish(@names.size(), @cases.aliases().size(), passed);
+            return passed;
+        }
+    } ~> all_alias
+    def measure(session : Session, directory : Path) -> bool {
+        log = @log;
+        if log is Nil { return true; }
+        taking output = BenchmarkOutput{directory} {
+            passed = session.execute(@benchmarks, "perf", 1);
+            failure = ErrorCapture{};
+            begin self.compiler(session, log) with err failure;
+            log.save(directory, output.path());
+            error = failure.error();
+            if error is Exception { err.raise(error); }
+            return passed;
+        }
+    } ~> all_alias
+    def compiler(session : Session, log : BenchmarkLog) {
+        if not @args.has("time-compiler") { return; }
+        times = CompilerTimes{session.candidate(), log.runs()};
+        times.measure(log);
+    } ~> all_alias
+}
+
+def main() -> bool {
+    words = ProgramArgs{};
+    if words.size() > 0 and words.[0] == "--build-peer" {
+        code = BuildPeer{words}.run();
+        if code != 0 { exit(code); }
+        return true;
+    }
+    if peer_request(words) { return true; }
+    request = Request{words};
+    if request.args().has("help") {
+        request.help();
+        return true;
+    }
+    request.validate();
+    return TestPlan{request}.run();
+}
+
+begin {
+    if not main() { exit(1); }
+} with err (e : Exception) => {
+    TextWriter{IO.stderr()} << e.message() << "\n";
+    exit(1);
+};

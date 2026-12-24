@@ -1,0 +1,4 @@
+import ranking;
+
+items = Ranked[bool]{Ranking[bool]{}};
+print(items.both());

@@ -1,0 +1,42 @@
+class Point {
+    @x : i32
+    @y : i32
+    getters @x, @y
+    setter @x
+
+    def init(@x : i32, @y : i32)
+    def sum() -> i32 { return @x + @y; }
+
+}
+
+class Offset extends Point {
+
+    def sum() -> i32 { return @x + @y + 100; }
+
+}
+
+class Wrapped extends Point {
+    @point : Point
+    forwards @point
+
+    def init(@point : Point)
+
+    def init(x : i32, y : i32) {
+        @point = Offset{x, y};
+    }
+}
+
+class More extends Wrapped {}
+
+def change(point : Point) { point.x() = 12; }
+def total(point : Point) -> i32 { return point.sum(); }
+
+original = Offset{3, 4};
+wrapped = Wrapped{original};
+print(total(wrapped));
+change(wrapped);
+print(original.x());
+original.x() = 7;
+print(wrapped.x());
+print(total(Wrapped{1, 2}));
+print(total(More{wrapped}));

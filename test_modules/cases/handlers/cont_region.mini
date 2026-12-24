@@ -1,0 +1,79 @@
+import io;
+
+def make(value : i32) -> Buffer[i32] {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = value;
+    return buffer;
+} ~> { ret == cont }
+class Maker {
+
+    def init() {}
+
+    def make(value : i32) -> Buffer[i32] {
+        return make(value);
+    } ~> { ret == cont }
+    def Self.fill() -> i32 uses also (sink : Sink) {
+        target = sink;
+        buffer = Buffer[i32]{1};
+        buffer.[0] = 44;
+        target.data() = buffer;
+        return 7;
+    } ~> { cont == sink }
+}
+
+class Sink {
+    @data : Buffer[i32]
+    regions { self == @data }
+    getters @data
+    setters @data
+
+    def init() { @data = Buffer{1}; }
+
+}
+first = make(42);
+second = Maker{}.make(43);
+IO.print(first.[0]);
+IO.print(second.[0]);
+sink = Sink{};
+begin IO.print(Maker.fill()) with sink sink;
+other = Buffer[i32]{1};
+other.[0] = 99;
+IO.print(sink.data().[0]);
+IO.print(other.[0]);
+
+extern def putchar(value : i32) -> i32 ~> no_alias
+class Scheduler {
+
+    abstract def pause(pending : Coro) uses () ~> { self holds pending }
+
+}
+
+class Queue extends Scheduler {
+    @pending : Coro?
+
+    def init() uses () { @pending = nil; }
+    def pause(pending : Coro) uses () { @pending = pending; } ~> { @pending == pending }
+    def take() -> Coro? uses () { return @pending; } ~> { ret == @pending }
+
+}
+
+def work() uses (worker : Scheduler) {
+    worker.pause();
+    putchar(65);
+} ~> { worker holds cont, cont holds worker }
+queue = Queue{};
+begin work() with worker queue;
+pending = queue.take();
+IO.print(pending is Coro);
+if pending is Coro { pending.call(); }
+putchar(10);
+
+job = nil;
+later = Queue{};
+begin {
+    job = Coro{work};
+} with worker later;
+if job is Coro { job.call(); }
+next_pending = later.take();
+IO.print(next_pending is Coro);
+if next_pending is Coro { next_pending.call(); }

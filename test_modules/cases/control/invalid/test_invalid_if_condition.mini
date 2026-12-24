@@ -1,0 +1,4 @@
+import io;
+
+x = 5;
+if x { IO.print(7); }

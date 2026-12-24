@@ -1,0 +1,36 @@
+import reexports;
+
+// Push imports in reverse order so that pop visits them in declaration order.
+class ImportCursor extends Iterator[i32] {
+    @first : Buffer[i32]
+    @links : Buffer[i32]
+    @pending : Array[i32]
+    @key : i32
+
+    def init(graph : Reexports, size : i32) {
+        (@first, @links) = (graph.first(), graph.links());
+        @pending = Array{size};
+        @key = 0;
+    } ~> { @first == graph.first, @links == graph.links }
+    def reset(file : i32, key : i32, exported : Bool) {
+        @key = key;
+        @pending.clear();
+        if exported { @pending.append(file); }
+        else { self.push_imports(file, true); }
+    }
+
+    def next() -> i32? { return @pending.pop(); }
+    def descend(file : i32) { self.push_imports(file, false); }
+
+    def push_imports(file : i32, direct : Bool) {
+        (start, pos) = (@first.[file] + 2, @first.[file + 1]);
+        while pos > start {
+            pos = pos - 2;
+            (target, filter) = (@links.[pos], @links.[pos + 1]);
+            if filter >= 0 and filter != @key { continue; }
+            if target < 0 and not direct { continue; }
+            if target < 0 { target = -1 - target; }
+            @pending.append(target);
+        }
+    }
+}

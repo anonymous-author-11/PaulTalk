@@ -1,0 +1,99 @@
+import std;
+
+class Parser {
+
+    def init() {}
+    def read[T](text : Text) -> T where T <: Integer { return text into T; } ~> no_alias
+
+}
+
+class ReadAs[T] where T <: Integer {
+
+    def init() {}
+    def read(text : Text) -> T { return text into T; } ~> no_alias
+    def width() -> i32 { return T.width(); }
+    def signed() -> bool { return T.is_signed(); }
+
+}
+
+def inferred(text : Text) -> i16 { return text.to_int(); }
+
+def integers() {
+    IO.print("integers");
+    IO.print(("-1" into i1) == i1.min() and ("0" into i1) == i1.max());
+    IO.print("1".parse_int[i1]() is Nil and "-2".parse_int[i1]() is Nil);
+    IO.print(("-128" into i8) == i8.min() and ("127" into i8) == i8.max());
+    IO.print("128".parse_int[i8]() is Nil and "-129".parse_int[i8]() is Nil);
+    IO.print(("-32768" into i16) == i16.min() and ("32767" into i16) == i16.max());
+    IO.print("32768".parse_int[i16]() is Nil and "-32769".parse_int[i16]() is Nil);
+    IO.print(("-2147483648" into i32) == i32.min() and ("2147483647" into i32) == i32.max());
+    IO.print("2147483648".parse_int[i32]() is Nil and "-2147483649".parse_int[i32]() is Nil);
+    IO.print(("-9223372036854775808" into i64) == i64.min()
+        and ("9223372036854775807" into i64) == i64.max());
+    IO.print("9223372036854775808".parse_int[i64]() is Nil
+        and "-9223372036854775809".parse_int[i64]() is Nil);
+    IO.print(("-170141183460469231731687303715884105728" into i128) == i128.min()
+        and ("170141183460469231731687303715884105727" into i128) == i128.max());
+    IO.print("170141183460469231731687303715884105728".parse_int[i128]() is Nil
+        and "-170141183460469231731687303715884105729".parse_int[i128]() is Nil);
+    IO.print(("0" into u1) == u1.min() and ("1" into u1) == u1.max());
+    IO.print("2".parse_int[u1]() is Nil and "-1".parse_int[u1]() is Nil);
+    IO.print(("0" into u8) == u8.min() and ("255" into u8) == u8.max());
+    IO.print("256".parse_int[u8]() is Nil and "-1".parse_int[u8]() is Nil);
+    IO.print(("0" into u16) == u16.min() and ("65535" into u16) == u16.max());
+    IO.print("65536".parse_int[u16]() is Nil and "-1".parse_int[u16]() is Nil);
+    IO.print(("0" into u32) == u32.min() and ("4294967295" into u32) == u32.max());
+    IO.print("4294967296".parse_int[u32]() is Nil and "-1".parse_int[u32]() is Nil);
+    IO.print(("0" into u64) == u64.min() and ("18446744073709551615" into u64) == u64.max());
+    IO.print("18446744073709551616".parse_int[u64]() is Nil and "-1".parse_int[u64]() is Nil);
+    IO.print(("0" into u128) == u128.min()
+        and ("340282366920938463463374607431768211455" into u128) == u128.max());
+    IO.print("340282366920938463463374607431768211456".parse_int[u128]() is Nil
+        and "-1".parse_int[u128]() is Nil);
+}
+
+def syntax() {
+    IO.print("syntax");
+    IO.print(("+00042" into i32) == 42 and ("-0" into i32) == 0);
+    IO.print("ff".to_int[u8](16) == u8.max() and "-8000".to_int[i16](16) == i16.min());
+    IO.print("Z".to_int[i32](36) == 35 and "101".to_int[i32](2) == 5);
+    IO.print("1".parse_int[i32](1) is Nil and "1".parse_int[i32](37) is Nil);
+    if ":".parse_int[i32](16) is not Nil { IO.print("bad radix digit"); }
+    for bad in ["", "+", "-", " 1", "1 ", "1x", "0x10", "1_0", "1\0x", "\u0661"] {
+        if bad.parse_int[i32]() is not Nil { IO.print("bad integer"); }
+    }
+    IO.print("-0".parse_int[u32]() is Nil);
+    view = "x-2147483648y".slice_bytes(1, 12);
+    IO.print((view into i32) == i32.min());
+    IO.print(Parser{}.read[u64]("18446744073709551615") == u64.max());
+    IO.print(inferred("32767") == i16.max());
+    reader = ReadAs[u8]{};
+    IO.print(reader.read("255") == u8.max() and reader.width() == 8 and not reader.signed());
+}
+
+def floats() {
+    IO.print("floats");
+    IO.print(("1.25e2" into f64) == 125.0 and ("-.5" into f64) == -0.5);
+    IO.print("1.".to_f64() == 1.0 and "+0e-9999".to_f64() == 0.0);
+    IO.print(1.0 / "-0".to_f64() < f64.min());
+    IO.print("1.7976931348623157e308".to_f64() == f64.max());
+    IO.print("4.9406564584124654e-324".to_f64() > 0.0);
+    IO.print("1.000000000000000111022302462515654042363166809082031251".to_f64() > 1.0);
+    IO.print("x42.5y".slice_bytes(1, 5).to_f64() == 42.5);
+    for bad in ["", ".", "+", "1e", "1e+", " 1", "1 ", "0x1p0", "nan", "inf", "1\0x"] {
+        if bad.parse_f64() is not Nil { IO.print("bad float"); }
+    }
+    IO.print("1e309".parse_f64() is Nil and "1e-400".parse_f64() is Nil);
+}
+
+def errors() {
+    IO.print("errors");
+    begin "999" into i8 with err (e : Exception) => { IO.print("integer error"); };
+    begin "1e999".to_f64() with err (e : Exception) => { IO.print("float error"); };
+}
+
+integers();
+syntax();
+floats();
+errors();
+

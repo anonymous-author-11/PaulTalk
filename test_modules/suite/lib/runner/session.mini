@@ -1,0 +1,126 @@
+import runner.batch, runner.candidate;
+
+// Reserve the report directory for this invocation. Both groups write the
+// same event stream and use distinct working directories.
+class Session extends Resource {
+    @args : Arguments
+    @directory : Path
+    @events : Path
+    @lock : Path
+    @root : Path
+    @compiler : Compiler
+    @host : Compiler
+    @started : i64
+    @totals : Totals
+    @candidate : Candidate
+    getter @candidate
+
+    def init(@args : Arguments, @directory : Path, @root : Path) {
+        @compiler = Compiler{@args, @root, false};
+        @host = Compiler{@args, @root, true};
+        @events = @directory / "events.jsonl";
+        @lock = @directory / ".running";
+        @started = Clock.nanoseconds();
+        @totals = Totals{};
+        @candidate = Candidate{@root, @compiler, @events};
+        if not FileSystem.exists(@compiler.executable()) {
+            err.raise("Missing PaulTalk compiler: ${@compiler.executable()}");
+        }
+        FileSystem.create_dirs(@directory);
+        if FileSystem.exists(@events) {
+            err.raise("Results exist in ${@directory}. Choose a new report directory.");
+        }
+        FileSystem.create_dir(@lock);
+    } ~> all_alias
+
+    def release() { FileSystem.remove_dir(@lock); }
+
+    def start(groups : Set[String], catalog : Catalog) {
+        if @args.has("time-compiler") and not self.from_source() {
+            err.raise("--time-compiler requires building the current compiler from source.");
+        }
+        if self.from_source() {
+            image = @candidate.compile();
+            @compiler.use(image);
+            @host.use(image);
+            for input in catalog.examples() { input.scenario().tools(@candidate); }
+            elapsed = seconds(Clock.nanoseconds() - @started);
+            IO.print("Built the compiler from source in ${elapsed} s");
+        }
+        image = @compiler.executable();
+        digest = Hex.encode(SHA256.digest(Path{image}));
+        tool = quoted(image);
+        if @args.has("python") { tool = quoted("ptalk_compile.py"); }
+        backend = quoted(@compiler.backend());
+        mode = quoted(@args.["mode"]);
+        work = quoted(@root.to_string());
+        suites = json_strings(groups);
+        selected = json_strings(@args.positionals());
+        line = "{\"event\":\"run\",\"suites\":${suites},\"selected\":${selected},";
+        line.extend("\"native\":${quoted(image)},\"compiler_sha256\":${quoted(digest)},");
+        jobs = @args.["jobs"] into i32;
+        line.extend("\"runner_sha256\":${quoted(self.runner_digest())},");
+        line.extend("\"jobs\":${jobs},\"from_source\":${self.from_source()},");
+        line.extend("\"backend\":${backend},\"mode\":${mode},\"compiler\":${tool},");
+        FileSystem.append(@events, "${line}\"workspace\":${work}}\n");
+        IO.print("PaulTalk: ${image} (${digest.slice_bytes(0, 12)})");
+        if @args.has("python") { IO.print("Shared cases use ptalk_compile.py."); }
+        IO.print("Results in ${@directory}");
+    } ~> all_alias
+    def runner_digest() -> String {
+        return Hex.encode(SHA256.digest(Process.current_executable()));
+    }
+    def from_source() -> bool {
+        if @args.has("installed") or @args.has("compiler") or @args.has("python") { return false; }
+        return Environment.get("PTALK_TEST_COMPILER") is Nil;
+    }
+    def execute(catalog : Catalog, folder : String, jobs : i32) -> bool {
+        if catalog.found().is_empty() { return true; }
+        root = @root / folder;
+        FileSystem.create_dirs(root);
+        report = Report{@directory, @args.has("verbose")};
+        report.prepare(catalog);
+        start = Clock.nanoseconds();
+        batch = not @args.has("no-batch") and @compiler.compile_timeout() == 0;
+        queue = WorkQueue{report, jobs, root, batch};
+        for (i, example) in catalog.examples().enumerate() {
+            compiler = @compiler;
+            if example.host() { compiler = @host; }
+            trial = Trial{example, compiler, root / "${i}", @events};
+            trial.prepare();
+            queue.add(trial);
+        }
+        passed = queue.run();
+        duration = Clock.nanoseconds() - start;
+        @totals.record(queue.busy(), duration * (jobs as i64));
+        elapsed = seconds(duration);
+        @totals.include(report.results());
+        size = catalog.examples().size();
+        IO.print("${size} checks in ${elapsed} s, ${report.failed()} failed");
+        (build, runtime) = (seconds(report.compiled()), seconds(report.executed()));
+        IO.print("Cumulative compile ${build} s, run ${runtime} s");
+        return passed and report.failed() == 0;
+    } ~> all_alias
+
+    def skipped() -> i32 { return @totals.skips(); }
+
+    def finish(names : i32, aliases : i32, passed : bool) {
+        total = names - aliases;
+        elapsed = seconds(Clock.nanoseconds() - @started);
+        line = "{\"event\":\"summary\",\"selected\":${names},\"aliases\":${aliases},";
+        line.extend("\"tests\":${total},");
+        line.extend("\"checks\":${@totals.checks()},\"failed\":${@totals.failures()},");
+        line.extend("\"skipped\":${@totals.skips()},");
+        line.extend("\"worker_seconds\":${seconds(@totals.occupied())},");
+        line.extend("\"capacity_seconds\":${seconds(@totals.capacity())},");
+        FileSystem.append(@events, "${line}\"seconds\":${elapsed},\"passed\":${passed}}\n");
+        status = "FAIL";
+        if passed { status = "PASS"; }
+        if aliases > 0 { IO.print("${aliases} equivalent names shared a check."); }
+        if self.skipped() == total { IO.print("No tests ran for the selected backend."); }
+        @totals.slowest(@args.["slowest"] into i32);
+        done = total - @totals.failures() - @totals.skips();
+        IO.print("${status}  ${elapsed} s for ${total} tests");
+        IO.print("${done} passed, ${@totals.failures()} failed, ${@totals.skips()} skipped");
+    } ~> all_alias
+}

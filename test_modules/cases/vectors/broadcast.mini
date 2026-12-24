@@ -1,0 +1,49 @@
+import io, io.broadcast, io.loop;
+
+def consume(stream : Subscription[i32]) {
+    count = 0;
+    while true {
+        value = stream.receive();
+        count = count + 1;
+        if value == 1000 { break; }
+    }
+    IO.print(count);
+}
+
+def publish(source : Broadcast[i32]) {
+    for i in 1..1001 {
+        source.publish(i);
+        sched.yield();
+    }
+}
+
+source = Broadcast[i32]{};
+taking fast = source.subscribe(), slow = source.subscribe() {
+    IO.print(source.subscribers());
+    source.publish(10);
+    IO.print(fast.receive());
+    IO.print(not fast.ready() and slow.ready());
+    source.publish(11);
+    source.publish(12);
+    IO.print(fast.skipped());
+    IO.print(slow.skipped());
+    IO.print(fast.receive());
+    IO.print(slow.receive());
+    fast.close();
+    IO.print(source.subscribers());
+    source.publish(13);
+    IO.print(slow.receive());
+    source.fail("Ended" into IOError);
+    begin slow.receive() with err (e : Exception) => { IO.print(e is IOError); };
+}
+IO.print(source.subscribers());
+
+for timed in [true, false] {
+    events = Broadcast[i32]{};
+    taking stream = events.subscribe(), loop = EventLoop{} {
+        begin consume(stream) with sched loop;
+        begin publish(events) with sched loop;
+        if timed { loop.run_until(Timer{5000}); }
+        else { loop.run(); }
+    }
+}

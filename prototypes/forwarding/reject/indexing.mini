@@ -1,0 +1,4 @@
+import series;
+
+part = Series[Unordered]{[Unordered{}]};
+print(part.lower_bound(Unordered{}));

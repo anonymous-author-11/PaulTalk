@@ -1,0 +1,184 @@
+import types.tuples, ir.expression, classes.descriptor;
+import literals.numbers.{IntegerLiteral, ScalarConstant};
+
+class Binary extends Expr {
+    @left : Expr
+    @right : Expr
+    @instruction : String
+    getters @left, @right
+
+    def init(@instruction : String, @left : Expr, @right : Expr) {}
+    def needs_handlers() -> bool { return @left.needs_handlers() or @right.needs_handlers(); }
+    def width() -> i32 { return @left.width(); }
+    def typ() -> ValueType { return @left.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        left = @left.emit(code);
+        right = @right.emit(code);
+        id = code.next_value();
+        typ = @left.typ().ir_type();
+        code.out() << "%v${id} = ${@instruction} %v${left}, %v${right} : ${typ}\n";
+        return id;
+    }
+}
+
+class Power extends Binary {
+
+    def init(@left : Expr, @right : Expr) {
+        @instruction = "math.ipowi";
+        if @left.typ() is FloatType { @instruction = "math.fpowi"; }
+    }
+    def emit(code : Emitter) -> i32 {
+        // The base may have side effects, including when the exponent is zero.
+        base = @left.emit(code);
+        n = @right;
+        if n is IntegerLiteral {
+            count = n.index();
+            if count is i32 { return self.product(code, base, count); }
+        }
+        exponent = @right.emit(code);
+        id = code.next_value();
+        typ = self.typ().ir_type();
+        out = code.out();
+        if self.typ() is not FloatType or n.width() > 32 { out.mark_power(); }
+        out << "%v${id} = \"${@instruction}\"(%v${base}, %v${exponent}) : ";
+        out << "(${typ}, ${@right.typ().ir_type()}) -> ${typ}\n";
+        return id;
+    }
+    def product(code : Emitter, base : i32, n : i32) -> i32 {
+        if n == 0 {
+            one = "1";
+            if self.typ() is FloatType { one = "1.0"; }
+            return ScalarConstant{self.typ(), one}.emit(code);
+        }
+        if n == 1 { return base; }
+        half = self.product(code, base, n >> 1);
+        square = self.multiply(code, half, half);
+        if (n bit_and 1) == 0 { return square; }
+        return self.multiply(code, square, base);
+    }
+    def multiply(code : Emitter, left : i32, right : i32) -> i32 {
+        typ = self.typ();
+        op = "arith.muli";
+        if typ is FloatType { op = "arith.mulf"; }
+        return Binary{op, Operand{typ, left}, Operand{typ, right}}.emit(code);
+    }
+}
+
+class Comparison extends Binary {
+
+    def width() -> i32 {
+        if @left.typ() is TupleType { return 0; }
+        return 1;
+    }
+    def typ() -> ValueType {
+        lhs = @left.typ();
+        bit = ValueType{1};
+        if lhs is TupleType {
+            return TupleType{Array[ValueType].filled(lhs.elements().size(), bit)};
+        }
+        return bit;
+    }
+
+}
+
+class FloatNegation extends Expr {
+    @value : Expr
+
+    def init(@value : Expr) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        value = @value.emit(code);
+        id = code.next_value();
+        code.out() << "%v${id} = arith.negf %v${value} : ${@value.typ().ir_type()}\n";
+        return id;
+    }
+}
+
+class Truth extends ConstantExpr {
+    @value : bool
+    getter @value
+
+    def init(@value : bool) {}
+    def width() -> i32 { return 1; }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        text = "false";
+        if @value { text = "true"; }
+        code.out() << "%v${id} = arith.constant ${text}\n";
+        return id;
+    }
+}
+
+def negate_bool(value : Expr) -> Expr { return Binary{"arith.xori", value, Truth{true}}; }
+
+class Choice extends Expr {
+    @test : Expr
+    @yes : Expr
+    @no : Expr
+
+    def init(@test : Expr, @yes : Expr, @no : Expr) {}
+    def width() -> i32 { return 1; }
+
+    def emit(code : Emitter) -> i32 {
+        test = @test.emit(code);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = scf.if %v${test} -> (i1) {\n";
+        out << "scf.yield %v${@yes.emit(code)} : i1\n} else {\n";
+        out << "scf.yield %v${@no.emit(code)} : i1\n}\n";
+        return id;
+    }
+}
+
+class BitCount extends Expr {
+    @value : Expr
+    @bits : i32
+    @instruction : String
+
+    def init(@value : Expr, @bits : i32, @instruction : String) {}
+    def width() -> i32 { return 32; }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        type = @value.typ().ir_type();
+        out = code.out();
+        if @value.typ() is TupleType {
+            bits = code.next_value();
+            out << "%v${bits} = llvm.bitcast %v${raw} : ${type} to i${@bits}\n";
+            raw = bits;
+        }
+        value = code.next_value();
+        out << "%v${value} = \"llvm.intr.${@instruction}\"(%v${raw}) ";
+        if @instruction != "ctpop" { out << "{is_zero_poison = false} "; }
+        out << ": (i${@bits}) -> i${@bits}\n";
+        if @bits == 32 { return value; }
+        result = code.next_value();
+        op = "arith.extui";
+        if @bits > 32 { op = "arith.trunci"; }
+        out << "%v${result} = ${op} %v${value} : i${@bits} to i32\n";
+        return result;
+    }
+}
+
+
+class TypeSize extends Expr {
+    @descriptor : Descriptor
+
+    def init(@descriptor : Descriptor) {}
+    def width() -> i32 { return 64; }
+
+    def emit(code : Emitter) -> i32 {
+        desc = @descriptor.emit(code);
+        layout = code.next_value();
+        size = code.next_value();
+        pair = "!llvm.struct<(i64, i64)>";
+        out = code.out();
+        out << "%v${layout} = \"mid.size\"(%v${desc}) : (!ptr) -> ${pair}\n";
+        out << "%v${size} = llvm.extractvalue %v${layout}[0] : ${pair}\n";
+        return size;
+    }
+}

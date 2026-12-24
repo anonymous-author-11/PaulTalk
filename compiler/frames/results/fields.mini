@@ -1,0 +1,73 @@
+import frames.layout, calls.output, frames.class_regions, frames.transfer;
+
+// An expression stored in a field inherits the destinations for that field's
+// subregions. Equalities on the producer can instead bind a subregion to self.
+class OutputPart {
+    @transfer : CellTransfer
+    @source : Destination?
+    @backing : StoredRegion?
+    @rooted : bool
+
+    def init(@transfer : CellTransfer, @rooted : bool) {}
+
+    def read_from(source : Destination) { @source = source; }
+    def borrow_from(backing : StoredRegion) { @backing = backing; }
+
+    def cell(code : Emitter, object : i32) -> i32 {
+        backing = @backing;
+        if backing is StoredRegion { return backing.emit(code, object); }
+        source = @source;
+        if source is Destination { return output_cell(code, output_group(code, source), 0); }
+        err.raise("Missing destination for result field.");
+    }
+    def emit(code : Emitter, table : i32, object : i32, fallback : i32) {
+        group = null_binding(code);
+        source = @source;
+        if source is Destination { group = output_group(code, source); }
+        // A scalar type argument has no source cells. Keep the field's fallback
+        // in the reserved root slot. A nonempty group overwrites it on copy.
+        if source is Destination and @rooted and not @transfer.copies_group() {
+            fallback = output_cell(code, group, 0);
+        }
+        backing = @backing;
+        if backing is StoredRegion { fallback = backing.emit(code, object); }
+        cells = FrameCells{code, table, object, group, fallback};
+        zero = code.next_value();
+        code.out() << "%v${zero} = arith.constant 0 : i64\n";
+        @transfer.store(cells, zero, fallback);
+    }
+}
+
+class FieldOutput extends CallerOutput {
+    @width : RegionWidth
+    @parts : Array[OutputPart]
+
+    def init(@destination : Destination, @width : RegionWidth, @parts : Array[OutputPart]) {}
+
+    def lower(module : ModuleReader) -> ResultFrame {
+        return FieldFrame{@destination, @width, @parts};
+    }
+}
+
+class FieldFrame extends OutputFrame {
+    @width : RegionWidth
+    @parts : Array[OutputPart]
+
+    def init(@destination : Destination, @width : RegionWidth, @parts : Array[OutputPart]) {}
+
+    def worth_lookup(typ : ValueType) -> bool { return true; }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        object = wrapped_value(code, receiver);
+        count = @width.constant();
+        if count is i32 {
+            cells = Array[i32]{count};
+            for part in @parts { cells.append(part.cell(code, object)); }
+            return install_cells(code, cells);
+        }
+        table = region_table(code, @width.emit(code));
+        fallback = output_cell(code, output_group(code, @destination), 0);
+        for part in @parts { part.emit(code, table, object, fallback); }
+        return install_output(code, table);
+    }
+}

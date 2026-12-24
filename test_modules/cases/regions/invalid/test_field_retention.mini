@@ -1,0 +1,10 @@
+class Item { def init() {} }
+
+def keep(item : Item) -> Item { return item; }
+
+class Box {
+    @item : Item
+
+    def init(item : Item) { @item = keep(item); }
+
+}

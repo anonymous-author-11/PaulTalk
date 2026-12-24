@@ -1,0 +1,20 @@
+import core;
+import io;
+import file_system;
+
+file_name = "files_test_rw.txt";
+FileSystem.write(file_name, "line1");
+FileSystem.append(file_name, "\nline2");
+file = File{file_name, "ab"};
+begin {
+    taking opened = file {
+        opened.write("\nline3");
+        err.raise("stop");
+    }
+} with err (e : Exception) => { IO.print(e.message()); };
+begin {
+    file.write("unexpected");
+    IO.print(false);
+} with err (e : Exception) => { IO.print(e is FSErr); };
+IO.print(FileSystem.read(file_name));
+FileSystem.remove(file_name);

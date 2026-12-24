@@ -1,0 +1,61 @@
+extern def putchar(value : i32) -> i32 ~> no_alias
+
+class Holder {
+    abstract def pause(pending : Coro) uses (hold : Holder) ~> { self holds pending }
+}
+
+class Keeper extends Holder {
+    @pending : Coro?
+    def init() uses () { @pending = nil; }
+    def pause(pending : Coro) uses (hold : Holder) {
+        @pending = pending;
+    } ~> { @pending == pending }
+    def resume() uses () {
+        pending = @pending;
+        @pending = nil;
+        if pending is Coro { pending.call(); }
+    }
+}
+
+class Relay extends Holder {
+    def init() uses () {}
+    def pause(pending : Coro) uses (hold : Holder) {
+        hold.pause();
+        pending.call();
+    } ~> no_alias
+}
+
+def work() uses (hold : Holder) {
+    putchar(65);
+    hold.pause();
+    putchar(66);
+} ~> no_alias
+
+def start() uses (hold : Holder) {
+    job = Coro{work};
+    job.call();
+} ~> no_alias
+
+def forward() uses (hold : Holder) {
+    begin {
+        job = Coro{work};
+        job.call();
+    } with hold Relay{};
+} ~> { hold holds cont }
+
+keeper = Keeper{};
+begin start() with hold keeper;
+putchar(88);
+keeper.resume();
+putchar(89);
+begin forward() with hold keeper;
+putchar(88);
+keeper.resume();
+putchar(89);
+begin {
+    job = Coro{work};
+    job.call();
+} with hold keeper;
+putchar(88);
+keeper.resume();
+putchar(89);

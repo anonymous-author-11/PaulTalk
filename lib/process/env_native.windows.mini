@@ -1,0 +1,70 @@
+import array, resource, types, unicode.wide;
+
+no_export EnvBlock, GetEnvironmentStringsW, FreeEnvironmentStringsW, GetLastError;
+no_export CompareStringOrdinal, unicode.wide, name_size;
+no_export array, resource, types;
+
+extern def GetEnvironmentStringsW() -> Buffer[u8]
+extern def FreeEnvironmentStringsW(block : Buffer[u8]) -> i32
+extern def GetLastError() -> i32
+extern def CompareStringOrdinal(
+    left : Buffer[u8], left_length : i32, right : Buffer[u8], right_length : i32, ignore_case : i32
+) -> i32
+
+class EnvBlock extends Resource {
+    @data : Buffer[u8]
+
+    def init() {
+        @data = GetEnvironmentStringsW();
+        if @data is not Nil { return; }
+        code = GetLastError();
+        err.raise("GetEnvironmentStringsW failed: ${code}." into ProcErr);
+    }
+
+    def entries() -> Env {
+        entries = [] of Buffer[u8];
+        start = 0;
+        while true {
+            end = start;
+            while @data.[end] != 0 or @data.[end + 1] != 0 { end = end + 2; }
+            if end == start { return entries; }
+            size = end - start + 2;
+            entry = Buffer[u8]{size};
+            for i in 0..size { entry.[i] = @data.[start + i]; }
+            entries.append(entry);
+            start = end + 2;
+        }
+    } ~> no_alias
+
+    def release() { FreeEnvironmentStringsW(@data); }
+}
+
+def env_snapshot() -> Env {
+    taking block = EnvBlock{} { return block.entries(); }
+} ~> no_alias
+
+def env_encode(value : String) -> Buffer[u8] { return wide_c_string(value); } ~> no_alias
+
+def env_size(entry : Buffer[u8]) -> i32 {
+    size = 0;
+    while entry.[size] != 0 or entry.[size + 1] != 0 { size = size + 2; }
+    return size + 2;
+}
+
+def name_size(entry : Buffer[u8]) -> i32 {
+    size = 0;
+    while entry.[size * 2] != 0 or entry.[size * 2 + 1] != 0 {
+        // Drive-directory entries have names such as '=C:'.
+        separator = entry.[size * 2] == ('=' as u8) and entry.[size * 2 + 1] == 0;
+        if size > 0 and separator { return size; }
+        size = size + 1;
+    }
+    return size;
+}
+
+def env_order(left : Buffer[u8], right : Buffer[u8]) -> i32 {
+    result = CompareStringOrdinal(left, name_size(left), right, name_size(right), 1);
+    if result != 0 { return result - 2; }
+    code = GetLastError();
+    err.raise("CompareStringOrdinal failed: ${code}." into ProcErr);
+} ~> no_alias

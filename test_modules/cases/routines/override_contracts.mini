@@ -1,0 +1,38 @@
+class Item {
+
+    def init() {}
+
+}
+
+class Base {
+
+    def init() {}
+    def accept(value : Item) -> Self { return self; }
+    ~> { self holds value, ret == self }
+    def value() -> i32 { return 42; }
+
+}
+
+class Narrow extends Base {
+
+    def accept(value : Item) -> Self { return self; } ~> { ret == self }
+
+}
+
+class Leaf extends Narrow {
+
+    def accept(value : Item) -> Self { return self; }
+
+}
+
+class Added extends Base {
+
+    def accept(value : Item) -> Self { return self; } ~> +{ ret == self }
+
+}
+
+def detached(value : Item) -> Leaf { return Leaf{}.accept(value); } ~> no_alias
+def retained(value : Item) -> Added { return Added{}.accept(value); } ~> { ret holds value }
+
+print(detached(Item{}).value());
+print(retained(Item{}).value());

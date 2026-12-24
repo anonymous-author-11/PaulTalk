@@ -1,0 +1,4 @@
+import string;
+class Label { def init() {} }
+label = Label{};
+result = label into String;

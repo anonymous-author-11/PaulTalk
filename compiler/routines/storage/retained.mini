@@ -1,0 +1,1009 @@
+import routines.expressions, routines.storage.arguments, routines.storage.iteration;
+import frames.results.bindings, literals.arrays, calls.class_method;
+
+class ArgumentPlacement {
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+
+    def init(@reader : ExpressionReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+    } ~> { @module == @reader.module, @bindings == @reader.bindings }
+
+    def retains_inputs(path : String, inputs : Array[Expr]) -> bool {
+        allowed = @bindings.aliases(@reader.signature());
+        if allowed is Nil { return false; }
+        proof = CallRelations{"self", allowed.rules()};
+        for input in inputs {
+            if input.typ().is_value() { continue; }
+            source = input.retained_path();
+            if source is Nil or not allowed.stable(source) { return false; }
+            if proof.permits(path, source, false) { continue; }
+            if self.field_retains(path, source, allowed) { continue; }
+            item = input.underlying();
+            if item is not ElementRead { return false; }
+            collection = item.collection();
+            (root, typ) = (collection.region_path(), collection.typ());
+            if root is Nil or typ is not NamedType { return false; }
+            rules = allowed.rules().copy();
+            input_relations(@module, typ, root, rules);
+            if not CallRelations{"self", rules}.permits(path, source, false) { return false; }
+        }
+        return true;
+    }
+    def field_retains(path : String, input : String, allowed : Permissions) -> bool {
+        if not path.starts_with("@") or not @reader.signature().has_receiver() { return false; }
+        dot = path.index_of(".");
+        if dot is Nil { return false; }
+        root = path.slice_bytes(0, dot).to_string();
+        typ = @module.types().field(@reader.owner().typ(), root).payload();
+        if typ is not NamedType { return false; }
+        rules = allowed.rules().copy();
+        input_relations(@module, typ, root, rules);
+        return CallRelations{"self", rules}.permits(path, input, false);
+    }
+
+    def bind_args(call : CallRelations, slots : Locals, args : Nodes, rules : Permissions) -> bool {
+        for (i, arg) in args.enumerate() {
+            p = slots.[i];
+            path = "";
+            if not p.typ().is_value() { path = @reader.region_name(arg); }
+            if not rules.stable(path) { return false; }
+            call.bind(p.name(), path);
+            if not path.starts_with("#") { continue; }
+            holder = self.argument_holder(arg);
+            if holder is Nil or not rules.stable(holder) { return false; }
+            call.retained(path, holder);
+        }
+        return true;
+    }
+    def argument_holder(node : Syntax) -> String? {
+        token = @reader.inner(node);
+        if token is not Token { return nil; }
+        local = @reader.local(token.text().to_string());
+        if local is Nil { return nil; }
+        origin = local.binding();
+        if origin is RetainedLocal { return origin.holder(); }
+        return nil;
+    }
+    def allows_call(rec : Expr, group : Signatures, args : Nodes, result : String) -> bool {
+        allowed = @bindings.aliases(@reader.signature());
+        receiver = rec.region_path();
+        owner = rec.typ();
+        if allowed is Nil or owner is not NamedType { return false; }
+        rules = allowed.rules();
+        if receiver is Nil and rec is PlacedResult {
+            rules = rules.copy();
+            if self.bind_record(rec, owner, rules) { receiver = "!receiver"; }
+        }
+        if receiver is Nil { return false; }
+        returned = @reader.returns().local();
+        if returned is String and receiver == returned and owner == @reader.signature().result() {
+            if @bindings.storage(receiver) == "ret" { receiver = "ret"; }
+        }
+        if not allowed.stable(receiver) { return false; }
+        for fn in contracts(@module, group) {
+            proof = @reader.effect_context(receiver, rules);
+            proof.bind("ret", result);
+            if not self.bind_args(proof, fn.params(), args, allowed) { return false; }
+            if proof.accepts(@module, owner, fn) { continue; }
+            extended = rules.copy();
+            input_relations(@module, owner, receiver, extended);
+            self.input_rules(args, fn.params(), proof, extended);
+            proof = @reader.effect_context(receiver, extended);
+            proof.bind("ret", result);
+            self.bind_args(proof, fn.params(), args, allowed);
+            if not proof.accepts(@module, owner, fn) { return false; }
+        }
+        return true;
+    }
+    def bind_record(rec : PlacedResult, owner : NamedType, rules : RegionRules) -> bool {
+        value = rec.value();
+        if value is not Construction { return false; }
+        init = value.slot().initializer();
+        if not init.fields_only() { return false; }
+        input_relations(@module, owner, "!receiver", rules);
+        for (i, param) in init.params().enumerate() {
+            if param.typ().is_value() { continue; }
+            arg = value.args().[i];
+            if arg is not Expr { return false; }
+            path = arg.region_path();
+            if path is Nil { return false; }
+            rules.append(Equality{"!receiver.${field_spelling(param.name())}", path});
+        }
+        return true;
+    }
+    def input_rules(args : Nodes, params : Locals, proof : CallRelations, rules : RegionRules) {
+        for (i, arg) in args.enumerate() {
+            token = @reader.inner(arg);
+            if token is not Token { continue; }
+            local = @reader.local(token.text().to_string());
+            if local is Nil { continue; }
+            typ = local.typ();
+            path = proof.path(params.[i].name());
+            if typ is NamedType { input_relations(@module, typ, path, rules); }
+        }
+    }
+    def place_arguments(rec : Expr, call : ResolvedCall, args : Nodes) -> Placements? {
+        actuals = call.arguments();
+        owner = rec.typ();
+        if owner is not NamedType { err.raise("Missing receiver type."); }
+        placements : Placements? = nil;
+        stable = rec is Variable or rec is Receiver;
+        literals : LiteralReceiver? = nil;
+        if not stable { literals = LiteralReceiver.for_call(rec, actuals); }
+        for (i, actual) in actuals.enumerate() {
+            if actual.typ().is_value() { continue; }
+            arg = ArgumentRegion{@module, call, i, args.[i]};
+            stored : RetainedInput? = nil;
+            if literals is LiteralReceiver { stored = literals.place(arg); }
+            if stored is Nil { stored = self.retain(rec, arg); }
+            audit = stored is Nil and @reader.calls() is CallSites;
+            if audit { self.prove_borrow(rec, call, arg); }
+            if stored is Nil { actuals.[i] = self.literal_input(call, actuals.[i]); }
+            if stored is Nil { continue; }
+            actuals.[i] = stored.value();
+            region = stored.region();
+            if region is Nil { continue; }
+            if placements is Nil { placements = SwissMap[i32, String]{}; }
+            placements.[i] = region;
+        }
+        return placements;
+    }
+    def prove_borrow(rec : Expr, call : ResolvedCall, arg : ArgumentRegion) {
+        (i, site) = (arg.index(), arg.site());
+        value = arg.value().underlying();
+        if rec is ResourceLocal and rec.allocation().confined() {
+            owner = arg.owner();
+            kept = owner is String and arg.retention_only() and self.protect_local(value, site);
+            if kept and owner is String { call.borrow(i, owner); }
+            if owner is String { return; }
+        }
+        fresh = value is PlacedResult or value is MethodCall or value is MethodLocal;
+        if not fresh or not arg.captured() { return; }
+        for method in call.contracts(@module) {
+            if not self.outer_handlers(method.handlers()) { return; }
+        }
+        if self.private_input(value) {
+            call.borrow(i, "cont");
+            return;
+        }
+        if value is MethodCall {
+            cursor = self.captured_view(value, site);
+            if cursor is Nil { return; }
+            call.arguments().[i] = cursor;
+            call.borrow(i, "cont");
+            return;
+        }
+        if value is not PlacedResult { return; }
+        record = value.value();
+        if record is not Construction { return; }
+        if record.slot().signature().reference_inputs() != 0 { return; }
+        call.arguments().[i] = PlacedResult{record, @bindings.routine_region().select()};
+        call.borrow(i, "cont");
+    }
+    def protect_local(value : Expr, site : Syntax) -> bool {
+        region = @bindings.routine_region();
+        if self.scoped_inputs([value] of Expr, region) { return true; }
+        if value is not Variable { return false; }
+        if not @bindings.first_use(value.name(), site) { return false; }
+        if value is AllocatedLocal {
+            dest = value.storage();
+            return dest is LocalPlacement and dest.use("#routine", region.select());
+        }
+        if value is not ConstructedLocal { return false; }
+        placed = value.construction();
+        record = placed.value();
+        typ = placed.typ();
+        if record is not Construction or typ is not NamedType { return false; }
+        if not record.slot().initializer().reads_only() { return false; }
+        placed.place(region.select());
+        return true;
+    }
+    def captured_view(call : MethodCall, site : Syntax) -> Expr? {
+        source = call.receiver().underlying();
+        if source is not ConstructedLocal or call.arity() != 0 { return nil; }
+        result = result_object(call.typ());
+        typ = source.typ();
+        if typ is not NamedType or result is Nil { return nil; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return nil; }
+        if not self.can_publish(source, site) { return nil; }
+        placed = source.construction();
+        made = placed.value();
+        if made is not Construction { return nil; }
+        fields = FreshInputs{@module};
+        if not fields.collect(made, false) { return nil; }
+        region = @bindings.routine_region();
+        use = call.invocation();
+        if use is Nil { return nil; }
+        member = use.call().member();
+        frame = borrowed_output(@module, member, ResultStorage{region, region});
+        if frame is Nil { return nil; }
+        fields.place(region.select());
+        placed.place(region);
+        return @reader.graph().bind(MethodCall{source, call.slot(), [] of Argument, frame});
+    }
+    def literal_input(call : ResolvedCall, value : Expr) -> Expr {
+        if value is not StringLiteral { return value; }
+        safe = borrows_arguments(@module, call.contracts(@module));
+        if safe or call.borrows_literal(@module, value.typ()) {
+            return TemporaryInput{value};
+        }
+        return value;
+    }
+    // A borrowed field may outlive the enclosing receiver. Its group
+    // supplies the storage for operands of an implicitly shared call.
+    def field_argument(field : Field, value : Expr) -> RetainedInput? {
+        root = StoredRegion{[] of FieldAccess, nil, false};
+        storage = ObjectStorage{field, root};
+        if value is StringLiteral { return RetainedInput{PlacedResult{value, storage}, nil}; }
+        if value is not PlacedResult { return nil; }
+        made = value.value();
+        if made is not Construction or made.slot().initializer().reference_inputs() != 0 {
+            return nil;
+        }
+        value.place(storage);
+        return RetainedInput{value, nil};
+    }
+    def stable(rec : Expr) -> bool {
+        return rec is Field or rec is Variable or rec is Receiver;
+    }
+    def retain(rec : Expr, arg : ArgumentRegion) -> RetainedInput? {
+        at = arg.site();
+        value = arg.value().underlying();
+        rec = rec.underlying();
+        typ = arg.type();
+        if rec is Field and @bindings.checks_field(rec.name()) and arg.shares_receiver() {
+            shared = self.field_argument(rec, value);
+            if shared is RetainedInput { return shared; }
+        }
+        if value.typ() is BufferType {
+            kept = self.retained_buffer(rec, value, arg);
+            if kept is RetainedInput { return kept; }
+        }
+        if rec is ConstructedLocal and value is Variable {
+            kept = self.retain_owned(rec, value.binding(), arg);
+            if kept is RetainedInput { return kept; }
+        }
+        if value is UniformLocal and rec is Variable {
+            item = self.retain_literal(rec, arg);
+            if item is RetainedInput { return item; }
+        }
+        if value is UniformLocal and value.storage() is LoopElements {
+            item = self.shared_element(rec, arg, value);
+            if item is RetainedInput { return item; }
+        }
+        if rec is Receiver and value is MethodCall {
+            field = self.field_copy(rec, arg, value);
+            if field is RetainedInput { return field; }
+        }
+        iterated = value;
+        if iterated is GetterCall { iterated = iterated.receiver(); }
+        if iterated is Variable { iterated = iterated.binding(); }
+        if value is IteratedLocal and rec is Variable and @bindings.stable(rec.name()) {
+            stored = arg.store_back(value.items(), rec);
+            if stored is RetainedInput { return stored; }
+        }
+        if iterated is IteratedLocal and rec is ConstructedLocal {
+            item = self.keep_item(iterated.items(), rec, arg);
+            if item is RetainedInput { return item; }
+        }
+        original = value;
+        if value is Variable { original = value.binding(); }
+        known = original is ConstructedLocal or original is MethodLocal;
+        stable_receiver = self.stable(rec);
+        if original is MethodLocal and stable_receiver {
+            stored = self.publish(rec, original, arg);
+            if stored is RetainedInput { return stored; }
+        }
+        if known and stable_receiver {
+            retained = self.stored_local(rec, at, arg);
+            if retained is RetainedInput { return retained; }
+        }
+        if stable_receiver and original is AllocatedLocal {
+            kept = self.retain_local(rec, original, arg);
+            if kept is RetainedInput { return kept; }
+        }
+        if value is PlacedResult and value.value() is NewCoro {
+            owner = arg.owner();
+            if owner is String { return self.retained_coro(rec, owner, value); }
+            return nil;
+        }
+        if not stable_receiver and value is BufferedResult and value.fresh_elements() {
+            source = arg.original_receiver(rec);
+            if source is Nil or not self.stable(source) { return nil; }
+            return self.place_result(source, arg, value);
+        }
+        if not stable_receiver { return nil; }
+        if value is PlacedResult {
+            placed = self.place_result(rec, arg, value);
+            if placed is RetainedInput { return placed; }
+        }
+        root = @reader.inner(at);
+        if root is not Tree { return nil; }
+        array = root.label() == "array";
+        if array {
+            kept = self.array_argument(rec, arg, value);
+            if kept is RetainedInput { return kept; }
+            items = root.children().[1];
+            if items is not Tree { return nil; }
+            array_type = value.typ();
+            scalar = array_type is AppliedType and array_type.arguments().[0].is_value();
+            if items.label() != "no_expressions" and not scalar { return nil; }
+        }
+        factory = value is PlacedResult and value.value() is ClassCall;
+        if factory and value is PlacedResult {
+            call_value = value.value();
+            factory = call_value is ClassCall and call_value.independent();
+        }
+        direct = value is PlacedResult and self.fresh_function(value);
+        fresh = value is PlacedResult and value.value() is Construction;
+        candidate = array or fresh or factory or direct;
+        candidate = candidate or value is StringLiteral or value is MethodCall;
+        if not candidate { return nil; }
+        owner = arg.storage();
+        if owner is Nil { return nil; }
+        if rec is Field and root.label() == "call" and not direct {
+            if value is not MethodCall or @reader.calls() is Nil { return nil; }
+            return self.field_input(rec, owner, value);
+        }
+        check = fresh and not array;
+        if check and value is PlacedResult and not self.may_place(rec, value, root, owner) {
+            record = value.value();
+            fields = FreshInputs{@module};
+            checked = @reader.calls() is CallSites;
+            if record is not Construction or not fields.collect(record, checked) { return nil; }
+            fields.place(arg.destination(rec, owner));
+        }
+        storage = arg.destination(rec, owner);
+        if array and value is BufferedResult {
+            value.place(storage);
+            return RetainedInput{value, owner};
+        }
+        if value is StringLiteral { return RetainedInput{PlacedResult{value, storage}, owner}; }
+        if value is PlacedResult {
+            return RetainedInput{PlacedResult{value.value(), storage}, owner};
+        }
+        if value is MethodCall and value.output() is ResultBinding {
+            placed = PlacedCall{value, storage};
+            frame = value.output();
+            supplied = frame is ResultBinding and frame.supplies_root();
+            if supplied { return RetainedInput{placed, owner}; }
+            return RetainedInput{placed, nil};
+        }
+        return nil;
+    }
+    def place_result(rec : Expr, arg : ArgumentRegion, value : PlacedResult) -> RetainedInput? {
+        made = value.value();
+        owned = made is ClassCall and made.owns_storage();
+        if value is BufferedResult { owned = value.fresh_elements(); }
+        if owned {
+            owner = arg.contents_owner();
+            if owner is Nil { return nil; }
+            value.place(arg.destination(rec, owner));
+            return RetainedInput{arg.value(), owner};
+        }
+        if made is not ClassCall or made.independent() or not arg.retention_only() { return nil; }
+        path = arg.storage();
+        if path is Nil { return nil; }
+        inputs = FreshInputs{@module};
+        if not inputs.fresh(value) { return nil; }
+        inputs.place(arg.destination(rec, path));
+        return RetainedInput{arg.value(), path};
+    }
+    def array_argument(rec : Expr, arg : ArgumentRegion, value : Expr) -> RetainedInput? {
+        calls = @reader.calls();
+        if value is not PlacedResult or calls is Nil { return nil; }
+        ctor = value.value();
+        if ctor is not Construction { return nil; }
+        root = rec.region_path();
+        field = arg.element_owner();
+        if root is Nil or field is Nil { return nil; }
+        storage = self.copied_storage(ctor, "$elems");
+        if storage is not ArrayElements { return nil; }
+        owner = projected_path(root, ".${field_spelling(field)}");
+        if not storage.publish(owner, arg.destination(rec, field)) { return nil; }
+        arg.defer(calls);
+        return RetainedInput{arg.value(), nil};
+    }
+    def fresh_function(value : PlacedResult) -> bool {
+        function = value.value();
+        if function is not DirectCall { return false; }
+        fn = function.callee();
+        if fn is AliasFreeFunction { return true; }
+        return fn is EffectFunction and fn.borrows_in_fields() and @reader.calls() is CallSites;
+    }
+    def retain_owned(rec : ConstructedLocal, v : Variable, arg : ArgumentRegion) -> RetainedInput? {
+        made = rec.construction().value();
+        if made is not Construction { return nil; }
+        path = arg.storage();
+        if path is Nil { return nil; }
+        dest = self.copied_storage(made, path);
+        if dest is Nil { return nil; }
+        root = rec.name();
+        returned = @reader.returns().local();
+        if returned is String and root == returned { root = "ret"; }
+        owner = projected_path(root, ".${field_spelling(path)}");
+        if v is ConstructedLocal {
+            if not self.can_publish(v, arg.site()) { return nil; }
+            if not self.publish_record(v, owner, dest) { return nil; }
+            if v.has_reference_inputs() { arg.defer(@reader.calls()); }
+            return RetainedInput{arg.value(), path};
+        }
+        shared = v is LocalAlternatives and v.place(owner, dest);
+        if shared { return RetainedInput{arg.value(), path}; }
+        if v is not OwnedLocal { return nil; }
+        place = v.storage();
+        if place is LoopElements {
+            if not place.available(@reader.references(place.body()), rec) { return nil; }
+        }
+        if place is not LocalPlacement or not place.use(owner, dest) { return nil; }
+        return RetainedInput{arg.value(), path};
+    }
+    def publish_record(local : ConstructedLocal, owner : String, dest : Destination) -> bool {
+        (record, typ) = (local.construction(), local.typ());
+        ctor = record.value();
+        if ctor is not Construction or typ is not NamedType { return false; }
+        init = ctor.slot().initializer();
+        if not MemberLookup{@module, typ}.private_initializer(init) { return false; }
+        if init.reference_inputs() > 0 and @reader.calls() is Nil { return false; }
+        place = record.destination();
+        if place is not LocalPlacement {
+            place = LocalPlacement{place};
+            record.place(place);
+        }
+        if place is not LocalPlacement or not place.use(owner, dest) { return false; }
+        for input in ctor.args() {
+            if input is TypedArgument { self.publish_element(input.value(), owner, dest); }
+        }
+        return true;
+    }
+    def publish_element(input : Expr, owner : String, dest : Destination) {
+        local = input.underlying();
+        if local is not IteratedLocal { return; }
+        storage = local.items().chosen();
+        if storage is ArrayElements { storage.publish(owner, dest); }
+    }
+    def copied_storage(record : Construction, region : String) -> Destination? {
+        typ = record.typ();
+        if typ is not NamedType { return nil; }
+        rules = object_relations(@module, typ, "self");
+        proof = ClassRegions{rules};
+        fields = proof.equivalents("self.${field_spelling(region)}");
+        for (i, p) in record.slot().signature().params().enumerate() {
+            if not p.name().starts_with("@") { continue; }
+            if not fields.contains("self.${field_spelling(p.name())}") { continue; }
+            arg = record.args().[i];
+            if arg is not TypedArgument { continue; }
+            value = arg.value().underlying();
+            if value is ArrayBuffer { return value.storage(); }
+            if value is PlacedResult { return value.destination(); }
+            if value is AllocatedLocal { return value.storage(); }
+        }
+        return nil;
+    }
+    def shared_element(rec : Expr, arg : ArgumentRegion, value : UniformLocal) -> RetainedInput? {
+        if not arg.shares_receiver() or @reader.initializing() { return nil; }
+        path = rec.region_path();
+        perms = @bindings.permissions();
+        if path is Nil or perms is Nil or not perms.stable(path) { return nil; }
+        if not path.starts_with("@") or not @reader.signature().has_receiver() { return nil; }
+        owner = @reader.owner().typ();
+        field = ".${field_spelling(path)}";
+        if not uniform_field(@module, owner, field) { return nil; }
+        storage = value.storage();
+        if storage is not LoopElements { return nil; }
+        dest = ReceiverStorage{stored_region(@module, owner, field)};
+        if not storage.use(path, dest) { return nil; }
+        return RetainedInput{value, "self"};
+    }
+    def retain_literal(rec : Variable, arg : ArgumentRegion) -> RetainedInput? {
+        value = arg.value().underlying();
+        if value is not UniformLocal { return nil; }
+        storage = value.storage();
+        if storage is not LoopElements { return nil; }
+        if not storage.available(@reader.references(storage.body()), rec) { return nil; }
+        path = arg.owner();
+        if path is Nil { return nil; }
+        if not storage.use("${rec.name()}.${path}", arg.destination(rec, path)) { return nil; }
+        return RetainedInput{value, path};
+    }
+    def keep_item(items : IterationStorage, rec : Expr, arg : ArgumentRegion) -> RetainedInput? {
+        if rec is not ConstructedLocal { return nil; }
+        if not items.available(@reader.references(items.body()), rec) { return nil; }
+        placed = rec.construction();
+        made = placed.value();
+        target = placed.destination();
+        if made is not Construction { return nil; }
+        if made.slot().signature().reference_inputs() > 0 {
+            fields = FreshInputs{@module};
+            if not fields.collect(made, false) { return nil; }
+        }
+        if target is not TrackedRegion and target is not ReceiverResult { return nil; }
+        source = items.source();
+        source = source.underlying();
+        if not self.scoped_inputs([source] of Expr, target) { return nil; }
+        if not arg.retention_only() { return nil; }
+        path = arg.owner();
+        if path is Nil { return nil; }
+        storage = self.copied_storage(made, path);
+        if storage is Nil { storage = arg.destination(rec, path); }
+        if not items.keep("${rec.name()}.${path}", storage) { return nil; }
+        return RetainedInput{arg.value(), path};
+    }
+    def transfers_elements(method : MemberSignature, inputs : CallInputs) -> bool {
+        rules = MethodDecl{@reader.tree(method.source(), "method")}.regions(@reader).rules();
+        if rules is Nil or rules.size() != 1 { return false; }
+        edge = rules.[0];
+        if edge is not Retention { return false; }
+        target : String? = nil;
+        source : MethodCall? = nil;
+        for (i, formal) in method.params().enumerate() {
+            arg = inputs.values().[i];
+            if arg is not MethodCall { continue; }
+            frame = arg.output();
+            name = formal.name();
+            path = edge.right().remove_prefix(name);
+            if frame is ProjectedOutput and frame.binding() == path { source = arg; }
+            if not edge.left().starts_with("${name}.") { continue; }
+            target = self.backing_path(arg, edge.left().remove_prefix(name).to_string());
+        }
+        if target is Nil or source is Nil { return false; }
+        return self.transfer_literal(source, target, inputs.site());
+    }
+    def backing_path(call : MethodCall, path : String) -> String? {
+        rec = call.receiver();
+        if rec is not Variable or call.arity() != 0 { return nil; }
+        typ = rec.typ();
+        if typ is not NamedType { return nil; }
+        use = call.invocation();
+        if use is Nil { return nil; }
+        site = use.call().member().source();
+        if site is not Tree { return nil; }
+        rules = MethodDecl{site}.regions(@reader).rules();
+        if rules is Nil { return nil; }
+        root = rec.name();
+        returned = @reader.returns().local();
+        if returned is String and root == returned { root = "ret"; }
+        for edge in rules {
+            if edge is not Equality { continue; }
+            backing = edge.other("ret${path}");
+            if backing is Nil or not receiver_region(backing) { continue; }
+            return projected_path(root, ".${field_spelling(backing)}");
+        }
+        return nil;
+    }
+    def transfer_literal(source : MethodCall, path : String, site : Syntax) -> bool {
+        local = source.receiver();
+        if local is not ConstructedLocal or not @bindings.first_use(local.name(), site) {
+            return false;
+        }
+        frame = source.output();
+        if frame is not ProjectedOutput { return false; }
+        storage = frame.storage().values();
+        if storage is not LocalPlacement { return false; }
+        allowed = @bindings.permissions();
+        if allowed is Nil { return false; }
+        dest = @reader.named_storage(path, allowed);
+        if dest is Nil { return false; }
+        return storage.use(path, dest);
+    }
+    def publish(rec : Expr, local : MethodLocal, arg : ArgumentRegion) -> RetainedInput? {
+        at = arg.site();
+        frame = local.call().output();
+        if frame is Nil or not frame.supplies_root() { return nil; }
+        checked = @reader.calls() is CallSites and arg.retention_only();
+        if frame is not IndependentOutput and not checked { return nil; }
+        storage = local.call().root_destination();
+        if storage is Nil { return nil; }
+        owner = arg.storage();
+        if owner is Nil or not self.available_receiver(rec, local) { return nil; }
+        member = checked and storage is ReceiverResult and rec is Field;
+        held = storage is TrackedRegion or storage is LocalPlacement or member;
+        if not self.can_publish(local, at) and not (checked and held) { return nil; }
+        inputs = @bindings.inputs();
+        typ = local.typ();
+        if not held {
+            if inputs is Nil or typ is not NamedType { return nil; }
+            uses = @reader.uses(inputs.references(), typ, local.name());
+            if not uses.published(at, nil) { return nil; }
+        }
+        place = arg.destination(rec, owner);
+        if storage is not LocalPlacement {
+            storage = LocalPlacement{storage};
+            local.call().place(storage);
+        }
+        path = rec.region_path();
+        if path is Nil or storage is not LocalPlacement { return nil; }
+        target = projected_path(path, ".${field_spelling(owner)}");
+        if storage.use(target, place) { return RetainedInput{arg.value(), owner}; }
+        // The first consumer chose the destination. Another name for that
+        // same region can retain the value without moving it again.
+        previous = storage.owner();
+        rules = @bindings.permissions();
+        if previous is Nil or rules is Nil { return nil; }
+        proof = @reader.effect_context(path, rules.rules());
+        if not proof.permits(target, previous, true) { return nil; }
+        return RetainedInput{arg.value(), owner};
+    }
+    // A retained local is allocated at its definition. A field used to
+    // supply that storage must already be initialized at that point.
+    def available_receiver(rec : Expr, local : MethodLocal) -> bool {
+        if rec is not Field or not @reader.initializing() { return self.stable_owner(rec); }
+        inputs = @bindings.inputs();
+        site = local.site();
+        if inputs is Nil or site is Nil { return false; }
+        write = inputs.references().definition(rec.name());
+        return write is Definition and write.outer() and write.value().end() <= site.start();
+    }
+    def stable_owner(rec : Expr) -> bool {
+        if rec is Receiver { return true; }
+        if rec is Variable and rec.slot() >= @reader.signature().params().size() { return false; }
+        if rec is Field and @reader.initializing() { return false; }
+        path = rec.region_path();
+        return path is String and @bindings.stable(path);
+    }
+    def retained_buffer(rec : Expr, value : Expr, arg : ArgumentRegion) -> RetainedInput? {
+        if rec is not Variable and rec is not Receiver and rec is not Field { return nil; }
+        typ = value.typ();
+        if typ is not BufferType or not typ.element().is_value() { return nil; }
+        path = arg.owner();
+        if path is Nil or not arg.retention_only() { return nil; }
+        if value is PlacedResult and fresh_buffer(value.value()) {
+            return RetainedInput{PlacedResult{value.value(), arg.destination(rec, path)}, path};
+        }
+        if value is not BufferLocal { return nil; }
+        placement = value.storage();
+        if placement is not LocalPlacement or not @reader.in_return_storage(rec) { return nil; }
+        rules = @bindings.permissions();
+        if rules is Nil { return nil; }
+        name = projected_path("ret", ".${field_spelling(path)}");
+        target = @reader.named_storage(name, rules);
+        if target is Nil or not placement.use(name, target) { return nil; }
+        return RetainedInput{value, path};
+    }
+    def retain_local(rec : Expr, value : AllocatedLocal, arg : ArgumentRegion) -> RetainedInput? {
+        target = value.storage();
+        if target is not LocalPlacement { return nil; }
+        root = rec.region_path();
+        if root is Nil { return nil; }
+        owner = arg.storage();
+        // A uniform result can move as a unit even if only its contents escape.
+        if owner is Nil and value is UniformLocal { owner = arg.contents_owner(); }
+        if owner is Nil or not self.can_publish(value, arg.site()) { return nil; }
+        if owner.starts_with("$") and arg.retention_only() {
+            view = RegionUse{@module, arg.type(), [] of Variable, ValueType{0}};
+            if not view.carries(owner) { return nil; }
+        }
+        path = ".${owner.remove_prefix("@")}";
+        if rec is Field and target is FieldAllocation and value is UniformLocal {
+            target.require(projected_path(root, path), false);
+            return RetainedInput{arg.value(), owner};
+        }
+        if not self.stable_owner(rec) { return nil; }
+        if not target.use("${root}${path}", arg.destination(rec, owner)) { return nil; }
+        return RetainedInput{arg.value(), owner};
+    }
+    def stored_local(rec : Expr, at : Syntax, arg : ArgumentRegion) -> RetainedInput? {
+        value = arg.value().underlying();
+        if value is not Variable { return nil; }
+        made = self.local_allocation(value);
+        if made is Nil { return nil; }
+        source = rec.region_path();
+        if source is Nil or not @bindings.stable(source) { return nil; }
+        if rec is Variable and rec.slot() >= @reader.signature().params().size() { return nil; }
+        if rec is Field and @reader.initializing() { return nil; }
+        ctor = made.value();
+        if ctor is not Construction { return nil; }
+        typ = ctor.typ();
+        init = ctor.slot().initializer();
+        if init.reference_inputs() > 0 {
+            if typ is not NamedType or @reader.calls() is Nil { return nil; }
+            if not MemberLookup{@module, typ}.private_initializer(init) { return nil; }
+        }
+        owner = arg.storage();
+        if owner is Nil { return nil; }
+        placement = made.destination();
+        if placement is TrackedRegion and self.can_publish(value, at) {
+            placement = LocalPlacement{placement};
+            made.place(placement);
+        }
+        if placement is not LocalPlacement { return nil; }
+        target = arg.destination(rec, owner);
+        rules = @bindings.permissions();
+        if rules is Nil { return nil; }
+        proof = @reader.effect_context(source, rules.rules());
+        if not placement.retain(proof.path(owner), target, proof) { return nil; }
+        return RetainedInput{value, owner};
+    }
+    def local_allocation(value : Variable) -> PlacedResult? {
+        if value is ConstructedLocal { return value.construction(); }
+        if value is not MethodLocal { return nil; }
+        call = value.call();
+        receiver = call.receiver().underlying();
+        if receiver is not PlacedResult or receiver.value() is not Construction { return nil; }
+        typ = receiver.typ();
+        if typ is not NamedType { return nil; }
+        use = call.invocation();
+        if use is Nil { return nil; }
+        for fn in use.call().contracts(@module) {
+            if not only_returns_receiver(@module, typ, fn) { return nil; }
+        }
+        return receiver;
+    }
+    def can_publish(value : Variable, at : Syntax) -> bool {
+        if @bindings.first_use(value.name(), at) { return true; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return false; }
+        typ = value.typ();
+        // Indexing a scalar buffer cannot publish the buffer itself.
+        if value is BufferLocal and typ is BufferType and typ.element().is_value() {
+            refs = inputs.references();
+            source = refs.definition(value.name());
+            if source is Nil { return false; }
+            return refs.indexed_only(value.name(), source.value(), at);
+        }
+        object = result_object(typ);
+        if object is Nil { return false; }
+        uses = @reader.uses(inputs.references(), object, value.name());
+        return uses.publishable(at);
+    }
+    def field_copy(rec : Receiver, arg : ArgumentRegion, call : MethodCall) -> RetainedInput? {
+        if @reader.initializing() or call.output() is not IndependentOutput { return nil; }
+        name = arg.owner();
+        if name is Nil or not name.starts_with("@") or name.contains(".") { return nil; }
+        owner = @reader.owner().typ();
+        field = @module.types().field(owner, name);
+        typ = result_object(field.payload());
+        if typ is Nil or typ != call.typ() { return nil; }
+        frame = stored_frame(@module, [field], typ);
+        return RetainedInput{FieldArgument{rec, PlacedCall{call, CallerResult{}}, frame}, name};
+    }
+    def field_input(field : Field, owner : String, value : MethodCall) -> RetainedInput? {
+        frame = value.output();
+        if frame is Nil or not frame.supplies_root() { return nil; }
+        slot = @reader.backing_slot(field, ".${owner.remove_prefix("@")}");
+        typ = @reader.owner().typ();
+        name = ".${field_spelling(field.name())}.${owner.remove_prefix("@")}";
+        if slot is i32 { name = @module.specialization(typ).paths().[slot]; }
+        else {
+            if value.output() is not IndependentOutput { return nil; }
+            if not self.stable_field(field.name()) { return nil; }
+            if not @module.specialization(typ).paths().contains(name) { return nil; }
+        }
+        backing = stored_region(@module, typ, name);
+        return RetainedInput{PlacedCall{value, ReceiverStorage{backing}}, owner};
+    }
+    // The initialization check already requires a write before this read.
+    // A single assignment in the outer constructor block fixes the receiver
+    // just as a field parameter does.
+    def stable_field(name : String) -> bool {
+        if @bindings.stable(name) { return true; }
+        if not @reader.initializing() { return false; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return false; }
+        write = inputs.references().definition(name);
+        return write is Definition and write.outer();
+    }
+    def retained_coro(rec : Expr, field : String, value : PlacedResult) -> RetainedInput? {
+        typ = rec.typ();
+        if typ is not NamedType { return nil; }
+        coro = value.value();
+        if coro is not NewCoro { return nil; }
+        source = rec.region_path();
+        if source is Nil { return nil; }
+        entry = coro.function();
+        simple = entry is FunctionAddress or entry is Variable;
+        field_coro = rec is Field and simple and coro.local_arguments();
+        stable = rec is Variable or rec is Receiver or field_coro;
+        if not stable { return nil; }
+        if field == "self" { return nil; }
+        private = entry is FunctionAddress and rec is Variable and self.coro_fits(coro, rec);
+        if private { return self.coro_input(rec, typ, field, coro); }
+        allowed = @bindings.permissions();
+        if allowed is Nil or not allowed.stable(source) { return nil; }
+        proof = @reader.effect_context(source, allowed.rules());
+        owner = proof.path(field);
+        if not self.retains_inputs(owner, coro.arguments()) { return nil; }
+        if entry is not FunctionAddress {
+            if not self.retains_inputs(owner, [entry]) { return nil; }
+        }
+        for effect in effective_handlers(coro.entry().type().handlers()) {
+            if effect.typ().is_value() { continue; }
+            if not proof.permits(owner, proof.path(effect.name()), false) { return nil; }
+        }
+        return self.coro_input(rec, typ, field, coro);
+    }
+    def coro_input(rec : Expr, typ : NamedType, field : String, coro : NewCoro) -> RetainedInput {
+        backing = stored_region(@module, typ, ".${field.remove_prefix("@")}");
+        return RetainedInput{PlacedResult{coro, ObjectStorage{rec, backing}}, field};
+    }
+    def coro_fits(coro : NewCoro, receiver : Variable) -> bool {
+        if receiver is not UniformLocal and receiver is not ConstructedLocal { return false; }
+        lifetime = @reader.private_handler_storage(receiver);
+        if lifetime is not TrackedRegion { return false; }
+        for input in coro.arguments() {
+            arg = input.underlying();
+            if arg.typ().is_value() or survives(arg, lifetime) { continue; }
+            if arg is IteratedLocal { continue; }
+            path = arg.region_path();
+            if path is Nil or not @reader.incoming_path(path) { return false; }
+        }
+        for channel in effective_handlers(coro.entry().type().handlers()) {
+            if channel.typ().is_value() { continue; }
+            active = effective_handlers(@bindings.handlers());
+            i = handler_index(active, channel.name());
+            if i is Nil { return false; }
+            bound = active.[i];
+            if bound is not LocalHandler { continue; }
+            storage = @bindings.handler(bound.region_name());
+            if storage is Destination and lifetime.within(storage) { continue; }
+            if not @reader.incoming_path(bound.region_name()) { return false; }
+        }
+        // next() may manufacture a fresh element. Give it the same lifetime
+        // as the container that will keep the Coro after this iteration.
+        for input in coro.arguments() {
+            item = input.underlying();
+            if item is not IteratedLocal { continue; }
+            items = item.items();
+            if not items.available(@reader.references(items.body()), receiver) { return false; }
+            if not self.scoped_input(items.source().underlying(), lifetime) { return false; }
+            if not items.keep(receiver.name(), lifetime) { return false; }
+        }
+        return true;
+    }
+    def may_place(rec : Expr, value : PlacedResult, root : Tree, owner : String) -> bool {
+        made = value.value();
+        if made is not Construction { return false; }
+        sig = made.slot().initializer();
+        if sig.independent() { return true; }
+        typ = made.typ();
+        target = rec.region_path();
+        initializer = @reader.initializer_storage();
+        captured = target is String and target.starts_with("@");
+        if captured and initializer is InitializerStorage and typ is NamedType {
+            inputs = made.inputs();
+            if inputs is Array[Expr] and initializer.copies(inputs, typ, sig) { return true; }
+        }
+        ordinary = typ is NamedType and sig.fields_only();
+        if ordinary and target is String {
+            inputs = made.inputs();
+            if inputs is Nil { return false; }
+            path = projected_path(target, ".${owner.remove_prefix("@")}");
+            if self.retains_inputs(path, inputs) { return true; }
+        }
+        result = @reader.returns().local();
+        if result is Nil or rec is not Variable or rec.name() != result { return false; }
+        if root.label() != "construct" { return false; }
+        if typ is not NamedType or not sig.fields_only() { return false; }
+        return self.placed_buffers(sig, @reader.argument_nodes(root.children().[2]), owner);
+    }
+    def scoped_inputs(values : Array[Expr], storage : Destination?) -> bool {
+        for value in values {
+            if not self.scoped_input(value, storage) { return false; }
+        }
+        return true;
+    }
+    def scoped_arguments(args : CallArgs, storage : Destination) -> bool {
+        for arg in args {
+            if argument_type(arg).is_value() { continue; }
+            if arg is not TypedArgument { return false; }
+            if not self.scoped_input(arg.value(), storage) { return false; }
+        }
+        return true;
+    }
+    def scoped_input(value : Expr, storage : Destination?) -> bool {
+        if value is FunctionAddress or value.typ().is_value() { return true; }
+        if storage is Destination and survives(value, storage) { return true; }
+        if value is BufferElement and storage is Destination {
+            source = value.source();
+            if source is BufferLocal and survives(source, storage) { return true; }
+        }
+        path = value.retained_path();
+        if path is Nil { return false; }
+        receiver = @reader.signature().has_receiver() and receiver_path(path);
+        return @reader.incoming_path(path) or receiver;
+    }
+    // Suspension to an outer installation takes the routine's cleanup records
+    // along with its stack. A handler installed inside it can return while the
+    // saved continuation still exists, so that case needs a separate owner.
+    def captured_inputs(group : Signatures, inputs : CallInputs, resource : bool) -> bool {
+        captures = false;
+        for method in contracts(@module, group) {
+            site = method.source();
+            if site is not Tree { return false; }
+            clause = MethodDecl{site}.regions(@reader);
+            if clause.independent() { continue; }
+            rules = clause.rules();
+            if rules is Nil { return false; }
+            if not self.outer_handlers(method.handlers()) { return false; }
+            if not self.captured_rules(method, inputs, resource) { return false; }
+            captures = captures or not rules.is_empty();
+        }
+        return captures;
+    }
+    def outer_handlers(handlers : Handlers?) -> bool {
+        active = effective_handlers(@bindings.handlers());
+        for effect in effective_handlers(handlers) {
+            index = handler_index(active, effect.name());
+            if index is Nil { return false; }
+            handler = active.[index];
+            if handler is LocalHandler and handler.retains() { return false; }
+        }
+        return true;
+    }
+    def captured_rules(method : MemberSignature, inputs : CallInputs, resource : bool) -> bool {
+        decl = MethodDecl{@reader.tree(method.source(), "method")};
+        rules = decl.regions(@reader).rules();
+        if rules is Nil { return false; }
+        for edge in rules {
+            if edge is not Retention or edge.left() != "cont" { return false; }
+            if receiver_path(edge.right()) and resource { continue; }
+            if not self.captured_input(edge.right(), method, inputs) { return false; }
+        }
+        return true;
+    }
+    def captured_input(name : String, method : MemberSignature, inputs : CallInputs) -> bool {
+        if receiver_path(name) or name == "ret" or name.contains(".") { return false; }
+        allowed = @bindings.permissions();
+        if allowed is Permissions {
+            proof = @reader.effect_context("self", allowed.rules());
+            @reader.bind_inputs(proof, inputs.nodes(), method.params());
+            if proof.permits("cont", proof.path(name), false) { return true; }
+        }
+        for (i, param) in method.params().enumerate() {
+            if param.name() != name { continue; }
+            return self.private_input(inputs.values().[i]);
+        }
+        effects = effective_handlers(@bindings.handlers());
+        i = handler_index(effects, name);
+        if i is Nil { return false; }
+        handler = effects.[i];
+        return handler is LocalHandler and handler.private_storage();
+    }
+    def private_input(value : Expr) -> bool {
+        if value.typ().is_value() { return true; }
+        if value is UniformLocal { return value.lifetime() is TrackedRegion; }
+        if value is ObjectView { return self.private_input(value.value()); }
+        if value is TypedArgument { return self.private_input(value.value()); }
+        if value is StringLiteral { return value.plain(); }
+        if value is ConstructedLocal { return self.private_input(value.construction()); }
+        if value is MethodLocal { return self.private_input(value.call()); }
+        if value is MethodCall { return self.private_view(value); }
+        if value is not PlacedResult or value.destination() is not TrackedRegion { return false; }
+        made = value.value();
+        if made is StringLiteral { return true; }
+        if made is ClassCall { return made.owns_storage(); }
+        if made is not Construction { return false; }
+        if made.slot().signature().reference_inputs() == 0 { return true; }
+        typ = made.typ();
+        if typ is not NamedType { return false; }
+        init = made.slot().initializer();
+        if not MemberLookup{@module, typ}.private_initializer(init) { return false; }
+        for arg in made.args() {
+            if arg is not TypedArgument or not self.private_input(arg.value()) { return false; }
+        }
+        return true;
+    }
+    def private_view(call : MethodCall) -> bool {
+        return self.private_input(call.receiver()) and receiver_only(@module, call);
+    }
+    // Keep the temporary wrapper local. Its visible element regions can use
+    // the buffer backing that the caller already permits the writer to retain.
+    def placed_buffers(sig : Signature, args : Nodes, root : String) -> bool {
+        plan = @reader.returns().members();
+        if plan is Nil or sig.params().size() != args.size() { return false; }
+        for (i, p) in sig.params().enumerate() {
+            if p.typ().is_value() { continue; }
+            local = @reader.inner(args.[i]);
+            if local is not Token or p.typ() is not BufferType { return false; }
+            name = local.text().to_string();
+            path = root;
+            if not root.starts_with("$") { path = "${root}.${field_spelling(p.name())}"; }
+            if not plan.has_buffer(name, path) { return false; }
+            if @bindings.storage(name) != "ret.${field_spelling(path)}" { return false; }
+        }
+        return true;
+    }
+}

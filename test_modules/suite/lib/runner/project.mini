@@ -1,0 +1,154 @@
+import files, diagnostics, testing;
+
+class Project {
+    @compiler : Compiler
+    @files : ProjectFiles
+    @image : Path
+    @journal : Journal
+    @debug : bool
+    @options : Array[String]
+    @builds : Array[Capture]
+    @runs : Array[Capture]
+    @prepared : Capture?
+    getters @compiler, @image, @debug, @options, @builds, @runs, @journal
+    forwards @files
+
+    def init(@compiler : Compiler, input : Path, folder : Path, debug : bool, @journal : Journal) {
+        @files = ProjectFiles{input, folder, @compiler.cache()};
+        @debug = debug;
+        @image = folder / "test.exe";
+        @options = [];
+        @builds = [];
+        @runs = [];
+    } ~> all_alias
+
+    def final_ir() -> Path {
+        name = "final.bc";
+        if @compiler.host() { name = "out_optimized.ll"; }
+        return @files.directory() / "ir" / name;
+    }
+    def save_final() {
+        if @compiler.fresh() { self.save_ir(); }
+        else { self.emit_bitcode(); }
+    } ~> all_alias
+    def emit_bitcode() {
+        if @compiler.host() { return; }
+        @options.append("--emit-bitcode");
+        @options.append(self.final_ir().to_string());
+    } ~> all_alias
+    def save_ir() {
+        if @compiler.host() { return; }
+        @options.append("--save-temps");
+        @options.append((@files.directory() / "ir").to_string());
+    } ~> all_alias
+
+    def prepare(build : Capture) {
+        @prepared = build;
+        @journal.finish(1, true, build.code(), build.elapsed());
+    } ~> { @prepared == build }
+
+    def preparation() -> i64 {
+        build = @prepared;
+        if build is Capture { return build.elapsed(); }
+        return 0;
+    }
+    def build() -> Capture {
+        ready = @prepared;
+        if ready is Capture and @builds.is_empty() {
+            @builds.append(ready);
+            return ready;
+        }
+        return self.launch(nil);
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def launch(option : String?) -> Capture {
+        command = @compiler.build(@files.source(), @image, @debug);
+        command.args(@options);
+        if option is String { command.arg(option.copy()); }
+        return self.invoke(command);
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def compilation() -> Capture {
+        build = Capture{@compiler.compile_timeout()};
+        @builds.append(build);
+        build.log(@journal, @builds.size(), true);
+        return build;
+    } ~> all_alias
+    def invoke(command : Command) -> Capture {
+        build = self.compilation();
+        build.run(command);
+        return build;
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def compile() {
+        build = self.build();
+        build.success("Compilation");
+        if not FileSystem.exists(@image) { err.raise("Compiler produced no executable."); }
+    } ~> { all_alias(self), cont holds (self, err) }
+
+    def run() -> Capture { return self.run(self.command()); }
+    ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def command() -> Command {
+        command = Command{@image.to_string()};
+        command.directory(@files.directory());
+        return command;
+    }
+    def run(command : Command) -> Capture {
+        return self.run(command, @compiler.timeout());
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def feed(command : Command, input : String) -> Capture {
+        child = Capture{@compiler.timeout()};
+        child.feed(input);
+        @runs.append(child);
+        child.log(@journal, @runs.size(), false);
+        child.run(command);
+        return child;
+    } ~> { all_alias(self, ret, input), cont holds (self, err) }
+    def run(command : Command, timeout : i64) -> Capture {
+        program = Capture{timeout};
+        @runs.append(program);
+        program.log(@journal, @runs.size(), false);
+        program.run(command);
+        return program;
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def reject() -> Diagnostics { return self.rejection(self.build()); }
+
+    ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def reject(option : String) -> Diagnostics {
+        return self.rejection(self.launch(option));
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def rejection(build : Capture) -> Diagnostics {
+        errors = self.diagnostics(build);
+        if FileSystem.exists(@image) { err.raise("Compiler emitted a rejected program."); }
+        return errors;
+    } ~> all_alias
+
+    def rejected_edit() -> Diagnostics { return self.diagnostics(self.build()); }
+    ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def diagnostics(build : Capture) -> Diagnostics {
+        if build.code() != 1 { err.raise("Expected rejection, got status ${build.code()}."); }
+        if @compiler.host() { return HostErrors{build.diagnostics()}; }
+        if not build.output().is_empty() { err.raise("Unexpected compiler stdout."); }
+        return Diagnostics{build.diagnostics()};
+    } ~> all_alias
+
+    def output() -> String { return self.output(self.command()); }
+    ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def output(command : Command) -> String {
+        output = self.run(command);
+        output.success("Program");
+        return output.text();
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def transcript() -> TextView {
+        self.compile();
+        return self.normalized(self.output());
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+    def expect(test : Test, expected : Text) {
+        test.equal(self.transcript(), expected);
+    } ~> { all_alias(self), cont holds (self, err) }
+    def normalized(text : Text) -> TextView {
+        return text.replace("\r\n", "\n").replace("\r", "\n").trim();
+    }
+}

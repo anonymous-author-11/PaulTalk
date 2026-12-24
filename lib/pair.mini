@@ -1,17 +1,24 @@
 import builtins;
 
-class Pair[T, U] {
-	@first : T
-	@second : U
+class Pair[T, U] extends
+    (Equatable[Pair[T, U]] where T <: Equatable[T], U <: Equatable[U]),
+    (Hashable where T <: Hashable, U <: Hashable)
+{
+    @first : T
+    @second : U
 
     getters @first, @second
     setters @first, @second
 
-	def init(@first : T, @second : U) {
+    def init(@first : T, @second : U)
+
+    def swapped() -> Pair[U, T] { return Pair{@second, @first}; }
+
+    def ==(other : Pair[T, U]) -> bool where T <: Equatable[T], U <: Equatable[U] {
+        return @first == other.first() and @second == other.second();
     }
 
-    def swapped() -> Pair[U,T] {
-        return Pair{@second, @first};
+    def hash() -> i32 where T <: Hashable, U <: Hashable {
+        return @first.hash() * 31 + @second.hash();
     }
-
 }

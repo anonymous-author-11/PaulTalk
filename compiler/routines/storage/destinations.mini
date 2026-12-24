@@ -1,0 +1,371 @@
+import routines.reader, routines.storage.reclamation, routines.storage.escapes;
+
+class AllocationSite {
+    @block : ResolvedBlock
+    @index : i32
+    @parent : AllocationSite?
+    getters @block, @index
+
+    def init(@block : ResolvedBlock, @index : i32, @parent : AllocationSite?) {}
+    def operation() -> Operation { return @block.steps().[@index]; }
+    def statement() -> Tree { return self.operation().site(); }
+
+    def defines(local : Variable) -> bool {
+        step = self.operation();
+        if step is LocalWrite { return step.local().slot() == local.slot(); }
+        if step is ResourceSite { return step.local().slot() == local.slot(); }
+        return false;
+    }
+
+    // A while condition repeats. A for loop evaluates its source only once.
+    def repeated() -> AllocationSite? {
+        step = self.operation();
+        if step is WhileSite { return self; }
+        parent = @parent;
+        if parent is Nil { return nil; }
+        outer = parent.operation();
+        if outer is ForSite { return parent; }
+        return parent.repeated();
+    }
+
+    def resource() -> ResourceScope? {
+        step = self.operation();
+        if step is ResourceSite { return step.scope(); }
+        return nil;
+    }
+    def contains(site : Tree) -> bool {
+        owner = @block.owner();
+        return owner.start() <= site.start() and site.end() <= owner.end();
+    }
+    def captured(locals : CapturedLocals) -> bool {
+        step = self.operation();
+        return step is LocalWrite and locals.contains(step.local().name());
+    }
+    // A value produced on one arm may be read after the join. Provide its
+    // cell before the split, materializing it only on the allocating path.
+    def covering(last : i32) -> AllocationSite {
+        if last < @block.schedule().past() { return self; }
+        parent = @parent;
+        if parent is AllocationSite { return parent.covering(last); }
+        err.raise("Local use outside the routine.");
+    }
+    def starts_with(storage : BlockStorage) -> bool {
+        step = self.operation();
+        if step is not BindingWrite { return false; }
+        value = step.input().value();
+        return value is PlacedResult and value.shares_root(storage) and value.value().allocates();
+    }
+    def open(storage : BlockStorage) {
+        @block.schedule().add(@index, OpenRegion{storage, self.starts_with(storage)});
+    }
+
+    def outermost() -> bool { return @parent is Nil; }
+
+}
+
+// The expression and the object supplying its region can be distinct.
+// In particular an array literal and its backing buffer must move together.
+class Allocation {
+    @id : i32
+    @site : AllocationSite
+    @value : Expr
+    @returned : bool
+    @moving : MovableRegion?
+    getters @id, @site, @value, @moving
+
+    def init(@id : i32, @site : AllocationSite, @value : Expr) { @returned = false; }
+    def return_to_caller() { @returned = true; }
+
+    def construct_result(typ : ValueType) {
+        if self.local() is Nil { return; }
+        value = @value;
+        if value is not PlacedResult or value.typ() != typ { return; }
+        made = value.value();
+        if made is Construction and made.movable() { self.return_to_caller(); }
+    }
+    def destination() -> Destination? {
+        value = @value;
+        if value is PlacedResult { return value.destination(); }
+        if value is MethodCall { return value.root_destination(); }
+        return nil;
+    }
+    def place(dest : Destination) {
+        value = @value;
+        if value is PlacedResult { value.place(dest); }
+        if value is MethodCall { value.place(dest); }
+    }
+    def held_by(uses : RegionUses, stores : Array[Pair[i32, String]]) -> FieldAllocation? {
+        current = self.local();
+        if current is Nil { return nil; }
+        typ = @value.typ();
+        if typ is not NamedType { return nil; }
+        field : FieldAllocation? = nil;
+        for (id, name) in stores {
+            if not uses.reaches(id, @id) { continue; }
+            if field is Nil { field = FieldAllocation{@site.statement(), current, typ}; }
+            field.require(name, false);
+        }
+        return field;
+    }
+    def bind_field(storage : InitializerStorage) {
+        dest = self.destination();
+        if dest is Nil { return; }
+        value = @value;
+        // A constructor allocates its root even if it copies a borrowed
+        // argument. A factory can allocate just part of its result.
+        factory = false;
+        owned = self.movable();
+        if value is PlacedResult {
+            made = value.value();
+            factory = made is ClassCall or made is DirectCall;
+            owned = owned or made is Construction or dest is FieldAllocation;
+        }
+        if not owned and not factory { return; }
+        field = storage.bind(@id, value.typ(), dest, owned);
+        if field is FieldAllocation { self.place(field); }
+    }
+    // A no_alias call supplies the entire result, including nested fields.
+    // A method returning a view of its receiver cannot move those fields.
+    def movable() -> bool {
+        value = @value;
+        if value is MethodCall { return value.output() is IndependentOutput; }
+        if value is BufferedResult { return true; }
+        if value is not PlacedResult { return false; }
+        made = value.value();
+        return made.movable() or (made is ClassCall and made.owns_storage());
+    }
+    def local() -> Destination? {
+        dest = self.destination();
+        if dest is LocalPlacement {
+            if dest.owner() is String { return nil; }
+            dest = dest.chosen();
+        }
+        if dest is BlockStorage or dest is LoopStorage { return dest; }
+        if dest is ReceiverResult or dest is InputResult { return dest; }
+        if dest is CallerResult or dest is ResultRoot { return dest; }
+        return nil;
+    }
+    def place_local(storage : Destination) {
+        dest = self.destination();
+        if dest is LocalPlacement { dest.confine(storage); }
+        else { self.place(storage); }
+    }
+    def move_to(region : MovableRegion) {
+        @moving = region;
+        self.place_local(region);
+    }
+    def publish(module : ModuleReader) {
+        if not @returned { return; }
+        target = CallerResult{};
+        place = self.destination();
+        if place is LocalPlacement {
+            if place.use("ret", target) { return; }
+            module.fail(@site.statement(), "Undeclared retention of the returned value.");
+        }
+        self.place(target);
+    }
+}
+
+// Call checking can place an earlier allocation in a later receiver's
+// storage. That storage must then already exist at the earlier allocation.
+class EarlierInput {
+    @call : ResolvedCall
+    @receiver : i32
+    @index : i32
+    @value : i32
+
+    def init(@call : ResolvedCall, @receiver : i32, @index : i32, @value : i32) {}
+
+    def connect(graph : Requirements) {
+        if @call.placement(@index) is String { graph.edge(@value, @receiver); }
+    }
+}
+
+// Overload selection can turn a literal into a borrowed argument or
+// materialize it in an ordinary result slot. Ask for that slot only after
+// the arguments have been bound.
+class PendingArgument {
+    @site : AllocationSite
+    @call : MethodCall
+    @index : i32
+    @id : i32
+
+    def init(@site : AllocationSite, @call : MethodCall, @index : i32, @id : i32)
+
+    def bind(requests : Array[Allocation]) {
+        arg = @call.input(@index);
+        if arg is Nil { return; }
+        value = arg.underlying();
+        if value is PlacedResult { requests.append(Allocation{@id, @site, value}); }
+    }
+}
+
+class Destinations {
+    @reader : RoutineReader
+    @graph : Requirements
+    @requests : Array[Allocation]
+    @earlier : Array[EarlierInput]?
+    @stores : Array[Pair[i32, String]]?
+    @pending : Array[PendingArgument]?
+    @site : AllocationSite?
+    @escapes : Escapes?
+    getters @graph, @reader, @site, @requests
+    setter @site
+
+    def init(@reader : RoutineReader) {
+        size = @reader.locals().size();
+        @requests = Array{size};
+        declared = @reader.returns().declared_result();
+        @graph = Requirements{size, @reader.initializer_storage(), declared};
+        @escapes = Escapes.check(@reader.module(), @reader.locals());
+    } ~> all_alias
+    def step(block : ResolvedBlock, index : i32, parent : AllocationSite?) {
+        @graph.step();
+        @site = AllocationSite{block, index, parent};
+    }
+    def argument(call : MethodCall, index : i32, id : i32) {
+        site = @site;
+        if site is Nil or @stores is Nil { return; }
+        list = @pending;
+        if list is Nil { list = [] of PendingArgument; }
+        list.append(PendingArgument{site, call, index, id});
+        @pending = list;
+    }
+    def request(id : i32, value : Expr) {
+        site = @site;
+        if site is Nil { err.raise("Allocation outside its evaluation site."); }
+        @requests.append(Allocation{id, site, value});
+    }
+    // An alias of a local allocation can have the same graph ID. Only
+    // return the statement that actually assigned this variable.
+    def definition(local : Variable, id : i32) -> Allocation? {
+        if id <= 0 { return nil; }
+        for item in @requests.reversed() {
+            if item.id() != id { continue; }
+            if item.site().defines(local) { return item; }
+        }
+        return nil;
+    }
+    def earlier(use : Invocation, receiver : i32, index : i32, input : i32) {
+        if use.receiver().underlying() is not ConstructedLocal { return; }
+        list = @earlier;
+        if list is Nil { list = [] of EarlierInput; }
+        list.append(EarlierInput{use.call(), receiver, index, input});
+        @earlier = list;
+    }
+    def define(write : LocalWrite, id : i32) {
+        results = @escapes;
+        if results is Nil or id <= 0 { return; }
+        index = write.local().slot();
+        if not results.results().[index] { return; }
+        slot = @reader.locals().[index];
+        if slot is not LocalSlot or slot.definitions() is Nil { return; }
+        for item in @requests.reversed() {
+            if item.id() != id { continue; }
+            item.return_to_caller();
+            return;
+        }
+    }
+    // Keep a separate root for each stable, shared field. A temporary
+    // wrapper can disappear while values stored through the field survive.
+    def field(field : Field) -> i32 {
+        if @reader.initializing() or field.typ() is not NamedType { return 0; }
+        bindings = @reader.bindings();
+        name = field.name();
+        if not bindings.checks_field(name) or not bindings.stable(name) { return 0; }
+        stores = @stores;
+        if stores is Nil { stores = [] of Pair[i32, String]; }
+        for (id, path) in stores { if path == name { return id; } }
+        id = @graph.vertex();
+        @graph.escape(id);
+        stores.append(Pair{id, name});
+        @stores = stores;
+        return id;
+    }
+    def place_stores(uses : RegionUses, stores : Array[Pair[i32, String]]) {
+        scope = @reader.module();
+        allowed = @reader.bindings().aliases(@reader.signature());
+        if allowed is Nil { err.raise("Missing field contract."); }
+        proof = @reader.effect_context("self", allowed.rules());
+        for item in @requests {
+            field = item.held_by(uses, stores);
+            if field is Nil { continue; }
+            path = field.destination(scope, proof);
+            if path is Nil { continue; }
+            slot = stored_region(scope, @reader.owner().typ(), ".${field_spelling(path)}");
+            item.place(ReceiverStorage{slot});
+        }
+    }
+    def fields(storage : InitializerStorage) {
+        storage.propagate();
+        for item in @requests { item.bind_field(storage); }
+        owner = @reader.owner();
+        allowed = @reader.bindings().permissions();
+        rules = class_bindings(@reader.module(), owner).allowed();
+        if allowed is Permissions { rules = allowed.rules(); }
+        proof = @reader.effect_context("self", rules);
+        storage.resolve(owner.typ(), proof, @reader.calls());
+    }
+    def prepare() {
+        pending = @pending;
+        if pending is Array[PendingArgument] {
+            for argument in pending { argument.bind(@requests); }
+        }
+        fields = @graph.fields();
+        if fields is InitializerStorage { self.fields(fields); }
+        earlier = @earlier;
+        if earlier is Array[EarlierInput] {
+            for input in earlier { input.connect(@graph); }
+        }
+        inputs = @reader.bindings().inputs();
+        if inputs is Nil { return; }
+        captures = inputs.captures();
+        if captures is Nil { return; }
+        // A saved continuation can retain a local even if its last source
+        // use is before the end of the block.
+        for item in @requests {
+            if item.site().captured(captures) { @graph.escape(item.id()); }
+        }
+    } ~> all_alias
+    def solve() {
+        if @requests.is_empty() { return; }
+        for item in @requests {
+            if item.moving() is Nil and item.local() is Nil { @graph.escape(item.id()); }
+        }
+        uses = @graph.solve();
+        stores = @stores;
+        if stores is Array[Pair[i32, String]] { self.place_stores(uses, stores); }
+        result = @reader.signature().result();
+        for item in @requests {
+            if item.moving() is MovableRegion { continue; }
+            if uses.returned(item.id()) { item.construct_result(result); }
+            if uses.last(item.id()) <= @graph.point() { self.confine(item, uses); }
+            else { item.publish(@reader.module()); }
+        }
+    } ~> all_alias
+    def confine(item : Allocation, uses : RegionUses) {
+        local = item.local();
+        if local is Nil { return; }
+        value = item.value();
+        if value is PlacedResult and item.site().repeated() is Nil {
+            result = value.value();
+            if result is NewCoroutine { result.confine(); }
+            if result is NewCoro { result.confine(); }
+        }
+        last = uses.last(item.id());
+        site = item.site().covering(last);
+        // A routine already releases its own storage at every exit.
+        if local is BlockStorage and local.owned() and site.outermost() {
+            block = site.block();
+            at_exit = last + 1 == block.schedule().past();
+            if at_exit and block.steps().[-1] is not BranchSite { return; }
+        }
+        // A single constructor expression can contain several distinct
+        // allocations. Keep their identities separate from source offsets.
+        dest = BlockStorage{0 - item.id()};
+        @reader.graph().track(dest.select());
+        item.place_local(dest);
+        site.open(dest);
+        Reclamation{item.id(), uses, dest}.finish(site.block(), site.index(), last);
+    }
+}

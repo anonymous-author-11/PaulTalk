@@ -1,0 +1,36 @@
+import std;
+
+class Scratch[T] extends Peeker[T] {
+    def make() -> Buffer[u8] { return Buffer[u8]{1}; } ~> { ret == $nxt }
+}
+
+def consume(source : Scratch[i32]) {
+    source.peek();
+    source.next();
+} ~> no_alias
+
+def use(source : Scratch[i32]) {
+    buffer = source.make();
+    buffer.[0] = 42;
+    IO.print(buffer.[0] as i32);
+} ~> no_alias
+
+numbers = Peeker{[11, 22, 33].iterator()};
+for i in 0..3 {
+    value = numbers.peek();
+    if value is i32 { IO.print(value); }
+    numbers.next();
+}
+IO.print(numbers.next() is Nil);
+
+words = Peeker{["left", "right"].iterator()};
+first = words.peek();
+words.next();
+second = words.next();
+if first is String { IO.print(first); }
+if second is String { IO.print(second); }
+IO.print(words.next() is Nil);
+
+source = Scratch{[11].iterator()};
+consume(source);
+use(source);

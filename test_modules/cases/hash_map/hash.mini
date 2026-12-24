@@ -1,0 +1,38 @@
+import std;
+import old_hashmaps.hash_perf_utils;
+import swiss_map;
+alias SwissMap = swiss_map.SwissMap;
+
+n = 600_000;
+table = SwissMap[i32, i32].new(i32_hasher, i32_eq);
+insert_keys = Array[i32].new(n);
+lookup_keys = Array[i32].new(n);
+
+for i in 0..n {
+    insert_keys.put_unchecked(i, i);
+    lookup_keys.put_unchecked(i, i);
+}
+
+shuffle_i32(insert_keys, n, PRNG.new(111));
+shuffle_i32(lookup_keys, n, PRNG.new(222));
+
+for i in 0..n {
+    key = insert_keys.get_unchecked(i);
+    table.insert(key, key * 3 + 1);
+}
+
+checksum : i64 = 0;
+for i in 0..n {
+    key = lookup_keys.get_unchecked(i);
+    value = table.get(key);
+    if value is i32 {
+        checksum = checksum + (value as i64);
+    }
+}
+
+expected_checksum : i64 = ((3 as i64) * (n as i64) * (n as i64) - (n as i64)) / 2;
+if checksum == expected_checksum {
+    IO.print("ok");
+} else {
+    IO.print("bad");
+}

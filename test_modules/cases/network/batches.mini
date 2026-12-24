@@ -1,0 +1,120 @@
+import std, queue_scheduler, io.loop, io.pipe;
+
+class Counter {
+    @count : i32
+    getter @count
+
+    def init() { @count = 0; }
+    def add() { @count = @count + 1; }
+}
+
+def work(counter : Counter) {
+    sched.yield();
+    counter.add();
+}
+
+class Item extends Resource {
+    @tag : i32
+    def init(@tag : i32) {}
+    def release() {
+        IO.print(@tag);
+        if @tag == 1 { err.raise("cleanup"); }
+    }
+}
+
+def suspended(tag : i32) {
+    taking item = Item{tag} {
+        while true { sched.yield(); }
+    }
+}
+
+def blocked(tag : i32) {
+    taking item = Item{tag} {
+        taking pipe = Pipe{} { pipe.input().next(); }
+        IO.print(999);
+    }
+}
+
+class Paused extends Iterator[i32] {
+    @index : i32
+    @fail : bool
+
+    def init(@fail : bool) { @index = 0; }
+
+    def next() -> i32? {
+        if @index == 3 {
+            if not @fail { return nil; }
+            sched.yield();
+            err.raise("source");
+        }
+        sched.yield();
+        value = @index;
+        @index = @index + 1;
+        return value;
+    }
+}
+
+class Items extends Iterable[i32] {
+    @fail : bool
+    def init() { @fail = false; }
+    def init(@fail : bool) {}
+    def iterator() -> Iterator[i32] { return Paused{@fail}; }
+}
+
+def show(value : i32) {
+    sched.yield();
+    IO.print(value);
+}
+
+counter = Counter{};
+inputs = [] of Counter;
+for i in 0..5 { inputs.append(counter); }
+parent = QueueScheduler{};
+begin parent.add(Coro{work, counter}) with sched parent;
+queue = QueueScheduler{};
+loop = EventLoop{};
+for executor in [queue, loop] {
+    begin IO.print(executor.run(work, inputs, 3)) with sched parent;
+    IO.print(counter.count());
+    IO.print(executor.run(work, [] of Counter, 3));
+    begin executor.run(suspended, Items{true}, 4) with err (e : Exception) => {
+        e.report();
+        IO.print(e.message());
+    };
+    cleaned = Counter{};
+    IO.print(executor.run(work, [cleaned], 1));
+    IO.print(cleaned.count());
+}
+parent.run();
+IO.print(counter.count());
+IO.print(queue.run(show, Items{}, 2));
+begin queue.run(work, inputs, 0) with err (e : Exception) => { IO.print("limit"); };
+begin loop.run(blocked, Items{true}, 4) with err (e : Exception) => {
+    e.report();
+    IO.print(e.message());
+};
+cleaned = Counter{};
+IO.print(loop.run(work, [cleaned], 1));
+IO.print(cleaned.count());
+loop.close();
+port = Port{};
+first = EventLoop{port};
+second = EventLoop{port};
+first.close();
+begin second.run() with err (e : Exception) => { IO.print("closed"); };
+second.close();
+
+scoped = QueueScheduler{};
+begin {
+    taking queue = scoped {
+        for tag in 0..3 { begin queue.add(Coro{suspended, tag}) with sched queue; }
+        queue.run(3);
+    }
+} with err (e : Exception) => { IO.print(e.message()); };
+IO.print(scoped.is_empty());
+scoped.release();
+taking queue = scoped {
+    begin queue.add(Coro{suspended, 3}) with sched queue;
+    queue.run(1);
+}
+IO.print(scoped.is_empty());

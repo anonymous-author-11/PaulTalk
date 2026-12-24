@@ -1,0 +1,58 @@
+import runner.cases;
+
+class Listing extends Scenario {
+    @options : Array[String]
+    @present : Array[String]
+    @absent : Array[String]
+    @same : Array[String]?
+
+    def init(@options : Array[String], @present : Array[String], @absent : Array[String])
+
+    def init(@options : Array[String], @same : Array[String]) {
+        @present = [];
+        @absent = [];
+    }
+    def check(test : Test, project : Project) {
+        actual = project.output(self.command(@options));
+        self.inspect(test, actual);
+        other = @same;
+        if other is Array[String] {
+            test.equal(actual, project.output(self.command(other)));
+        }
+    }
+    def inspect(test : Test, text : String) {
+        names = text.lines() into Array;
+        unique = names into SwissSet;
+        test.equal(names.size(), unique.size());
+        for name in @present { test.require(unique.contains(name.to_view()), "Missing ${name}"); }
+        for name in @absent {
+            test.require(not unique.contains(name.to_view()), "Unexpected ${name}");
+        }
+    } ~> no_alias
+    def command(options : Array[String]) -> Command {
+        cmd = Command{Process.current_executable().to_string()};
+        return cmd.arg("--list").args(options);
+    }
+}
+
+class NamedSelection extends Scenario {
+    @argument : String
+    @name : String?
+
+    def init(@argument : String, @name : String?)
+
+    def check(test : Test, project : Project) {
+        child = project.run(self.command());
+        name = @name;
+        if name is String {
+            child.success("Listing one test");
+            test.equal(child.text().trim(), name);
+            return;
+        }
+        test.equal(child.code(), 1);
+        test.contains(child.diagnostics(), "Unknown test");
+    }
+    def command() -> Command {
+        return Command{Process.current_executable().to_string()}.arg("--list").arg(@argument);
+    }
+}

@@ -1,0 +1,126 @@
+import declarations.references, syntax.reader, syntax.document, unicode.utf8, text.codec, bitmap;
+
+class InterfaceRules {
+    @block : i32
+    @empty : i32
+    @function : i32
+    @receiver : i32
+    @class_decl : i32
+    @alias : i32
+    @external : i32
+    @references : ReferenceRules
+    getters @block, @empty, @function, @class_decl, @alias, @external, @references
+
+    def init(grammar : Grammar) {
+        @references = ReferenceRules{grammar};
+        @receiver = -1 - grammar.symbol("SELF");
+        (@block, @empty, @function) = (-1, -1, -1);
+        (@class_decl, @alias, @external) = (-1, -1, -1);
+        for (i, rule) in grammar.rules().enumerate() {
+            if rule.label() == "block" { @block = i; }
+            if rule.label() == "no_statements" { @empty = i; }
+            if rule.label() == "class_statement" { @class_decl = i; }
+            if rule.label() == "alias" { @alias = i; }
+            if rule.label() == "extern_statement" { @external = i; }
+            if rule.label() == "function_statement" { @function = i; }
+        }
+        if @block < 0 or @empty < 0 { err.raise("Missing interface rule."); }
+    }
+
+    // An inherited method can construct Self. Its initializer arguments
+    // determine which constructors a subclass must still be able to call.
+    def uses_self(data : Buffer[i32], open : i32, end : i32) -> bool {
+        for i in open..end { if data.[i * 4] == @receiver { return true; } }
+        return false;
+    }
+}
+
+// A method body occupies one interval before its block in parse order.
+// Write the declarations between those intervals and a marker for each body.
+class InterfaceEncoder {
+    @tree : SyntaxBuffer
+    @rules : InterfaceRules
+    @sizes : Buffer[i32]
+    @retained : Bitmap
+    getter @retained
+
+    def init(@tree : SyntaxBuffer, @rules : InterfaceRules, @sizes : Buffer[i32]) {
+        @retained = Bitmap{@tree.count()};
+    }
+
+    def encode(reader : SyntaxReader, doc : SyntaxDocument) -> String {
+        blocks = [] of i32;
+        nodes = @tree.nodes();
+        block = @rules.block();
+        count = @tree.count();
+        id = count;
+        while id > 0 {
+            id = id - 1;
+            if nodes.[4 * id] != block { continue; }
+            open = @tree.child(id, 0);
+            body = id;
+            id = open;
+            candidate = @rules.uses_self(nodes, open, body);
+            retain = candidate and reader.constructs_self(doc.node(body));
+            @retained.[body] = retain;
+            if retain { continue; }
+            blocks.append(body);
+            count = count - (body - open) + 3;
+        }
+        out = OutlineWriter{count};
+        out.number(count);
+        start = 0;
+        for item in blocks.reversed() {
+            self.range(out, start, @tree.child(item, 0));
+            self.block(item, out);
+            self.write_node(item, out);
+            start = item + 1;
+        }
+        self.range(out, start, @tree.count());
+        return out.text();
+    }
+    def range(out : OutlineWriter, start : i32, end : i32) {
+        while start < end {
+            self.write_node(start, out);
+            start = start + 1;
+        }
+    }
+    def write_node(id : i32, out : OutlineWriter) {
+        data = @tree.nodes();
+        pos = id * 4;
+        kind = data.[pos];
+        out.number(kind);
+        if kind >= 0 and @sizes.[kind] != 0 { return; }
+        out.number(data.[pos + 1]);
+        if kind < 0 { out.number(data.[pos + 2] - data.[pos + 1]); }
+    }
+    def block(id : i32, out : OutlineWriter) {
+        (open, body, close) = (@tree.child(id, 0), @tree.child(id, 1), @tree.child(id, 2));
+        data = @tree.nodes();
+        self.write_node(open, out);
+        if data.[body * 4] == @rules.empty() { out.number(@rules.empty()); }
+        else {
+            out.number(i32.min());
+            out.number(data.[open * 4 + 2]);
+        }
+        out.number(data.[close * 4 + 1]);
+        self.write_node(close, out);
+    }
+}
+
+// A fingerprint token also records its exact source spelling.
+class OutlineWriter extends NumberWriter {
+    def token(kind : i32, source : Buffer[u8], start : i32, end : i32) {
+        length = end - start;
+        self.number(kind);
+        self.number(length);
+        if @capacity - @size < length { self.reserve_extra(length); }
+        @buffer.copy_from(source, start, @size, length);
+        @size = @size + length;
+    } ~> no_alias
+    def text() -> String {
+        count = UTF8.count(@buffer, @size);
+        if count is Nil { err.raise(InvalidUnicodeError{}); }
+        return String{@buffer, @size, count, @capacity};
+    } ~> { ret.bytes == @buffer }
+}

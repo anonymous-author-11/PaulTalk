@@ -1,0 +1,9 @@
+import io;
+
+def add_suffix(value : String) { value.append('!'); }
+def display(value : String) { IO.print(value); }
+
+def change(value : String) -> i32 {
+    value.append('b');
+    return 7;
+}

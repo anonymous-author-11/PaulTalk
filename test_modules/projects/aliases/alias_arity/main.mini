@@ -1,0 +1,2 @@
+import pkg.types;
+alias Bad = pkg.types.Box[i32, i64];

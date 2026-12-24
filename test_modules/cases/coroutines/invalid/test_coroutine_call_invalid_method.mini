@@ -1,0 +1,6 @@
+def counter() yields i32 { yield(5); }
+
+def test() {
+    x = Coroutine.new(counter);
+    y = x.nonexistent_method(); // Invalid method
+}

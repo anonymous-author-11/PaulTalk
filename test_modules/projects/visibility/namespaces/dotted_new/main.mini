@@ -1,0 +1,2 @@
+import types;
+value : types.Box = types.Box{1};

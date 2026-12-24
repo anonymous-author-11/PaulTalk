@@ -1,0 +1,112 @@
+import io.tasks, io.broadcast, io, stacktrace;
+
+class Delay extends Operation[i32] {
+    @delay : i64
+    @id : i32
+
+    def init(@id : i32, @delay : i64) {}
+
+    def run() -> i32 {
+        Clock.sleep(@delay);
+        return @id;
+    }
+}
+
+class Counter extends Operation[i32] {
+    @count : i32
+    getter @count
+
+    def init() { @count = 0; }
+
+    def run() -> i32 {
+        @count = @count + 1;
+        return @count;
+    }
+}
+
+def failed() -> i32 { err.raise("failed" into IOError); }
+
+class Blocking extends Waitable {
+    @called : bool
+    getter @called
+
+    def init() { @called = false; }
+    def wait() { @called = true; }
+
+}
+
+class Wait extends Operation[i32] {
+    @condition : Waitable
+
+    def init(@condition : Waitable) {}
+
+    def run() -> i32 {
+        @condition.await();
+        return 1;
+    } ~> { sched holds @condition }
+}
+
+def check_failure(task : Task[i32], failure : IOError) {
+    IO.print(failure.message());
+    IO.print(failure.stacktrace().size() > 0);
+    begin task.result() with err (e : Exception) => { IO.print(e is IOError); };
+}
+
+taking group = TaskGroup[i32]{2} {
+    slow = group.start(Delay{1, 5000}, Timer{300});
+    group.start(Delay{2, 5});
+    while group.size() > 0 {
+        task = group.next();
+        if task is Nil { break; }
+        failure = task.error();
+        if failure is IOError { check_failure(task, failure); }
+        if failure is Exception or task.expired() { continue; }
+        value = task.result();
+        IO.print(value);
+        if value == 2 { group.start(Delay{3, 1}); }
+        if value == 3 { group.start(Callback[i32]{failed}); }
+    }
+    IO.print(slow.expired());
+}
+
+taking group = TaskGroup[i32]{1} {
+    counter = Counter{};
+    subscription = group.watch(counter, 40);
+    for i in 1..4 {
+        task = group.next();
+        if task is Nil or task.result() != i { err.raise("Lost a reading."); }
+        Clock.sleep(80);
+    }
+    subscription.cancel();
+    stopped = group.next();
+    IO.print(stopped is Task[i32] and stopped.cancelled() and group.size() == 0);
+    IO.print(counter.count());
+}
+
+taking group = TaskGroup[i32]{1} {
+    block = Blocking{};
+    group.start(Wait{block});
+    bad = group.next();
+    if block.called() or bad is Nil or bad.error() is Nil { err.raise("Blocked the scheduler."); }
+}
+
+taking inputs = Selection[String]{2} {
+    updates = Broadcast[i32]{};
+    stream = updates.subscribe();
+    words = Task[String].read(["", "second"].iterator());
+    inputs.on(0, stream, "update");
+    inputs.set(1, words, "word");
+    first = inputs.next();
+    value = words.value();
+    if first is Nil or first != "word" or value is Nil or value != "" { err.raise("Lost word."); }
+    updates.publish(10);
+    event = inputs.next();
+    if event is Nil or event != "update" or stream.receive() != 10 { err.raise("Lost event."); }
+    inputs.remove(0);
+    if updates.subscribers() != 0 { err.raise("Did not release subscription."); }
+    inputs.next();
+    if words.result() != "second" { err.raise("Wrong word."); }
+    if inputs.next() is Nil or words.value() is not Nil { err.raise("Lost end of input."); }
+    inputs.remove(1);
+    if inputs.next() is not Nil { err.raise("Selection should be empty."); }
+}

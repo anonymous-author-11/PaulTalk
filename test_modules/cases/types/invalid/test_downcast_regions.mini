@@ -1,0 +1,19 @@
+class Data {
+
+    def init() {}
+
+}
+
+class Pair {
+    @left : Data
+    @right : Data
+
+    setters @left, @right
+
+    def init(@left : Data, @right : Data) {}
+
+}
+
+def use(obj : Object, right : Data) {
+    if obj is Pair { obj.right() = right; }
+} ~> no_alias

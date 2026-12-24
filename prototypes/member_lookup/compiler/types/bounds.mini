@@ -1,0 +1,95 @@
+import types.conformance;
+
+class TypeBounds {
+    @known : Array[TypeBound]
+
+    def init() { @known = []; }
+
+    def read(r : DeclarationReader, bounds : Syntax) {
+        if bounds is Tree and bounds.label() == "no_bounds" { return; }
+        node = r.tree(bounds, "bounds").children().[1];
+        while node is Tree {
+            parts = node.children();
+            p = r.value_type(parts.[-3]);
+            upper = r.value_type(parts.[-1]);
+            if p is TypeParameter { @known.append(TypeBound{p, upper}); }
+            if node.label() == "bound" { return; }
+            node = r.tree(node, "more_bounds").children().[0];
+        }
+    }
+    def bounds(p : TypeParameter) -> Array[ValueType] {
+        result = p.bounds().copy();
+        for bound in @known { if bound.parameter() == p { result.append(bound.upper()); } }
+        return result;
+    }
+    def proves(files : Imports, typ : ValueType, upper : ValueType) -> Bool {
+        if satisfies(files, typ, upper) { return true; }
+        if typ is not TypeParameter { return false; }
+        for bound in self.bounds(typ) { if satisfies(files, bound, upper) { return true; } }
+        return false;
+    }
+}
+
+class TypeBound {
+    @parameter : TypeParameter
+    @upper : ValueType
+    getters @parameter, @upper
+
+    def init(@parameter : TypeParameter, @upper : ValueType) {}
+
+}
+
+def check_bounds(view : ClassScope, bounds : Syntax, declare : Bool, facts : TypeBounds?) -> Bool {
+    if bounds is Tree and bounds.label() == "no_bounds" { return true; }
+    files = view.module().modules();
+    node = view.tree(bounds, "bounds").children().[1];
+    while node is Tree {
+        parts = node.children();
+        name = parts.[-3];
+        if not view.erased(name) { view.fail(name, "Expected a class type parameter."); }
+        actual = view.value_type(name);
+        bound = view.value_type(parts.[-1]);
+        own = actual is ClassParameter and actual.owner() == view.typ().symbol();
+        if declare and own and actual is ClassParameter and actual.name() == view.spelling(name) {
+            actual.bounds().append(bound);
+        }
+        else {
+            proven = satisfies(files, actual, bound);
+            if not proven and facts is TypeBounds { proven = facts.proves(files, actual, bound); }
+            if not proven { return false; }
+        }
+        if node.label() == "bound" { return true; }
+        node = view.tree(node, "more_bounds").children().[0];
+    }
+    view.fail(bounds, "Expected a type bound.");
+}
+
+def class_constraints(view : ClassScope, bounds : Syntax, declare : Bool) -> Bool {
+    return check_bounds(view, bounds, declare, nil);
+}
+
+def satisfies_bounds(view : ClassScope, bounds : Syntax) -> Bool {
+    return class_constraints(view, bounds, false);
+}
+
+// A builtin has a fixed set of supertypes. Two unrelated object interfaces,
+// by contrast, can share a subclass defined in another module.
+def separate_domains(files : Imports, a : Locals, b : Locals) -> Bool {
+    for (i, p) in a.enumerate() {
+        left = concrete_bound(p.typ());
+        right = concrete_bound(b.[i].typ());
+        if left is TypeParameter or right is TypeParameter { continue; }
+        if left is NullableType or right is NullableType { continue; }
+        if left is UnionType or right is UnionType { continue; }
+        if left.width() > 0 and not accepts_value(files, left, right) { return true; }
+        if right.width() > 0 and not accepts_value(files, right, left) { return true; }
+    }
+    return false;
+}
+
+def concrete_bound(typ : ValueType) -> ValueType {
+    if typ is TypeParameter {
+        for bound in typ.bounds() { if bound.width() > 0 { return bound; } }
+    }
+    return typ;
+}

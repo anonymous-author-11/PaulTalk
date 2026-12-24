@@ -1,0 +1,181 @@
+import coroutines.state, types.function, frames.results.frame;
+
+def allocate_record(code : Emitter, owner : i32, layout : String) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out << "%null${id} = llvm.mlir.zero : !ptr\n";
+    out << "%end${id} = llvm.getelementptr %null${id}[1] : (!ptr) -> !ptr, ${layout}\n";
+    out << "%size${id} = llvm.ptrtoint %end${id} : !ptr to i64\n";
+    out << "%v${id} = llvm.call @Allocate(%v${owner}, %size${id})";
+    out << " : (!ptr, i64) -> !ptr\n";
+    return id;
+}
+
+class CoroutineEntry extends IRDefinition {
+    @symbol : String
+    @fn : Signature
+    @type : CoroutineType
+    @results : i32
+    @continuation : bool
+    @scoped : bool
+    getters @symbol, @fn, @type, @results, @continuation, @scoped
+
+    def init(@symbol : String, @fn : Signature, @type : CoroutineType, @results : i32) {
+        handlers = @fn.handlers();
+        @continuation = handlers is Nil or not handlers.is_empty();
+        @scoped = false;
+    }
+
+    def confine() { @scoped = true; }
+
+    def cell_count() -> i32 {
+        if @scoped { return 0; }
+        if @continuation { return @results + 1; }
+        return @results;
+    }
+    def layout() -> String {
+        fields = Array[String]{@fn.params().size() + 2};
+        fields.append(state_prefix(@type));
+        fields.append("struct<(array<${self.cell_count()} x struct<(ptr, ptr)>>)>");
+        for p in @fn.params() { fields.append(p.typ().ir_type()); }
+        return "!llvm.struct<(${", ".join(fields)})>";
+    }
+    def cell(code : Emitter, state : i32, i : i32) -> i32 {
+        slot = code.next_value();
+        code.out() << "%v${slot} = llvm.getelementptr %v${state}[0, 3, 0, ${i}] : ";
+        code.out() << "(!ptr) -> !ptr, ${self.layout()}\n";
+        return slot;
+    }
+    def install(code : Emitter) {
+        out = code.out();
+        zero = code.next_value();
+        out << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        cells = Array[i32]{@results};
+        continuation = zero;
+        if @scoped {
+            // The creator's cell outlives this call and all its resumptions.
+            owner = code.next_value();
+            cell = code.next_value();
+            out << "%v${owner} = llvm.getelementptr %v0[0, 0, 4] : ";
+            out << "(!ptr) -> !ptr, ${self.layout()}\n";
+            out << "%v${cell} = llvm.load %v${owner} : !ptr -> !ptr\n";
+            for i in 0..@results { cells.append(cell); }
+            if @continuation { continuation = cell; }
+        }
+        else {
+            for i in 0..@results { cells.append(self.cell(code, 0, i)); }
+            if @continuation { continuation = self.cell(code, 0, @results); }
+        }
+        table = zero;
+        if @results > 0 { table = cell_table(code, cells); }
+        out << "%prior = \"mid.region_install\"(%v${table}, %v${zero}, %v${continuation}) ";
+        out << ": (!ptr, !ptr, !ptr) -> !ptr\n";
+    }
+    def emit(out : IRWriter) {
+        out << "func.func private " << @symbol << "(%v0: !ptr) {\n";
+        code = Emitter{out, 0, 1};
+        self.install(code);
+        layout = self.layout();
+        args = Array[i32]{@fn.params().size()};
+        types = Array[String]{@fn.params().size()};
+        for (i, p) in @fn.params().enumerate() {
+            ptr = state_field(code, 0, layout, 4 + i);
+            value = code.next_value();
+            out << "%v${value} = llvm.load %v${ptr} : !ptr -> ${p.typ().ir_type()}\n";
+            args.append(value);
+            types.append(p.typ().ir_type());
+        }
+        value = code.next_value();
+        result = @fn.result();
+        if not result.is_void() { out << "%v${value} = "; }
+        out << "func.call " << @fn.symbol() << "(";
+        out.operands(args);
+        out << ") : (";
+        out.separated(types, ", ") << ") -> ${result.ir_type()}\n";
+        if not result.is_void() { self.store_result(code, value); }
+        out << "func.return\n}\n";
+    }
+    def store_result(code : Emitter, value : i32) {
+        result = @fn.result();
+        stored = @type.result();
+        raw = value;
+        if stored is NullableType and result != stored {
+            raw = NullableValue{stored, Operand{result, value}}.emit(code);
+        }
+        slot = state_field(code, 0, self.layout(), 2);
+        code.out() << "llvm.store %v${raw}, %v${slot} : ${stored.ir_type()}, !ptr\n";
+    }
+}
+
+class NewCoroutine extends Result {
+    @entry : CoroutineEntry
+    @arguments : Array[Expr]
+    getter @arguments
+
+    def init(@entry : CoroutineEntry, @arguments : Array[Expr]) {}
+    def confine() { @entry.confine(); }
+    def width() -> i32 { return 0; }
+    def allocates() -> bool { return not @entry.scoped(); }
+    def typ() -> ValueType { return @entry.type(); }
+
+    def trace(inputs : ValueSources) {
+        inputs.allocate();
+        for arg in @arguments { inputs.include(arg); }
+    }
+    def scoped(code : Emitter, dest : Destination) -> Tuple[i32, i32] {
+        out = code.out();
+        layout = @entry.layout();
+        state = stack_storage(code, layout);
+        active = stack_storage(code, active_coroutine_layout());
+        cell = dest.cell(code);
+        out << "%zero${state} = llvm.mlir.zero : ${layout}\n";
+        out << "llvm.store %zero${state}, %v${state} : ${layout}, !ptr\n";
+        out << "%start${state} = llvm.mlir.addressof ${@entry.symbol()} : !ptr\n";
+        out << "func.call @coroutine_local(%v${state}, %v${active}, %v${cell}, %start${state}) ";
+        out << ": (!ptr, !ptr, !ptr, !ptr) -> ()\n";
+        return (state, active);
+    }
+    def allocate(code : Emitter, dest : Destination) -> Tuple[i32, i32] {
+        if @entry.scoped() { return self.scoped(code, dest); }
+        out = code.out();
+        owner = dest.region(code);
+        state = allocate_record(code, owner, @entry.layout());
+        active = allocate_record(code, owner, active_coroutine_layout());
+        out << "%fn${state} = llvm.mlir.addressof ${@entry.fn().symbol()} : !ptr\n";
+        out << "%start${state} = llvm.mlir.addressof ${@entry.symbol()} : !ptr\n";
+        out << "llvm.call @coroutine_init(%v${state}, %v${active}, %v${owner}, %fn${state}, ";
+        out << "%start${state}, %null${state}) : (!ptr, !ptr, !ptr, !ptr, !ptr, !ptr) -> ()\n";
+        // A typed coroutine retains its result. The ABI equates all $ret
+        // cells with $ret0, independently of the region containing the state.
+        returned = owner;
+        if @entry.results() > 0 { returned = dest.region_at(code, 1); }
+        for i in 0..@entry.results() {
+            cell = @entry.cell(code, state, i);
+            out << "llvm.call @InitRegionCell(%v${cell}, %v${returned}) : (!ptr, !ptr) -> ()\n";
+        }
+        for i in @entry.results()..@entry.cell_count() {
+            cell = @entry.cell(code, state, i);
+            out << "llvm.store %v${owner}, %v${cell} {private_region} : !ptr, !ptr\n";
+            out << "%dest${cell} = llvm.getelementptr %v${cell}[1] : (!ptr) -> !ptr, !ptr\n";
+            out << "llvm.store %null${state}, %dest${cell} : !ptr, !ptr\n";
+        }
+        return (state, active);
+    }
+    def emit_at(code : Emitter, dest : Destination) -> i32 {
+        out = code.out();
+        out.define(@entry);
+        (state, active) = self.allocate(code, dest);
+        layout = @entry.layout();
+        for (i, arg) in @arguments.enumerate() {
+            raw = arg.emit(code);
+            slot = state_field(code, state, layout, 4 + i);
+            out << "llvm.store %v${raw}, %v${slot} : ${arg.typ().ir_type()}, !ptr\n";
+        }
+        result = code.next_value();
+        handle = @entry.type().ir_type();
+        out << "%empty${result} = llvm.mlir.undef : ${handle}\n";
+        out << "%state${result} = llvm.insertvalue %v${state}, %empty${result}[0] : ${handle}\n";
+        out << "%v${result} = llvm.insertvalue %v${active}, %state${result}[1] : ${handle}\n";
+        return result;
+    }
+}

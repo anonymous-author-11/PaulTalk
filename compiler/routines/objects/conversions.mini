@@ -1,0 +1,252 @@
+import routines.objects.records;
+
+// Resolve conversions and the storage of intermediate values.
+class Conversions {
+    @records : RecordBuilder
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @classes : ClassCalls
+
+    def init(@records : RecordBuilder) {
+        (@reader, @module) = (@records.reader(), @records.module());
+        @classes = @records.classes();
+    }
+    ~> { @reader == @records.reader, @module == @records.module, @classes == @records.classes }
+
+    def into_value(node : Tree, dest : Destination?) -> Expr {
+        parts = node.children();
+        target = @reader.inner(parts.[2]);
+        scalar : ValueType? = nil;
+        if target is Token {
+            name = target.text().to_string();
+            scalar = @reader.type_parameter(name);
+            if scalar is Nil { scalar = @reader.scalar_type(name); }
+        }
+        if scalar is ValueType and (scalar.width() > 0 or scalar is TypeParameter) {
+            input = @reader.expression(parts.[0]);
+            return self.convert_to(ValueSite{node, input}, scalar, dest);
+        }
+        head = @reader.constructor_head(parts.[2]);
+        inner = @reader.inner(parts.[0]);
+        if dest is CallerResult and inner is Tree and inner.label() == "into" {
+            prior = @reader.temporary();
+            scratch = @reader.bindings().routine_region();
+            storage = LocalPlacement{scratch};
+            @reader.place_in(storage);
+            input = self.into_value(inner, storage);
+            @reader.place_in(prior);
+            converted = self.object_conversion(inner, input, head, dest);
+            if storage.owner() is Nil { scratch.select(); }
+            return converted;
+        }
+        input = conversion_operand(@reader, parts.[0]);
+        return self.object_conversion(parts.[0], input, head, dest);
+    }
+    def installed_value(site : Syntax, expected : NamedType) -> Expr {
+        root = @reader.inner(site);
+        if root is Tree and root.label() == "function_literal" {
+            arg = @reader.literal_argument(root);
+            return self.object_conversion(site, arg, expected, nil);
+        }
+        value = @reader.expression(site);
+        actual = value.typ();
+        if actual is NamedType and conforms(@module.imports(), actual, expected) { return value; }
+        return self.object_conversion(site, value, expected, nil);
+    }
+    def record_conversion(at : Syntax, call : ResolvedCall) {
+        sites = @reader.calls();
+        if sites is CallSites { sites.at(@reader.inner(at)).convert(call); }
+    }
+    def convert_to(input : ValueSite, target : ValueType, dest : Destination?) -> Expr {
+        (at, arg) = (input.site(), input.value());
+        if target is NamedType { return self.object_conversion(at, arg, target, dest); }
+        if arg.typ() == target { return arg; }
+        if arg is Result { arg = @reader.place(at, arg); }
+        owner = nominal(@reader, at, arg.typ());
+        lookup = ConversionLookup{@module, owner, target};
+        lookup.under(@reader.bindings().facts());
+        call = lookup.scalar_call();
+        @reader.bindings().record(at, "into", call);
+        if @reader.isolated() { lookup.check_effects(at, "into", call.methods(), nil); }
+        value = @classes.typed_value(CallInputs{at}, arg, call.member(), dest);
+        return @reader.coerce(at, value, target);
+    }
+    def object_conversion(at : Syntax, arg : Expr, head : NamedType, dest : Destination?) -> Expr {
+        actual = arg.typ();
+        if standard_string(head) and actual.width() > 0 {
+            text = formatted_scalar(@reader, at, arg);
+            if dest is Destination { return PlacedResult{text, dest}; }
+            return @reader.place(at, text);
+        }
+        if actual == head {
+            if arg is Result and dest is Destination { return PlacedResult{arg, dest}; }
+            if arg is Result { return @reader.place(at, arg); }
+            return arg;
+        }
+        conversion = Conversion{@module, head};
+        source = conversion.from_source(actual);
+        if source is ResolvedCall {
+            self.record_conversion(at, source);
+            value = self.convert_source(ValueSite{at, arg}, source, dest);
+            from = nominal(@reader, at, value.typ());
+            target = conversion.result(from);
+            if target is Nil { err.raise("Missing conversion target."); }
+            if from == target { return value; }
+            return ObjectView{value, target};
+        }
+        nodes = [at];
+        inputs = CallInputs{at, nodes, [arg]};
+        factory = conversion.from_target(inputs);
+        if dest is Nil { dest = @reader.result_destination(at); }
+        if factory is Nil { return self.by_constructor(head, inputs, dest); }
+        self.record_conversion(at, factory);
+        method = factory.member();
+        target = method.owner();
+        dest = self.conversion_frame(at, target, dest);
+        bound = conversion.argument(inputs, method, dest);
+        inputs = CallInputs{at, nodes, [bound]};
+        inputs.selection() = factory;
+        name = method.slot().signature().name().remove_prefix("Self.").to_string();
+        borrowed = @classes.borrowed_factory(target, inputs, method.slot());
+        if borrowed is ClassCall and (dest is TrackedRegion or dest.in_field()) {
+            return PlacedResult{borrowed, dest};
+        }
+        if @reader.isolated() { @classes.assess(target, name, inputs, dest); }
+        value = @classes.invoke(target, inputs);
+        if value.typ() != target { @reader.fail(at, "Wrong conversion result."); }
+        return PlacedResult{value, dest};
+    }
+    def by_constructor(head : NamedType, inputs : CallInputs, dest : Destination) -> Expr {
+        typ = infer_class(@module, head, inputs);
+        layout = @module.selectors(typ);
+        at = inputs.site();
+        from = inputs.values().[0].typ();
+        if not layout.has("init", 1) and not layout.has("Self.new", 1) {
+            err.raise(self.missing(at, from, typ));
+        }
+        site = @reader.location(at);
+        begin {
+            return self.construct(typ, inputs, dest);
+        } with err ConversionErrors{site.start(), site.end()};
+        err.raise(self.missing(at, from, typ));
+    }
+    def missing(at : Syntax, from : ValueType, to : NamedType) -> Diagnostic {
+        title = "Cannot convert ${from.display()} to ${to.display()}.";
+        tip : String? = nil;
+        if from is NamedType and standard_string(to) { tip = self.string_hint(from); }
+        return Diagnostic{@reader.location(at), title, Advice{tip}};
+    }
+    def string_hint(from : NamedType) -> String {
+        if @module.selectors(from).has("to_string", 0) {
+            return "Check that '${from.display()}.to_string()' returns String.";
+        }
+        return "Define 'to_string() -> String' on ${from.display()}.";
+    }
+    def construct(typ : NamedType, inputs : CallInputs, dest : Destination) -> Expr {
+        (at, arg) = (inputs.site(), inputs.values().[0]);
+        wrapper = self.wrap_result(typ, inputs, dest);
+        if wrapper is Expr { return wrapper; }
+        moved = arg is PlacedResult and not arg.shares_root(dest);
+        wrapper = @classes.nested_conversion(typ, inputs, dest);
+        if wrapper is Expr { return wrapper; }
+        if moved { @reader.fail(at, "The conversion must preserve its input's region."); }
+        dest = self.conversion_frame(at, typ, dest);
+        return PlacedResult{@classes.instance(inputs, typ, false), dest};
+    }
+    def conversion_frame(at : Syntax, actual : NamedType, dest : Destination) -> Destination {
+        if dest is not CallerResult or @reader.signature().result() == actual { return dest; }
+        base = result_object(@reader.signature().result());
+        if base is NamedType and conforms(@module.imports(), actual, base) {
+            return @records.result_view(actual, base, dest);
+        }
+        return @reader.intermediate(at, actual, dest);
+    }
+    def wrap_result(typ : NamedType, inputs : CallInputs, dest : Destination) -> Expr? {
+        (site, input) = (inputs.site(), inputs.values().[0]);
+        if input is not Result { return nil; }
+        if input is StringLiteral and dest is CallerResult {
+            expected = result_object(@reader.signature().result());
+            if expected is not NamedType { err.raise("Expected a declared object result."); }
+            return @records.fresh_constructor(site, inputs.nodes(), typ, expected);
+        }
+        if dest is TrackedRegion {
+            saved = @reader.temporary();
+            @reader.place_in(dest);
+            placed = inputs;
+            if input is not StringLiteral { placed = @classes.placed_input(inputs, input, dest); }
+            value = @classes.instance(placed, typ, false);
+            @reader.place_in(saved);
+            return PlacedResult{value, dest};
+        }
+        if @classes.has_factory(typ, inputs) {
+            @reader.fail(site, "Cannot return this factory conversion of a temporary value.");
+        }
+        if not @module.selectors(typ).has("init", 1) {
+            err.raise(self.missing(site, input.typ(), typ));
+        }
+        slot = @classes.initializer(typ, inputs);
+        p = slot.signature().params().[0];
+        formal = p.typ();
+        actual = nominal(@reader, site, input.typ());
+        if not accepts_value(@module.imports(), actual, formal) {
+            err.raise(self.missing(site, input.typ(), typ));
+        }
+        if formal is not NamedType or not p.name().starts_with("@") {
+            @reader.fail(site, "The initializer has no declared field for its input.");
+        }
+        expected = nominal(@reader, site, formal);
+        slice = nested_field(@module, typ, expected, p.name());
+        slice.relative_to(dest);
+        target : Destination = slice;
+        if not @records.same_layout(actual, expected) {
+            target = @records.result_view(actual, expected, slice);
+        }
+        value = PlacedResult{input, target};
+        args = @reader.arguments(slot.signature(), [site], [value] of Expr);
+        return PlacedResult{@classes.allocate(typ, slot, args), dest};
+    }
+    def convert_source(source : ValueSite, call : ResolvedCall, dest : Destination?) -> Expr {
+        (at, input) = (source.site(), source.value());
+        fn = call.member();
+        typ = nominal(@reader, at, fn.slot().signature().result());
+        if dest is Nil and (input is Result or input is PlacedResult) {
+            dest = @reader.result_destination(at);
+        }
+        if input is Result and dest is Destination { input = PlacedResult{input, dest}; }
+        if input is PlacedResult {
+            shared = dest is Destination and input.shares_root(dest);
+            if not shared { check_no_alias(@reader, at, fn.source()); }
+        }
+        if @reader.isolated() {
+            lookup = MemberLookup{@module, fn.owner()};
+            lookup.check_effects(at, fn.slot().signature().name(), call.methods(), nil);
+        }
+        if fn is SelectedGetter { return @classes.results().getter_call(input, fn, dest); }
+        output = @classes.results().binding(fn, dest, typ);
+        return @reader.graph().bind(MethodCall{input, fn.slot(), [] of Argument, output});
+    }
+}
+
+// Only a mismatch on the conversion operand means this constructor is inapplicable.
+// Forward errors in nested calls and errors in an otherwise valid construction.
+class ConversionErrors extends ErrHandler {
+    @start : i32
+    @end : i32
+
+    def init(@start : i32, @end : i32) {
+        @catch_fn = (e : Exception) => { err.raise(e); };
+    }
+    def raise(e : Exception) {
+        if e is ArgumentMismatch and e.start() == @start and e.end() == @end { return; }
+        @catch_fn.call(e);
+    }
+}
+
+def conversion_operand(reader : ExpressionReader, node : Syntax) -> Expr {
+    term = reader.inner(node);
+    if term is Tree and constructs_object(term) {
+        typ = reader.constructor_head(term.children().[0]);
+        return ClassCalls{reader}.construct(term, typ, false);
+    }
+    return reader.member_argument(node);
+}

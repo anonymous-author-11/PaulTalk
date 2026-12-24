@@ -1,0 +1,33 @@
+class Item { def init() {} }
+class Special extends Item {}
+class Narrow {
+
+    def init() {}
+    def pick(item : Special, n : i32) -> i32 { return n + 10; }
+
+}
+class General[T] {
+
+    def pick(item : T, n : i32) -> i32 { return n; }
+
+}
+class Choice extends Narrow, General[Item] {}
+class Refined[T] extends General[T] {
+
+    def init() {}
+    def pick(item : Special, n : i32) -> i32 { return n + 10; }
+
+}
+class Bound extends Refined[Item] {}
+
+def choose(view : General[Item], item : Item) -> i32 { return view.pick(item, 73); }
+
+choice = Choice{};
+print(choice.pick(Item{}, 17));
+print(choice.pick(Special{}, 19));
+print(choose(choice, Item{}));
+print(choose(choice, Special{}));
+bound = Bound{};
+print(bound.pick(Item{}, 17));
+print(bound.pick(Special{}, 19));
+print(choose(bound, Special{}));

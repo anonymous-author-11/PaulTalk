@@ -1,0 +1,12 @@
+class Left { def pick(value : i32) -> i32 { return 1; } }
+class Right {
+
+    def pick(value : bool) -> i32 { return 2; }
+    def after() -> i32 { return 3; }
+
+}
+class Both extends Left, Right { def init() {} }
+obj = Both{};
+print(obj.pick(42));
+print(obj.pick(true));
+print(obj.after());

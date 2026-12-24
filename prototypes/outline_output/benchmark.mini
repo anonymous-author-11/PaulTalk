@@ -1,0 +1,39 @@
+import reference;
+import declarations.outline_writer;
+import scalar_tables;
+import program_args;
+import time;
+import bytes;
+import file_system;
+
+args = ProgramArgs{} into Array;
+parser = make_parser();
+language = Language{parser};
+rules = InterfaceRules{parser.grammar()};
+sizes = language.tables().lengths();
+paths = FileSystem.read(args.[0]).lines() into Array;
+old = 0 as i64;
+packed = 0 as i64;
+bytes = 0;
+nodes = 0;
+for path in paths {
+    name = path.to_string();
+    parsed = ParseFile{Source{name, FileSystem.read(name)}, language};
+    parsed.read();
+    tree = parsed.tree();
+    start = Clock.nanoseconds();
+    original = ReferenceOutline{tree, rules, sizes}.encode();
+    middle = Clock.nanoseconds();
+    result = InterfaceEncoder{tree, rules, sizes}.encode();
+    end = Clock.nanoseconds();
+    old = old + middle - start;
+    packed = packed + end - middle;
+    count = original.byte_length();
+    if count != result.byte_length() { err.raise("Different outline length in ${name}."); }
+    if not equal_bytes(original.c_string(), result.c_string(), count) {
+        err.raise("Different declaration bytes in ${name}.");
+    }
+    bytes = bytes + count;
+    nodes = nodes + tree.count();
+}
+IO.print("${paths.size()} ${nodes} ${bytes} ${old} ${packed}");

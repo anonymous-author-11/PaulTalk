@@ -1,0 +1,14 @@
+    class Source {
+
+        def init() {}
+        def iterator() -> Cursor { return Cursor{}; }
+        def next() -> i32? { return nil; }
+
+    }
+    class Cursor {
+
+        def init() {}
+        def next() -> i32 | f64 { return 5; }
+
+    }
+for i in Cursor{} {}

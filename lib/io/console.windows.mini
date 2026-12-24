@@ -1,0 +1,38 @@
+import chunk_writer.bytes_at, unicode.utf16, string;
+
+no_export GetConsoleMode, SetConsoleMode, WriteConsoleW;
+
+extern def GetConsoleMode(handle : i64, mode : Buffer[u32]) -> i32
+extern def SetConsoleMode(handle : i64, mode : u32) -> i32
+extern def WriteConsoleW(
+    handle : i64, text : Buffer[u8], count : u32, written : Buffer[u32], reserved : i64
+) -> i32
+
+def console_mode(handle : i64) -> u32? {
+    mode = Buffer[u32]{1};
+    if GetConsoleMode(handle, mode) == 0 { return nil; }
+    return mode.[0];
+}
+
+// ENABLE_PROCESSED_OUTPUT and ENABLE_VIRTUAL_TERMINAL_PROCESSING.
+def ansi_mode(mode : u32) -> u32 {
+    return mode bit_or 0b0101;
+}
+
+def set_console_mode(handle : i64, mode : u32) -> bool {
+    return SetConsoleMode(handle, mode) != 0;
+}
+
+def write_console(handle : i64, text : Text) {
+    wide = GrowingWriter[u8]{text.byte_length()};
+    UTF16EncoderLE{wide}.write_from(text.codepoints());
+    length = wide.size() / 2;
+    count = Buffer[u32]{1};
+    start = 0;
+    while start < length {
+        data = bytes_at(wide.buffer(), 2 * start);
+        ok = WriteConsoleW(handle, data, (length - start) as u32, count, 0);
+        if ok == 0 or count.[0] == 0 { err.raise("Could not write to the terminal."); }
+        start = start + count.[0] as i32;
+    }
+} ~> no_alias

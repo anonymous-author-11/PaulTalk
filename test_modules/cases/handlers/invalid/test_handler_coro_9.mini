@@ -1,0 +1,3 @@
+class Prompt { def ask(c : Coro[i32]) {} def ask(c : Coro[bool]) {} }
+
+def work() uses also (prompt : Prompt) { prompt.ask(); } ~> no_alias

@@ -1,0 +1,23 @@
+import document;
+
+// The labels, lengths and node records are fixed for the lifetime of a parse.
+class NodeReader {
+    @text : String
+    @records : Buffer[i32]
+    @lengths : Buffer[i32]
+    @rules : Indexed[Rule]
+
+    def init(@text : String, tree : SyntaxBuffer, table : Tables) {
+        @records = tree.nodes();
+        @lengths = table.lengths();
+        @rules = table.parser().grammar().rules();
+    } ~> { @records == tree.nodes, @lengths == table.lengths, @rules == table.parser.grammar.rules }
+    def read(doc : SyntaxDocument, id : i32) -> Syntax {
+        pos = id * 4;
+        data = @records;
+        (kind, start, end) = (data.[pos], data.[pos + 1], data.[pos + 2]);
+        if kind < 0 { return Token{-1 - kind, @text.slice_bytes(start, end), start, end}; }
+        children = SyntaxChildren{doc, data.[pos + 3], @lengths.[kind]};
+        return ParsedTree{kind, @rules.get_unchecked(kind).label(), children, start, end};
+    } ~> { ret holds (self, doc) }
+}

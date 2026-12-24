@@ -1,0 +1,20 @@
+import string, types;
+
+no_export string, types, dlsym, ptalk_errno;
+
+extern def dlsym(module : i64, name : Buffer[u8]) -> i64
+extern def ptalk_errno() -> i32
+
+def process_wait_flags() -> i32 { return 0x1000004; }
+def process_pid_word() -> i32 { return 4; }
+
+def process_descriptor(pid : i32) -> i32 {
+    address = dlsym(0, "pidfd_open".c_string());
+    if address == 0 {
+        err.raise("Asynchronous process waits require libc pidfd_open support." into ProcErr);
+    }
+    open = address as (i32, u32) -> i32 uses ();
+    descriptor = open.call(pid, 0);
+    if descriptor < 0 { return -ptalk_errno(); }
+    return descriptor;
+}

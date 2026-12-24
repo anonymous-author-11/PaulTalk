@@ -1,57 +1,220 @@
-import array;
-import error;
-import writer;
+import array, path, bytes, span, error;
+import io.chunk_writer, resource, text.lines, transfer, unicode;
 
-class File extends IndexedStore[i8] {
+no_export transfer;
 
-	abstract def write(offset : i64, source : Buffer[i8], n_bytes : i32) -> i32 {
-	} ~> no_alias
-	
-	abstract def mode=(mode : String)
-	abstract def read_at(offset : i64) -> i8? ~> no_alias
-	abstract def byte_length() -> i64 ~> no_alias
-	abstract def reopen() ~> no_alias
-	abstract def close() ~> no_alias
+class File extends IndexedStore[u8], Resource {
+
+    @name : String
+    @mode : String
+    @control : i64
+    @version : i64
+
+    def init(name : String, @mode : String) {
+        @name = name;
+        @version = 0;
+        @control = file_open(@name, @mode);
+    } ~> { @name == name }
+    def init(name : Path, @mode : String) {
+        @name = name.to_string();
+        @version = 0;
+        @control = file_open(@name, @mode);
+    }
+
+    def ensure_open() {
+        if @control == 0 { err.raise("File '${@name}' is closed." into FSErr); }
+    }
+
+    def version() -> i64 {
+        self.ensure_open();
+        return @version + file_version(@control);
+    }
+
+    def read(offset : i64, target : Buffer[u8], count : i32) -> i32 {
+        self.ensure_open();
+        if offset < 0 or count < 0 { err.raise("Invalid file read range." into FSErr); }
+        if count == 0 { return 0; }
+        active = sched;
+        if active.allows_blocking() { return file_read(@control, offset, target, count); }
+        version = @version;
+        taking transfer = FileTransfer{@control, offset, count} {
+            transfer.await();
+            self.ensure_open();
+            if version != @version { err.raise("File was reopened during a read." into FSErr); }
+            return transfer.read(target);
+        }
+    } ~> no_alias
+
+    // EOF leaves the bytes already read in target. IO errors propagate.
+    def read_exact(offset : i64, target : Buffer[u8], count : i32) -> bool {
+        self.ensure_open();
+        if offset < 0 or count < 0 { err.raise("Invalid file read range." into FSErr); }
+        read = 0;
+        while read < count {
+            n = self.read(offset + (read as i64), bytes_at(target, read), count - read);
+            if n == 0 { return false; }
+            read = read + n;
+        }
+        return true;
+    } ~> no_alias
+
+    def read_text(offset : i64, count : i32) -> String? {
+        if count < 0 { err.raise("Negative text length." into FSErr); }
+        bytes = Buffer[u8]{count};
+        if not self.read_exact(offset, bytes, count) { return nil; }
+        chars = UTF8.count(bytes, count);
+        if chars is Nil { err.raise(InvalidUnicodeError{}); }
+        return String{bytes, count, chars, count};
+    } ~> no_alias
+
+    def starts_with(prefix : File) -> bool {
+        return self.starts_with(prefix, prefix.byte_length());
+    }
+    def starts_with(prefix : Text) -> bool {
+        return self.starts_with(prefix.bytes().iterator(), prefix.byte_length() as i64);
+    }
+    def starts_with(prefix : File | Iterator[u8], size : i64) -> bool {
+        self.ensure_open();
+        if size < 0 { err.raise("Negative prefix length." into FSErr); }
+        if size == 0 { return true; }
+        capacity = 65536;
+        if size < capacity as i64 { capacity = size as i32; }
+        actual = Buffer[u8]{capacity};
+        expected = Buffer[u8]{capacity};
+        chunk = BufferWriter{expected, 0, capacity};
+        offset = 0 as i64;
+        while offset < size {
+            count = capacity;
+            if size - offset < capacity as i64 { count = (size - offset) as i32; }
+            if not self.read_exact(offset, actual, count) { return false; }
+            chunk.clear();
+            complete = false;
+            if prefix is File { complete = prefix.read_exact(offset, expected, count); }
+            else { complete = chunk.write_from(prefix, count) == count; }
+            if not complete or not equal_bytes(actual, expected, count) { return false; }
+            offset = offset + (count as i64);
+        }
+        return true;
+    } ~> no_alias
+
+    def write(offset : i64, source : Buffer[u8], n_bytes : i32) -> i32 {
+        self.ensure_open();
+        if offset < 0 or n_bytes < 0 { err.raise("Invalid file write range." into FSErr); }
+        if n_bytes == 0 { return 0; }
+        active = sched;
+        if active.allows_blocking() { return file_write(@control, offset, source, n_bytes); }
+        version = @version;
+        taking transfer = FileTransfer{@control, offset, source, n_bytes} {
+            transfer.await();
+            self.ensure_open();
+            if version != @version { err.raise("File was reopened during a write." into FSErr); }
+            return transfer.count();
+        }
+    } ~> no_alias
+
+    def read_at(offset : i64) -> u8? {
+        self.ensure_open();
+        if offset < 0 { return nil; }
+        byte = Buffer[u8]{1};
+        if self.read(offset, byte, 1) == 0 { return nil; }
+        return byte.[0];
+    }
+
+    def byte_length() -> i64 {
+        self.ensure_open();
+        return file_length(@control);
+    }
+
+    def mode=(@mode : String) {
+        if @control != 0 { self.reopen(); }
+    }
+
+    def reopen() {
+        self.close();
+        @control = file_open(@name, @mode);
+    }
+
+    def close() {
+        if @control == 0 { return; }
+        control = @control;
+        @version = @version + file_version(control) + 1;
+        @control = 0;
+        file_close(control);
+    }
+
+	def release() { self.close(); }
 
 	def size() -> i32 {
 		length = self.byte_length();
 		max_i32 = i32.max() as i64;
-		if length > max_i32 { yield(FileSystemError{}); }
+		if length > max_i32 { err.raise(FSErr{}); }
 		return length as i32;
 	}
 
-	def get_unchecked(canonical_index : i32) -> i8 {
+	def get_unchecked(canonical_index : i32) -> u8 {
 		value = self.read_at(canonical_index as i64);
-		if value is i8 { return value; }
-		yield(FileSystemError{});
+		if value is u8 { return value; }
+		err.raise(FSErr{});
 	}
 
-	def put_unchecked(canonical_index : i32, value : i8) {
-		single_byte = Buffer[i8].new(1);
+	def put_unchecked(canonical_index : i32, value : u8) {
+		single_byte = Buffer[u8]{1};
 		single_byte.[0] = value;
 		written = self.write(canonical_index as i64, single_byte, 1);
-		if written < 1 { yield(FileSystemError{}); }
+		if written < 1 { err.raise(FSErr{}); }
 	}
 
-	def append_byte(value : i8) {
+	def append_byte(value : u8) {
 		offset = self.byte_length();
-		single_byte = Buffer[i8].new(1);
+		single_byte = Buffer[u8]{1};
 		single_byte.[0] = value;
 		self.write(offset, single_byte, 1);
 	}
 
-	def read() -> String {
-		return String.from_bytes_lossy(self);
-	}
+    def read_text() -> String { return self.read_utf8(false); } ~> no_alias
+    def read() -> String { return self.read_utf8(true); } ~> no_alias
 
-	def lines() -> Iterable[StringView] {
-		return self.read().lines();
+    // A spare byte catches growth between the size query and the read.
+    def read_utf8(lossy : bool) -> String {
+        length = self.size();
+        capacity = length;
+        if length < i32.max() { capacity = length + 1; }
+        bytes = Buffer[u8]{capacity};
+        size = self.read(0, bytes, capacity);
+        if size != length or self.byte_length() != length as i64 {
+            if lossy { return String.from_bytes_lossy(self); }
+            return String.from_bytes(self);
+        }
+        count = UTF8.count(bytes, length);
+        if count is Nil {
+            if lossy { return String.from_bytes_lossy(Span{bytes, length}); }
+            err.raise(InvalidUnicodeError{});
+        }
+        return String{bytes, length, count, capacity};
+    } ~> no_alias
+
+    def iterator() -> Iterator[u8] { return FileReader{self, 0, i64.max()}; }
+
+    def iterator(start : i32, end : i32) -> Iterator[u8] {
+        self.bounds_check_slice(start, end);
+        return FileReader{self, start as i64, end as i64};
+    }
+
+    def transfer_to(output : Writer[u8], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, self.size() - start);
+        if count <= 0 { return 0; }
+        reader = FileReader{self, start as i64, (start + count) as i64};
+        return reader.transfer_to(output, count);
+    }
+
+	def lines() -> Iterable[String] {
+		return FileLines{self};
 	}
 
 	def write(text : String) -> i64 {
 		text_len = text.byte_length();
-		written = self.write(0 as i64, text.c_string(), text_len);
-		if written < text_len { yield(FileSystemError{}); }
+		written = self.write(0, text.c_string(), text_len);
+		if written < text_len { err.raise(FSErr{}); }
 		return written as i64;
 	}
 
@@ -64,79 +227,114 @@ class File extends IndexedStore[i8] {
 	}
 }
 
-class FileWriter extends Writer[i8] {
+class FileReader extends BulkIterator[u8] {
+    @file : File
+    @cursor : i64
+    @end : i64
+    @cache : Buffer[u8]
+    @capacity : i32
+    @start : i64
+    @count : i32
+    @version : i64
+
+    def init(@file : File, @cursor : i64, @end : i64) {
+        @capacity = 8192;
+        @cache = Buffer{@capacity};
+        @start = 0;
+        @count = 0;
+        @version = -1;
+    }
+
+    def refill(limit : i32) {
+        // Grow read-ahead only after a full read and only for bulk requests.
+        if @count == @capacity and limit > @capacity { self.grow(limit); }
+        while true {
+            version = @file.version();
+            read = @capacity;
+            if @end - @cursor < read as i64 { read = (@end - @cursor) as i32; }
+            count = @file.read(@cursor, @cache, read);
+            if version != @file.version() { continue; }
+            @start = @cursor;
+            @count = count;
+            @version = version;
+            return;
+        }
+    }
+
+    def grow(limit : i32) {
+        wanted = Math.min(limit, Math.min(2 * @capacity, 1048576));
+        if wanted == @capacity { return; }
+        @cache = Buffer{wanted};
+        @capacity = wanted;
+    }
+    def available(limit : i32) -> i32 {
+        if @cursor == @end { return 0; }
+        if @version != @file.version() or @cursor - @start >= @count as i64 { self.refill(limit); }
+        return @count - ((@cursor - @start) as i32);
+    }
+    def next() -> u8? {
+        if self.available(1) == 0 { return nil; }
+        byte = @cache.[(@cursor - @start) as i32];
+        @cursor = @cursor + 1;
+        return byte;
+    }
+    def copy_to(output : Writer[u8], limit : i32) -> i32 {
+        copied = 0;
+        while copied < limit {
+            left = limit - copied;
+            count = Math.min(self.available(left), left);
+            if count == 0 { return copied; }
+            start = (@cursor - @start) as i32;
+            output.write_block(@cache, start, count);
+            @cursor = @cursor + (count as i64);
+            copied = copied + count;
+        }
+        return copied;
+    }
+}
+
+class FileLines extends Iterable[String] {
+    @file : File
+
+    def init(@file : File) {}
+
+    def iterator() -> Iterator[String] {
+        return @file.iterator() into UTF8Decoder into LineReader;
+    }
+}
+
+class FileWriter extends ChunkWriter {
 	@file : File
 	@cursor : i64
-	@scratch : Buffer[i8]
-	@scratch_capacity : i32
 
-	regions { $dest == @file$elems == @scratch }
-
-	def Self.default_scratch_capacity() -> i32 {
-		return 8192;
-	}
+	regions { $dest == @file$elems }
 
 	getter @cursor
 
+	def chunk_size() -> i32 { return 8192; }
+
 	def init(@file : File) {
-		@cursor = 0 as i64;
-		@scratch_capacity = Self.default_scratch_capacity();
-		@scratch = Buffer[i8].new(@scratch_capacity);
+		@cursor = 0;
 	}
 
 	def init(@file : File, @cursor : i64) {
-		@scratch_capacity = Self.default_scratch_capacity();
-		@scratch = Buffer[i8].new(@scratch_capacity);
-		if @cursor < 0 as i64 { yield(FileSystemError{}); }
+		if @cursor < 0 { err.raise(FSErr{}); }
 	}
 
 	def cursor=(new_cursor : i64) {
-		if new_cursor < 0 as i64 { yield(FileSystemError{}); }
+		if new_cursor < 0 { err.raise(FSErr{}); }
 		@cursor = new_cursor;
 	}
 
-	def write(value : i8) {
-		@scratch.[0] = value;
-		written = @file.write(@cursor, @scratch, 1);
-		@cursor = @cursor + written as i64;
+	def prepare(count : i32) { @file.ensure_open(); }
+
+	def failure() -> Exception {
+		return "File write made no progress." into FSErr;
 	}
 
-	def fill_scratch(source : Iterator[i8], max_elems : i32) -> i32 {
-		target = max_elems;
-		if target > @scratch_capacity { target = @scratch_capacity; }
-		filled = 0;
-		while filled < target {
-			next = source.next();
-			if next is not i8 { return filled; }
-			@scratch.[filled] = next;
-			filled = filled + 1;
-		}
-		return filled;
-	} ~> no_alias
-
-	def flush_scratch(n_bytes : i32) -> i32 {
-		written = @file.write(@cursor, @scratch, n_bytes);
-		@cursor = @cursor + written as i64;
+	def write_native(buffer : Buffer[u8], start : i32, count : i32) -> i32 {
+		written = @file.write(@cursor, bytes_at(buffer, start), count);
+		if written > 0 { @cursor = @cursor + written as i64; }
 		return written;
-	} ~> no_alias
-
-	def write_from(source : Iterator[i8], max_elems : i32) -> i32 {
-		if max_elems <= 0 { return 0; }
-		total_written = 0;
-		while total_written < max_elems {
-			remaining = max_elems - total_written;
-			filled = self.fill_scratch(source, remaining);
-			if filled == 0 { break; }
-			written = self.flush_scratch(filled);
-			total_written = total_written + written;
-			if written < filled { break; }
-		}
-		return total_written;
-	}
-
-	def write_from(source : Collection[i8], max_elems : i32) -> i32 {
-		n_write = source.size();
-		if max_elems < n_write { n_write = max_elems; }
-		return self.write_from(source.iterator(), n_write);
 	}
 }

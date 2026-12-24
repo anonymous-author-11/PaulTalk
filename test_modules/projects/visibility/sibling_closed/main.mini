@@ -1,0 +1,2 @@
+import pkg.types;
+value = pkg.other.escape();

@@ -1,0 +1,126 @@
+import core;
+import buffers;
+import resource;
+import native;
+
+no_export native;
+
+// File owns the handle. FileReader and FileWriter own independent positions.
+class File extends Resource {
+    @handle : i64
+
+    def init(path : String, mode : String) { @handle = file_open(path, mode); }
+
+    def acquire() {
+        if @handle < 0 { err.raise("File is closed."); }
+    }
+
+    def read(offset : i64, target : Buffer[i8], count : i32) -> i32 {
+        self.acquire();
+        return file_read(@handle, offset, target, count);
+    }
+
+    def write(offset : i64, source : Buffer[i8], start : i32, count : i32) -> i32 {
+        self.acquire();
+        return file_write(@handle, offset, source, start, count);
+    }
+
+    // nil means unsupported, with no progress. A positive result is a completed prefix.
+    def copy_to(target : File, from : i64, to : i64, count : i32) -> i32? {
+        self.acquire();
+        return target.copy_from(@handle, from, to, count);
+    }
+
+    // Internal handoff between files; no handle getter is exposed to readers or writers.
+    def copy_from(source : i64, from : i64, to : i64, count : i32) -> i32? {
+        self.acquire();
+        return file_copy(source, from, @handle, to, count);
+    }
+
+    def close() {
+        if @handle < 0 { return; }
+        handle = @handle;
+        @handle = -1;
+        file_close(handle);
+    }
+
+    def release() { self.close(); }
+}
+
+class FileReader extends BulkIterator[i8] {
+    @file : File
+    @cursor : i64
+    @cache : BufferIterator[i8]
+    @block_size : i32
+
+    def init(@file : File, @block_size : i32) {
+        if @block_size <= 0 { err.raise("Read block size must be positive."); }
+        @cursor = 0;
+        @cache = BufferIterator{Buffer[i8].new(0), 0};
+    }
+
+    getter @cursor
+
+    def refill() {
+        buffer = Buffer[i8].new(@block_size);
+        count = @file.read(@cursor, buffer, @block_size);
+        @cache = BufferIterator{buffer, count};
+    }
+
+    def next() -> i8? {
+        if @cache.remaining() == 0 { self.refill(); }
+        value = @cache.next();
+        if value is i8 { @cursor = @cursor + 1; }
+        return value;
+    }
+
+    def transfer_to(output : Writer[i8], limit : i32) -> i32 {
+        if @cache.remaining() == 0 { return output.receive(self, limit); }
+        count = @cache.transfer_to(output, limit);
+        @cursor = @cursor + count as i64;
+        return count;
+    }
+
+    // File -> memory fallback. Read-ahead is retained in this reader, not discarded.
+    def copy_to(output : Writer[i8], limit : i32) -> i32 {
+        if @cache.remaining() == 0 { self.refill(); }
+        count = @cache.transfer_to(output, limit);
+        @cursor = @cursor + count as i64;
+        return count;
+    }
+
+    def copy_file(target : File, offset : i64, limit : i32) -> i32? {
+        if @cache.remaining() != 0 { return nil; }
+        count = @file.copy_to(target, @cursor, offset, limit);
+        if count is i32 { @cursor = @cursor + count as i64; }
+        return count;
+    }
+}
+
+class FileWriter extends Writer[i8] {
+    @file : File
+    @cursor : i64
+
+    def init(@file : File) { @cursor = 0; }
+    getter @cursor
+
+    // The native write needs an address even when there is only one byte to write.
+    def write(value : i8) {
+        byte = Buffer[i8].new(1);
+        byte.[0] = value;
+        self.transfer(byte, 0, 1);
+    }
+
+    def transfer(source : Buffer[i8], start : i32, count : i32) -> i32 {
+        written = @file.write(@cursor, source, start, count);
+        @cursor = @cursor + written as i64;
+        return written;
+    }
+
+    def receive(source : FileReader, limit : i32) -> i32 {
+        copied = source.copy_file(@file, @cursor, limit);
+        if copied is not i32 { return source.copy_to(self, limit); }
+        @cursor = @cursor + copied as i64;
+        return copied;
+    }
+}

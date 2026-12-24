@@ -1,0 +1,290 @@
+// Readiness notifications and nonblocking pipe transfers.
+import event_state, pipe_sys, error;
+
+no_export pipe_sys;
+no_export pipe, close, read, write, fcntl, dup, ptalk_errno, pipe_open_error;
+no_export pipe_read_step, pipe_write_step;
+
+extern def pipe(handles : Buffer[i32]) -> i32
+extern def close(handle : i32) -> i32
+extern def dup(handle : i32) -> i32
+extern def read(handle : i32, buffer : Buffer[u8], count : i64) -> i64
+extern def write(handle : i32, buffer : Buffer[u8], count : i64) -> i64
+extern def fcntl(handle : i32, command : i32, value : i32) -> i32
+extern def ptalk_errno() -> i32
+
+def pipe_open_error(control : i64, handles : Buffer[i32], code : i32) {
+    close(handles.[0]);
+    close(handles.[1]);
+    native_free(control);
+    err.raise(IOError{"create asynchronous pipe", code});
+}
+
+def pipe_create(handles : Buffer[i64], reading : bool, writing : bool) {
+    control = event_control();
+    native = Buffer[i32]{2};
+    if pipe(native) != 0 {
+        code = ptalk_errno();
+        native_free(control);
+        err.raise(IOError{"create pipe", code});
+    }
+    for i in 0..2 {
+        async = reading;
+        if i == 1 { async = writing; }
+        if not async { continue; }
+        flags = fcntl(native.[i], 3, 0);
+        if flags < 0 { pipe_open_error(control, native, ptalk_errno()); }
+        if fcntl(native.[i], 4, flags bit_or pipe_nonblock_flag()) < 0 {
+            pipe_open_error(control, native, ptalk_errno());
+        }
+    }
+    if fcntl(native.[0], 2, 1) < 0 { pipe_open_error(control, native, ptalk_errno()); }
+    if fcntl(native.[1], 2, 1) < 0 { pipe_open_error(control, native, ptalk_errno()); }
+    native_words(control).[0] = native.[0] as i64;
+    handles.[0] = native.[0] as i64;
+    handles.[1] = native.[1] as i64;
+    handles.[2] = 0;
+    handles.[3] = 0;
+    if reading { handles.[2] = control; }
+    if writing {
+        if reading { control = event_control(); }
+        native_words(control).[0] = native.[1] as i64;
+        handles.[3] = control;
+    }
+    if not reading and not writing { native_free(control); }
+}
+
+def event_port_open() -> i64 { return event_port_state(); }
+
+def pipe_read_error(address : i64) -> i32 { return event_request_error(address); }
+
+def pipe_read_step(address : i64) {
+    state = native_words(address);
+    handle = native_words(state.[4]).[0] as i32;
+    count = read(handle, native_bytes(address + 128), 8192);
+    while count < 0 and ptalk_errno() == 4 {
+        count = read(handle, native_bytes(address + 128), 8192);
+    }
+    if count >= 0 {
+        event_request_done(address, count as i32, 0);
+        return;
+    }
+    code = ptalk_errno();
+    if not pipe_would_block(code) { event_request_done(address, 0, code); }
+}
+
+def pipe_read_start(address : i64, port : i64) -> i32 {
+    state = native_words(address);
+    if state.[7] == 2 { return 0; }
+    if state.[7] == 1 or state.[7] == 3 {
+        if port != 0 and state.[5] != port { return 22; }
+        return 0;
+    }
+    if native_words(state.[4]).[3] == 0 {
+        event_request_done(address, 0, pipe_cancel_code());
+        return 0;
+    }
+    if port != 0 {
+        if native_words(port).[2] == 0 { return 9; }
+        event_request_link(address, port);
+    }
+    state.[7] = 1;
+    pipe_read_step(address);
+    return 0;
+}
+
+def pipe_read_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[7] == 3 {
+        state.[7] = 1;
+        pipe_read_step(address);
+    }
+    return state.[7] == 2;
+}
+
+def pipe_read_wait(address : i64) {
+    pipe_read_start(address, 0);
+    state = native_words(address);
+    data = Buffer[i64]{1};
+    while state.[7] != 2 {
+        data.[0] = native_words(state.[4]).[0] bit_or ((1 as i64) << 32);
+        status = event_poll_native(data, 1, -1);
+        if status < 0 {
+            code = ptalk_errno();
+            if code == 4 { continue; }
+            event_request_done(address, 0, code);
+            return;
+        }
+        pipe_read_step(address);
+    }
+}
+
+def pipe_write_step(address : i64) {
+    state = native_words(address);
+    handle = native_words(state.[4]).[0] as i32;
+    data = native_bytes(address + 128);
+    count = write(handle, data, state.[8]);
+    while count < 0 and ptalk_errno() == 4 { count = write(handle, data, state.[8]); }
+    if count >= 0 {
+        event_request_done(address, count as i32, 0);
+        return;
+    }
+    code = ptalk_errno();
+    if not pipe_would_block(code) { event_request_done(address, 0, code); }
+}
+
+def pipe_write_start(address : i64, port : i64) -> i32 {
+    state = native_words(address);
+    if state.[7] == 2 { return 0; }
+    if state.[7] == 1 or state.[7] == 3 {
+        if port != 0 and state.[5] != port { return 22; }
+        return 0;
+    }
+    if native_words(state.[4]).[3] == 0 {
+        event_request_done(address, 0, pipe_cancel_code());
+        return 0;
+    }
+    if port != 0 and native_words(port).[2] == 0 { return 9; }
+    if not pipe_write_claim(address, port) { return 0; }
+    if port != 0 { event_request_link(address, port); }
+    state.[7] = 1;
+    state.[14] = 4;
+    pipe_write_step(address);
+    return 0;
+}
+
+def pipe_write_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[7] == 4 { pipe_write_start(address, state.[10]); }
+    if state.[7] == 3 {
+        state.[7] = 1;
+        pipe_write_step(address);
+    }
+    if state.[7] != 2 { return false; }
+    pipe_write_release(address);
+    return true;
+}
+
+def pipe_write_wait(address : i64) {
+    data = Buffer[i64]{1};
+    while not pipe_write_ready(address) {
+        pipe_write_start(address, 0);
+        if pipe_write_ready(address) { return; }
+        target = address;
+        if native_words(address).[7] == 4 {
+            target = native_words(native_words(address).[4]).[1];
+        }
+        data.[0] = native_words(native_words(target).[4]).[0] bit_or ((4 as i64) << 32);
+        status = event_poll_native(data, 1, -1);
+        if status < 0 {
+            code = ptalk_errno();
+            if code != 4 { event_request_done(target, 0, code); }
+        } else { native_words(target).[7] = 3; }
+        pipe_write_ready(target);
+    }
+}
+
+def pipe_write_drop(address : i64) {
+    if native_words(address).[7] != 2 {
+        event_request_done(address, 0, pipe_cancel_code());
+    }
+    pipe_write_release(address);
+    event_request_drop(address);
+}
+
+def event_port_poll(address : i64, timeout : i32) -> i32 {
+    port = native_words(address);
+    request = port.[3];
+    count = 0;
+    while request != 0 {
+        count = count + 1;
+        request = native_words(request).[12];
+    }
+    if count == 0 and timeout <= 0 { return 0; }
+    if count as i64 > port.[5] {
+        data = event_storage((count as i64) * 16);
+        native_free(port.[4]);
+        port.[4] = data;
+        port.[5] = count as i64;
+    }
+    data = native_words(port.[4]);
+    requests = native_words(port.[4] + port.[5] * 8);
+    request = port.[3];
+    for i in 0..count {
+        state = native_words(request);
+        events = state.[14];
+        if events == 0 { events = 1 as i64; }
+        data.[i] = native_words(state.[4]).[0] bit_or (events << 32);
+        requests.[i] = request;
+        request = state.[12];
+    }
+    status = event_poll_native(data, count, timeout);
+    if status < 0 {
+        code = ptalk_errno();
+        if code == 4 { return 0; }
+        err.raise(IOError{"wait for pipe data", code});
+    }
+    for i in 0..count {
+        if (data.[i] >> 48) == 0 { continue; }
+        native_words(requests.[i]).[7] = 3;
+        event_signal(requests.[i]);
+    }
+    return status;
+}
+
+def pipe_close(control : i64) {
+    owner = native_words(control);
+    request = owner.[1];
+    if request != 0 and native_words(request).[7] != 2 {
+        event_request_done(request, 0, pipe_cancel_code());
+    }
+    status = close(owner.[0] as i32);
+    code = ptalk_errno();
+    event_control_clear(control);
+    if status != 0 { err.raise(IOError{"close pipe", code}); }
+}
+
+def event_port_close(address : i64) {
+    port = native_words(address);
+    while port.[3] != 0 { event_request_done(port.[3], 0, pipe_cancel_code()); }
+    port.[2] = 0;
+    event_port_drop(address);
+}
+
+def event_watch_start(port : i64, target : i64, writing : bool) -> i64 {
+    queue = native_words(port);
+    if queue.[2] == 0 { err.raise("Event loop is closed." into IOError); }
+    handle = dup(target as i32);
+    if handle < 0 { err.raise(IOError{"duplicate wait descriptor", ptalk_errno()}); }
+    if fcntl(handle, 2, 1) < 0 {
+        code = ptalk_errno();
+        close(handle);
+        err.raise(IOError{"configure wait descriptor", code});
+    }
+    control = event_control();
+    owner = native_words(control);
+    owner.[0] = handle as i64;
+    owner.[4] = port;
+    queue.[1] = queue.[1] + 1;
+    address = event_request_new(control, 128);
+    state = native_words(address);
+    state.[7] = 1;
+    state.[14] = 1;
+    if writing { state.[14] = 4; }
+    event_request_link(address, port);
+    return address;
+}
+
+def event_watch_cancel(address : i64) {
+    if native_words(address).[7] == 2 { return; }
+    event_request_done(address, 0, pipe_cancel_code());
+}
+
+def event_watch_close(address : i64) {
+    control = native_words(address).[4];
+    event_unsubscribe(control);
+    event_watch_cancel(address);
+    close(native_words(control).[0] as i32);
+    event_control_drop(control);
+    event_request_drop(address);
+}

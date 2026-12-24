@@ -1,0 +1,94 @@
+import std, options;
+
+class CheckedArgs extends Iterator[String] {
+    @source : Iterator[String]
+    @ended : bool
+    regions { $nxt == @source$nxt }
+
+    def init(@source : Iterator[String]) { @ended = false; }
+
+    def next() -> String? {
+        if @ended { err.raise("Read past the end of the arguments."); }
+        value = @source.next();
+        @ended = value is Nil;
+        return value;
+    }
+}
+
+def schema() -> Options {
+    return Options{}.flag("debug", 'd').value("output", 'o')
+        .value("build-dir").value("backend").value("jobs", 'j');
+}
+
+def show(args : Arguments) {
+    IO.print(args.has("debug"));
+    IO.print(args.["output"]);
+    IO.print(args.get_or("build-dir", "build"));
+    IO.print(args.get_or("backend", "region"));
+    jobs = args.get_or("jobs", "1") into i32;
+    IO.print(jobs);
+    for path in args.positionals() { IO.print(path); }
+}
+
+def bad(options : Options, words : Array[String]) {
+    begin {
+        options.parse(words);
+        IO.print("missed error");
+    } with err (e : Exception) => { IO.print(e is ArgErr); IO.print(e.message()); };
+}
+
+def checks() {
+    options = schema();
+    IO.print("compiler");
+    show(options.parse(["main.mini", "-o", "out.bc", "--build-dir=cache", "--debug", "-j8"]));
+    IO.print("values");
+    args = options.parse(["--output=", "--jobs", "-1", "", "-", "--", "--debug", "-file"]);
+    IO.print(args.["output"].is_empty() and (args.["jobs"] into i32) == -1);
+    IO.print(not args.has("debug") and args.get("backend") is Nil);
+    IO.print(args.positionals().size() == 4 and args.positionals().[0].is_empty());
+    IO.print(args.positionals().[1] == "-" and args.positionals().[2] == "--debug");
+    IO.print(args.positionals().[3] == "-file");
+    IO.print(options.parse(["--output", "--"]).["output"] == "--");
+    IO.print("iterator");
+    source = ["skip", "-d", "-oattached=tail", "--backend", "gc", "file with spaces"].iterator();
+    source.next();
+    args = options.parse(source);
+    IO.print(args.has("debug") and args.["output"] == "attached=tail");
+    IO.print(args.["backend"] == "gc" and args.positionals().[0] == "file with spaces");
+    IO.print(source.next() is Nil);
+    name = "trace";
+    options.flag(name, 't');
+    name.extend("d");
+    IO.print(options.parse(["-t"]).has("trace"));
+    IO.print(options.parse([] of String).positionals().is_empty());
+    IO.print(options.parse(CheckedArgs{["-d"].iterator()}).has("debug"));
+    IO.print(options.parse(CheckedArgs{["--", "-d"].iterator()}).positionals().[0] == "-d");
+    options.flag("_trace", '?');
+    IO.print(options.parse(["-?"]).has("_trace"));
+    IO.print("defaults");
+    defaults = Options{}.value("output", 'o', "build").value("jobs", "2");
+    first = defaults.parse([] of String);
+    IO.print(first.["output"] == "build" and first.["jobs"] == "2" and first.has("output"));
+    first.["output"].extend("changed");
+    IO.print(defaults.parse([] of String).["output"] == "build");
+    IO.print(defaults.parse(["-ocustom"]).["output"] == "custom");
+    IO.print(defaults.parse(["--output="]).["output"].is_empty());
+    IO.print("errors");
+    bad(options, ["--unknown"]);
+    bad(options, ["-x"]);
+    bad(options, ["-j"]);
+    bad(options, ["--output"]);
+    bad(options, ["--debug=yes"]);
+    bad(options, ["-dd"]);
+    bad(options, ["--jobs=1", "-j2"]);
+    bad(options, ["--debug", "-d"]);
+    begin options.value("destination", 'o') with err (e : Exception) => { IO.print(e.message()); };
+    options.value("destination", 'p');
+    IO.print(options.parse(["-p", "ok"]).["destination"]);
+    begin args.["jobs"] with err (e : Exception) => { IO.print(e.message()); };
+    begin args.["debug"] with err (e : Exception) => { IO.print(e.message()); };
+}
+
+source = ProgramArgs{};
+if source.is_empty() { checks(); }
+else { show(schema().parse(source)); }

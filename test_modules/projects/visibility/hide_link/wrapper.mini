@@ -1,0 +1,5 @@
+import inner;
+import helper;
+no_export helper.helper;
+
+def wrapper_value() -> i32 { return helper(); }

@@ -1,0 +1,54 @@
+import notifier, event_state, event_native;
+
+// The scheduler can retain this request without retaining the writer or its scratch buffer.
+class WriteRequest extends Notifier {
+    @state : i64
+    @open : bool
+
+    def init(control : i64, source : Buffer[u8], count : i32) {
+        @state = pipe_write_request(control, source, count);
+        @open = true;
+    }
+
+    def ensure_open() {
+        if not @open { err.raise("Pipe write is closed." into IOError); }
+    }
+
+    def attach(port : i64) -> bool {
+        self.ensure_open();
+        code = pipe_write_start(@state, port);
+        if code != 0 {
+            self.close();
+            err.raise(IOError{"start pipe write", code});
+        }
+        return self.ready();
+    }
+
+    def ready() -> bool {
+        if not @open { return true; }
+        return pipe_write_ready(@state);
+    }
+
+    def wait() {
+        self.ensure_open();
+        pipe_write_wait(@state);
+    }
+
+    def error() -> i32 {
+        self.ensure_open();
+        return event_request_error(@state);
+    }
+
+    def count() -> i32 {
+        self.ensure_open();
+        return native_words(@state).[8] as i32;
+    }
+
+    def close() {
+        if not @open { return; }
+        @open = false;
+        pipe_write_drop(@state);
+        @state = 0;
+    }
+}
+

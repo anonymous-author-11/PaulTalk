@@ -1,0 +1,14 @@
+import std;
+
+class Probe {
+
+    def init() {}
+    def check(s : String) -> bool { return s == "x"; }
+
+    def run() {
+        while self.check("x") { break; }
+    }
+}
+
+probe = Probe{};
+probe.run();

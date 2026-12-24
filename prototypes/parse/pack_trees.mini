@@ -1,0 +1,26 @@
+import syntax.parser;
+import pack_index;
+import scalar_tables;
+import program_args;
+import time;
+
+args = ProgramArgs{} into Array;
+paths = FileSystem.read(args.[0]).lines() into Array;
+language = Language{make_parser()};
+elapsed = 0 as i64;
+taking file = File{args.[1], "wb"} {
+    index = PackIndex{paths.size()};
+    pack = TreePack{file, index.bytes() as i64};
+    for (i, path) in paths.enumerate() {
+        name = path.to_string();
+        source = Source{name, FileSystem.read(name)};
+        unit = ParseFile{source, language};
+        unit.read();
+        index.record(i, pack.offset(), source.text());
+        start = Clock.nanoseconds();
+        pack.put(unit.tree());
+        elapsed = elapsed + Clock.nanoseconds() - start;
+    }
+    index.save(file);
+}
+IO.print("packed ${elapsed}");

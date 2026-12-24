@@ -1,0 +1,12 @@
+import string;
+
+def suffix(text : String) -> TextView {
+    return text.slice_bytes_from(1);
+} ~> { ret holds text, ret$bytes == text$bytes }
+
+def clean(text : String) -> TextView {
+    return text.remove_prefix("@");
+} ~> { text$bytes == ret$bytes, ret holds text }
+
+print(suffix("hello").to_string());
+print(clean("@name").to_string());

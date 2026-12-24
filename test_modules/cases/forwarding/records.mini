@@ -1,0 +1,48 @@
+import string;
+
+class Record {
+    @text : String?
+    getter @text
+    setter @text
+
+    def init(@text : String?)
+    def id() -> i32 { return 3; }
+    def label() -> i32 { return self.id(); }
+
+}
+
+class Entry extends Record {}
+
+class Employee extends Entry {
+
+    def id() -> i32 { return 4; }
+
+}
+
+class Counter {
+    @count : i32
+    getter @count
+
+    def init() { @count = 0; }
+    def advance() { @count = @count + 1; }
+
+}
+
+class Color {
+    @rgb : i32
+    getter @rgb
+
+    def init(@rgb : i32)
+
+}
+
+class Badge extends Entry {
+    @entry : Entry
+    @counter : Counter
+    @color : Color
+    forwards @entry, @counter, @color
+
+    def init(@entry : Entry, @counter : Counter, @color : Color)
+    def id() -> i32 { return 5; }
+
+}

@@ -1,0 +1,89 @@
+import directory;
+
+def check(a : Directory, b : Directory) {
+    head = external_class("Box", "example");
+    left = external_class("Left", "example");
+    right = external_class("Right", "example");
+    first = AppliedType{head, [left as ValueType]};
+    args = [left as ValueType];
+    query = AppliedType{head, args};
+    second = AppliedType{head, [right as ValueType]};
+    if a.find(Binding{first, 1}) != 1 { err.raise("First application."); }
+    if b.find(Binding{query, 9}) != 9 { err.raise("Independent directory."); }
+    if a.find(Binding{query, 2}) != 1 { err.raise("Equivalent applications."); }
+    if a.find(Binding{second, 3}) != 3 { err.raise("Different arguments."); }
+    args.[0] = right;
+    if a.find(Binding{query, 4}) != 3 { err.raise("Changed query arguments."); }
+    a.refresh(head);
+    if a.find(Binding{query, 5}) != 5 { err.raise("Refreshed class."); }
+    if b.find(Binding{query, 6}) != 9 { err.raise("Independent refresh."); }
+}
+
+def collision() {
+    table = ClassDirectory{Imports{}};
+    head = external_class("Box", "example");
+    left = external_class("Left", "example");
+    right = external_class("Right", "example");
+    args = [left as ValueType];
+    first = AppliedType{head, args};
+    second = bound_application(head, [right as ValueType]);
+    if table.find(Binding{first, 1}) != 1 { err.raise("First key."); }
+    if table.find(Binding{second, 2}) != 2 { err.raise("Second key."); }
+    args.[0] = right;
+    if table.find(Binding{second, 3}) != 1 { err.raise("Earlier key now matches."); }
+}
+
+def nested() {
+    table = ClassDirectory{Imports{}};
+    box = external_class("Box", "example");
+    left = external_class("Left", "example");
+    right = external_class("Right", "example");
+    args = [left as ValueType];
+    query = bound_application(box, [AppliedType{box, args} as ValueType]);
+    first = bound_application(box, [bound_application(box, [left as ValueType]) as ValueType]);
+    last = bound_application(box, [bound_application(box, [right as ValueType]) as ValueType]);
+    if table.find(Binding{first, 1}) != 1 { err.raise("First nested key."); }
+    if table.find(Binding{last, 2}) != 2 { err.raise("Second nested key."); }
+    if table.find(Binding{query, 3}) != 1 { err.raise("Equivalent nested arguments."); }
+    args.[0] = right;
+    if table.find(Binding{query, 4}) != 2 { err.raise("Changed nested argument."); }
+}
+
+def namespaces() {
+    a = Imports{};
+    b = Imports{};
+    left = a.declared("Left", "example");
+    right = b.declared("Right", "example");
+    other = b.declared("Left", "example");
+    if left == right or left != other { err.raise("Names from independent import graphs."); }
+    if a.number(left) == a.number(right) { err.raise("Foreign ordinal reused."); }
+    for i in 0..32 {
+        table = ClassDirectory{a};
+        if (i bit_and 1) == 0 { table.find(Binding{right, -1}); }
+        if table.find(Binding{left, i}) != i { err.raise("Answer from a previous directory."); }
+    }
+}
+
+def mutable_owner() {
+    imports = Imports{};
+    box = imports.declared("Box", "example");
+    name = "first";
+    query = bound_application(box, [TypeParameter{"T", name, 0} as ValueType]);
+    a = bound_application(box, [TypeParameter{"T", BoundSpelling{"first"}, 0} as ValueType]);
+    b = bound_application(box, [TypeParameter{"T", BoundSpelling{"first!"}, 0} as ValueType]);
+    table = ClassDirectory{imports};
+    x = table.find(Binding{a, 1});
+    y = table.find(Binding{b, 2});
+    initial = table.find(Binding{query, 3});
+    if x != 1 or y != 2 or initial != 1 { err.raise("Initial owner."); }
+    name.extend("!");
+    changed = table.find(Binding{query, 4});
+    if changed != 2 { err.raise("Changed owner spelling."); }
+}
+
+check(Reference{Imports{}}, Reference{Imports{}});
+check(ClassDirectory{Imports{}}, ClassDirectory{Imports{}});
+collision();
+nested();
+namespaces();
+mutable_owner();

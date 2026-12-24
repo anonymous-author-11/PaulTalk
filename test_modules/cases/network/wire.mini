@@ -1,0 +1,41 @@
+import io, text.output, ascii, endian, io.records;
+
+def boundary(word : String) -> bool { return word == "end"; }
+
+def records() {
+    input = IteratorReader[String]{["first", "end", "last"].iterator()};
+    outer = LimitedReader[String]{input, 2};
+    inner = LimitedReader[String]{outer, 2};
+    words = Array[String]{1};
+    end = inner.read_until(words.writer(), boundary, 1);
+    if end is Nil or end != "end" { err.raise("Lost delimiter."); }
+    if words != ["first"] or outer.remaining() != 0 { err.raise("Wrong record."); }
+    if input.required() != "last" { err.raise("Read past the frame."); }
+}
+
+records();
+
+for x in [1.0000001, 1.0000002, 0.000000125, -0.0, 1.25, -42.125, f64.max(), f64.min()] {
+    if decimal(x).to_f64() != x { err.raise("Lost decimal precision."); }
+}
+IO.print(decimal(-0.0));
+IO.print("Åbc".equals_ignore_ascii_case("ÅBC"));
+IO.print("Åbc".equals_ignore_ascii_case("åBC"));
+IO.print(ASCII.upper(97) == 65);
+offset = "λπ?".index_of_any("/?");
+if offset is i32 { IO.print(offset); }
+
+data = Array[u8]{8};
+big = ByteOrder.big();
+little = ByteOrder.little();
+big.write(data.writer(), 0x1234 as u16);
+IO.print(little.get[u16](data, 0) == 0x3412);
+big.put(data, 0, 0x5678 as u16);
+IO.print(little.read[u16](data.iterator()) == 0x7856);
+little.write(data.writer(), 0xFFEEDD, 3);
+limited = LimitedReader[u8].from(data.iterator(), 3);
+limited.skip(1);
+sample = Array[u8]{2};
+if sample.writer().write_from(limited, 2) != 2 { err.raise("Short record."); }
+IO.print(sample == [0x78, 0xDD] of u8);
+IO.print(limited.next() is Nil);

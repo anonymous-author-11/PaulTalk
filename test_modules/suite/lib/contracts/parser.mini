@@ -1,0 +1,69 @@
+import frontend.messages, contracts.modules;
+
+// The parser's source locations and import resolution are part of the
+// compiler's public behavior. Exercise them through source and diagnostics.
+class ParserTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        self.parser("hex_zero", "cases/integers/hex_zero", Transcript{"0"});
+        path = "projects/packages/core_precedence/pieces/collection";
+        self.parser("local_file_precedes_parent_folder", path, Transcript{"42"});
+        shape = Details{["broken.mini:1:12", "Missing ')'", "def broken( {", "'(' opened here."]};
+        self.parser("parser_error_shape", "invalid/parser/broken", shape);
+        names = Details{["writer.mini:2:16", "def alpha() -> i32 {", "Return type declared here."]};
+        self.parser("bootstrap_node_info_uses_source_line", "invalid/parser/writer", names);
+        self.bad_line("parser_error_uses_source_line", "invalid");
+        self.bad_line("bootstrap_parser_error_uses_source_line", "collection");
+        self.parser("module_ids", "projects/driver/cli/entry", ModuleNames{});
+        self.parser("module_id_errors", "projects/driver/cli/entry", ConflictingNames{});
+        self.imports();
+    } ~> all_alias
+    def bad_line(name : String, file : String) {
+        message = "Expected a condition after 'if'.";
+        expected = Details{["${file}.mini:2:4", message, "2 | if {}", "^"]};
+        self.parser(name, "invalid/parser/${file}", expected);
+    } ~> all_alias
+    def parser(name : String, path : String, check : Scenario) {
+        id = "test_modules.contracts.ParserContractTests.test_${name}";
+        @catalog.check(id, "test_modules/${path}.mini", true, check);
+    }
+    def imports() {
+        outside = "packages/core_outside/main";
+        self.package("above_core_closure_gets_implicit_core", outside, Transcript{"42"});
+        missing = "Unknown function 'from_core'";
+        inside = "packages/core_inside/writer";
+        self.package("core_closure_skips_implicit_core", inside, Rejection{missing});
+        folder = "packages/core_index/pieces/index";
+        self.package("core_folder_index_skips_implicit_core", folder, Rejection{missing});
+        manifest = "packages/manifest/main";
+        self.package("folder_index_manifest_limits_dependencies", manifest, PackageIndex{});
+    } ~> all_alias
+    def package(name : String, path : String, check : Scenario) {
+        id = "test_modules.contracts.DependencyCacheTests.test_${name}";
+        @catalog.check(id, "test_modules/projects/${path}.mini", true, check);
+    }
+}
+
+class PackageIndex extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "1");
+        self.request_hidden(project);
+        project.rejected_edit().expect("Unknown function 'unused'");
+        self.expose(project);
+        test.equal(project.transcript(), "2");
+    }
+    def request_hidden(project : Project) {
+        project.replace("main.mini", "print(used())", "print(unused())");
+    } ~> all_alias
+    def expose(project : Project) {
+        project.write("pkg/index.mini", "import used, unused;\n");
+    } ~> all_alias
+}

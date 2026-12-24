@@ -1,0 +1,2 @@
+import pkg.types;
+value : pkg.types.Box = pkg.types.Box{};

@@ -1,0 +1,109 @@
+import lowering, llvm, ir.locations, ir.instructions;
+import checksums.keys, text.codec;
+
+extern def ptalkSourceLocations(
+    child : i64, data : Buffer[u8], file : Buffer[u8], runs : Buffer[i32], count : i64
+)
+
+// The directory fixes compiler, target, mode and lowering rules. The module
+// text, selected passes and external source locations identify the work.
+class LoweringInput {
+    @text : ModuleText
+    @lines : LineTable
+    getters @text, @lines
+
+    def init(@text : ModuleText, @lines : LineTable)
+
+    def key() -> String {
+        locations = NumberWriter{12 * @lines.count() + 5};
+        flags = @text.features();
+        if flags.calls() { locations.write(1); }
+        if flags.vectors() { locations.write(2); }
+        if flags.powers() { locations.write(3); }
+        if flags.heap() { locations.write(4); }
+        locations.write(0);
+        runs = @lines.runs();
+        for i in 0..(3 * @lines.count()) { locations.number(runs.[i]); }
+        hash = KeyWriter{};
+        hash << SHA256.digest(@text.buffer(), @text.size());
+        hash << SHA256.digest(locations.buffer(), locations.size());
+        @lines.source().name().write_to(hash);
+        return hash.hex();
+    } ~> no_alias
+    def parse(context : MLIRContext) -> i64 {
+        data = @text.terminated();
+        child = ptalkParseBytes(context.handle(), data, @text.size() as i64);
+        if child == 0 { err.raise("Could not parse generated MLIR."); }
+        file = @lines.source().name().c_string();
+        ptalkSourceLocations(child, data, file, @lines.runs(), @lines.count());
+        return child;
+    }
+}
+
+// A combined object or release link needs the individual LLVM modules.
+// A debug executable can go straight from translation to machine code.
+class ModuleOutput {
+    @options : LoweringOptions
+    @triple : String
+    getters @options, @triple
+
+    abstract def extension() -> String
+    abstract def open() -> ModuleWriter
+
+    def share_calls() -> bool { return false; }
+    def arguments() -> Array[String] { return []; }
+
+}
+
+class BitcodeOutput extends ModuleOutput {
+
+    def init(@options : LoweringOptions, @triple : String)
+    def extension() -> String { return ".bc"; }
+    def open() -> ModuleWriter { return BitcodeWriter{}; }
+
+}
+
+class ModuleWriter extends Resource {
+
+    abstract def write(unit : MLIRModule, path : Path)
+
+}
+
+class BitcodeWriter extends ModuleWriter {
+
+    def init()
+    def release() {}
+
+    def write(unit : MLIRModule, path : Path) {
+        // Identified types retain names in a context. Isolate them so the
+        // previous worker job cannot change the bytes we serialize.
+        taking llvm = LLVMContext{}, module = llvm.translate(unit) { module.save(path); }
+    }
+}
+
+class Backend extends Resource {
+    @lower : Lowering
+    @writer : ModuleWriter
+
+    def init(options : LoweringOptions, @writer : ModuleWriter) { @lower = Lowering{options}; }
+
+    def release() {
+        @writer.release();
+        @lower.release();
+    }
+
+    def write(input : String, path : Path) {
+        // Standalone input has no emission record. Let each pass match its own operations.
+        self.save(@lower.context().parse(input), ModuleFeatures.all(), path);
+    }
+    def write(input : LoweringInput, path : Path) {
+        self.save(input.parse(@lower.context()), input.text().features(), path);
+    }
+    def save(child : i64, features : ModuleFeatures, path : Path) {
+        taking unit = MLIRModule{@lower.context(), "module @ir {}"} {
+            @lower.apply(unit, child, features);
+            @writer.write(unit, path);
+        }
+    }
+}
+

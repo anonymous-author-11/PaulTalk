@@ -1,0 +1,7 @@
+class Bad {
+    @next : i32
+
+    def init(value : i32) {
+        @other = value;
+    }
+}

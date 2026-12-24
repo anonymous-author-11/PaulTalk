@@ -1,0 +1,11 @@
+    import array;
+    class Plain { def init() }
+    class ListView[T] {
+        @items : Indexed[T]
+        forwards @items
+
+        def init(@items : Indexed[T])
+
+    }
+    items = ListView[Plain]{[Plain{}]};
+items.lower_bound(Plain{});

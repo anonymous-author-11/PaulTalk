@@ -1,0 +1,83 @@
+import file_system, io.buffered_writer, iteration.counting_writer, io, text.output;
+
+// Accept two bytes at a time, but require a scalar write for the third byte.
+class PartialWriter extends Writer[u8] {
+    @bytes : Array[u8]
+    @ready : bool
+    getter @bytes
+
+    def init() {
+        @bytes = Array[u8]{6};
+        @ready = false;
+    }
+
+    def prepare(count : i32) { @ready = true; }
+    def write(value : u8) { @bytes.append(value); }
+
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        if not @ready { err.raise("Unprepared write."); }
+        if @bytes.size() == 2 { return 0; }
+        count = Math.min(count, 2);
+        @bytes.extend(source, start, count);
+        return count;
+    }
+}
+
+def check_text(text : Text, capacity : i32) {
+    dest = PartialWriter{};
+    taking out = BufferedWriter{dest, capacity} { TextWriter{out} << text; }
+    IO.print(String.from_bytes(dest.bytes()) == text);
+}
+
+def check_file(file : File, capacity : i32) {
+    dest = PartialWriter{};
+    taking out = BufferedWriter{dest, capacity} {
+        IO.print(out.write_from(file.iterator(), 6) == 6);
+    }
+    IO.print(String.from_bytes(dest.bytes()) == "abcdef");
+}
+
+def rejected(out : Writer[u8]) {
+    source = "abc".bytes().map((x : u8) => { x; }).iterator();
+    for count in [0, 3] {
+        begin out.write_from(source, count) with err (e : Exception) => {
+            IO.print(e is IOError or e is FSErr);
+        };
+    }
+    first = source.next();
+    IO.print(first is u8 and first == 'a' as u8);
+}
+
+def failed_flush() {
+    dest = BufferWriter[u8]{2};
+    out = BufferedWriter{dest, 8};
+    out << "abc".bytes();
+    begin out.flush() with err (e : Exception) => { IO.print(true); };
+    IO.print(dest.size() == 2);
+    dest.clear();
+    begin out.flush() with err (e : Exception) => { IO.print(e is IOError); };
+    rejected(out);
+    out.release();
+    IO.print(dest.size() == 0);
+}
+
+dest = PartialWriter{};
+counter = CountingWriter{dest};
+"a\u03bbbcd".write_to(counter);
+IO.print(counter.count() == 6 and String.from_bytes(dest.bytes()) == "a\u03bbbcd");
+view = "xabcdefz".slice_bytes(1, 7);
+for capacity in [4, 8] { check_text(view, capacity); }
+taking temp = TempDir{"."} {
+    path = temp.path() / "input";
+    FileSystem.write(path, "abcdef");
+    taking file = File{path, "rb+"} {
+        for capacity in [4, 8] { check_file(file, capacity); }
+        writer = file.writer();
+        file.close();
+        rejected(writer);
+    }
+}
+out = BufferedWriter{PartialWriter{}, 4};
+out.release();
+rejected(out);
+failed_flush();

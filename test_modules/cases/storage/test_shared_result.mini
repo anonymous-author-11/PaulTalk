@@ -1,0 +1,36 @@
+import array;
+
+class Item {
+    @number : i32
+    getter @number
+
+    def init(@number : i32)
+
+}
+
+class Store {
+    @items : Array[Item]
+
+    def init() { @items = []; }
+
+    def create() -> Item {
+        item = Item{42};
+        @items.append(item);
+        return item;
+    } ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def make() -> Item { return self.create(); }
+    ~> { all_alias(self, ret), cont holds (self, err) }
+
+    def read() -> i32 { return @items.[0].number(); }
+
+}
+
+def use(store : Store) {
+    value = store.make();
+    print(value.number());
+} ~> { all_alias(store), cont holds (store, err) }
+
+store = Store{};
+use(store);
+print(store.read());

@@ -1,0 +1,323 @@
+import classes.fields;
+import frames.destination;
+
+def cell_table(code : Emitter, cells : Array[i32]) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out << "%v${id} = \"mid.region_table\"(";
+    out.separated(cells, ", ", emit_operand);
+    out << ") : (";
+    out.pointer_types(cells.size());
+    out << ") -> !ptr\n";
+    return id;
+} ~> no_alias
+
+def output_cell(code : Emitter, group : i32, index : i32) -> i32 {
+    cell = code.next_value();
+    out = code.out();
+    out << "%v${cell} = \"layout.output_cell\"(%v${group}) {index = ${index} : i64} ";
+    out << ": (!ptr) -> !ptr\n";
+    return cell;
+}
+
+def output_group(code : Emitter, dest : Destination) -> i32 {
+    group = dest.group(code);
+    if group is i32 { return group; }
+    return code.current_output();
+}
+
+def install_output(code : Emitter, group : i32) -> i32 {
+    return install_frame(code, group, null_binding(code));
+}
+
+def install_frame(code : Emitter, group : i32, inputs : i32) -> i32 {
+    out = code.out();
+    continuation = code.next_value();
+    old = code.next_value();
+    out << "%v${continuation} = \"mid.region_continuation\"() : () -> !ptr\n";
+    out << "%v${old} = \"mid.region_install\"(%v${group}, %v${inputs}, %v${continuation}) : ";
+    out << "(!ptr, !ptr, !ptr) -> !ptr\n";
+    return old;
+}
+
+def restore_output(code : Emitter, old : i32) {
+    code.out() << "\"mid.restore_output_region_frame\"(%v${old}) : (!ptr) -> ()\n";
+}
+
+def forward_continuation(code : Emitter) -> i32 {
+    frame = code.next_value();
+    code.out() << "%v${frame} = \"mid.forward_continuation\"() : () -> !ptr\n";
+    return frame;
+}
+
+def install_cells(code : Emitter, cells : Array[i32]) -> i32 {
+    continuation = code.next_value();
+    frame = code.next_value();
+    code.out() << "%v${continuation} = \"mid.region_continuation\"() : () -> !ptr\n";
+    out = code.out();
+    out << "%v${frame} = \"mid.set_output_region_frame\"(";
+    for cell in cells { out << "%v${cell}, "; }
+    out << "%v${continuation}) : (";
+    for cell in cells { out << "!ptr, "; }
+    out << "!ptr) -> !ptr\n";
+    return frame;
+}
+
+class ResultFrame {
+
+    def uses_receiver_storage() -> Bool { return false; }
+    def from_inputs() -> Bool { return false; }
+    def supplies(path : String) -> Bool { return false; }
+    def supplies_root() -> Bool { return false; }
+    def root_destination() -> Destination? { return nil; }
+
+    abstract def install(code : Emitter, receiver : i32) -> i32
+
+    def restore(code : Emitter, previous : i32) { restore_output(code, previous); }
+
+    def install_at(code : Emitter, receiver : i32, dest : Destination?) -> i32 {
+        return self.install(code, receiver);
+    }
+
+}
+
+// An erased implementation can request storage even when its result specializes to a scalar.
+// The caller owns that cell only for this invocation.
+class ScalarResultFrame extends ResultFrame {
+    @cell : i32
+
+    def init() { @cell = 0; }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        @cell = region_cell(code, null_binding(code));
+        group = code.next_value();
+        code.out() << "%v${group} = \"mid.region_uniform\"(%v${@cell}) : (!ptr) -> !ptr\n";
+        return install_output(code, group);
+    }
+    def restore(code : Emitter, previous : i32) {
+        restore_output(code, previous);
+        handle = code.next_value();
+        zero = null_binding(code);
+        out = code.out();
+        out << "%v${handle} = llvm.load %v${@cell} : !ptr -> !ptr\n";
+        out << "%live${handle} = llvm.icmp \"ne\" %v${handle}, %v${zero} : !ptr\n";
+        out << "scf.if %live${handle} {\n";
+        out << "func.call @TryRemoveRegion(%v${handle}) : (!ptr) -> ()\n}\n";
+    }
+}
+
+def wrapped_value(code : Emitter, raw : i32) -> i32 {
+    id = code.next_value();
+    code.out() << "%v${id} = \"mid.wrap\"(%v${raw}) : (${receiver_type()}) -> !ptr\n";
+    return id;
+}
+
+def object_cell(code : Emitter, object : i32) -> i32 {
+    id = code.next_value();
+    code.out() << "%v${id} = \"mid.region_of\"(%v${object}) : (!ptr) -> !ptr\n";
+    return region_cell(code, id);
+}
+
+class RegionFrame extends ResultFrame {
+    @name : String
+    @slot : i32
+
+    def init(@name : String, @slot : i32) {}
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        object = wrapped_value(code, receiver);
+        root = object_cell(code, object);
+        id = code.next_value();
+        code.out() << "%v${id} = \"mid.get_region\"(%v${object}) {offset = ${@slot} : i64, ";
+        bytes = (@slot + 1) * 8;
+        code.out() << "vtable_bytes = ${bytes} : i32, region_name = \"${@name}\"} ";
+        code.out() << ": (!ptr) -> !ptr\n";
+        return install_cells(code, [root, region_cell(code, id)]);
+    }
+}
+
+class ReceiverFrame extends ResultFrame {
+
+    def init() {}
+
+    def uses_receiver_storage() -> Bool { return true; }
+    def supplies(path : String) -> Bool { return true; }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        out = code.out();
+        wrapped = code.next_value();
+        region = code.next_value();
+        out << "%v${wrapped} = \"mid.wrap\"(%v${receiver}) : (${receiver_type()}) -> !ptr\n";
+        out << "%v${region} = \"mid.region_of\"(%v${wrapped}) : (!ptr) -> !ptr\n";
+        return install_output(code, uniform_group(code, region));
+    }
+}
+
+class OutputFrame extends ResultFrame {
+    @destination : Destination
+    getter @destination
+
+    def init(@destination : Destination) {}
+    def supplies_root() -> Bool { return true; }
+    def root_destination() -> Destination? { return @destination; }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        return install_output(code, output_group(code, @destination));
+    }
+    def install_at(code : Emitter, receiver : i32, dest : Destination?) -> i32 {
+        if dest is Destination { return install_output(code, output_group(code, dest)); }
+        return self.install(code, receiver);
+    }
+}
+
+class OverloadOutputs extends ResultFrame {
+    @frames : Array[ResultFrame]
+    @dest : Destination
+
+    def init(@frames : Array[ResultFrame], @dest : Destination) {}
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        return self.install_at(code, receiver, @dest);
+    }
+    def install_at(code : Emitter, receiver : i32, dest : Destination?) -> i32 {
+        if dest is Nil { dest = @dest; }
+        table = output_group(code, dest);
+        groups = Array[i32]{@frames.size() + 1};
+        groups.append(output_cell(code, table, 0));
+        for arm in @frames {
+            old = arm.install_at(code, receiver, dest);
+            groups.append(caller_group(code, 0));
+            restore_output(code, old);
+        }
+        return install_output(code, cell_table(code, groups));
+    }
+}
+// The callee promises no references to its inputs. All its result storage can
+// be supplied directly by the eventual owner.
+class IndependentFrame extends OutputFrame {
+
+    def in_field() -> Bool { return @destination.in_field(); }
+    def supplies(path : String) -> Bool { return true; }
+
+}
+
+def input_group(code : Emitter, index : i32) -> i32 {
+    group = code.next_value();
+    code.out() << "%v${group} = \"mid.region_input\"() {index = ${index} : i32}";
+    code.out() << " : () -> !ptr\n";
+    return group;
+}
+
+// Keep the exact cells supplied when an iterator was produced. The call emits
+// this table in the enclosing scope so later next() calls can reuse its fields.
+class SavedTable extends Destination {
+    @table : i32
+
+    def init() { @table = -1; }
+    def group(code : Emitter) -> i32? { return @table; }
+
+    def region(code : Emitter) -> i32 {
+        return materialize_slot(code, output_cell(code, @table, 0));
+    }
+
+    def capture(code : Emitter) {
+        @table = code.current_output();
+    }
+}
+
+def region_table(code : Emitter, count : i32) -> i32 {
+    table = code.next_value();
+    code.out() << "%v${table} = \"mid.region_group\"(%v${count}) : (i64) -> !ptr\n";
+    return table;
+}
+
+def put_cell(code : Emitter, table : i32, index : i32, value : i32) {
+    code.out() << "\"mid.region_store\"(%v${table}, %v${index}, %v${value}) ";
+    code.out() << ": (!ptr, i64, !ptr) -> ()\n";
+}
+
+def copy_cells(code : Emitter, table : i32, index : i32, source : i32, width : i32) {
+    code.out() << "\"mid.region_copy\"(%v${table}, %v${index}, %v${source}, %v${width}) ";
+    code.out() << ": (!ptr, i64, !ptr, i64) -> ()\n";
+}
+
+// Collect consecutive reads before choosing the representation. A frame made
+// entirely from one contiguous input range can borrow that range unchanged.
+class RegionTable {
+    @code : Emitter
+    @size : i32
+    @prefix : Array[i32]
+    @table : i32?
+    @position : i32
+    @group : i32
+    @first : i32
+    @count : i32
+
+    def init(@code : Emitter, @size : i32) {
+        @prefix = [];
+        (@position, @group, @first, @count) = (0, 0, 0, 0);
+    }
+    def append(cell : i32) {
+        self.flush();
+        self.store(cell);
+    }
+    def copy(group : i32, slot : i32) {
+        if @count > 0 and @group == group and slot == @first + @count {
+            @count = @count + 1;
+            return;
+        }
+        self.flush();
+        (@group, @first, @count) = (group, slot, 1);
+    }
+    def finish() -> i32 {
+        if @size > 0 and @count == @size { return self.slice(); }
+        self.flush();
+        table = @table;
+        if table is i32 { return table; }
+        return cell_table(@code, @prefix);
+    }
+    def install() -> i32 {
+        if @count > 0 and @count == @size { return install_output(@code, self.slice()); }
+        self.flush();
+        table = @table;
+        if table is i32 { return install_output(@code, table); }
+        return install_cells(@code, @prefix);
+    }
+    def flush() {
+        if @count < 4 {
+            for i in 0..@count { self.store(output_cell(@code, @group, @first + i)); }
+        } else {
+            table = self.storage();
+            copy_cells(@code, table, self.constant(@position), self.slice(), self.constant(@count));
+            @position = @position + @count;
+        }
+        @count = 0;
+    }
+    def store(cell : i32) {
+        table = @table;
+        if table is i32 { put_cell(@code, table, self.constant(@position), cell); }
+        else { @prefix.append(cell); }
+        @position = @position + 1;
+    }
+    def storage() -> i32 {
+        current = @table;
+        if current is i32 { return current; }
+        table = region_table(@code, self.constant(@size));
+        for (i, cell) in @prefix.enumerate() { put_cell(@code, table, self.constant(i), cell); }
+        @table = table;
+        return table;
+    }
+    def slice() -> i32 {
+        if @first == 0 { return @group; }
+        at = self.constant(@first);
+        value = @code.next_value();
+        out = @code.out();
+        out << "%v${value} = \"mid.region_slice\"(%v${@group}, %v${at}) : (!ptr, i64) -> !ptr\n";
+        return value;
+    }
+    def constant(value : i32) -> i32 {
+        id = @code.next_value();
+        @code.out() << "%v${id} = arith.constant ${value} : i64\n";
+        return id;
+    }
+}

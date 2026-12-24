@@ -1,0 +1,5 @@
+import array, span, sha256_writer;
+
+def hash_bytes(bytes : Buffer[u8], count : i32) -> Array[u8] {
+    return SHA256Writer{Span{bytes, count}}.digest();
+} ~> no_alias

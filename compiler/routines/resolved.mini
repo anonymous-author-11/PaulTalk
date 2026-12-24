@@ -1,0 +1,78 @@
+import routines.reader, routines.storage.escapes, routines.storage.fields;
+import routines.storage.liveness;
+
+// Resolution creates a typed body with its local definitions and ordered uses.
+// The lifetime pass can move a definition even when it is used much later.
+class ResolvedRoutine {
+    @reader : RoutineReader
+    @scope : RoutineScope?
+    @root : ResolvedBlock
+    @fields : Array[FieldWrite]
+    getter @root
+
+    def init(@reader : RoutineReader, @scope : RoutineScope?, @root : ResolvedBlock) {
+        @fields = [];
+    }
+    def initialize(param : Variable) {
+        site = @root.owner();
+        field = @reader.field(site, param.name());
+        value = FieldWrites{@reader}.checked(site, field, param);
+        @fields.append(FieldWrite{site, site, field, ValueSite{site, value}});
+    }
+
+    def analyze() {
+        inputs = @reader.bindings().inputs();
+        plan : Lifetimes? = nil;
+        if inputs is RoutineInputs {
+            plan = Lifetimes{@reader, inputs};
+            plan.block(@root);
+        }
+        self.check_calls();
+        if inputs is RoutineInputs { self.check_captures(inputs); }
+        if plan is Lifetimes { plan.solve(); }
+        else { Escapes.check(@reader.module(), @reader.locals()); }
+    } ~> all_alias
+    def check_captures(inputs : RoutineInputs) {
+        captures = inputs.captures();
+        if captures is Nil { return; }
+        captures.check(@reader, @reader.tree(inputs.block(), "block"));
+    }
+    def check_calls() {
+        if @reader.graph().size() == 0 { return; }
+        placement = @reader.retention();
+        results = CallResults{@reader, placement};
+        CallChecks{@reader, placement, results}.check();
+    } ~> all_alias
+    def lower() -> Routine {
+        (module, locals) = (@reader.module(), @reader.locals());
+        @reader.graph().lower(module);
+        body = @root.lower();
+        if not @fields.is_empty() {
+            all = Array[Statement]{@fields.size() + body.size()};
+            for field in @fields { all.append(field.lower()); }
+            body = all.extend(body);
+        }
+        scope = @scope;
+        if scope is RoutineScope and scope.storage().used() {
+            for fn in local_region_api() { module.declare_external(fn); }
+            body = private_body(scope, body, locals);
+        }
+        body = self.tail_resume(body);
+        routine = Routine{@reader.signature(), locals, body, @root.owner().start()};
+        routine.capture(@reader.returns().incoming());
+        return routine;
+    }
+    def tail_resume(body : Array[Statement]) -> Array[Statement] {
+        fn = @reader.signature();
+        if not fn.has_receiver() or not fn.result().is_void() { return body; }
+        if fn.params().is_empty() or body.is_empty() or fn.name() == "init" { return body; }
+        last = body.[-1];
+        if last is ScopedReturn and body.size() > 1 { last = body.[-2]; }
+        if last is not Evaluation { return body; }
+        call = last.call();
+        if call is not ContinuationCall { return body; }
+        entry = call.tail_entry(@reader.module(), fn);
+        if entry is Nil { return body; }
+        return Array[Statement]{body.size() + 1}.append(entry).extend(body);
+    }
+}

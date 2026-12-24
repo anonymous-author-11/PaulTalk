@@ -1,0 +1,8 @@
+class Box {
+
+    def init() {}
+    def ^(n : i32) -> Box { return self; } ~> { ret == self }
+
+}
+
+def bad(b : Box) -> Box { return b ^ 2; } ~> no_alias

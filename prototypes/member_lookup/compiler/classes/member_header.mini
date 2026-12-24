@@ -1,0 +1,199 @@
+import classes.member_template;
+import types.class_index;
+
+// A class declaration owns its formal names, parent expressions and method headers.
+class ClassCatalog {
+    @imports : Imports
+    @classes : ClassIndex
+    @entries : Map[i32, ClassHeaders]
+    @instances : Array[ClassAncestry?]
+
+    def init(@imports : Imports, @classes : ClassIndex) {
+        @entries = SwissMap{};
+        @instances = [];
+    }
+
+    def forget(id : i32) { @entries.remove(id); }
+
+    def discard(index : i32) {
+        if index < @instances.size() { @instances.put_unchecked(index, nil); }
+    }
+    def get(typ : NamedType) -> ClassHeaders {
+        id = @imports.number(typ);
+        saved = @entries.get(id);
+        if saved is ClassHeaders { return saved; }
+        module = class_source(@imports, typ);
+        node = module.class_node(typ.name());
+        if node is Nil { err.raise("Missing declaration for '${typ.symbol()}'."); }
+        open = declared_class(module, node, typ);
+        view = ClassScope{module, node, open};
+        headers = ClassHeaders{RecipeReader{view}};
+        @entries.[id] = headers;
+        return headers;
+    }
+    def collect(typ : NamedType, views : Map[String, ClassScope]) {
+        previous = views.get(typ.symbol());
+        if previous is ClassScope and previous.typ() == typ { return; }
+        if previous is ClassScope { err.raise("Conflicting specializations of '${typ.name()}'."); }
+        family = self.ancestry(typ);
+        views.[typ.symbol()] = family.view();
+        for parent in family.parents() { self.collect(parent, views); }
+    }
+    def ancestry(typ : NamedType) -> ClassAncestry {
+        index = @classes.number(typ);
+        if index < @instances.size() {
+            saved = @instances.get_unchecked(index);
+            if saved is ClassAncestry { return saved; }
+        }
+        header = self.get(typ);
+        view = header.view(typ);
+        recipes = header.parents();
+        parents = Array[NamedType]{recipes.size()};
+        for recipe in recipes { parents.append(recipe.resolve(view)); }
+        fresh = ClassAncestry{view, parents};
+        if not typ.fixed_shape() { return fresh; }
+        while @instances.size() <= index { @instances.append(nil); }
+        @instances.put_unchecked(index, fresh);
+        return fresh;
+    }
+}
+
+class ClassAncestry {
+    @view : ClassScope
+    @parents : Array[NamedType]
+    getters @view, @parents
+
+    def init(@view : ClassScope, @parents : Array[NamedType]) {}
+
+}
+
+class ClassHeaders {
+    @reader : RecipeReader
+    @methods : Map[i32, MethodHeader]
+    @parents : Array[ParentRecipe]?
+
+    def init(@reader : RecipeReader) { @methods = SwissMap{}; }
+
+    def view(typ : NamedType) -> ClassScope {
+        model = @reader.view();
+        names = @reader.parameters();
+        count = 0;
+        if typ is AppliedType { count = typ.arguments().size(); }
+        if count != names.size() { model.fail(model.node(), "Wrong number of type arguments."); }
+        return ClassScope{model.module(), model.node(), typ, names};
+    }
+    def parents() -> Array[ParentRecipe] {
+        saved = @parents;
+        if saved is Array[ParentRecipe] { return saved; }
+        model = @reader.view();
+        nodes = parent_types(model.module(), model.node());
+        recipes = Array[ParentRecipe]{nodes.size()};
+        for node in nodes { recipes.append(ParentRecipe{node, DeferredRecipe{@reader, node}}); }
+        @parents = recipes;
+        return recipes;
+    }
+    def method(decl : MethodDecl) -> MethodHeader {
+        key = decl.node().end();
+        saved = @methods.get(key);
+        if saved is MethodHeader { return saved; }
+        header = MethodHeader{@reader, decl};
+        @methods.[key] = header;
+        return header;
+    }
+}
+
+class ParentRecipe {
+    @site : Syntax
+    @type : TypeRecipe
+
+    def init(@site : Syntax, @type : TypeRecipe) {}
+
+    def resolve(view : ClassScope) -> NamedType {
+        return nominal(view, @site, @type.resolve(view));
+    }
+}
+
+// Source-only validation is shared. Bounds are evaluated against the current
+// class arguments and caller facts each time they can affect applicability.
+class MethodHeader {
+    @reader : RecipeReader
+    @method : MethodDecl
+    @checked : Bool
+    @bounds : Array[BoundCheck]?
+    @cached : MemberTemplate?
+    getter @method
+
+    def init(@reader : RecipeReader, @method : MethodDecl) { @checked = false; }
+
+    def available(view : ClassScope, facts : TypeBounds?) -> Bool {
+        if not @checked {
+            @method.check_parameters(view);
+            @checked = true;
+        }
+        for bound in self.bounds() { if not bound.accepts(view, facts) { return false; } }
+        return true;
+    }
+    def bounds() -> Array[BoundCheck] {
+        saved = @bounds;
+        if saved is Array[BoundCheck] { return saved; }
+        items = [] of BoundCheck;
+        @bounds = items;
+        clause = @method.node().children().[11];
+        if clause is Tree and clause.label() == "no_bounds" { return items; }
+        view = @reader.view();
+        node = view.tree(clause, "bounds").children().[1];
+        while node is Tree {
+            parts = node.children();
+            site = parts.[-3];
+            lower = DeferredRecipe{@reader, site};
+            upper = DeferredRecipe{@reader, parts.[-1]};
+            items.append(BoundCheck{site, lower, upper, view.erased(site)});
+            if node.label() == "bound" { break; }
+            node = view.tree(node, "more_bounds").children().[0];
+        }
+        return items;
+    }
+    def template() -> MemberTemplate {
+        saved = @cached;
+        if saved is MemberTemplate { return saved; }
+        saved = @reader.signature(@method);
+        @cached = saved;
+        return saved;
+    }
+}
+
+class BoundCheck {
+    @site : Syntax
+    @lower : TypeRecipe
+    @upper : TypeRecipe
+    @valid : Bool
+
+    def init(@site : Syntax, @lower : TypeRecipe, @upper : TypeRecipe, @valid : Bool) {}
+
+    def accepts(view : ClassScope, facts : TypeBounds?) -> Bool {
+        if not @valid { view.fail(@site, "Expected a class type parameter."); }
+        lower = @lower.resolve(view);
+        upper = @upper.resolve(view);
+        files = view.module().modules();
+        if satisfies(files, lower, upper) { return true; }
+        return facts is TypeBounds and facts.proves(files, lower, upper);
+    }
+}
+
+// Later bounds must remain unread when an earlier bound has already failed.
+class DeferredRecipe extends TypeRecipe {
+    @reader : RecipeReader
+    @site : Syntax
+    @recipe : TypeRecipe?
+
+    def init(@reader : RecipeReader, @site : Syntax) {}
+
+    def resolve(view : ClassScope) -> ValueType {
+        recipe = @recipe;
+        if recipe is Nil {
+            recipe = @reader.read(@site);
+            @recipe = recipe;
+        }
+        return recipe.resolve(view);
+    }
+}

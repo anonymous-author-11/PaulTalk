@@ -1,0 +1,28 @@
+import io;
+class Stepper {
+    @pending : Coro?
+
+    def init() { @pending = nil; }
+
+    def step(value : i32, continuation : Coro) {
+        IO.print(value);
+        if value == 2 {
+            @pending = continuation;
+            return;
+        }
+        continuation.call();
+        IO.print(8);
+        next = @pending;
+        @pending = nil;
+        if next is Coro { next.call(); }
+        IO.print(9);
+    } ~> { @pending == continuation }
+}
+stepper = Stepper{};
+begin {
+    step.step(1);
+    IO.print(11);
+    step.step(2);
+    IO.print(12);
+} with step stepper;
+IO.print(17);

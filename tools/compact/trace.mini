@@ -1,0 +1,148 @@
+import swiss, bytes, file_system, span, io.chunk_writer.bytes_at;
+
+// A trace repeats the same source paths thousands of times. Compare the
+// encoded bytes in place and create text views only for distinct entries.
+class TraceKey extends Hashable, Equatable[TraceKey] {
+    @bytes : Buffer[u8]
+    @size : i32
+    @hash : i32
+    getters @bytes, @size, @hash
+
+    def init(data : Buffer[u8], start : i32, end : i32) {
+        @bytes = bytes_at(data, start);
+        @size = end - start;
+        hash = 0x811c9dc5 as i32;
+        i = start;
+        while i < end {
+            hash = (hash bit_xor data.[i]) * 16777619;
+            i = i + 1;
+        }
+        @hash = hash;
+    }
+
+    def text() -> String { return String.from_bytes(Span{@bytes, @size}); }
+
+    def ==(other : TraceKey) -> bool {
+        return @size == other.size() and equal_bytes(@bytes, other.bytes(), @size);
+    } ~> no_alias
+}
+
+// A row names the observed loop, the first local seen in this lifetime
+// (if any), and the field path from the loop receiver to the region.
+class Loop {
+    @file : String
+    @label : String
+    @binding : String
+    @key : String?
+    @input : String?
+    @index : i32
+    getters @file, @label, @binding, @key, @input, @index
+
+    def Self.new(text : String, indices : Map[String, i32]) -> Self {
+        return Self{text.trim_end().split("\t") into Array, indices};
+    }
+    def init(row : Indexed[TextView], indices : Map[String, i32]) {
+        count = row.size();
+        if count < 4 or count > 7 { err.raise("Incomplete growth label."); }
+        @file = row.[0].to_string();
+        @binding = "";
+        if count >= 6 { @binding = "${row.[4]} at ${row.[3]}:${row.[5]}"; }
+        name = row.[1];
+        parts = name.split_once("@");
+        if parts is not Nil { name = parts.first(); }
+        path = "";
+        if count == 5 or count == 7 { path = row.[-1].to_string(); }
+        if path.is_empty() and parts is not Nil { @key = row.[1].to_string(); }
+        if path.is_empty() and parts is Nil { @input = "${name}@${row.[2]}"; }
+        @label = "${name}${path}  ${@file}:${row.[2]}";
+        @index = indices.get_or_insert(@label, indices.size());
+    } ~> { all_alias(indices, @label) }
+}
+
+class Growth {
+    @loop : Loop
+    @start : i64
+    @end : i64
+    @visits : i64
+    getters @loop, @start, @end, @visits
+
+    def init(@loop : Loop, @start : i64, @end : i64, @visits : i64) {}
+
+    def compare(other : Growth) -> i32 {
+        if @start != other.start() { return @start.compare(other.start()); }
+        if @end != other.end() { return other.end().compare(@end); }
+        if @loop.key() is Nil and other.loop().key() is String { return 1; }
+        if @loop.key() is String and other.loop().key() is Nil { return -1; }
+        return 0;
+    } ~> no_alias
+}
+
+// A slot can be reused. Keep the three numbers identifying a lifetime
+// together as one key. Decode each distinct label once.
+class Trace {
+    @bytes : Buffer[u8]
+    @cursor : i32
+    @end : i32
+    @labels : Map[TraceKey, Loop]
+    @indices : Map[String, i32]
+    @regions : Map[TraceKey, Array[Growth]]
+    regions { all_alias(@labels, @regions, @indices, @bytes) }
+    getter @regions
+
+    def Self.new(path : Path) -> Self {
+        taking file = File{path, "rb"} {
+            size = file.size();
+            bytes = Buffer[u8]{size};
+            if not file.read_exact(0, bytes, size) { err.raise("Incomplete trace."); }
+            return Self{bytes, size};
+        }
+    }
+    def init(@bytes : Buffer[u8], @end : i32) {
+        @cursor = 0;
+        @regions = SwissMap{};
+        @labels = SwissMap{};
+        @indices = SwissMap{};
+    }
+    def read() {
+        prefix = "growth ".c_string();
+        while @cursor < @end {
+            first = @cursor;
+            while @cursor < @end and @bytes.[@cursor] != 10 { @cursor = @cursor + 1; }
+            next = @cursor + 1;
+            header = @cursor - first >= 7 and equal_bytes(bytes_at(@bytes, first), prefix, 7);
+            if header { self.record(first + 7, @cursor); }
+            @cursor = next;
+        }
+    }
+    def record(first : i32, limit : i32) {
+        @cursor = first;
+        for i in 0..3 { self.number(32); }
+        id = TraceKey{@bytes, first, @cursor - 1};
+        start = self.number(32);
+        end = self.number(32);
+        visits = self.number(9);
+        if visits < 1 or end <= start { err.raise("Invalid growth interval."); }
+        if limit > @cursor and @bytes.[limit - 1] == 13 { limit = limit - 1; }
+        if limit <= @cursor { err.raise("Missing growth label."); }
+        key = TraceKey{@bytes, @cursor, limit};
+        loop = @labels.get(key);
+        if loop is Nil { loop = @labels.get_or_insert(key, Loop{key.text(), @indices}); }
+        rows = @regions.get_or_insert_with(id, (s : TraceKey) => { [] of Growth; });
+        rows.append(Growth{loop, start, end, visits});
+    }
+    def number(separator : u8) -> i64 {
+        start = @cursor;
+        result = 0 as i64;
+        while @cursor < @end {
+            byte = @bytes.[@cursor];
+            if byte < 48 or byte > 57 { break; }
+            result = result * 10 + (byte - 48);
+            @cursor = @cursor + 1;
+        }
+        if start == @cursor or @cursor == @end or @bytes.[@cursor] != separator {
+            err.raise("Invalid growth header at byte ${start}.");
+        }
+        @cursor = @cursor + 1;
+        return result;
+    }
+}

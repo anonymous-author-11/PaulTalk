@@ -1,0 +1,353 @@
+import io.error;
+
+no_export WSAStartup, WSACleanup, WSAGetLastError, socket, ioctlsocket, closesocket;
+no_export inet_pton, htons, connect, recv, send, getsockopt, setsockopt, WSAPoll;
+no_export CreateEventW, SetEvent, CloseHandle, GetLastError, WSAEventSelect, WSAEnumNetworkEvents;
+no_export bind, listen, accept, getsockname, ntohs, SetHandleInformation;
+no_export winsock_start, socket_configure;
+no_export inet_ntop, sendto, recvfrom;
+
+extern def WSAStartup(version : u16, data : Buffer[i64]) -> i32
+extern def WSACleanup() -> i32
+extern def WSAGetLastError() -> i32
+extern def socket(family : i32, typ : i32, protocol : i32) -> i64
+extern def ioctlsocket(handle : i64, command : i32, value : Buffer[u32]) -> i32
+extern def closesocket(handle : i64) -> i32
+extern def inet_pton(family : i32, text : Buffer[u8], address : Buffer[u16]) -> i32
+extern def inet_ntop(family : i32, ip : Buffer[u16], text : Buffer[u8], size : i64) -> Buffer[u8]
+    ~> { ret == text }
+extern def htons(port : u16) -> u16
+extern def ntohs(port : u16) -> u16
+extern def connect(handle : i64, address : Buffer[u16], size : i32) -> i32
+extern def bind(handle : i64, address : Buffer[u16], size : i32) -> i32
+extern def listen(handle : i64, backlog : i32) -> i32
+extern def accept(handle : i64, address : Buffer[u16], size : Buffer[i32]) -> i64
+extern def getsockname(handle : i64, address : Buffer[u16], size : Buffer[i32]) -> i32
+extern def SetHandleInformation(handle : i64, mask : u32, flags : u32) -> i32
+extern def recv(handle : i64, buffer : Buffer[u8], count : i32, flags : i32) -> i32
+extern def send(handle : i64, buffer : Buffer[u8], count : i32, flags : i32) -> i32
+extern def sendto(
+    handle : i64, buffer : Buffer[u8], count : i32, flags : i32, address : Buffer[u16], size : i32
+) -> i32 ~> no_alias
+extern def recvfrom(
+    handle : i64, buffer : Buffer[u8], count : i32, flags : i32,
+    address : Buffer[u16], size : Buffer[i32]
+) -> i32 ~> no_alias
+extern def getsockopt(
+    h : i64, level : i32, option : i32, value : Buffer[i32], size : Buffer[i32]
+) -> i32
+extern def setsockopt(
+    h : i64, level : i32, option : i32, value : Buffer[i32], size : i32
+) -> i32
+extern def WSAPoll(data : Buffer[i64], count : u32, timeout : i32) -> i32
+extern def CreateEventW(security : i64, manual : i32, signalled : i32, name : Buffer[u8]) -> i64
+extern def SetEvent(handle : i64) -> i32
+extern def CloseHandle(handle : i64) -> i32
+extern def GetLastError() -> i32
+extern def WSAEventSelect(socket : i64, event : i64, mask : i32) -> i32
+extern def WSAEnumNetworkEvents(socket : i64, event : i64, events : Buffer[i32]) -> i32
+
+def address_kind(address : Buffer[u16]) -> i32 { return address.[0] as i32; }
+
+def address_size(address : Buffer[u16]) -> i32 {
+    if address_kind(address) == 2 { return 16; }
+    return 28;
+}
+
+def address_parse(text : Buffer[u8], address : Buffer[u16], port : u16, scope : u32) {
+    ip = Buffer[u16]{8};
+    family = 2;
+    if inet_pton(family, text, ip) != 1 {
+        family = 23;
+        if inet_pton(family, text, ip) != 1 {
+            err.raise("Invalid numeric IP address." into IOError);
+        }
+    }
+    if family == 2 and scope != 0 { err.raise("IPv4 has no scope ID." into IOError); }
+    address.[0] = family as u16;
+    address.[1] = htons(port);
+    offset = 2;
+    count = 2;
+    if family != 2 { offset = 4; }
+    if family != 2 { count = 8; }
+    for i in 0..count { address.[offset + i] = ip.[i]; }
+    address.[12] = scope as u16;
+    address.[13] = (scope >> 16) as u16;
+} ~> no_alias
+
+def address_port(address : Buffer[u16]) -> i32 { return ntohs(address.[1]) as i32; }
+
+def address_scope(address : Buffer[u16]) -> u32 {
+    if address_kind(address) == 2 { return 0; }
+    return address.[12] as u32 bit_or (address.[13] as u32 << 16);
+}
+
+def address_host(address : Buffer[u16]) -> String {
+    ip = Buffer[u16]{8};
+    family = address_kind(address);
+    offset = 2;
+    count = 2;
+    if family != 2 { offset = 4; }
+    if family != 2 { count = 8; }
+    for i in 0..count { ip.[i] = address.[offset + i]; }
+    text = Buffer[u8]{46};
+    if inet_ntop(family, ip, text, 46) is Nil {
+        err.raise(IOError{"format IP address", WSAGetLastError()});
+    }
+    return String.from_c_string(text);
+} ~> no_alias
+
+def winsock_start() -> i32 {
+    data = Buffer[i64]{51};
+    return WSAStartup(0x202, data);
+}
+
+def socket_open(family : i32, typ : i32) -> i64 {
+    error = Buffer[i32]{1};
+    handle = socket_try_open(family, typ, error);
+    if handle == -1 { err.raise(IOError{"create socket", error.[0]}); }
+    return handle;
+}
+
+def socket_try_open(family : i32, typ : i32, error : Buffer[i32]) -> i64 {
+    status = winsock_start();
+    if status != 0 { err.raise(IOError{"initialize Winsock", status}); }
+    handle = socket(family, typ, 0);
+    if handle == -1 {
+        error.[0] = WSAGetLastError();
+        WSACleanup();
+        return -1;
+    }
+    socket_configure(handle);
+    return handle;
+}
+
+def socket_configure(handle : i64) {
+    enabled = Buffer[u32]{1};
+    enabled.[0] = 1;
+    if ioctlsocket(handle, 0x8004667E as i32, enabled) != 0 {
+        code = WSAGetLastError();
+        socket_close(handle);
+        err.raise(IOError{"set nonblocking socket", code});
+    }
+    if SetHandleInformation(handle, 1, 0) == 0 {
+        code = GetLastError();
+        socket_close(handle);
+        err.raise(IOError{"set non-inheritable socket", code});
+    }
+}
+
+def socket_connect(handle : i64, address : Buffer[u16]) -> bool {
+    code = socket_begin_connect(handle, address);
+    if code == 0 { return true; }
+    if code == -1 { return false; }
+    socket_close(handle);
+    err.raise(IOError{"connect socket", code});
+}
+
+// Zero is connected, -1 is pending, and positive values are native errors.
+def socket_begin_connect(handle : i64, address : Buffer[u16]) -> i32 {
+    if connect(handle, address, address_size(address)) == 0 { return 0; }
+    code = WSAGetLastError();
+    if code == 10035 { return -1; }
+    return code;
+}
+
+def socket_bind(handle : i64, address : Buffer[u16]) {
+    if address_kind(address) != 2 {
+        enabled = Buffer[i32]{1};
+        enabled.[0] = 1;
+        if setsockopt(handle, 41, 27, enabled, 4) != 0 {
+            code = WSAGetLastError();
+            socket_close(handle);
+            err.raise(IOError{"set IPv6-only socket", code});
+        }
+    }
+    if bind(handle, address, address_size(address)) != 0 {
+        code = WSAGetLastError();
+        socket_close(handle);
+        err.raise(IOError{"bind socket", code});
+    }
+}
+
+def socket_listen(address : Buffer[u16], backlog : i32) -> i64 {
+    handle = socket_open(address_kind(address), 1);
+    socket_bind(handle, address);
+    if listen(handle, backlog) != 0 {
+        code = WSAGetLastError();
+        socket_close(handle);
+        err.raise(IOError{"listen on socket", code});
+    }
+    return handle;
+}
+
+def socket_accept(handle : i64) -> i64? {
+    accepted = accept(handle, nil, nil);
+    if accepted == -1 {
+        code = WSAGetLastError();
+        if code == 10035 { return nil; }
+        err.raise(IOError{"accept socket", code});
+    }
+    // Every independently closed socket balances its own Winsock reference.
+    status = winsock_start();
+    if status != 0 {
+        closesocket(accepted);
+        err.raise(IOError{"initialize accepted socket", status});
+    }
+    // accept inherits the listener's event association; the new socket owns a separate event.
+    if WSAEventSelect(accepted, 0, 0) != 0 {
+        code = WSAGetLastError();
+        socket_close(accepted);
+        err.raise(IOError{"detach inherited socket event", code});
+    }
+    socket_configure(accepted);
+    return accepted;
+}
+
+def socket_local_address(handle : i64) -> Buffer[u16] {
+    address = Buffer[u16]{64};
+    size = Buffer[i32]{1};
+    size.[0] = 128;
+    if getsockname(handle, address, size) != 0 {
+        err.raise(IOError{"read local socket address", WSAGetLastError()});
+    }
+    return address;
+}
+
+def socket_local_port(handle : i64) -> i32 { return address_port(socket_local_address(handle)); }
+
+def socket_send_to(handle : i64, buffer : Buffer[u8], count : i32, peer : Buffer[u16]) -> i32? {
+    result = sendto(handle, buffer, count, 0, peer, address_size(peer));
+    if result >= 0 { return result; }
+    code = WSAGetLastError();
+    if code == 10035 { return nil; }
+    err.raise(IOError{"send datagram", code});
+} ~> no_alias
+
+def socket_receive(handle : i64, buffer : Buffer[u8], count : i32, peer : Buffer[u16]) -> i32? {
+    size = Buffer[i32]{1};
+    size.[0] = 128;
+    result = recvfrom(handle, buffer, count, 0, peer, size);
+    if result >= 0 { return result; }
+    code = WSAGetLastError();
+    if code == 10035 { return nil; }
+    if code == 10040 { err.raise("Datagram exceeds receive limit." into IOError); }
+    err.raise(IOError{"receive datagram", code});
+} ~> no_alias
+
+def socket_error(handle : i64) -> i32 {
+    value = Buffer[i32]{1};
+    size = Buffer[i32]{1};
+    size.[0] = 4;
+    if getsockopt(handle, 65535, 0x1007, value, size) != 0 {
+        err.raise(IOError{"read socket error", WSAGetLastError()});
+    }
+    return value.[0];
+}
+
+def socket_read(handle : i64, buffer : Buffer[u8], count : i32) -> i32? {
+    result = recv(handle, buffer, count, 0);
+    if result >= 0 { return result; }
+    code = WSAGetLastError();
+    if code == 10035 { return nil; }
+    if code == 10053 or code == 10054 { err.raise(Disconnected{"read socket", code}); }
+    err.raise(IOError{"read socket", code});
+}
+
+def socket_write(handle : i64, buffer : Buffer[u8], count : i32) -> i32? {
+    result = send(handle, buffer, count, 0);
+    if result >= 0 { return result; }
+    code = WSAGetLastError();
+    if code == 10035 { return nil; }
+    if code == 10053 or code == 10054 { err.raise(Disconnected{"write socket", code}); }
+    err.raise(IOError{"write socket", code});
+}
+
+def socket_nodelay(handle : i64, enabled : bool) {
+    value = Buffer[i32]{1};
+    value.[0] = 0;
+    if enabled { value.[0] = 1; }
+    if setsockopt(handle, 6, 1, value, 4) != 0 {
+        err.raise(IOError{"set TCP_NODELAY", WSAGetLastError()});
+    }
+}
+
+def socket_blocking(handle : i64, enabled : bool) {
+    value = Buffer[u32]{1};
+    value.[0] = 1;
+    if enabled { value.[0] = 0; }
+    if ioctlsocket(handle, 0x8004667E as i32, value) != 0 {
+        err.raise(IOError{"set socket blocking mode", WSAGetLastError()});
+    }
+}
+
+def socket_close(handle : i64) {
+    status = closesocket(handle);
+    code = WSAGetLastError();
+    WSACleanup();
+    if status != 0 { err.raise(IOError{"close socket", code}); }
+}
+
+def socket_event_attach(handle : i64, event : i64) {
+    // A socket owns one shared event, including when several Selector requests wait on it.
+    // FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE.
+    if WSAEventSelect(handle, event, 59) != 0 {
+        err.raise(IOError{"select socket events", WSAGetLastError()});
+    }
+}
+
+def socket_event_open(handle : i64) -> i64 {
+    event = CreateEventW(0, 1, 0, nil);
+    if event == 0 { err.raise(IOError{"create socket event", GetLastError()}); }
+    if WSAEventSelect(handle, event, 59) != 0 {
+        code = WSAGetLastError();
+        CloseHandle(event);
+        err.raise(IOError{"select socket events", code});
+    }
+    return event;
+}
+
+def socket_event_reset(handle : i64, event : i64) {
+    events = Buffer[i32]{11};
+    if WSAEnumNetworkEvents(handle, event, events) != 0 {
+        err.raise(IOError{"read socket events", WSAGetLastError()});
+    }
+}
+
+def socket_event_detach(handle : i64) {
+    if WSAEventSelect(handle, 0, 0) != 0 {
+        err.raise(IOError{"detach socket event", WSAGetLastError()});
+    }
+}
+
+def socket_event_close(event : i64) {
+    SetEvent(event);
+    if CloseHandle(event) == 0 { err.raise(IOError{"close socket event", GetLastError()}); }
+}
+
+def poll_handle(data : Buffer[i64], index : i32) -> i64 { return data.[index * 2]; }
+
+def poll_writing(data : Buffer[i64], index : i32) -> bool {
+    return (data.[index * 2 + 1] bit_and 0x10) != 0;
+}
+
+def poll_buffer(count : i32) -> Buffer[i64] { return Buffer[i64]{count * 2}; }
+
+def poll_set(data : Buffer[i64], index : i32, handle : i64, writing : bool) {
+    data.[index * 2] = handle;
+    events = 0x100 as i64;
+    if writing { events = 0x10 as i64; }
+    data.[index * 2 + 1] = events;
+}
+
+def poll_ready(data : Buffer[i64], index : i32) -> bool {
+    // WSAPoll can write POLLNVAL for disabled slots without counting them in its result.
+    if data.[index * 2] == -1 { return false; }
+    return ((data.[index * 2 + 1] >> 16) bit_and 0xffff) != 0;
+}
+
+def poll_wait(data : Buffer[i64], count : i32, timeout : i32) -> i32 {
+    result = WSAPoll(data, count as u32, timeout);
+    if result < 0 { err.raise(IOError{"poll sockets", WSAGetLastError()}); }
+    return result;
+}

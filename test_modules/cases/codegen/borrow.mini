@@ -1,0 +1,26 @@
+import io;
+extern def argc() -> i32
+
+class Scheduler {
+
+    abstract def pause(pending : Coro) uses () ~> no_alias
+
+}
+
+
+class Immediate extends Scheduler {
+
+    def init() uses () {}
+    def pause(pending : Coro) uses () { pending.call(); } ~> no_alias
+
+}
+
+def leaf(buffer : Buffer[i32]) -> i32 uses (worker : Scheduler) { return buffer.[0]; }
+def step() uses (worker : Scheduler) { worker.pause(); } ~> no_alias
+
+def answer() -> i32 {
+    begin {
+        return 43;
+    } with level 1;
+    return 43;
+}

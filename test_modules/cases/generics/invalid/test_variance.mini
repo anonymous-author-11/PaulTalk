@@ -1,0 +1,1 @@
+class Bad[+T] { abstract def put(value : T) }

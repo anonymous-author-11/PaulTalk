@@ -1,0 +1,178 @@
+import frontend, callers, backend.tools, scalar_tables, io;
+
+class PlacementSite {
+    @key : String
+    @declaration : i32
+    @offset : i32
+    @close : i32
+    @ambiguous : bool
+    getters @declaration, @ambiguous, @close
+
+    def init(@key : String, @declaration : i32, @offset : i32, @close : i32) {
+        @ambiguous = false;
+    }
+
+    def duplicate() { @ambiguous = true; }
+
+    def edit(text : String) -> String {
+        parts = @key.split_once("@");
+        if parts is Nil { err.raise("Missing loop line in ${@key}."); }
+        if @offset < 0 or @offset >= text.byte_length() or text.byte_at(@offset) != 125 {
+            err.raise("Expected a braced loop for ${@key}.");
+        }
+        statement = " compact ${parts.first()}; ";
+        return "${text.slice_bytes(0, @offset)}${statement}${text.slice_bytes_from(@offset)}";
+    }
+}
+
+// Keep the discovered project and its declarations for every trial on
+// this file. Each trial reads a fresh body under the original module name.
+class Scan extends LoopObserver {
+    @frontend : Frontend
+    @source : SourceFile
+    @id : String
+    @sites : Map[String, PlacementSite]
+    @callers : Callers
+    @explain : bool
+    @problem : String?
+    getters @sites, @problem
+
+    def init(@frontend : Frontend, @source : SourceFile, @id : String, @explain : bool) {
+        @sites = SwissMap{};
+        @callers = Callers{};
+    }
+    def Self.open(home : Path, entry : Path, explain : bool) -> Self {
+        library = home / "lib";
+        search = SourceSearch.for_entry(library, entry, NameIndex[DirectoryContents]{});
+        tools = Toolchain{home, home / "data_files"};
+        platform = tools.platform("");
+        frontend = Frontend{FileParser{make_parser(), nil}};
+        project = frontend.discover(search, platform.system(), entry);
+        id = escape_symbol(project.name(entry));
+        scan = Self{frontend, project.source(id), id, explain};
+        scan.read();
+        return scan;
+    }
+    def read() {
+        unit = @frontend.read(ModulePart{@source, @id, true, RoutineRange{}});
+        unit.profile(RegionProfile{self});
+        @problem = self.check(unit);
+    } ~> all_alias
+    def check(unit : TranslationUnit) -> String? {
+        log = Diagnostics{};
+        unit.check(log);
+        if not log.failed() { return nil; }
+        return log.issues().[0].primary().text();
+    }
+    def candidate(key : String, declaration : i32, offset : i32) {
+        prior = @sites.get(key);
+        if prior is PlacementSite {
+            prior.duplicate();
+            return;
+        }
+        @sites.[key] = PlacementSite{key, declaration, offset, @source.line_number(offset)};
+    }
+    def borrowed(routine : Signature, loop : Location, name : String) {
+        @callers.loops().append(BorrowedLoop{routine, loop, name});
+    }
+    def caller(target : Signature, input : String, use : LocalUse) {
+        @callers.add(target, input, use);
+    }
+    def active(call : Location, name : String) {
+        if not @explain { return; }
+        IO.print(call.message("The iterator may still refer to '${name}'."));
+    }
+    def reason(key : String) -> String? {
+        if @problem is String { return @problem; }
+        site = @sites.get(key);
+        if site is Nil { return "No matching local at this loop in the current source."; }
+        if site.ambiguous() { return "Several loops on this line use the same name."; }
+        return nil;
+    }
+
+    def edit(key : String) -> String { return @sites.[key].edit(@source.text()); }
+
+    def rejection(key : String) -> String? {
+        reason = self.reason(key);
+        if reason is String { return reason; }
+        return self.validate(self.edit(key));
+    }
+    def validate(code : String) -> String? {
+        text = SourceFile{@source.name(), code};
+        return self.check(@frontend.read(ModulePart{text, @id, true, RoutineRange{}}));
+    }
+    def explain_loops() {
+        for loop in @callers.loops() {
+            IO.print(loop.loop().message(loop.problem()));
+            IO.print(self.guidance(loop));
+        }
+    } ~> all_alias
+    def hint(key : String) -> String {
+        problem = @problem;
+        if problem is String { return problem.copy(); }
+        loop = @callers.lookup(key);
+        if loop is Nil { return "Could not match this input to a unique loop in the source."; }
+        return "${loop.problem()}\n${loop.excerpt()}\n${self.guidance(loop)}";
+    }
+    def guidance(loop : BorrowedLoop) -> String {
+        uses = @callers.find(loop);
+        if uses.size() != 1 { return loop.alternatives(uses); }
+        advice = CallerAdvice{uses.[0]};
+        edit = advice.edit();
+        if edit is Nil { return loop.alternatives(uses); }
+        return advice.describe(self.validate(edit));
+    }
+}
+
+class Checks {
+    @home : Path
+    @decisions : Map[String, String]
+
+    def init(@home : Path) { @decisions = SwissMap{}; }
+
+    def scan(file : Path) -> Scan { return Scan.open(@home, file, false); }
+
+    // A report can contain hundreds of files. Keep the answer for repeated
+    // visits, but release each check's compiler state as soon as it finishes.
+    def decision(file : String, key : String, borrowed : bool) -> String {
+        id = "${file}\t${key}\t${borrowed}";
+        known = @decisions.get(id);
+        if known is String { return known; }
+        answer = "";
+        errors = Diagnostics{};
+        begin {
+            answer = self.verify(file, key, borrowed);
+        } with err errors;
+        if errors.failed() {
+            answer = "Could not check this loop. ${errors.issues().[0].primary().text()}";
+            answer.extend("\n    Check the source and PTALK_PATH used for the profiled build.");
+        }
+        @decisions.[id] = answer;
+        return answer;
+    }
+    def verify(file : String, key : String, borrowed : bool) -> String {
+        entry = FileSystem.current_dir() / file.copy();
+        if not FileSystem.exists(entry) { return "Source file unavailable."; }
+        scan = Scan.open(Path{@home.to_string()}, entry, false);
+        name = key.copy();
+        if borrowed { return scan.hint(name).copy(); }
+        reason = scan.rejection(name);
+        if reason is String { return reason.copy(); }
+        parts = name.split_once("@");
+        if parts is Nil { return "Missing loop line."; }
+        line = scan.sites().[name].close();
+        statement = "compact ${parts.first()};";
+        return "Compiler accepted '${statement}' before the closing brace on line ${line}.";
+    } ~> no_alias
+    def explain(file : String) {
+        scan = Scan.open(@home, FileSystem.current_dir() / file, true);
+        problem = scan.problem();
+        if problem is String { err.raise(problem); }
+        scan.explain_loops();
+        for (key, site) in scan.sites() {
+            reason = scan.rejection(key);
+            if reason is String { IO.print("${key}  ${reason}"); }
+            else { IO.print("${key}  Accepted. Local declared at ${file}:${site.declaration()}."); }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+import io, options, path, program_args;
+
+class Config {
+    @source : Path
+    @output : Path
+    regions { all_alias(@source, @output) }
+    getter @source
+    def init(args : Arguments) {
+        @source = Path{args.["source"]};
+        @output = Path{args.["source"]};
+    } ~> { @output holds args$elems }
+}
+config = Config{Options{}.value("source").parse(ProgramArgs{})};
+IO.print(config.source());

@@ -1,0 +1,218 @@
+import routines.contracts.analysis, routines.body, ir.module_body, declarations.ranges;
+import calls.members.declare_allocator, routines.initializers, routines.recovery;
+
+// A body gets its own bindings. If it fails, discard the callbacks and Coro entries
+// registered while reading it before looking at another declaration.
+class Bodies {
+    @scope : ModuleReader
+    @part : RoutineRange
+    @errors : Diagnostics
+    @calls : i32
+    @coro_entries : i32
+    @count : i32
+
+    def init(@scope : ModuleReader, @part : RoutineRange, @errors : Diagnostics) {
+        (@calls, @coro_entries, @count) = (0, 0, 0);
+    }
+    def start() {
+        (@calls, @coro_entries) = (@scope.calls().size(), @scope.coro_entries().size());
+        @count = @errors.issues().size();
+    }
+    def failed() -> bool {
+        if @errors.issues().size() == @count { return false; }
+        @scope.discard_calls(@calls, @coro_entries);
+        return true;
+    }
+    def program(tree : Syntax, symbol : String?) -> ProgramEntry? {
+        if not @part.declarations() { return nil; }
+        entry : ProgramEntry? = nil;
+        self.start();
+        begin {
+            entry = entry_point(@scope, tree, symbol);
+        } with err @errors;
+        if self.failed() and symbol is String and tree is Tree {
+            reader = RoutineReader{@scope, program_signature(), nil};
+            recovery = StatementRecovery{@errors, tree, reader};
+            recovery.check(program_statements(@scope, tree));
+        }
+        return entry;
+    }
+    def read(decls : Array[Tree]) -> ModuleBody {
+        classes = Array[ClassBody]{@scope.classes().size()};
+        for cls in @scope.classes() { classes.append(self.methods(cls)); }
+        if @part.declarations() {
+            constructions = InheritedConstruction{@scope};
+            for cls in @scope.classes() { constructions.check(cls); }
+        }
+        routines = Array[Routine]{decls.size()};
+        for (i, decl) in decls.enumerate() {
+            sig = @scope.functions().[i];
+            if @part.includes(decl.children().[8].start()) { self.check(decl, sig, routines); }
+            else { @scope.declare_external(sig); }
+        }
+        i = 0;
+        while i < @scope.calls().size() {
+            callback = @scope.calls().[i];
+            i = i + 1;
+            if callback is LiteralSignature { self.check(callback.literal(), callback, routines); }
+        }
+        return ModuleBody{classes, routines, @part};
+    }
+    def check(decl : Tree, sig : Signature, routines : Array[Routine]) {
+        reader = RoutineReader{@scope, sig, nil};
+        self.start();
+        begin routines.append(self.function(decl, reader)) with err @errors;
+        if self.failed() { StatementRecovery{@errors, decl, reader}.routine(); }
+    }
+    def function(decl : Tree, reader : RoutineReader) -> Routine {
+        sig = reader.signature();
+        if sig.independent_inputs() and sig.reference_inputs() > 0 and scalar_result(sig.result()) {
+            reader.track_calls();
+        }
+        resolved = BodyReader{reader}.resolve(decl);
+        // Without a deferred call there is no second proof. Keep ordinary
+        // argument checks in place, with the original call and its diagnostic.
+        reader.bindings().discard_unused_calls();
+        resolved.analyze();
+        calls = reader.calls();
+        if calls is CallSites and calls.needs_proof() {
+            RegionAnalysis.check_function(reader, calls, resolved.root());
+        }
+        routine = resolved.lower();
+        if sig is LiteralSignature { return routine; }
+        plan = result_plan(@scope, nil, sig, decl.children().[9]);
+        if plan is ReturnSources { routine.bind_output(plan); }
+        return routine;
+    }
+    def methods(cls : ClassDef) -> ClassBody {
+        if @part.declarations() {
+            bind_getter_entries(@scope, cls);
+            bind_return_entries(@scope, cls);
+        }
+        else { declare_allocator(@scope, cls.typ()); }
+        bindings = class_bindings(@scope, cls);
+        own = cls.node().children().[7];
+        declared = own is Tree and own.label() == "class_regions";
+        if declared and not cls.bases().is_empty() and not needs_init(cls.node().children().[6]) {
+            check_bound_initializers(@scope, cls);
+        }
+        methods = Array[Routine]{cls.methods().size()};
+        for (i, sig) in cls.methods().enumerate() {
+            if sig.is_abstract() { continue; }
+            node = cls.members().[i];
+            included = self.includes(node);
+            if not included and @part.declarations() { @scope.declare_external(sig); }
+            if not included { continue; }
+            reader = RoutineReader{@scope, sig, cls};
+            check = MethodBody{reader, bindings};
+            self.start();
+            begin methods.append(check.read(node)) with err @errors;
+            if not self.failed() or node is not Tree { continue; }
+            StatementRecovery{@errors, node, reader}.routine();
+        }
+        return ClassBody{cls, methods};
+    }
+    def includes(member : Syntax) -> bool {
+        if member is not Tree or member is ForwardHeader { return @part.declarations(); }
+        body = MethodDecl{member}.body();
+        if body is Tree and body.label() == "body" { return @part.includes(body.start()); }
+        return @part.declarations();
+    }
+}
+
+// Inherited result contracts must be visible to every body group.
+def inherit_results(scope : ModuleReader, cls : ClassDef) {
+    for (i, member) in cls.members().enumerate() {
+        sig = cls.methods().[i];
+        if member is not Tree or sig.is_abstract() { continue; }
+        node = member;
+        if sig.result() is not NullableType or forwards_local(scope, MethodDecl{member}) {
+            node = returning_view(scope, cls, sig, MethodDecl{member});
+        }
+        cls.members().[i] = node;
+    }
+}
+
+// Forwarding a nullable reference through a local still uses the inherited
+// return contract. A constructor or class factory creates a fresh result.
+def forwards_local(r : SyntaxReader, decl : MethodDecl) -> bool {
+    body = decl.body();
+    if body is not Tree or body.label() != "body" { return false; }
+    refs = References{r, body.children().[0]};
+    name = refs.returned_local(true);
+    if name is Nil { return false; }
+    source = refs.definition(name);
+    if source is Nil { return false; }
+    call = source.value();
+    if call is not Tree or call.label() != "call" { return false; }
+    method = r.inner(call.children().[0]);
+    if method is not Tree or method.label() != "member" { return false; }
+    receiver = r.inner(method.children().[0]);
+    if receiver is not Token { return false; }
+    words = r.words();
+    return words.is_field(receiver) or words.is_identifier(receiver) or receiver.text() == "self";
+}
+
+class MethodBody {
+    @reader : RoutineReader
+    @bindings : BindingRules
+
+    def init(@reader : RoutineReader, @bindings : BindingRules) {}
+
+    def read(node : Syntax) -> Routine {
+        method = self.body(node);
+        method.qualify(@reader.owner().typ().name());
+        return method;
+    }
+    def body(node : Syntax) -> Routine {
+        (scope, sig, cls) = (@reader.module(), @reader.signature(), @reader.owner());
+        checker : RegionAnalysis? = nil;
+        inherited : Tree? = nil;
+        if node is Tree {
+            decl = MethodDecl{node};
+            term = decl.term(scope);
+            checker = self.analysis(decl, term);
+            // Check declared relations once the whole method has been resolved.
+            groups = @bindings.allowed();
+            guarded = not groups.is_empty() and decl.regions(scope).list() is Nil;
+            if guarded { @reader.check_groups(groups); }
+            implicit = term is Tree and term.label() == "no_contract" and sig.name() != "init";
+            if implicit { inherited = inherited_contract(scope, cls, sig); }
+        }
+        if inherited is Tree { @reader.track_calls(); }
+        if node is Tree { return self.resolve(node, checker, inherited); }
+        return @reader.accessor(node);
+    }
+    def resolve(node : Tree, checker : RegionAnalysis?, inherited : Tree?) -> Routine {
+        (scope, sig, cls) = (@reader.module(), @reader.signature(), @reader.owner());
+        resolved = BodyReader{@reader}.resolve(node);
+        resolved.analyze();
+        calls = @reader.calls();
+        if calls is CallSites and calls.needs_proof() and inherited is Tree {
+            checker = self.analysis(MethodDecl{node}, inherited);
+        }
+        plan : ReturnSources? = nil;
+        if sig is MethodSignature { plan = method_sources(scope, cls.typ(), sig); }
+        if checker is RegionAnalysis {
+            checker.body(MethodDecl{node}, resolved.root(), plan);
+        }
+        if calls is CallSites { calls.finish(scope); }
+        body = resolved.lower();
+        if plan is ReturnSources { body.bind_output(plan); }
+        return body;
+    }
+    def analysis(decl : MethodDecl, term : Syntax) -> RegionAnalysis? {
+        (scope, sig) = (@reader.module(), @reader.signature());
+        method = method_rules(scope, @reader.owner(), sig, term);
+        init = sig.name() == "init";
+        // A no_alias body can use a borrowing call locally. Remember the
+        // resolved inputs so a deferred check can prove the result stays local.
+        if method.is_empty() and @bindings.invariants().is_empty() and not is_independent(term) {
+            if not init or not mentions(decl.body(), "=") { return nil; }
+        }
+        constraints = @bindings.with_method(method);
+        capture_permissions(scope, sig, constraints.allowed());
+        values = ValueOrigins{@reader, @reader.track_calls(), constraints};
+        return RegionAnalysis{values};
+    }
+}

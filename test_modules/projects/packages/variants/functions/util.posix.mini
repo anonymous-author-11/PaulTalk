@@ -1,0 +1,2 @@
+def used(x : String) -> i32 { return 2; }
+def unused(x : i32) -> i32 { return x; }

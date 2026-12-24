@@ -1,0 +1,23 @@
+import index;
+import io;
+
+def expect(table : PathIndex, name : String, slot : i32) {
+    value = table.get(name);
+    if value is i32 and value == slot { return; }
+    if value is Nil and slot == -1 { return; }
+    err.raise("Wrong slot for '${name}'.");
+}
+
+paths = [".β.child", "", ".β", ".β.", ".a\0", ".β.child", ".a.b.c.d.e.f.g.h.i.j.k.l.m.n"];
+index = PathIndex{paths};
+expect(index, "", 1);
+expect(index, ".", 0);
+expect(index, ".β", 2);
+expect(index, ".β.", 0);
+expect(index, ".β.child", 0);
+expect(index, ".a\0", 4);
+expect(index, ".a.b.c.d.e.f.g.h.i.", 6);
+expect(index, ".a.b.c", -1);
+expect(index, ".a.b.c.d.e.f.g.h.i.z", -1);
+expect(PathIndex{[] of String}, "", -1);
+IO.print("ok");

@@ -1,0 +1,8 @@
+import string;
+
+def maybe() -> String? { return nil; } ~> no_alias
+
+def bad() -> String {
+    value = maybe();
+    return value;
+} ~> no_alias

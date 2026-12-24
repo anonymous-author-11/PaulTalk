@@ -1,0 +1,16 @@
+class A {
+
+    def init() {}
+
+}
+class B {
+
+    def init() {}
+
+}
+class C {
+
+    def init(left : A) {}
+    def init(right : B) {}
+
+}

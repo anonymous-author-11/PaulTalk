@@ -1,0 +1,66 @@
+import calls.site, strings.value;
+
+def byte_offset(code : Emitter, base : i32, offset : i32) -> i32 {
+    dest = code.next_value();
+    out = code.out();
+    out << "%v${dest} = llvm.getelementptr %v${base}[%v${offset}] : (!ptr, i32) -> !ptr, i8\n";
+    return dest;
+}
+
+class CopyCall {
+    @call : Expr
+    @buffer : OperandSlot
+    @offset : OperandSlot
+
+    def init(@call : Expr, @buffer : OperandSlot, @offset : OperandSlot) {}
+
+    def emit(code : Emitter, buffer : i32, offset : i32) {
+        @buffer.bind(buffer);
+        @offset.bind(offset);
+        @call.emit(code);
+    }
+}
+
+// Each write has a known offset in the final buffer, even when the source
+// had to be evaluated before that buffer could be allocated.
+class TextCopy {
+    @offset : i32
+
+    abstract def emit(code : Emitter, buffer : i32)
+
+    def address(code : Emitter, buffer : i32) -> i32 {
+        return byte_offset(code, byte_pointer(code, buffer), @offset);
+    }
+}
+
+class LiteralCopy extends TextCopy {
+    @text : LiteralText
+
+    def init(@text : LiteralText, @offset : i32) {}
+
+    def emit(code : Emitter, buffer : i32) {
+        @text.copy(code, self.address(code, buffer));
+    }
+}
+
+class StringCopy extends TextCopy {
+    @call : CopyCall
+
+    def init(@call : CopyCall, @offset : i32) {}
+    def emit(code : Emitter, buffer : i32) { @call.emit(code, buffer, @offset); }
+
+}
+
+class ByteCopy extends TextCopy {
+    @source : i32
+    @size : i32
+
+    def init(@source : i32, @size : i32, @offset : i32) {}
+
+    def emit(code : Emitter, buffer : i32) {
+        dest = self.address(code, buffer);
+        out = code.out();
+        out << "\"mid.buffer_copy\"(%v${@source}, %v${dest}, %v${@size}) ";
+        out << ": (!ptr, !ptr, i64) -> ()\n";
+    }
+}

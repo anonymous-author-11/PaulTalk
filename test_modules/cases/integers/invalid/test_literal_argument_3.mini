@@ -1,0 +1,1 @@
+class Pick { def take(x : i8) {} def take(x : u8) {} } def f(p : Pick) { p.take(255); }

@@ -1,0 +1,75 @@
+import io, io.buffered_writer, text.output, array, queue_scheduler;
+
+values = [10, 11, 12, 13, 14];
+source = values.slice(1, 4).iterator();
+copied = Array[i32]{3};
+count = copied.writer().write_from(source, 2);
+next = source.next();
+IO.print(count == 2 and copied == [11, 12] and next is i32 and next == 13);
+copied.extend(copied);
+IO.print(copied == [11, 12, 11, 12]);
+
+grown = Array[i32]{1};
+taking output = BufferedWriter{grown.writer(), 4} {
+    output.write_from(values, 0);
+    output.write_from(values, 3);
+    IO.print(grown.is_empty());
+}
+IO.print(grown == [10, 11, 12]);
+
+bytes = Array[u8]{6};
+taking output = bytes.writer() into BufferedWriter {
+    output << "xabcdefz".bytes().slice(1, 7);
+}
+IO.print(bytes.size() == 6 and String.from_bytes(bytes) == "abcdef");
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+def copy_items() -> Array[Item] {
+    source = [Item{41}, Item{42}];
+    result = Array[Item]{2};
+    taking output = result.writer() into BufferedWriter { output.write_from(source); }
+    return result;
+}
+
+items = copy_items();
+IO.print(items.size() == 2 and items.[0].value() == 41 and items.[1].value() == 42);
+
+class ShortWriter extends Writer[u8] {
+    @output : Writer[u8]
+    @pause : bool
+    regions { $dest == @output$dest }
+
+    def init(@output : Writer[u8], @pause : bool) {}
+    def write(value : u8) { @output.write(value); }
+
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        if @pause { sched.yield(); }
+        if count > 2 { count = 2; }
+        return @output.transfer(source, start, count);
+    }
+}
+
+large = "0123456789".repeat(1000);
+bytes = Array[u8]{large.byte_length() + 9};
+taking output = BufferedWriter{ShortWriter{bytes.writer(), false}, 8} {
+    writer = TextWriter{output};
+    writer << "" << "a\0b" << "xdefy".slice_bytes(1, 4) << large << "end";
+}
+IO.print(String.from_bytes(bytes) == "a\0bdef${large}end");
+same = "ab";
+same.extend(same);
+IO.print(same == "abab");
+paused = Array[u8]{6};
+output = TextWriter{ShortWriter{paused.writer(), true}};
+taking queue = QueueScheduler{} {
+    begin output << large.slice_bytes(1, 7) with sched queue;
+    queue.run();
+}
+IO.print(String.from_bytes(paused) == "123456");

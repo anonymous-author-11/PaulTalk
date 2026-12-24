@@ -1,0 +1,29 @@
+import io;
+extern def argc() -> i32
+
+def pause(n : i32) yields i32 {
+    if n > 0 { pause(n - 1); }
+    else { yield(1); }
+}
+
+def count(n : i32) -> i32 yields i32 {
+    pause(n);
+    reply = yield(8);
+    if reply is not i32 { return -1; }
+    pause(n);
+    return reply;
+}
+
+co = Coroutine.new(count, argc() + 1);
+value = argc();
+IO.print(co.call());
+value = value + 10;
+IO.print(co.call());
+IO.print(value);
+value = value + 20;
+IO.print(co.call(77));
+IO.print(value);
+value = value + 30;
+co.call();
+IO.print(value);
+IO.print(co.result());

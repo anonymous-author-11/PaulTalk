@@ -1,0 +1,82 @@
+import net, ascii, array, io.records;
+
+no_export carriage_return;
+
+def carriage_return(byte : u8) -> bool { return byte == 13; }
+
+// HTTP lines require CRLF. Restrict field values to visible ASCII and tabs.
+def http_line(input : Reader[u8]) -> String {
+    bytes = Array[u8]{64};
+    end = input.read_until(bytes.writer(), carriage_return, 8192);
+    if end is Nil or input.required() != 10 { err.raise("Expected CRLF." into IOError); }
+    for byte in bytes {
+        if byte == 9 or (byte >= 32 and byte <= 126) { continue; }
+        err.raise("Invalid HTTP line." into IOError);
+    }
+    return String.from_bytes(bytes);
+} ~> no_alias
+
+class Header {
+    @name : String
+    @value : String
+    getters @name, @value
+
+    def init(line : String) {
+        parts = line.split_once(":");
+        if parts is Nil { err.raise("Invalid HTTP header." into IOError); }
+        @name = parts.first().to_string();
+        @value = parts.second().trim().to_string();
+        if @name.is_empty() { err.raise("Empty header name." into IOError); }
+        for byte in @name.bytes() {
+            if ASCII.is_alnum(byte) { continue; }
+            if "!#\$%&'*+-.^_`|~".bytes().contains(byte) { continue; }
+            err.raise("Invalid header name." into IOError);
+        }
+    } ~> no_alias
+    def contains(token : String) -> bool {
+        for part in @value.split(",") {
+            if part.trim().equals_ignore_ascii_case(token) { return true; }
+        }
+        return false;
+    } ~> no_alias
+}
+
+// Preserve duplicates in wire order. Only list-valued fields may be combined.
+class Headers {
+    @fields : Array[Header]
+
+    def init(input : Reader[u8]) {
+        @fields = [];
+        left = 32768;
+        while left > 0 {
+            line = http_line(input);
+            left = left - line.byte_length() - 2;
+            if line.is_empty() and left >= 0 { return; }
+            @fields.append(Header{line});
+        }
+        err.raise("HTTP headers exceed 32 KiB." into IOError);
+    } ~> no_alias
+
+    def find(name : String) -> String? {
+        found : String? = nil;
+        for field in @fields {
+            if not field.name().equals_ignore_ascii_case(name) { continue; }
+            if found is String { err.raise("Duplicate HTTP field." into IOError); }
+            found = field.value();
+        }
+        return found;
+    } ~> { ret holds @fields$elems }
+    def get(name : String) -> String {
+        value = self.find(name);
+        if value is Nil { return ""; }
+        return value;
+    } ~> { ret holds @fields$elems }
+
+    def has(name : String, token : String) -> bool {
+        for field in @fields {
+            if not field.name().equals_ignore_ascii_case(name) { continue; }
+            if field.contains(token) { return true; }
+        }
+        return false;
+    } ~> no_alias
+}

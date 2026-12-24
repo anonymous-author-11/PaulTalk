@@ -1,0 +1,12 @@
+import std;
+
+text = "电脑abc电脑";
+sub1 = String.from_bytes(text.bytes().slice(6, 9));
+IO.print(sub1);
+sub2 = String.from_bytes(text.bytes().[6..9]);
+IO.print(sub2);
+IO.print(String.from_bytes(text.bytes().slice_from(6)));
+IO.print(text.bytes().slice_from(-1).first());
+IO.print(text.bytes().slice_from(text.byte_length()).is_empty());
+first = text.bytes().[0];
+IO.print(first);

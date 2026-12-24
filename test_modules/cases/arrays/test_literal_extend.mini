@@ -1,0 +1,9 @@
+import array, io;
+
+def names() -> Array[String] {
+    result = ["one"];
+    result.extend(["two", "three"]);
+    return result;
+} ~> no_alias
+
+for name in names() { IO.print(name); }

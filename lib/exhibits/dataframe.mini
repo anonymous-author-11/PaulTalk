@@ -3,10 +3,10 @@ class DataFrame {
 	@columns : Array[Column]
 	@n_rows : i32
 
-	def Self.from_bytes_lossy(bytes : Iterable[i8]) -> Self {
+	def Self.from_bytes_lossy(bytes : Iterable[u8]) -> Self {
 		// decode from raw bytes or whatever
 	}
-	def Self.from_bytes(bytes : Iterable[i8]) -> Self yields DecodingError {
+	def Self.from_bytes(bytes : Iterable[u8]) -> Self yields DecodingError {
 		// decode from raw bytes or whatever
 	}
 	def Self.from_file(file : File) -> Self {

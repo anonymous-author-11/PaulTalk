@@ -1,0 +1,41 @@
+import handlers.program, routines.body;
+
+def entry_point(scope : ModuleReader, tree : Syntax, symbol : String?) -> ProgramEntry? {
+    root = scope.tree(tree, "program");
+    body = program_statements(scope, root);
+    if symbol is Nil and body.is_empty() { return nil; }
+    reader = RoutineReader{scope, program_signature(), nil};
+    reader.start_program();
+    error = default_handler(reader, external_class("ErrHandler", "lib.exception"));
+    blocking = default_handler(reader, external_class("BlockingScheduler", "lib.scheduler"));
+    main = BodyReader{reader}.program(root, body);
+    if symbol is Nil { return nil; }
+    return ProgramEntry{symbol, [error, blocking], main};
+}
+
+def program_signature() -> Signature {
+    return Signature{"@\"program_body\"", "program_body", [] of Variable, ValueType{0}};
+}
+
+def program_statements(scope : ModuleReader, root : Tree) -> Nodes {
+    stmts = scope.statements(root.children().[1]);
+    body = Array[Syntax]{stmts.size()};
+    for stmt in stmts {
+        if stmt is Tree and module_declaration(stmt.label()) { continue; }
+        body.append(stmt);
+    }
+    return body;
+}
+
+def module_declaration(label : Text) -> bool {
+    return label == "import" or label == "no_export" or label == "export" or label == "alias"
+        or label == "class_statement" or label == "extern_statement"
+        or label == "function_statement";
+}
+
+def default_handler(reader : RoutineReader, typ : NamedType) -> DefaultHandler {
+    calls = reader.class_calls();
+    value = calls.allocate(typ, calls.init_slot(typ, 0), [] of Argument);
+    terminal = not CaptureOwner{}.resumable(reader.module(), typ);
+    return DefaultHandler{value, terminal};
+}

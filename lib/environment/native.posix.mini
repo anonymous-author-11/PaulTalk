@@ -3,10 +3,10 @@ import error;
 no_export error;
 no_export getenv, setenv, unsetenv, ptalk_errno;
 
-extern def getenv(name : Buffer[i8]) -> Buffer[i8] ~> no_alias
-extern def setenv(name : Buffer[i8], value : Buffer[i8], overwrite : i32) -> i32 ~> no_alias
-extern def unsetenv(name : Buffer[i8]) -> i32 ~> no_alias
-extern def ptalk_errno() -> i32 ~> no_alias
+extern def getenv(name : Buffer[u8]) -> Buffer[u8]
+extern def setenv(name : Buffer[u8], value : Buffer[u8], overwrite : i32) -> i32
+extern def unsetenv(name : Buffer[u8]) -> i32
+extern def ptalk_errno() -> i32
 
 def env_get(name : String) -> String? {
     value = getenv(name.c_string());
@@ -22,4 +22,4 @@ def env_set(name : String, value : String) -> i32 {
 def env_unset(name : String) -> i32 {
     if unsetenv(name.c_string()) == 0 { return 0; }
     return ptalk_errno();
-} ~> no_alias
+}

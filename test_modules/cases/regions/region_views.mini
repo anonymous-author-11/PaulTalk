@@ -1,0 +1,86 @@
+import std;
+
+class Forward[T] {
+    def Self.copy(out : Writer[T], source : Iterator[T]) {
+        out.write_from(source);
+    } ~> { out$dest holds source$nxt }
+
+    def Self.indirect(out : Writer[T], source : Iterator[T]) {
+        copy = (target : Writer[T], input : Iterator[T]) => { target.write_from(input); };
+        copy.call(out, source);
+    } ~> { out$dest holds source$nxt }
+}
+
+def copy(out : Array[u8], source : String) {
+    Forward[u8].copy(out.writer(), source.bytes().iterator());
+    Forward[u8].indirect(out.writer(), source.bytes().iterator());
+} ~> no_alias
+
+class Shared[T, U] {
+    $elems : Region[T]
+    @a : Array[T]
+    @b : Array[U]
+    regions { $elems == @a == @b }
+    getter @b
+
+    def init(@a : Array[T], @b : Array[U]) {}
+    def read(source : Iterator[T]) {} ~> { $elems holds source$nxt }
+
+}
+
+class Choice[T, U] {
+    $elems : Region[T | U]
+
+    def init() {}
+    def read(source : Buffer[u8]) {} ~> { $elems holds source }
+
+}
+
+class Item { def init() {} }
+class Held[T] where T <: Item {
+    $elems : Region[T]
+    @buffer : Buffer[Item]
+    regions { $elems == @buffer }
+
+    def init() { @buffer = Buffer{1}; }
+    def retain(value : Item) { @buffer.[0] = value; } ~> { $elems holds value }
+
+}
+
+def choice(out : Choice[u8, i32], source : Buffer[u8]) { out.read(source); } ~> no_alias
+
+def mixed(out : Shared[u8, String], source : Iterator[u8]) { out.read(source); } ~> no_alias
+
+def words() -> Array[String] {
+    shared = Shared{[] of u8, ["kept"]};
+    mixed(shared, ([1] of u8).iterator());
+    return shared.b();
+} ~> no_alias
+
+def references() -> Array[String] {
+    source = ["reference"];
+    target = Array[String]{};
+    Forward[String].indirect(target.writer(), source.iterator());
+    return target;
+} ~> no_alias
+
+class Memory extends Writer[u8] {
+    @buffer : Buffer[u8]
+    regions { $dest == @buffer }
+
+    def init() { @buffer = Buffer{1}; }
+    def write(value : u8) { @buffer.[0] = value; }
+    def read() -> u8 { return @buffer.[0]; }
+
+}
+
+def memory() -> Writer[u8] { return Memory{}; } ~> no_alias
+
+text = Array[u8]{10};
+copy(text, "bytes");
+IO.print(String.from_bytes(text));
+IO.print(words().[0]);
+IO.print(references().[0]);
+out = memory();
+out.write(42);
+if out is Memory { IO.print(out.read() as i32); }

@@ -1,0 +1,69 @@
+import buffers;
+import indexed;
+import list;
+import stack;
+
+// Relevant parts of the existing Array; unrelated collection operations are omitted.
+class Array[T] extends IndexedStore[T], Stack[T] {
+    @buffer : Buffer[T]
+    @size : i32
+    @capacity : i32
+
+    regions { $elems == @buffer }
+
+    def init(@capacity : i32) {
+        if @capacity < 1 { @capacity = 1; }
+        @buffer = Buffer.new(@capacity);
+        @size = 0;
+    }
+
+    getters @size, @capacity
+
+    def get_unchecked(index : i32) -> T { return @buffer.[index]; }
+    def put_unchecked(index : i32, value : T) { @buffer.[index] = value; }
+
+    // Offer the current storage without returning a raw buffer to the caller.
+    def transfer_to(output : Writer[T], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, @size - start);
+        if count <= 0 { return 0; }
+        source = BufferIterator{@buffer, start, start + count};
+        return source.transfer_to(output, count);
+    }
+
+    def append(value : T) -> Self {
+        self.reserve_extra(1);
+        @buffer.[@size] = value;
+        @size = @size + 1;
+        return self;
+    }
+
+    // Specialize List's block extension: grow once, then copy directly into the array.
+    def extend(source : Buffer[T], start : i32, count : i32) -> Self {
+        self.reserve_extra(count);
+        for i in 0..count { @buffer.[@size + i] = source.[start + i]; }
+        @size = @size + count;
+        return self;
+    }
+
+    def extend(source : Collection[T]) -> Self {
+        count = source.size();
+        self.reserve(@size + count);
+        // Bound the transfer before writing, including when extending the array with itself.
+        self.writer().write_from(source.iterator(), count);
+        return self;
+    }
+
+    def reserve_extra(count : i32) {
+        required = @size + count;
+        if required <= @capacity { return; }
+        self.reserve(Math.max(required, @capacity * 2));
+    }
+
+    def reserve(capacity : i32) {
+        if capacity <= @capacity { return; }
+        old = @buffer;
+        @buffer = Buffer.new(capacity);
+        for i in 0..@size { @buffer.[i] = old.[i]; }
+        @capacity = capacity;
+    }
+}

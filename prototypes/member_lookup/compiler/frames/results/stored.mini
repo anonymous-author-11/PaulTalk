@@ -1,0 +1,497 @@
+import calls.members;
+import frames.results.paths;
+import frames.borrowed;
+import frames.results.nullable;
+
+// Only a method reached through a stored getter's view needs this entry.
+// Calls through the method's own declaration retain its own result contract.
+def bind_getter_entries(scope : ModuleReader, cls : ClassDef) {
+    for table in cls.bases() {
+        views = scope.specialization(cls.typ()).views();
+        owner = views.[table.symbol()].typ();
+        for (i, fn) in table.methods().enumerate() {
+            if fn is FieldGetter or fn.is_abstract() { continue; }
+            declared = table.declarations().[i];
+            if declared is not FieldGetter { continue; }
+            field = scope.types().field(owner, "@${declared.name()}");
+            typ = field.payload();
+            if typ.is_value() { continue; }
+            cls.getter_entry(table.symbol(), fn, GetterFrame{field});
+        }
+    }
+}
+
+// A stored getter has no method type parameters. Its context carries the declared
+// result descriptor, or null when the caller supplies its own output table.
+class GetterFrame extends ResultFrame {
+    @field : FieldAccess
+
+    def init(@field : FieldAccess) {}
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        out = code.out();
+        out << "%zero = llvm.mlir.zero : !ptr\n";
+        out << "%supplied = llvm.icmp \"eq\" %ctx, %zero : !ptr\n";
+        group = code.next_value();
+        out << "%v${group} = scf.if %supplied -> (!ptr) {\n";
+        out << "%out_group = \"mid.region_output\"() : () -> !ptr\n";
+        out << "scf.yield %out_group : !ptr\n} else {\n";
+        object = @field.load(code, wrapped_value(code, receiver));
+        out << "%width = \"mid.region_size\"(%ctx) {base = 0 : i64, minimum = 1 : i64}";
+        out << " : (!ptr) -> i64\n%twice = arith.addi %width, %width : i64\n";
+        out << "%table = \"mid.region_group\"(%width) : (i64) -> !ptr\n";
+        out << "%cells = \"mid.region_group\"(%twice) : (i64) -> !ptr\n";
+        out << "llvm.call @ProjectStored(%ctx, %v${object}, %table, %cells)";
+        out << " : (!ptr, !ptr, !ptr, !ptr) -> ()\n";
+        out << "scf.yield %table : !ptr\n}\n";
+        return install_output(code, group);
+    }
+}
+
+
+class StoredFrame extends ResultFrame {
+    @fields : Array[FieldAccess]
+    @slots : Array[StoredRegion]
+
+    def init(@fields : Array[FieldAccess], @slots : Array[StoredRegion]) {}
+
+    def uses_receiver_storage() -> Bool { return true; }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        object = wrapped_value(code, receiver);
+        for field in @fields { object = field.load(code, object); }
+        cells = Array[i32]{@slots.size()};
+        for slot in @slots { cells.append(slot.emit(code, object)); }
+        return install_cells(code, cells);
+    }
+}
+
+def stored_frame(scope : ModuleReader, path : Array[FieldAccess], typ : NamedType) -> ResultFrame {
+    paths = scope.output_paths(typ);
+    layout = scope.types().storage(typ, paths);
+    cells = Array[StoredRegion]{paths.size()};
+    guarded = not path.is_empty() and path.[-1].nullable() and paths.size() > 1;
+    for i in 0..layout.sources().size() {
+        cell = layout.sources().get_unchecked(i);
+        if cell is Nil { guarded = true; }
+        if cell is StoredRegion { cells.append(cell); }
+        if cell is StoredRegion { guarded = guarded or cell.guarded(); }
+    }
+    if guarded {
+        scope.require_vtable("nil_typ");
+        return NullableFieldFrame{path, layout.sources(), layout.groups()};
+    }
+    return StoredFrame{path, cells};
+}
+
+def stored_groups(scope : ModuleReader, typ : NamedType, paths : Indexed[String]) -> RegionGroups {
+    return scope.types().storage(typ, paths).groups();
+}
+
+def uniform_field(scope : ModuleReader, typ : NamedType, field : String) -> Bool {
+    shape = scope.specialization(typ).shape();
+    if not shape.fixed() { return false; }
+    paths = shape.paths();
+    index = paths.index_of(field);
+    if index is Nil { return false; }
+    groups = stored_groups(scope, typ, paths);
+    root = groups.root(index);
+    for (i, path) in paths.enumerate() {
+        if path.starts_with("${field}.") and groups.root(i) != root { return false; }
+    }
+    return true;
+}
+
+def retained_frame(scope : ModuleReader, owner : NamedType, region : String) -> ResultFrame {
+    return RetainedFrame{stored_region(scope, owner, ".${region}")};
+}
+
+// Reuse the existing handle of a receiver region when replacing its backing
+// buffer or placing a newly yielded element into that region.
+class ReceiverStorage extends Destination {
+    @stored : StoredRegion
+
+    def init(@stored : StoredRegion) {}
+    def outlives_loop() -> Bool { return true; }
+
+    def replaces(field : String) -> Bool {
+        steps = @stored.steps();
+        if steps.size() != 1 or @stored.region() is not Nil { return false; }
+        return steps.[0].name() == field_spelling(field);
+    }
+
+    def receiver(code : Emitter) -> i32 {
+        object = code.next_value();
+        code.out() << "%v${object} = llvm.getelementptr %self[0] : (!ptr) -> !ptr, i8\n";
+        return object;
+    }
+
+    def region(code : Emitter) -> i32 { return @stored.handle(code, self.receiver(code)); }
+
+}
+
+// Replacing a field preserves the old object's allocation destinations. Its
+// backing buffer can have a different lifetime from the object itself.
+class FieldStorage extends ReceiverStorage {
+    @slots : Array[StoredRegion]
+
+    def init(@stored : StoredRegion, @slots : Array[StoredRegion]) {}
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        return @slots.[index].handle(code, self.receiver(code));
+    }
+    def group(code : Emitter) -> i32? {
+        cells = Array[i32]{@slots.size()};
+        receiver = self.receiver(code);
+        for slot in @slots { cells.append(region_cell(code, slot.handle(code, receiver))); }
+        return cell_table(code, cells);
+    }
+}
+
+def replaced_field(m : ModuleReader, cls : NamedType, key : String, t : NamedType) -> FieldStorage {
+    root = ".${field_spelling(key)}";
+    paths = m.output_paths(t);
+    slots = Array[StoredRegion]{paths.size()};
+    for path in paths { slots.append(stored_region(m, cls, "${root}${path}")); }
+    return FieldStorage{stored_region(m, cls, root), slots};
+}
+
+def empty_replacement(scope : ModuleReader, typ : NamedType, node : Syntax) -> Bool {
+    if node is not Tree { return false; }
+    if node.label() == "array" {
+        items = node.children().[1];
+        base = scope.named_type(node, "Array", 1, [] of String);
+        if typ.symbol() != base.symbol() { return false; }
+        return items is Tree and items.label() == "no_expressions";
+    }
+    if node.label() != "construct" { return false; }
+    head = scope.inner(node.children().[0]);
+    args = node.children().[2];
+    if args is not Tree or args.label() != "no_expressions" { return false; }
+    if head is not Token or head.text() != typ.name() { return false; }
+    if scope.class_head(head).symbol() != typ.symbol() { return false; }
+    members = scope.selectors(typ);
+    if members.has("Self.new", 0) or not members.has("init", 0) { return false; }
+    lookup = MemberLookup{scope, typ};
+    return lookup.private_initializer(lookup.select(members, "init", 0).slot().signature());
+}
+
+class ObjectStorage extends Destination {
+    @object : Expr
+    @stored : StoredRegion
+
+    def init(@object : Expr, @stored : StoredRegion) {}
+
+    def region(code : Emitter) -> i32 {
+        return @stored.handle(code, wrapped_value(code, @object.emit(code)));
+    }
+}
+
+class RetainedFrame extends ResultFrame {
+    @source : StoredRegion
+
+    def init(@source : StoredRegion) {}
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        handle = @source.handle(code, wrapped_value(code, receiver), 0);
+        return install_output(code, uniform_group(code, handle));
+    }
+}
+
+def fields_at(scope : ModuleReader, owner : NamedType, path : String) -> Array[FieldAccess] {
+    fields = [] of FieldAccess;
+    typ = owner;
+    for part in path.slice_bytes_from(1).split(".") {
+        if not fields.is_empty() and fields.[-1].nullable() {
+            err.raise("Cannot project through a nullable field.");
+        }
+        field = scope.types().field(typ, "@${part}");
+        payload = field.payload();
+        if payload is not NamedType { err.raise("Expected an object field in '${path}'."); }
+        typ = payload;
+        fields.append(field);
+    }
+    return fields;
+}
+
+def stored_region(scope : ModuleReader, typ : NamedType, path : String) -> StoredRegion {
+    paths = scope.specialization(typ).fields().projections();
+    saved = paths.get(path);
+    if saved is StoredRegion {
+        for step in saved.steps() { scope.require_vtable(step.owner().symbol()); }
+        access = saved.region();
+        if access is RegionGetter { scope.require_vtable(access.owner()); }
+        return saved;
+    }
+    steps = [] of FieldAccess;
+    region : RegionGetter? = nil;
+    buffer = false;
+    terminal = false;
+    for piece in path.split(".") {
+        if piece.byte_length() == 0 { continue; }
+        if region is RegionGetter or terminal { err.raise("No object for projection '${path}'."); }
+        name = piece.to_string();
+        if name.starts_with("$") {
+            region = scope.types().region(typ, name);
+            continue;
+        }
+        step = scope.types().field(typ, "@${name}");
+        steps.append(step);
+        child = step.payload();
+        if child is NamedType { typ = child; }
+        if child is NamedType { continue; }
+        buffer = child is BufferType;
+        terminal = buffer or child is CoroType or child is UnionType;
+        if not terminal { err.raise("Cannot project '${path}' through field '${name}'."); }
+    }
+    stored = StoredRegion{steps, region, buffer};
+    paths.[path] = stored;
+    return stored;
+}
+
+def view_slots(scope : ModuleReader, typ : NamedType, region : String) -> Array[Bool] {
+    paths = scope.output_paths(typ);
+    slot = paths.index_of(".${region}");
+    if slot is Nil { err.raise("Unknown result region '${region}'."); }
+    groups = scope.specialization(typ).groups();
+    bound = Array[Bool]{paths.size()};
+    name = groups.root(slot);
+    for i in 0..paths.size() { bound.append(groups.root(i) == name); }
+    return bound;
+}
+
+// For a view with ret.field == self, its root comes from the caller and the
+// projected field and its descendants use the receiver's actual storage.
+class ViewFrame extends ResultFrame {
+    @slots : Array[StoredRegion?]
+    @dest : Destination?
+
+    def init(@slots : Array[StoredRegion?], @dest : Destination?) {}
+    def supplies(path : String) -> Bool { return true; }
+    def supplies_root() -> Bool { return @slots.get_unchecked(0) is Nil; }
+
+    def root_destination() -> Destination? {
+        if self.supplies_root() { return @dest; }
+        return nil;
+    }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        return self.install_at(code, receiver, @dest);
+    }
+
+    def install_at(code : Emitter, receiver : i32, dest : Destination?) -> i32 {
+        ptr = wrapped_value(code, receiver);
+        cells = Array[i32]{@slots.size()};
+        group = 0;
+        if dest is Destination { group = output_group(code, dest); }
+        // Nil selects the caller's cell. It is a valid slot even in the middle of the frame.
+        for i in 0..@slots.size() {
+            slot = @slots.get_unchecked(i);
+            if slot is StoredRegion { cells.append(slot.emit(code, ptr)); }
+            else { cells.append(output_cell(code, group, i)); }
+        }
+        return install_cells(code, cells);
+    }
+}
+
+// Copy the caller's complete table, then replace the fixed slots supplied by the receiver.
+class DynamicViewFrame extends ViewFrame {
+    @descriptor : Descriptor
+    @offsets : Map[i32, RegionWidth]
+
+    def init(@slots : Array[StoredRegion?], @dest : Destination?, @descriptor : Descriptor) {
+        @offsets = SwissMap{};
+    }
+
+    def offset(i : i32, width : RegionWidth) { @offsets.[i] = width; }
+
+    def install_at(code : Emitter, receiver : i32, dest : Destination?) -> i32 {
+        if dest is Nil { err.raise("Missing destination for a variable-width view."); }
+        desc = @descriptor.emit(code);
+        width = code.next_value();
+        zero = code.next_value();
+        out = code.out();
+        out << "%v${width} = \"mid.region_size\"(%v${desc}) {base = 0 : i64, minimum = 1 : i64}";
+        out << " : (!ptr) -> i64\n%v${zero} = arith.constant 0 : i64\n";
+        table = region_table(code, width);
+        copy_cells(code, table, zero, output_group(code, dest), width);
+        ptr = wrapped_value(code, receiver);
+        for (i, slot) in @slots.enumerate() {
+            if slot is Nil { continue; }
+            put_cell(code, table, self.index(code, i), slot.emit(code, ptr));
+        }
+        return install_output(code, table);
+    }
+    def index(code : Emitter, i : i32) -> i32 {
+        offset = @offsets.get(i);
+        if offset is RegionWidth { return offset.emit(code); }
+        index = code.next_value();
+        code.out() << "%v${index} = arith.constant ${i} : i64\n";
+        return index;
+    }
+}
+
+class ViewRegions {
+    @scope : ModuleReader
+    @result : NamedType
+    @receiver : NamedType
+    @stored : Map[i32, String]
+    @groups : RegionGroups?
+
+    def init(@scope : ModuleReader, @result : NamedType, @receiver : NamedType) {
+        @stored = SwissMap{};
+    }
+
+    def frame(field : String, source : String, dest : Destination?) -> ViewFrame {
+        self.bind(field, source, false);
+        return self.finish(dest);
+    }
+    def relations(r : SyntaxReader, terms : Nodes) -> Bool {
+        matched = false;
+        rules = [] of RegionRelation;
+        for item in terms {
+            if item is not Tree or not mentions(item, "ret") { continue; }
+            if item.label() == "holds" or item.label() == "many_hold" { continue; }
+            if item.label() == "alias_group" { continue; }
+            self.result_equations(r, item, rules);
+            matched = true;
+        }
+        for edge in rules { self.equality(edge); }
+        for item in terms {
+            if item is not Tree or item.label() != "alias_group" { continue; }
+            if not mentions(item, "ret") { continue; }
+            self.shared(r, item);
+            matched = true;
+        }
+        return matched;
+    }
+    def result_equations(r : SyntaxReader, expr : Tree, rules : RegionRules) {
+        paths = equal_paths(r, expr);
+        for i in 1..paths.size() {
+            edge = region_equality(r, paths.[i - 1], paths.[i]);
+            if not self.join_results(edge) { rules.append(edge); }
+        }
+    }
+    def join_results(edge : RegionRelation) -> Bool {
+        if not edge.left().starts_with("ret.") or not edge.right().starts_with("ret.") {
+            return false;
+        }
+        paths = @scope.output_paths(@result);
+        a = edge.left().remove_prefix("ret").to_string();
+        b = edge.right().remove_prefix("ret").to_string();
+        if not paths.contains(a) or not paths.contains(b) {
+            err.raise("A result equation refers to a hidden region.");
+        }
+        groups = @groups;
+        if groups is Nil { groups = stored_groups(@scope, @result, paths).copy(); }
+        groups.join(a, b);
+        @groups = groups;
+        return true;
+    }
+    def equality(edge : RegionRelation) {
+        view = method_projection(edge);
+        if view is Projection { self.project(view, false); }
+        else { err.raise("No receiver projection for '${edge.left()} == ${edge.right()}'."); }
+    }
+    def project(view : Projection, shared : Bool) {
+        source = view.source();
+        if not source.is_empty() { source = ".${source}"; }
+        self.bind(".${view.result()}", source, shared);
+    }
+    def shared(r : SyntaxReader, item : Tree) {
+        paths = region_side(r, item.children().[1]);
+        for path in paths {
+            if not path.starts_with("ret.") { continue; }
+            if not self.share(path, paths) { r.fail(item, "Missing backing for a shared result."); }
+        }
+    }
+    def share(path : String, paths : Array[String]) -> Bool {
+        supplied = false;
+        for other in paths {
+            view = project_receiver(path, other);
+            if view is not Projection { continue; }
+            self.project(view, true);
+            supplied = true;
+        }
+        return supplied;
+    }
+    def groups(paths : Paths) -> RegionGroups {
+        groups = @groups;
+        if groups is RegionGroups { return groups; }
+        return stored_groups(@scope, @result, paths);
+    }
+    def bind(field : String, source : String, shared : Bool) {
+        shape = @scope.specialization(@result).shape();
+        paths = shape.paths();
+        // A concrete override can name fields hidden in this caller's result view.
+        if not paths.contains(field) { return; }
+        groups = self.groups(paths);
+        prefix = "${field}.";
+        if shape.expands(field) { err.raise("Variable-width binding."); }
+        for (i, path) in paths.enumerate() {
+            if path != field and not path.starts_with(prefix) { continue; }
+            suffix = "${source}${path.remove_prefix(field)}";
+            if shared { suffix = source; }
+            key = groups.root(i);
+            previous = @stored.get(key);
+            if previous is String { self.check_sources(previous, suffix); }
+            else { @stored.[key] = suffix; }
+        }
+    }
+    def finish(dest : Destination?) -> ViewFrame {
+        shape = @scope.specialization(@result).shape();
+        paths = shape.paths();
+        groups = self.groups(paths);
+        original = stored_groups(@scope, @result, paths);
+        slots = Array[StoredRegion?]{paths.size()};
+        for i in 0..paths.size() {
+            suffix = @stored.get(groups.root(i));
+            merged = original.root(i) != original.root(groups.root(i));
+            if suffix is Nil and merged { err.raise("A shared result needs one destination."); }
+            cell : StoredRegion? = nil;
+            if suffix is String { cell = self.source_slot(suffix); }
+            if suffix is Nil and dest is Nil { cell = self.root_slot(paths.[i]); }
+            slots.append(cell);
+        }
+        if shape.fixed() { return ViewFrame{slots, dest}; }
+        frame = DynamicViewFrame{slots, dest, @scope.descriptor(@result)};
+        for (i, path) in paths.enumerate() {
+            if slots.get_unchecked(i) is Nil { continue; }
+            if shape.parameters_before(path).is_empty() { continue; }
+            frame.offset(i, @scope.types().region_width(shape, path));
+        }
+        return frame;
+    }
+    def source_slot(path : String) -> StoredRegion {
+        end = path.last_index_of(".");
+        nested = end is i32 and path.slice_bytes(0, end).contains(".$");
+        if not nested { return stored_region(@scope, @receiver, path); }
+        paths = @scope.output_paths(@receiver);
+        index = paths.index_of(path);
+        if index is Nil { err.raise("Unknown receiver region '${path}'."); }
+        groups = stored_groups(@scope, @receiver, paths);
+        for (i, candidate) in paths.enumerate() {
+            if groups.root(i) != groups.root(index) { continue; }
+            dot = candidate.last_index_of(".");
+            if dot is i32 and candidate.slice_bytes(0, dot).contains(".$") { continue; }
+            return stored_region(@scope, @receiver, candidate);
+        }
+        err.raise("No stored input region for '${path}' on ${@receiver.name()}.");
+    }
+    def check_sources(left : String, right : String) {
+        if left == right { return; }
+        paths = @scope.output_paths(@receiver);
+        a = paths.index_of(left);
+        b = paths.index_of(right);
+        if a is i32 and b is i32 {
+            groups = stored_groups(@scope, @receiver, paths);
+            if groups.root(a) == groups.root(b) { return; }
+        }
+        err.raise("The view would equate distinct receiver regions '${left}' and '${right}'.");
+    }
+    def root_slot(path : String) -> StoredRegion {
+        if not path.is_empty() { err.raise("Missing destination for view region '${path}'."); }
+        // The view holds its receiver, so this storage outlives a temporary view.
+        return stored_region(@scope, @receiver, "");
+    }
+}

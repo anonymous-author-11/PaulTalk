@@ -1,0 +1,76 @@
+import io;
+
+extern def check_regions(stage : i32) ~> no_alias
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+
+class Packet {
+    @data : Buffer[i32]
+
+    def init(value : i32) {
+        @data = Buffer{262144};
+        @data.[0] = value;
+    }
+
+    def value() -> i32 { return checked_read(@data); }
+
+}
+
+class Envelope {
+    @packet : Packet
+
+    def init(@packet : Packet) {}
+    def value() -> i32 { return @packet.value(); }
+
+}
+
+// The view borrows its reader but owns its payload.
+class View {
+    @reader : Reader
+    @payload : Packet
+
+    def init(@reader : Reader, value : i32) { @payload = Packet{value}; }
+    def value() -> i32 { return @payload.value() + @reader.offset(); }
+
+}
+
+class Reader {
+    @offset : i32
+    getter @offset
+
+    def init(@offset : i32) {}
+    def view(n : i32) -> View { return View{self, n}; } ~> { ret.reader == self }
+
+    def total(count : i32) -> i32 {
+        sum = 0;
+        for i in 0..count {
+            envelope = Envelope{Packet{i}};
+            value = envelope.value();
+            check_regions(2);
+            view = self.view(value);
+            sum = sum + view.value();
+            check_regions(3);
+        }
+        return sum;
+    }
+}
+
+def replace() -> Packet {
+    packet = Packet{40};
+    copy = packet;
+    value = copy.value();
+    check_regions(1);
+    packet = Packet{value + 2};
+    return packet;
+} ~> no_alias
+
+def original() -> Packet {
+    packet = Packet{43};
+    saved = packet;
+    packet = Packet{5};
+    IO.print(packet.value());
+    return saved;
+} ~> no_alias
+
+IO.print(replace().value());
+IO.print(Reader{1}.total(3));
+IO.print(original().value());

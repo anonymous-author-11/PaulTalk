@@ -1,0 +1,8 @@
+class Example {
+    @name : String
+    getter @nmae
+
+    def load() -> UnknownResult { return nil; }
+    def save(input : UnknownInput) {}
+
+}

@@ -1,0 +1,343 @@
+import handlers.installation;
+import handlers.job;
+import frames.results.sources;
+
+def capture_type() -> String {
+    return "!llvm.struct<(i1, ptr, ptr, ptr, i64, struct<(ptr, ptr, ptr)>)>";
+}
+
+def capture_api() -> Array[Signature] {
+    ptr = PointerType{0};
+    flag = ValueType{1};
+    word = ValueType{64};
+    none = ValueType{0};
+    env = NativeType{"environment", "environment", "!llvm.struct<(ptr, ptr, ptr)>"};
+    entry = NativeType{"capture", "capture", capture_type()};
+    boxed = NativeType{"input", "input", erased_ir()};
+    api = abort_api();
+    api.append(runtime_function("EffectOwner", [ptr] of ValueType, ptr));
+    api.append(runtime_function("EffectCreate", [ptr, ptr] of ValueType, ptr));
+    api.append(runtime_function("BorrowScope", [ptr] of ValueType, flag));
+    api.append(runtime_function("BorrowBinding", [ptr] of ValueType, flag));
+    api.append(runtime_function("EffectCapture", [ptr, ptr, ptr, ptr, flag] of ValueType, entry));
+    api.append(runtime_function("EffectReturned", [ptr, ptr, env, flag] of ValueType, none));
+    api.append(runtime_function("EffectContinue", [ptr, word, ptr, ptr, ptr] of ValueType, none));
+    api.append(runtime_function("EffectInput", [] of ValueType, boxed));
+    inline = runtime_function("EffectInline", [ptr] of ValueType, flag);
+    api.append(NativeSignature{inline.symbol(), inline.name(), inline.params(), flag});
+    local = runtime_function("EffectInlineAt", [ptr] of ValueType, flag);
+    api.append(NativeSignature{local.symbol(), local.name(), local.params(), flag});
+    return api;
+}
+
+class CaptureSite {
+    @name : String
+    @type : CoroType
+    @descriptor : Descriptor
+    @retains : Bool
+    @sources : ReturnSources?
+    @storage : Destination?
+    @origin : String?
+    getters @name, @type, @descriptor, @retains, @origin
+    setter @origin
+
+    def init(@name : String, @type : CoroType, @descriptor : Descriptor, @retains : Bool) {}
+
+    def receive(sources : ReturnSources, storage : Destination) {
+        (@sources, @storage) = (sources, storage);
+    } ~> { @sources == sources, @storage == storage }
+    def handles(code : Emitter, receiver : i32, args : Operands, slot : MethodSlot) -> Array[i32] {
+        (sources, storage) = (@sources, @storage);
+        if sources is Nil or storage is Nil { return [] of i32; }
+        values = args.values();
+        cells = Array[i32]{sources.size()};
+        for i in 0..sources.size() {
+            source = sources.get(i);
+            if source is ReturnSource { cells.append(source.handle(code, receiver, values, slot)); }
+            else { cells.append(storage.region_at(code, i)); }
+        }
+        return cells;
+    }
+}
+
+class Suspension extends Expr {
+    @site : CaptureSite
+    @handler : HandlerValue
+    @slot : MethodSlot
+    @args : CallArgs
+    getters @site, @handler, @slot
+
+    def init(@site : CaptureSite, @handler : HandlerValue, @slot : MethodSlot, @args : CallArgs) {}
+    def name() -> String { return @site.name(); }
+    def region_path() -> String? { return @site.origin(); }
+
+    def typ() -> ValueType {
+        input = @site.type().input_type();
+        if input is ValueType { return input; }
+        return ValueType{0};
+    }
+    def width() -> i32 {
+        input = @site.type().input_type();
+        if input is ValueType { return input.width(); }
+        return 0;
+    }
+
+    def emit(code : Emitter) -> i32 {
+        args = Operands{code, @slot, @args};
+        for val in @args {
+            if val is TemporaryArgument { err.raise("Temporary input to a suspending handler."); }
+        }
+        inputs = CaptureInputs{code, self, args};
+        binding = inputs.binding();
+        out = code.out();
+        id = code.next_value();
+        body = CaptureFunction{self, inputs, args, code};
+        out.functions().append(body);
+        self.check_frame(code, binding, id);
+        out << "scf.if %inline${id} {\n";
+        body.call(out, false);
+        out << "} else {\n";
+        body.call(out, true);
+        out << "}\n";
+        typ = self.typ();
+        if typ.is_void() { return 0; }
+        boxed = code.next_value();
+        out << "%v${boxed} = func.call @EffectInput() : () -> ${erased_ir()}\n";
+        slot = GenericSlot{Signature{"", "", [] of Variable, typ}, 0, [] of Bool, true};
+        return slot.unpack(code, wrap_operand(code, boxed, erased_ir()));
+    }
+    def check_frame(code : Emitter, binding : i32, id : i32) {
+        frame = code.frame();
+        owner : i32? = nil;
+        if frame is HandlerFrame { owner = frame.owner_frame(@handler.effect().name()); }
+        if owner is i32 {
+            code.out() << "%inline${id} = llvm.call @EffectInlineAt(%v${owner}) : (!ptr) -> i1\n";
+            return;
+        }
+        code.out() << "%inline${id} = llvm.call @EffectInline(%v${binding}) : (!ptr) -> i1\n";
+    }
+    def publish(code : Emitter, args : Operands) -> Array[i32] {
+        addresses = Array[i32]{@args.size()};
+        for (i, arg) in @args.enumerate() {
+            if arg is not Expr { err.raise("Unplaced handler argument."); }
+            typ = arg.typ();
+            if typ.is_value() or typ is CoroType { continue; }
+            abi = @slot.argument_ir(i);
+            raw = args.values().[i];
+            id = self.input_address(code, typ, raw, abi);
+            code.out() << "llvm.call @EffectPublish(%v${id}) : (!ptr) -> ()\n";
+            addresses.append(id);
+        }
+        return addresses;
+    }
+    def input_address(code : Emitter, typ : ValueType, raw : i32, abi : String) -> i32 {
+        if abi != typ.ir_type() {
+            object = typ is NamedType or typ is BufferType;
+            packed = object and abi == erased_ir();
+            if not packed { err.raise("Unsupported erased handler argument."); }
+            ptr = wrap_operand(code, raw, abi);
+            if typ is BufferType { ptr = unbox_value(code, ptr, typ, abi); }
+            abi = typ.ir_type();
+            raw = unwrap_operand(code, ptr, abi);
+        }
+        if typ is not NamedType and typ is not BufferType { return wrap_operand(code, raw, abi); }
+        slot = 0;
+        if typ is NamedType { slot = 1; }
+        id = code.next_value();
+        code.out() << "%v${id} = llvm.extractvalue %v${raw}[${slot}] : ${abi}\n";
+        return id;
+    }
+    def borrowing(code : Emitter, binding : i32, handlers : Array[i32]) -> i32 {
+        id = code.next_value();
+        out = code.out();
+        for arg in @args {
+            if arg is not Expr or arg.typ().is_value() { continue; }
+            out << "%v${id} = arith.constant true\n";
+            return id;
+        }
+        frame = code.frame();
+        if frame is HandlerFrame and frame.at_boundary(@handler.effect().name()) {
+            out.flag("%v${id}", false);
+        }
+        else { out << "%v${id} = func.call @BorrowScope(%v${binding}) : (!ptr) -> i1\n"; }
+        required = effective_handlers(@slot.signature().handlers());
+        for (i, handler) in required.enumerate() {
+            if handler.typ().is_value() { continue; }
+            known = self.borrowed(code, handler);
+            if known is Bool and not known { continue; }
+            check = code.next_value();
+            next = code.next_value();
+            if known is Bool { out.flag("%v${check}", known); }
+            else { self.borrow_binding(out, check, handlers.[i]); }
+            out << "%v${next} = arith.ori %v${id}, %v${check} : i1\n";
+            id = next;
+        }
+        return id;
+    }
+    def borrowed(code : Emitter, effect : HandlerType) -> Bool? {
+        frame = code.frame();
+        if frame is Nil { return nil; }
+        return frame.borrowed(effect.name(), effect.name() == @handler.effect().name());
+    }
+    def borrow_binding(out : IRWriter, result : i32, binding : i32) {
+        out << "%v${result} = func.call @BorrowBinding(%v${binding}) : (!ptr) -> i1\n";
+    }
+    def invoke(code : Emitter, inputs : CaptureInputs, args : Operands) {
+        id = code.next_value();
+        owner = code.next_value();
+        binding = inputs.binding();
+        out = code.out();
+        out << "%v${owner} = func.call @EffectOwner(%v${binding}) : (!ptr) -> !ptr\n";
+        out << "%job${id} = func.call @EffectCreate(%v${owner}, %v${binding}) ";
+        out << ": (!ptr, !ptr) -> !ptr\n";
+        raw = coroutine_value(code, id, owner, inputs.regions());
+        args.values().append(@slot.pack(code, @args.size(), raw));
+        args.types().append(inputs.descriptor());
+        capture = stack_storage(code, "!ptr");
+        boundary = stack_storage(code, "!llvm.struct<(ptr, ptr, ptr)>");
+        cell = null_binding(code);
+        if @site.retains() { cell = region_cell(code, owner); }
+        sig = @slot.signature();
+        handlers = inputs.required();
+        borrow = inputs.borrowing();
+        out << "%entry${id} = func.call @EffectCapture(%job${id}, %v${capture}, %v${boundary}, ";
+        out << "%v${cell}, %v${borrow}) : (!ptr, !ptr, !ptr, !ptr, i1) -> ";
+        out << capture_type() << "\n";
+        for i in 0..6 {
+            out << "%s${id}_${i} = llvm.extractvalue %entry${id}[${i}] : ${capture_type()}\n";
+        }
+        out << "cf.cond_br %s${id}_0, ^invoke${id}, ^resume${id}\n^invoke${id}:\n";
+        out << "\"mid.restore_output_region_frame\"(%s${id}_2) : (!ptr) -> ()\n";
+        outside = code.frame();
+        if not handlers.is_empty() { use_frame(code, effect_frame(code, handlers)); }
+        code.receive(sig.handlers());
+        site = CallSite{code, inputs.receiver(), descriptor_array(code, args.types())};
+        site.call(@slot, args, false);
+        code.frame() = outside;
+        out << "func.call @EffectReturned(%job${id}, %v${capture}, %s${id}_5, %v${borrow}) ";
+        out << ": (!ptr, !ptr, !llvm.struct<(ptr, ptr, ptr)>, i1) -> ()\n";
+        out << "cf.br ^resume${id}\n^resume${id}:\n";
+        out << "func.call @EffectContinue(%job${id}, %s${id}_4, %s${id}_1, %s${id}_2, %s${id}_3) ";
+        out << ": (!ptr, i64, !ptr, !ptr, !ptr) -> ()\n";
+        out << "%data${id} = llvm.extractvalue %v${inputs.receiver()}[1] : " << receiver_type();
+        out << "\nllvm.call @EffectMemory(%data${id}) : (!ptr) -> ()\n";
+    }
+}
+
+class HandlerOperands {
+    @binding : i32
+    @receiver : i32
+    @descriptor : i32
+    getters @binding, @receiver, @descriptor
+
+    def init(code : Emitter, call : Suspension) {
+        handler = call.handler();
+        @binding = named_binding(code, handler.effect().name());
+        @receiver = handler.load(code, @binding);
+        @descriptor = call.site().descriptor().emit(code);
+    }
+}
+
+class CaptureInputs {
+    @binding : i32
+    @receiver : i32
+    @descriptor : i32
+    @values : Array[i32]
+    @types : Array[String]
+    @regions : Array[i32]
+    @required : Array[i32]
+    @borrowing : i32
+    getters @binding, @receiver, @descriptor, @regions, @required, @borrowing
+
+    def init(handler : HandlerOperands, @regions : Array[i32], capacity : i32) {
+        (@binding, @receiver) = (handler.binding(), handler.receiver());
+        @descriptor = handler.descriptor();
+        @values = Array{capacity};
+        @types = Array{capacity};
+        @required = [];
+        @borrowing = 0;
+    }
+    def Self.new(code : Emitter, call : Suspension, args : Operands) -> Self {
+        handler = HandlerOperands{code, call};
+        groups = args.inputs();
+        n = 3 + args.values().size() + args.types().size();
+        if groups is Array[i32] { n = n + groups.size(); }
+        regions = call.site().handles(code, handler.receiver(), args, call.slot());
+        inputs = Self{handler, regions, n + regions.size()};
+        for region in regions { inputs.add(region, "!ptr"); }
+        inputs.add(handler.binding(), "!ptr");
+        inputs.add(handler.receiver(), receiver_type());
+        inputs.add(handler.descriptor(), "!ptr");
+        inputs.bind(code, call);
+        for (i, value) in args.values().enumerate() {
+            inputs.add(value, call.slot().argument_ir(i));
+        }
+        for typ in args.types() { inputs.add(typ, "!ptr"); }
+        if groups is Array[i32] { for group in groups { inputs.add(group, "!ptr"); } }
+        return inputs;
+    }
+    def bind(code : Emitter, call : Suspension) {
+        effect = call.handler().effect();
+        @required = handler_arguments(code, call.slot().signature(), effect.name(), @binding);
+        @borrowing = call.borrowing(code, @binding, @required);
+        self.add(@borrowing, "i1");
+        for value in @required { self.add(value, "!ptr"); }
+    }
+    def add(id : i32, typ : String) {
+        if @values.contains(id) { return; }
+        @values.append(id);
+        @types.append(typ);
+    }
+    def formals(out : TextWriter) {
+        out.separated(@values.zip(@types), ", ", (arg : Pair[i32, String], dest : TextWriter) => {
+            emit_operand(arg.first(), dest);
+            (dest << ": ").write(arg.second());
+        });
+    }
+    def arguments(out : TextWriter) {
+        out.separated(@values, ", ", emit_operand);
+        out << ") : (";
+        out.separated(@types, ", ") << ") -> ()\n";
+    }
+}
+
+// An escaping capture gets its own native frame. The direct path can inline
+// the same body into a caller whose installation supplies the stack boundary.
+class CaptureFunction extends IRFunction {
+    @suspension : Suspension
+    @inputs : CaptureInputs
+    @args : Operands
+    @handlers : Handlers?
+    @next : i32
+
+    def init(@suspension : Suspension, @inputs : CaptureInputs, @args : Operands, code : Emitter) {
+        @handlers = code.handlers();
+        @next = code.next_value();
+    } ~> { @handlers == code.frame.types }
+    def call(out : TextWriter, separate : Bool) {
+        out << "func.call @\"_suspend_" << @suspension.name();
+        if separate { out << "_slow"; }
+        out << "\"(";
+        @inputs.arguments(out);
+    }
+    def emit(out : IRWriter) {
+        out << "func.func private @\"_suspend_" << @suspension.name() << "\"(";
+        @inputs.formals(out);
+        out << ") attributes {llvm.linkage = #llvm.linkage<internal>, ";
+        out << "passthrough = [\"alwaysinline\"]} {\n";
+        code = Emitter{out, 0, @next};
+        code.receive(@handlers);
+        addresses = @suspension.publish(code, @args);
+        @suspension.invoke(code, @inputs, @args);
+        for address in addresses {
+            out << "llvm.call @EffectMemory(%v${address}) : (!ptr) -> ()\n";
+        }
+        out << "func.return\n}\nfunc.func private @\"_suspend_" << @suspension.name() << "_slow\"(";
+        @inputs.formals(out);
+        out << ") attributes {llvm.linkage = #llvm.linkage<internal>, ";
+        out << "passthrough = [\"noinline\", ";
+        out << "[\"disable-tail-calls\", \"true\"]]} {\n";
+        self.call(out, false);
+        out << "func.return\n}\n";
+    }
+}

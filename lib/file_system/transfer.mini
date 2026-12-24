@@ -1,0 +1,207 @@
+import io.notifier;
+import io.event_native.{event_watch_start, event_watch_close};
+import file_io, completion, transfer_state;
+
+no_export file_io, completion, transfer_state;
+no_export file_drop, transfer_stop, FileRequest;
+
+// Owns a native request through its final completion, including cancellation acknowledgements.
+class FileRequest extends Notifier {
+    @state : i64
+    @watch : i64
+
+    def init(@state : i64) { @watch = 0; }
+
+    def ensure_open() {
+        if @state == 0 { err.raise("File transfer is closed." into FSErr); }
+    }
+
+    def ready() -> bool {
+        self.ensure_open();
+        return transfer_ready(@state);
+    }
+
+    def attach(port : i64) -> bool { return self.register(port); }
+
+    def register(port : i64) -> bool {
+        if self.ready() { return true; }
+        if @watch == 0 { @watch = event_watch_start(port, native_words(@state).[5], false); }
+        return self.ready();
+    }
+
+    def wait() {
+        self.ensure_open();
+        transfer_wait(@state);
+    }
+
+    def detach() {
+        watch = @watch;
+        @watch = 0;
+        if watch != 0 { event_watch_close(watch); }
+    }
+
+    def close() { self.dispose(); }
+
+    def dispose() {
+        if @state == 0 { return; }
+        self.detach();
+        state = @state;
+        @state = 0;
+        transfer_stop(state);
+        transfer_wait(state);
+        control = transfer_unlink(state);
+        code = transfer_dispose(state);
+        file_drop(control);
+        if code != 0 { err.raise(FSErr{"close file transfer", code}); }
+    }
+}
+
+class FileTransfer extends FileRequest {
+    def init(control : i64, offset : i64, count : i32) {
+        @state = transfer_create(control, offset, count, false);
+        @watch = 0;
+    }
+
+    def init(control : i64, offset : i64, source : Buffer[u8], count : i32) {
+        @state = transfer_create(control, offset, count, true);
+        @watch = 0;
+        memcpy(native_bytes(native_words(@state).[7]), source, count as i64);
+    }
+
+    def submit() {
+        self.ensure_open();
+        state = native_words(@state);
+        if state.[3] != -1 { return; }
+        code = file_setup(state.[0]);
+        if code != 0 {
+            transfer_done(@state, 0, code);
+            return;
+        }
+        state.[3] = 0;
+        transfer_submit(@state);
+    }
+
+    def attach(port : i64) -> bool {
+        self.submit();
+        return self.register(port);
+    }
+
+    def wait() {
+        self.ensure_open();
+        if native_words(@state).[3] == -1 {
+            native_words(@state).[3] = 0;
+            transfer_block(@state);
+        }
+        transfer_wait(@state);
+    }
+
+    def count() -> i32 {
+        self.ensure_open();
+        state = native_words(@state);
+        if state.[3] != 1 { err.raise("File transfer is unfinished." into FSErr); }
+        code = state.[2] as i32;
+        if code != 0 { err.raise(FSErr{"transfer file data", code}); }
+        return state.[1] as i32;
+    }
+
+    def read(target : Buffer[u8]) -> i32 {
+        count = self.count();
+        memcpy(target, native_bytes(native_words(@state).[7]), count as i64);
+        return count;
+    } ~> no_alias
+
+    def close() {
+        if @state == 0 { return; }
+        if native_words(@state).[3] == -1 or transfer_ready(@state) {
+            self.dispose();
+            return;
+        }
+        taking pending = FileRequest{@state} {
+            state = @state;
+            @state = 0;
+            self.detach();
+            transfer_stop(state);
+            pending.await();
+        }
+    }
+}
+
+def transfer_stop(address : i64) {
+    if native_words(address).[3] == -1 { transfer_done(address, 0, 0); }
+    else { transfer_cancel(address); }
+}
+
+def file_open(name : String, mode : String) -> i64 {
+    reading = mode == "r" or mode == "rb";
+    writing = mode == "w" or mode == "wb";
+    appending = mode == "a" or mode == "ab";
+    read_update = mode == "r+" or mode == "rb+" or mode == "r+b";
+    write_update = mode == "w+" or mode == "wb+" or mode == "w+b";
+    append_update = mode == "a+" or mode == "ab+" or mode == "a+b";
+    exclusive = mode == "x" or mode == "xb";
+    exclusive_update = mode == "x+" or mode == "xb+" or mode == "x+b";
+    update = read_update or write_update or append_update or exclusive_update;
+    exclusive = exclusive or exclusive_update;
+    if not (reading or writing or appending or exclusive or update) {
+        err.raise("Invalid file mode '${mode}'." into FSErr);
+    }
+    appending = appending or append_update;
+    writing = writing or write_update;
+    // From high to low: exclusive, append, truncate, create, then two access bits.
+    flags = 0;
+    if writing or appending or exclusive { flags = 1; }
+    if update { flags = 2; }
+    if writing or appending or exclusive { flags = flags bit_or 0b0001_00; }
+    if writing { flags = flags bit_or 0b0010_00; }
+    if appending { flags = flags bit_or 0b0100_00; }
+    if exclusive { flags = flags bit_or 0b1000_00; }
+    handle = file_handle_open(name, flags);
+    control = native_alloc(64);
+    if control == 0 {
+        file_handle_close(handle);
+        err.raise("Could not allocate file storage." into FSErr);
+    }
+    state = native_words(control);
+    state.[0] = handle;
+    state.[1] = 1;
+    state.[2] = 1;
+    if appending { state.[4] = 1; }
+    return control;
+} ~> no_alias
+
+def file_drop(control : i64) {
+    owner = native_words(control);
+    owner.[1] = owner.[1] - 1;
+    if owner.[1] != 0 { return; }
+    code = file_dispose(control);
+    closed = file_handle_close(owner.[0]);
+    native_free(control);
+    if code != 0 { err.raise(FSErr{"close file", code}); }
+    if closed != 0 { err.raise(FSErr{"close file", closed}); }
+}
+
+def file_close(control : i64) {
+    owner = native_words(control);
+    owner.[2] = 0;
+    request = owner.[6];
+    while request != 0 {
+        transfer_stop(request);
+        request = native_words(request).[9];
+    }
+    file_drop(control);
+}
+
+def file_length(control : i64) -> i64 { return file_handle_length(native_words(control).[0]); }
+def file_version(control : i64) -> i64 { return native_words(control).[3]; }
+
+// No suspension between borrowing the caller's bytes and finishing the IO.
+def file_read(control : i64, offset : i64, target : Buffer[u8], count : i32) -> i32 {
+    return direct_io(control, offset, target, count, false);
+} ~> no_alias
+
+def file_write(control : i64, offset : i64, source : Buffer[u8], count : i32) -> i32 {
+    owner = native_words(control);
+    // Scheduled writes advance the generation at submission and completion.
+    owner.[3] = owner.[3] + 2;
+    return direct_io(control, offset, source, count, true);
+} ~> no_alias

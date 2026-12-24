@@ -1,0 +1,95 @@
+import types.parameters;
+import types.union_type;
+
+class TupleType extends ValueType {
+    @elements : Array[ValueType]
+    getter @elements
+
+    def init(@elements : Array[ValueType]) { @width = 0; }
+    def symbol() -> String { return "tuple_typ"; }
+    def descriptor_base() -> String { return self.symbol(); }
+    def child_count() -> i32 { return @elements.size(); }
+    def is_void() -> Bool { return false; }
+
+    def visit_children(visitor : TypeVisitor) {
+        for element in @elements { visitor.visit(element); }
+    }
+    def is_value() -> Bool {
+        return @elements.all((t : ValueType) => { t.is_value(); });
+    }
+    def payload_width() -> i32 {
+        return 8 * tuple_storage(self).[0];
+    }
+    def ==(other : ValueType) -> Bool {
+        return other is TupleType and @elements == other.elements();
+    }
+
+    def bit_vector_width() -> i32 {
+        if self.vector() and @elements.[0].width() == 1 { return @elements.size(); }
+        return self.width();
+    }
+    def vector() -> Bool {
+        if @elements.is_empty() { return false; }
+        first = @elements.[0];
+        if first.width() == 0 { return false; }
+        for item in @elements { if first.symbol() != item.symbol() { return false; } }
+        return true;
+    }
+    def ir_type() -> String {
+        if self.vector() { return "vector<${@elements.size()}x${@elements.[0].ir_type()}>"; }
+        parts = Array[String]{@elements.size()};
+        for item in @elements { parts.append(item.ir_type()); }
+        fields = ", ".join(parts);
+        return "!llvm.struct<(${fields})>";
+    }
+}
+
+def reference_result(typ : ValueType) -> Bool {
+    typ = typ.region_type();
+    if typ is TupleType { return not typ.is_value(); }
+    return object_payload(typ) or typ is CoroType or typ is CoroutineType or typ is AnyType;
+}
+
+// The union's integer payload must hold the complete native tuple, including padding.
+alias SizeAlign = Tuple[i32, i32];
+
+def tuple_storage(tuple : TupleType) -> SizeAlign {
+    items = tuple.elements();
+    if tuple.vector() { return numeric_layout(items.size() * items.[0].width(), true); }
+    end = 0;
+    alignment = 1;
+    for item in items {
+        (size, boundary) = member_storage(item);
+        end = aligned_size(end, boundary).[0] + size;
+        if alignment < boundary { alignment = boundary; }
+    }
+    return aligned_size(end, alignment);
+} ~> no_alias
+
+def member_storage(typ : ValueType) -> SizeAlign {
+    if typ is TupleType { return tuple_storage(typ); }
+    if typ.width() > 0 { return numeric_layout(typ.width(), false); }
+    if typ is NilType { return (0, 1); }
+    if typ is NullableType or typ is UnionType {
+        (size, alignment) = numeric_layout(typ.payload_width() - 64, false);
+        if alignment < 8 { alignment = 8; }
+        return aligned_size(alignment + size, alignment);
+    }
+    if typ is NamedType or typ is AnyType or typ is TypeParameter or typ is CoroType {
+        return (32, 8);
+    }
+    if typ is CoroutineType { return (16, 8); }
+    return (8, 8);
+} ~> no_alias
+
+def aligned_size(bytes : i32, alignment : i32) -> SizeAlign {
+    return ((bytes + alignment - 1) / alignment * alignment, alignment);
+}
+
+def numeric_layout(bits : i32, vector : Bool) -> SizeAlign {
+    bytes = (bits + 7) / 8;
+    alignment = 1;
+    if not vector and bits > 128 { return aligned_size(bytes, 8); }
+    while alignment < bytes { alignment = alignment * 2; }
+    return aligned_size(bytes, alignment);
+}

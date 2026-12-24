@@ -1,0 +1,61 @@
+import runner.cases;
+
+def probe_source(name : String) -> String {
+    return FileSystem.read_text("test_modules/suite/probes/${name}.ll");
+} ~> no_alias
+
+class Audit extends Scenario {
+    @expected : String
+
+    def init(@expected : String)
+
+    def check(test : Test, project : Project) {
+        if project.compiler().backend() != "region" {
+            project.expect(test, @expected);
+            return;
+        }
+        project.compile();
+        text = project.output();
+        stats = Measurements{text};
+        test.equal(stats.live(), 0);
+        test.require(stats.valid(), "Corrupt region free list.");
+        test.equal(stats.output(), @expected);
+    }
+    // Register at startup in the private runtime. A global constructor would
+    // force every audited program through a different release optimizer.
+    def prepare(project : Project) {
+        if project.compiler().backend() != "region" { return; }
+        directory = project.compiler().runtime() / "audit";
+        project.options().append("--runtime-dir").append(directory.to_string());
+        if FileSystem.exists(directory) { return; }
+        FileSystem.create_dirs(directory);
+        source = Path{"data_files"};
+        taking files = FileSystem.glob(source, "*.ll") { copy_files(files, directory); }
+        utils = directory / "utils.ll";
+        code = FileSystem.read_text(utils);
+        marker = "; probe ready";
+        replacement = "call void @register_audit()";
+        FileSystem.write(utils, replace_once(code, marker, replacement));
+        FileSystem.append(utils, "\n");
+        FileSystem.append(utils, probe_source("runtime_checks"));
+        FileSystem.append(utils, probe_source("audit"));
+    }
+}
+
+class Measurements {
+    @live : i64
+    @valid : bool
+    @output : String
+    getters @live, @valid, @output
+
+    def init(text : Text) {
+        report = text.trim().split_once("\nPTALK_AUDIT ", true);
+        if report is Nil { err.raise("Missing region audit."); }
+        @output = report.first().replace("\r\n", "\n").replace("\r", "\n").trim().to_string();
+        if @output.contains("PTALK_AUDIT ") { err.raise("Duplicate region audit."); }
+        fields = report.second().split_once(" ");
+        if fields is Nil { err.raise("Incomplete region audit."); }
+        @live = fields.first() into i64;
+        @valid = fields.second() == "1";
+    }
+}

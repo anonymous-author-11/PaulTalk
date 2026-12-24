@@ -1,0 +1,7 @@
+extern def rand() -> i32
+cp = (rand() bit_and 31) + 65;
+start = rand() % 2;
+buffer = Buffer[u8]{8};
+print(Character{cp}.write_into(buffer, start));
+print((buffer.[start] as i32) - cp);
+begin Character{cp}.write_into(buffer, -1) with err (e : Exception) => { print(17); return; };

@@ -1,0 +1,383 @@
+import tables, lexical_errors;
+
+// Spans refer to the original source. The private byte snapshot has a trailing zero;
+// EOF is identified by length, including on inputs containing an embedded zero.
+class Cursor {
+    @errors : LexicalErrors
+    @bytes : Buffer[u8]
+    @length : i32
+    @position : i32
+    @start : i32
+    @quoted : bool
+    @braces : Array[i32]
+    @lexicon : Vocabulary
+    @tokens : TokenTrie
+    @table : Tables
+    getters @errors, @start, @position, @lexicon, @table
+
+    def init(source : Source, @bytes : Buffer[u8], language : Language) {
+        @errors = LexicalErrors{source, language.error_limit()};
+        @length = source.text().byte_length();
+        (@lexicon, @tokens) = (language.vocabulary(), language.tokens());
+        @table = language.tables();
+        (@position, @start) = (0, 0);
+        @quoted = false;
+        @braces = [];
+    } ~> { @lexicon == language.vocabulary, @tokens == language.tokens,
+        @table == language.tables, @errors.source == source }
+    def next(state : i32) -> i32 {
+        if not @quoted { self.skip_space(); }
+        @start = @position;
+        if @quoted { return self.string_part(); }
+        if @position == @length {
+            if @braces.is_empty() { return 0; }
+            @errors.report(@start, @start, "Missing '}' at the end of an interpolation.");
+            return 0;
+        }
+        byte = @bytes.[@position];
+        @position = @position + 1;
+        if ASCII.is_alpha(byte) or byte == ('_' as u8) { return self.word(byte, state); }
+        if byte == ('@' as u8) or byte == ('$' as u8) { return self.marked(@start, byte); }
+        if ASCII.is_digit(byte) { return self.number(@start, state); }
+        if byte == ('\'' as u8) { return self.character(@start); }
+        if byte == ('\"' as u8) {
+            @quoted = true;
+            return @lexicon.quote();
+        }
+        if byte == ('{' as u8) or byte == ('}' as u8) { self.brace(byte); }
+        single = @tokens.single().[byte as i32];
+        if single > 0 { return single - 1; }
+        return self.punctuation(state);
+    }
+    def peek(offset : i32) -> u8 {
+        i = @position + offset;
+        if i >= @length { return 0; }
+        return @bytes.[i];
+    }
+    def skip_space() {
+        data = @bytes;
+        space = @tokens.space();
+        while @position < @length {
+            i = @position;
+            while space.[data.[i] as i32] { i = i + 1; }
+            @position = i;
+            if data.[i] != ('/' as u8) { return; }
+            if self.peek(1) != ('/' as u8) and self.peek(1) != ('*' as u8) { return; }
+            if self.peek(1) == ('/' as u8) { self.line_comment(); }
+            else { self.comment(); }
+        }
+    }
+    def line_comment() {
+        while @position < @length and self.peek(0) != ('\n' as u8) {
+            @position = @position + 1;
+        }
+    }
+
+    def comment() {
+        start = @position;
+        @position = @position + 2;
+        while @position < @length {
+            if self.peek(0) == ('*' as u8) and self.peek(1) == ('/' as u8) { break; }
+            @position = @position + 1;
+        }
+        if @position == @length {
+            @errors.explain(start, start + 2, "Unterminated comment.", "End the comment with */.");
+            return;
+        }
+        @position = @position + 2;
+    }
+
+    def letters() {
+        data = @bytes;
+        letters = @tokens.letters();
+        i = @position;
+        while letters.[data.[i] as i32] { i = i + 1; }
+        @position = i;
+    }
+
+    def word(first : u8, state : i32) -> i32 {
+        names = @lexicon.names();
+        self.letters();
+        prefix = first == ('S' as u8) and @position - @start >= 4 and self.self_prefix();
+        if prefix and @table.allows(state, names.self_type()) {
+            @position = @start + 4;
+            return names.self_type();
+        }
+        qualified = self.peek(0) == ('.' as u8) and @table.allows(state, names.qualified_type());
+        if qualified and self.scan_qualified(first) {
+            return names.qualified_type();
+        }
+        has_equals = self.peek(0) == ('=' as u8) and first != ('_' as u8);
+        if has_equals and @table.allows(state, names.setter()) {
+            @position = @position + 1;
+            return names.setter();
+        }
+        id = names.identifier();
+        if first >= ('A' as u8) and first <= ('Z' as u8) { id = names.type_name(); }
+        return self.spelling(state, id);
+    }
+    def self_prefix() -> bool {
+        next = @start + 1;
+        if @bytes.[next] != ('e' as u8) { return false; }
+        return @bytes.[next + 1] == ('l' as u8) and @bytes.[next + 2] == ('f' as u8);
+    }
+
+    def spelling(state : i32, otherwise : i32) -> i32 {
+        (edges, terminals) = (@tokens.edges(), @tokens.terminals());
+        node = 0;
+        data = @bytes;
+        i = @start;
+        found = -1;
+        finish = i;
+        while i < @position {
+            node = edges.[node * 128 + (data.[i] as i32)];
+            if node == 0 { break; }
+            i = i + 1;
+            symbol = terminals.[node] - 1;
+            if symbol < 0 { continue; }
+            found = symbol;
+            finish = i;
+        }
+        if found < 0 { return otherwise; }
+        if finish == @position and @table.allows(state, found) {
+            if found != @lexicon.names().compact() or self.compact_target() { return found; }
+            return otherwise;
+        }
+        if @table.allows(state, otherwise) { return otherwise; }
+        // Only this lexical context can split a word at a shorter keyword.
+        node = 0;
+        i = @start;
+        end = @position;
+        found = otherwise;
+        while i < end - 1 {
+            node = edges.[node * 128 + (data.[i] as i32)];
+            if node == 0 { break; }
+            i = i + 1;
+            symbol = terminals.[node] - 1;
+            if symbol < 0 or not @table.allows(state, symbol) { continue; }
+            @position = i;
+            found = symbol;
+        }
+        return found;
+    }
+    def compact_target() -> bool {
+        end = @position;
+        self.skip_space();
+        first = self.peek(0);
+        self.letters();
+        self.skip_space();
+        terminated = self.peek(0) == (';' as u8);
+        @position = end;
+        return terminated and (ASCII.is_alpha(first) or first == ('_' as u8));
+    }
+    def scan_qualified(first : u8) -> bool {
+        if first >= ('A' as u8) and first <= ('Z' as u8) { return false; }
+        end = @position;
+        while self.peek(0) == ('.' as u8) {
+            initial = self.peek(1);
+            if not ASCII.is_alpha(initial) and initial != ('_' as u8) { break; }
+            @position = @position + 2;
+            self.letters();
+            if initial >= ('A' as u8) and initial <= ('Z' as u8) { return true; }
+        }
+        @position = end;
+        return false;
+    }
+
+    def marked(start : i32, marker : u8) -> i32 {
+        if not ASCII.is_alpha(self.peek(0)) {
+            title = "Expected a field name after '@'.";
+            if marker == ('$' as u8) { title = "Expected a region name after '$'."; }
+            @errors.report(start, @position, title);
+        }
+        self.letters();
+        if marker == ('@' as u8) { return @lexicon.names().field(); }
+        return @lexicon.names().region();
+    }
+
+    def digits(base : i32) {
+        while literal_digit(self.peek(0), base) or self.peek(0) == ('_' as u8) {
+            bad = self.peek(0) == ('_' as u8) and not literal_digit(self.peek(1), base);
+            if bad and not ASCII.is_digit(self.peek(1)) { self.bad_separator(); }
+            else { @position = @position + 1; }
+        }
+    }
+    def bad_separator() {
+        @errors.report(@position, @position + 1, "Expected a digit after '_'.");
+        self.letters();
+    }
+
+    def number(start : i32, state : i32) -> i32 {
+        if @bytes.[start] == ('0' as u8) {
+            symbol = @lexicon.number_prefix(self.peek(0), self.peek(1));
+            allowed = symbol >= 0 and @table.allows(state, symbol);
+            count = symbol == @lexicon.hex() and not @table.allows(state, @lexicon.float());
+            if allowed and (not count or self.hex_count()) { return self.prefixed(start, symbol); }
+        }
+        self.digits(10);
+        decimal = self.peek(0) == ('.' as u8) and ASCII.is_digit(self.peek(1));
+        if decimal and @table.allows(state, @lexicon.float()) {
+            @position = @position + 1;
+            self.digits(10);
+            return @lexicon.float();
+        }
+        return @lexicon.integer();
+    }
+    // Distinguish the prefix in 0x4 x f32 from the separator in 0xf32.
+    def hex_count() -> bool {
+        saved = @position;
+        @position = saved + 1;
+        self.digits(16);
+        self.skip_space();
+        found = self.peek(0) == ('x' as u8);
+        @position = saved;
+        return found;
+    }
+    def prefixed(start : i32, symbol : i32) -> i32 {
+        @position = @position + 1;
+        if symbol == @lexicon.hex() {
+            missing = not ASCII.is_hex(self.peek(0));
+            if missing { @errors.report(start, @position, "Expected a hex digit after '0x'."); }
+            self.digits(16);
+            return symbol;
+        }
+        if not ASCII.is_digit(self.peek(0)) {
+            @errors.report(start, @position, "Expected a binary digit after '0b'.");
+            self.letters();
+            return symbol;
+        }
+        self.digits(2);
+        if ASCII.is_digit(self.peek(0)) {
+            @errors.report(@position, @position + 1, "Expected 0 or 1 in a binary literal.");
+            self.digits(10);
+        }
+        return symbol;
+    }
+
+    def character(start : i32) -> i32 {
+        if self.peek(0) == ('\'' as u8) {
+            @position = @position + 1;
+            @errors.report(start, @position, "A character literal cannot be empty.");
+            return @lexicon.character();
+        }
+        escaped = self.peek(0) == ('\\' as u8);
+        if escaped { @position = @position + 1; }
+        if @position == @length or (escaped and self.peek(0) == ('\n' as u8)) {
+            @errors.report(start, @position, "Unterminated character literal.");
+            return @lexicon.character();
+        }
+        @position = @position + 1;
+        while self.peek(0) >= 128 and self.peek(0) < 192 {
+            @position = @position + 1;
+        }
+        if self.peek(0) != ('\'' as u8) {
+            self.character_end(start);
+            return @lexicon.character();
+        }
+        @position = @position + 1;
+        return @lexicon.character();
+    }
+
+    def character_end(start : i32) {
+        i = @position;
+        while i < @length and @bytes.[i] != ('\n' as u8) and @bytes.[i] != (';' as u8) {
+            if @bytes.[i] == ('\'' as u8) { break; }
+            i = i + 1;
+        }
+        if i < @length and @bytes.[i] == ('\'' as u8) {
+            @position = i + 1;
+            title = "A character literal must contain one character.";
+            @errors.explain(start, @position, title, "Use double quotes for a string.");
+            return;
+        }
+        @errors.report(start, @position, "Unterminated character literal.");
+    }
+    def string_part() -> i32 {
+        i = @position;
+        data = @bytes;
+        while i < @length {
+            byte = data.[i];
+            if byte == ('\"' as u8) { break; }
+            if byte == ('$' as u8) and data.[i + 1] == ('{' as u8) { break; }
+            escaped_line = byte == ('\\' as u8) and data.[i + 1] == ('\n' as u8);
+            if escaped_line { return self.unclosed_string(i + 1); }
+            if byte == ('\n' as u8) { return self.unclosed_string(i); }
+            if byte == ('\\' as u8) { i = i + 1; }
+            i = i + 1;
+        }
+        @position = i;
+        if i >= @length { return self.unclosed_string(@length); }
+        if i != @start { return @lexicon.text(); }
+        return self.string_boundary(@start, data.[i]);
+    }
+
+    def unclosed_string(end : i32) -> i32 {
+        @position = end;
+        @quoted = false;
+        @errors.string(@start, end);
+        return @lexicon.quote();
+    }
+
+    def string_boundary(start : i32, byte : u8) -> i32 {
+        @quoted = false;
+        @position = @position + 1;
+        if byte == ('\"' as u8) { return @lexicon.quote(); }
+        @position = @position + 1;
+        @braces.append(0);
+        return @lexicon.interpolation();
+    }
+
+    def brace(byte : u8) {
+        if @braces.is_empty() { return; }
+        if byte == ('{' as u8) { @braces.[-1] = @braces.[-1] + 1; }
+        if byte != ('}' as u8) { return; }
+        if @braces.[-1] != 0 {
+            @braces.[-1] = @braces.[-1] - 1;
+            return;
+        }
+        @braces.pop();
+        @quoted = true;
+    }
+
+
+    def punctuation(state : i32) -> i32 {
+        (edges, terminals) = (@tokens.edges(), @tokens.terminals());
+        (i, node, raw, found) = (@start, 0, -1, -1);
+        while i < @length {
+            byte = @bytes.[i];
+            if byte >= 128 { break; }
+            node = edges.[node * 128 + (byte as i32)];
+            if node == 0 { break; }
+            i = i + 1;
+            symbol = terminals.[node] - 1;
+            if symbol < 0 { continue; }
+            raw = symbol;
+            if found < 0 { @position = i; }
+            if not @table.allows(state, symbol) { continue; }
+            @position = i;
+            found = symbol;
+        }
+        if found >= 0 { return found; }
+        if raw >= 0 { return raw; }
+        while self.peek(0) >= 128 and self.peek(0) < 192 {
+            @position = @position + 1;
+        }
+        @errors.unexpected(@start, @position);
+        return @lexicon.names().identifier();
+    }
+    def restart() {
+        (@position, @start) = (0, 0);
+        @quoted = false;
+        @braces.clear();
+    }
+    // The parser inserted a missing } immediately before a quote. That
+    // quote closes the enclosing string, rather than starting a nested one.
+    def close_interpolation() {
+        if not @braces.is_empty() { @braces.pop(); }
+        @quoted = false;
+    }
+    def token(symbol : i32) -> Token {
+        text = @errors.source().text().slice_bytes(@start, @position);
+        return Token{symbol, text, @start, @position};
+    }
+}

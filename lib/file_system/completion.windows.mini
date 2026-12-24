@@ -1,0 +1,166 @@
+import transfer_state, file_io;
+
+no_export file_io;
+no_export GetLastError, ReadFile, WriteFile, GetOverlappedResult;
+no_export CreateEventW, CancelIoEx, transfer_check;
+no_export reserve_request, free_request, prepare_request;
+no_export submit_io, completion_error, finish_transfer;
+
+extern def GetLastError() -> i32
+extern def CreateEventW(security : i64, manual : i32, signalled : i32, name : Buffer[u8]) -> i64
+extern def ReadFile(
+    handle : i64, data : Buffer[u8], size : u32, count : Buffer[i64], overlap : i64
+) -> i32
+extern def WriteFile(
+    handle : i64, data : Buffer[u8], size : u32, count : Buffer[i64], overlap : i64
+) -> i32
+extern def GetOverlappedResult(
+    handle : i64, overlap : Buffer[i64], count : Buffer[i64], wait : i32
+) -> i32
+extern def CancelIoEx(handle : i64, overlap : Buffer[i64]) -> i32
+
+def file_setup(control : i64) -> i32 { return 0; }
+
+// One idle request per file. A scheduled operation takes it out of the
+// file before suspension. A synchronous call can use it in place.
+def file_dispose(control : i64) -> i32 {
+    owner = native_words(control);
+    address = owner.[5];
+    owner.[5] = 0;
+    if address == 0 { return 0; }
+    return free_request(address);
+}
+
+def free_request(address : i64) -> i32 {
+    code = file_handle_close(native_words(address).[5]);
+    native_free(address);
+    return code;
+}
+
+// The 80-byte transfer header is followed by OVERLAPPED, the capacity
+// of the private data area, and padding to the next 16-byte boundary.
+def reserve_request(control : i64, size : i32) -> i64 {
+    owner = native_words(control);
+    if owner.[2] == 0 { err.raise("File is closed." into FSErr); }
+    if size < 0 { err.raise("Negative file transfer size." into FSErr); }
+    idle = owner.[5];
+    if idle != 0 and native_words(idle).[14] >= size as i64 { return idle; }
+    code = file_dispose(control);
+    if code != 0 { err.raise(FSErr{"close file event", code}); }
+    address = native_alloc(128 + size as i64);
+    if address == 0 { err.raise("Could not allocate file transfer storage." into FSErr); }
+    event = CreateEventW(0, 1, 0, nil);
+    if event == 0 {
+        code = GetLastError();
+        native_free(address);
+        err.raise(FSErr{"create file event", code});
+    }
+    state = native_words(address);
+    state.[0] = control;
+    state.[5] = event;
+    state.[6] = address + 80;
+    state.[7] = address + 128;
+    state.[13] = event;
+    state.[14] = size as i64;
+    owner.[5] = address;
+    return address;
+}
+
+def prepare_request(address : i64, offset : i64, writing : bool) {
+    state = native_words(address);
+    if writing and native_words(state.[0]).[4] != 0 { offset = -1 as i64; }
+    overlap = native_words(state.[6]);
+    overlap.[0] = 0;
+    overlap.[1] = 0;
+    overlap.[2] = offset;
+}
+
+def submit_io(address : i64, data : Buffer[u8], writing : bool) -> i32 {
+    state = native_words(address);
+    handle = native_words(state.[0]).[0];
+    count = native_words(address + 8);
+    size = state.[1] as u32;
+    status = 0;
+    if writing { status = WriteFile(handle, data, size, count, state.[6]); }
+    else { status = ReadFile(handle, data, size, count, state.[6]); }
+    if status != 0 { return 0; }
+    return GetLastError();
+} ~> no_alias
+
+def direct_io(file : i64, offset : i64, data : Buffer[u8], size : i32, writing : bool) -> i32 {
+    address = reserve_request(file, 0);
+    state = native_words(address);
+    state.[1] = size as i64;
+    prepare_request(address, offset, writing);
+    code = submit_io(address, data, writing);
+    if code == 997 { code = completion_error(address, 1); }
+    if code == 38 { return 0; }
+    if code != 0 { err.raise(FSErr{"transfer file data", code}); }
+    return state.[1] as i32;
+} ~> no_alias
+
+def transfer_create(control : i64, offset : i64, count : i32, writing : bool) -> i64 {
+    address = reserve_request(control, count);
+    native_words(control).[5] = 0;
+    transfer_link(address, control, count, writing);
+    prepare_request(address, offset, writing);
+    return address;
+}
+
+def transfer_submit(address : i64) {
+    state = native_words(address);
+    if state.[3] != 0 { return; }
+    code = submit_io(address, native_bytes(state.[7]), state.[4] != 0);
+    if code == 997 { return; }
+    finish_transfer(address, code);
+}
+
+def completion_error(address : i64, wait : i32) -> i32 {
+    state = native_words(address);
+    handle = native_words(state.[0]).[0];
+    count = native_words(address + 8);
+    if GetOverlappedResult(handle, native_words(state.[6]), count, wait) != 0 { return 0; }
+    return GetLastError();
+}
+
+def finish_transfer(address : i64, code : i32) {
+    if code == 38 { transfer_done(address, 0, 0); }
+    else { transfer_done(address, native_words(address).[1], code); }
+}
+
+def transfer_check(address : i64, wait : i32) -> bool {
+    state = native_words(address);
+    if state.[3] != 0 { return true; }
+    code = completion_error(address, wait);
+    if code == 996 { return false; }
+    finish_transfer(address, code);
+    return true;
+}
+
+// No port is required for overlapped IO. A cached transfer often
+// completes on submission, before there is any reason to suspend.
+def transfer_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[3] != -1 { return transfer_check(address, 0); }
+    state.[3] = 0;
+    transfer_submit(address);
+    return state.[3] == 1;
+}
+
+def transfer_wait(address : i64) { transfer_check(address, 1); }
+def transfer_block(address : i64) { transfer_submit(address); }
+
+def transfer_cancel(address : i64) {
+    state = native_words(address);
+    if state.[3] != 0 { return; }
+    CancelIoEx(native_words(state.[0]).[0], native_words(state.[6]));
+}
+
+def transfer_dispose(address : i64) -> i32 {
+    state = native_words(address);
+    owner = native_words(state.[0]);
+    // A large one-off transfer must not pin its payload for the file's lifetime.
+    if owner.[5] != 0 or state.[14] > 1_048_576 { return free_request(address); }
+    owner.[5] = address;
+    return 0;
+}

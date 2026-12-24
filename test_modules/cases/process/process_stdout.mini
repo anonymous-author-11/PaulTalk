@@ -1,0 +1,66 @@
+import array, core, io, io.error, io.pipe, process, program_args, time;
+
+no_export getchar;
+
+extern def getchar() -> i32 ~> no_alias
+
+args = ProgramArgs{};
+if args.size() > 0 {
+    if args.[0] == "fail" {
+        for redirected in [false, true] {
+            command = Command{"ptalk_missing_executable_7F4A19.exe"};
+            if redirected { command.pipe_stdin().capture_stdout().capture_stderr(); }
+            begin command.spawn() with err (e : Exception) => { IO.print(e is ProcErr); };
+        }
+        IO.print("caught");
+    }
+    else {
+        if args.size() > 1 and args.[1] == "stdin" { IO.print(getchar()); }
+        else { IO.print("captured"); }
+    }
+} else {
+    pipe = Pipe{};
+    pipe.output().write_from("piped".bytes());
+    pipe.output().close();
+    bytes = Array[u8]{}.extend(pipe.input());
+    IO.print(String.from_bytes(bytes) == "piped");
+    begin {
+        pipe.output().write(0);
+        IO.print("unexpected success");
+    } with err (e : Exception) => {
+        IO.print(e is IOError);
+        IO.print(e.message());
+    };
+    IO.print("caught");
+
+    child = Command{args.program_name()}.arg("child").capture_stdout().spawn();
+    output = child.stdout();
+    bytes = Array[u8]{}.extend(output);
+    IO.print(String.from_bytes(bytes).trim() == "captured");
+    taking running = child { IO.print(running.wait().success()); }
+    IO.print(child.wait().success());
+    child.release();
+
+    command = Command{args.program_name()}.arg("child").arg("stdin");
+    command.pipe_stdin().capture_stdout().capture_stderr();
+    child = command.spawn();
+    begin child.wait(Timer{20}) with err (e : Exception) => { IO.print(e is Timeout); };
+    begin child.wait(20) with err (e : Exception) => { IO.print(e is Timeout); };
+    begin child.wait(0) with err (e : Exception) => { IO.print(e is Timeout); };
+    taking loop = EventLoop{} {
+        begin {
+            begin child.wait(200 as i64) with err (e : Exception) => { IO.print(e is Timeout); };
+        } with sched loop;
+        loop.run();
+        IO.print(loop.is_empty() and loop.polls() > 0);
+    }
+    input = child.stdin();
+    input.write('A' as u8);
+    input.close();
+    output = child.stdout();
+    IO.print(String.from_bytes(Array[u8]{}.extend(output)).trim() == "65");
+    errors = child.stderr();
+    IO.print(errors.next() is Nil);
+    IO.print(child.wait(5000).success());
+    IO.print(child.wait(Timer{0}).success());
+}

@@ -1,0 +1,58 @@
+import reexports;
+
+alias EdgeRange = Tuple[i32, i32];
+
+class ExportWalk {
+    @graph : Reexports
+    @seen : Buffer[i32]
+    @parents : Buffer[EdgeRange]
+    @hits : Array[i32]
+    @stamp : i32
+    @size : i32
+    getter @hits
+
+    def init(@graph : Reexports, @size : i32) {
+        @seen = Buffer.new(@size);
+        @hits = Array{@size};
+        @parents = Buffer.new(@size + 1);
+        @stamp = 0;
+    }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        if @stamp == i32.max() {
+            @seen = Buffer.new(@size);
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+        (stamp, seen, parents) = (@stamp, @seen, @parents);
+        (first, ready, links) = (@graph.first(), @graph.ready(), @graph.links());
+        flags = @graph.bindings().flags();
+        @hits.clear();
+        start = first.[file];
+        parents.[0] = (start + 2, first.[file + 1]);
+        if exported { parents.[0] = (start, start + 2); }
+        depth = 1;
+        while depth > 0 {
+            depth = depth - 1;
+            (pos, end) = parents.[depth];
+            if pos == end { continue; }
+            parents.[depth] = (pos + 2, end);
+            depth = depth + 1;
+            (id, filter) = (links.[pos], links.[pos + 1]);
+            if filter >= 0 and filter != key { continue; }
+            if id < 0 and depth > 1 { continue; }
+            if id < 0 { id = -1 - id; }
+            if seen.[id] == stamp { continue; }
+            seen.[id] = stamp;
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 4) != 0 { continue; }
+            local = (mask bit_and 1) != 0;
+            if (mask bit_and 8) != 0 { @graph.check(id, name, local); }
+            if local { @hits.append(id); }
+            if local or first.[id] + 2 == first.[id + 1] { continue; }
+            parents.[depth] = (first.[id] + 2, first.[id + 1]);
+            depth = depth + 1;
+        }
+        return @hits.size();
+    }
+}

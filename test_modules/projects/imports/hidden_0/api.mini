@@ -1,0 +1,9 @@
+import types;
+no_export Hidden;
+class Box[T] { @value : T def init(@value : T) {} }
+
+def make() -> Box[Hidden] { return Box{Hidden{}}; }
+
+class Factory { def init() {} def Self.make() -> Hidden { return Hidden{}; }
+
+def get() -> Hidden { return Hidden{}; } }

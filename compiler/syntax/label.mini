@@ -1,0 +1,31 @@
+import string, span;
+
+// Many nodes share a label. Keep its UTF-8 spelling once in the grammar
+// so comparing a node to a literal needs no byte views or iterators.
+class RuleLabel extends Text {
+    @bytes : Buffer[u8]
+    @byte_length : i32
+    regions { $bytes == @bytes }
+
+    getter @byte_length
+
+    def init(text : Text) {
+        @bytes = text.c_string();
+        @byte_length = text.byte_length();
+    } ~> no_alias
+
+    def bytes() -> Collection[u8] { return Span{@bytes, @byte_length}; }
+    def byte_at(index : i32) -> u8 { return @bytes.[index]; }
+
+    def ==(other : Text) -> bool {
+        length = @byte_length;
+        if length != other.byte_length() { return false; }
+        data = @bytes;
+        i = 0;
+        while i < length {
+            if data.[i] != other.byte_at(i) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+}

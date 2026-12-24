@@ -1,0 +1,25 @@
+import builtins;
+
+class Word[T] where T <: Integer {
+    def init() {}
+    def width() -> i32 { return T.width(); }
+    def signed() -> bool { return T.is_signed(); }
+    def convert(bits : u128) -> T { return T.from_bits(bits); } ~> no_alias
+}
+
+class Extent {
+    abstract def Self.width() -> i64
+}
+class Sized[A, B] extends Extent {
+    def Self.width() -> i64 { return sizeof(A) * 100 + sizeof(B); }
+}
+class Swapped[X, Y] extends Sized[Y, X] {}
+class Measure[T] where T <: Extent {
+    def init() {}
+    def width() -> i64 { return T.width(); }
+}
+
+print(Word[i32]{}.convert(42));
+print(Word[i64]{}.width());
+if not Word[u8]{}.signed() { print(17); }
+print(Measure[Swapped[i8, i64]]{}.width());

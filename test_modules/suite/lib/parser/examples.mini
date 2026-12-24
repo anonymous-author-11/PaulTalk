@@ -1,0 +1,43 @@
+import runner.cases;
+
+class ParseCase {
+    @input : String
+    @status : i32
+    @expected : String
+    getter @input
+
+    def init(@input : String, @status : i32, @expected : String)
+
+    def verify(test : Test, child : Capture) {
+        test.equal(child.code(), @status);
+        test.contains(child.text().replace("\r\n", "\n"), @expected);
+    } ~> { all_alias(child) }
+}
+
+class ParseTree extends ParseCase {
+    def verify(test : Test, child : Capture) {
+        child.success("Expression parser");
+        test.equal(child.text().replace("\r\n", "\n").trim(), @expected);
+    }
+}
+
+class NestedCalls extends ParseCase {
+    def verify(test : Test, child : Capture) {
+        child.success("Nested calls");
+        test.equal(occurrences(child.text(), @expected), 2);
+    }
+}
+
+class ParseErrorCase extends ParseCase {
+    @after : String
+
+    def init(@input : String, offset : i32, @after : String) {
+        @status = 1;
+        @expected = "At byte ${offset}: Expected an";
+    }
+    def verify(test : Test, child : Capture) {
+        test.equal(child.code(), 1);
+        test.contains(child.text(), @expected);
+        test.contains(child.text(), "after '${@after}'.");
+    }
+}

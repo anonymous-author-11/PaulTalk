@@ -1,0 +1,377 @@
+import calls.arguments, calls.output, calls.sites, calls.site, frames.results.frame;
+import ir.statement, calls.shared;
+
+class ElementRead extends Expr {
+    @call : MethodCall
+    @source : String
+    getter @call
+
+    def init(@call : MethodCall, @source : String) {}
+    def collection() -> Expr { return @call.receiver(); }
+    def typ() -> ValueType { return @call.typ(); }
+    def width() -> i32 { return @call.width(); }
+    def emit(code : Emitter) -> i32 { return @call.emit(code); }
+    def trace(inputs : ValueSources) { inputs.include(@call); }
+    def retained_path() -> String? { return @source; }
+
+}
+
+class CallerCells extends InputCells {
+    @slot : i32
+
+    def init(@slot : i32) {}
+    def emit(code : Emitter, value : i32) -> i32 { return code.input(@slot); }
+
+}
+
+class SavedCells extends InputCells {
+    @table : SavedTable
+
+    def init(@table : SavedTable) {}
+    def emit(code : Emitter, value : i32) -> i32 { return output_group(code, @table); }
+
+}
+
+class MethodCall extends Expr, BodyCall {
+    @receiver : Expr
+    @slot : MethodSlot
+    @args : CallArgs?
+    @output : ResultBinding?
+    @saved : SavedTable?
+    @destination : Destination?
+    @path : String?
+    @invocation : Invocation?
+    @dispatch : MethodDispatch?
+    @derived : bool
+    getters @output, @receiver, @slot, @invocation, @saved, @derived
+
+    // Ordinary calls keep the resolved inputs until the lifetime pass
+    // applies parameter conversions. Compiler-generated calls arrive bound.
+    def init(use : Invocation) {
+        @derived = false;
+        @invocation = use;
+        @receiver = use.receiver();
+        @slot = use.call().member().slot();
+    } ~> { @invocation == use, @receiver == use.receiver, @slot == use.call.member.slot }
+
+    def init(@receiver : Expr, @slot : MethodSlot, @args : CallArgs, @output : ResultBinding?) {
+        @derived = false;
+    }
+
+    def derive_result() { @derived = true; }
+
+    def width() -> i32 { return @slot.signature().result().width(); }
+    def typ() -> ValueType { return @slot.signature().result(); }
+    def region_path() -> String? { return @path; }
+
+    def trace(inputs : ValueSources) {
+        inputs.allocate();
+        inputs.include(@receiver);
+        args = @args;
+        if args is CallArgs {
+            trace_arguments(inputs, args);
+            return;
+        }
+        for value in self.actuals() { inputs.include(value); }
+    }
+
+    def actuals() -> Array[Expr] {
+        use = @invocation;
+        if use is Invocation { return use.call().arguments(); }
+        err.raise("Missing method invocation.");
+    } ~> { ret == @invocation.call.arguments }
+    def args() -> CallArgs {
+        args = @args;
+        if args is CallArgs { return args; }
+        err.raise("Call operands have not been checked.");
+    } ~> { ret == @args }
+
+    def arity() -> i32 {
+        args = @args;
+        if args is CallArgs { return args.size(); }
+        return self.actuals().size();
+    }
+
+    def record(sites : CallSites) {
+        use = @invocation;
+        if use is Invocation { sites.record(use); }
+    }
+    def operands(receiver : Expr, args : CallArgs) {
+        (@receiver, @args) = (receiver, args);
+    }
+
+    def input(i : i32) -> Expr? {
+        args = @args;
+        if args is Nil { return self.actuals().[i]; }
+        arg = args.[i];
+        if arg is TypedArgument { return arg.value(); }
+        if arg is Expr { return arg; }
+        return nil;
+    }
+
+    def bind(path : String) { @path = path; } ~> { @path == path }
+
+    def bind(path : String, output : ResultBinding) {
+        @path = path;
+        self.replace_output(output);
+    }
+    def replace_output(output : ResultBinding) {
+        @output = output;
+        @destination = nil;
+    }
+
+    def uses_receiver_storage() -> bool {
+        output = @output;
+        return output is ResultBinding and output.uses_receiver_storage();
+    }
+    def independent_storage() -> Destination? {
+        output = @output;
+        if output is not IndependentOutput { return nil; }
+        dest = @destination;
+        if dest is Destination { return dest; }
+        return output.destination();
+    }
+    def root_destination() -> Destination? {
+        output = @output;
+        if output is Nil { return nil; }
+        if @destination is Destination and output.supplies_root() { return @destination; }
+        return output.root_destination();
+    }
+    def save_table(path : String) -> SavedTable? {
+        output = @output;
+        if output is Nil or not output.supplies(path) { return nil; }
+        if @saved is Nil { @saved = SavedTable{}; }
+        return @saved;
+    }
+
+    def place(dest : Destination) { @destination = dest; } ~> { @destination == dest }
+    def emit(code : Emitter) -> i32 { return self.emit_at(code, @destination); }
+
+    def context(code : Emitter, operands : Operands) -> i32 {
+        return descriptor_array(code, operands.types());
+    }
+    // A nested call can produce a temporary that this result retains. Its
+    // destination must be chosen before emitting the receiver expression.
+    def emit_receiver(code : Emitter, dest : Destination?) -> i32 {
+        value = @receiver;
+        use = @invocation;
+        if use is Nil or not use.holds_receiver() { return value.emit(code); }
+        if value is not MethodCall { return value.emit(code); }
+        output = @output;
+        if output is Nil or not output.supplies_root() { return value.emit(code); }
+        if dest is Nil { dest = self.root_destination(); }
+        if dest is Nil { return value.emit(code); }
+        return value.emit_at(code, ResultRegion{dest, 0});
+    }
+    def lower(module : ModuleReader) {
+        output = @output;
+        frame : ResultFrame? = nil;
+        if output is ResultBinding { frame = output.lower(module); }
+        independent = @derived or scalar_result(self.typ());
+        clear = frame is Nil and independent and self.needs_inputs(module);
+        guard = frame is ResultFrame and frame.worth_lookup(self.typ());
+        @dispatch = MethodDispatch{frame, clear, guard};
+    }
+    // A method that derives its entire result from its operands needs no
+    // caller output, just like a scalar call. It can still read input groups.
+    def needs_inputs(module : ModuleReader) -> bool {
+        receiver = @receiver.typ();
+        if receiver is ReceiverType { receiver = receiver.bound(); }
+        if receiver is not NamedType or receiver is AppliedType { return true; }
+        for (i, param) in @slot.signature().params().enumerate() {
+            typ = param.typ();
+            if not typ.is_value() and typ is not BufferType { return true; }
+            if @slot.argument_ir(i) != typ.ir_type() { return true; }
+        }
+        return module.specialization(receiver).shape().receiver_inputs();
+    }
+    def emit_at(code : Emitter, dest : Destination?) -> i32 {
+        dispatch = @dispatch;
+        if dispatch is MethodDispatch { return dispatch.emit(code, self, dest); }
+        err.raise("Method call emitted before lowering.");
+    }
+}
+
+// The arguments, receiver and input cells are evaluated once, in that order.
+// Region tables and temporaries must survive until the chosen call returns.
+class MethodSite {
+    @code : Emitter
+    @method : MethodCall
+    @operands : Operands
+    @receiver : i32
+    @parent : i32?
+    getters @code, @method, @operands, @receiver
+
+    def init(@code : Emitter, @method : MethodCall, dest : Destination?) {
+        args = @method.args();
+        @operands = Operands{@code, @method.slot(), args};
+        @receiver = @method.emit_receiver(@code, dest);
+        use = @method.invocation();
+        if use is Nil { return; }
+        @parent = @code.out().locate(use.site().start());
+        cells = use.receiver_cells();
+        if cells is InputCells {
+            @operands.receiver(@code, cells.emit(@code, @receiver), args.size());
+        }
+    } ~> all_alias
+    def finish() {
+        if @method.invocation() is Invocation { @code.out().locate(@parent); }
+        @operands.temps().release(@code);
+    } ~> all_alias
+}
+
+class MethodDispatch {
+    @frame : ResultFrame?
+    @clear_inputs : bool
+    @guard : bool
+
+    def init(@frame : ResultFrame?, @clear_inputs : bool, @guard : bool) {}
+
+    def emit(code : Emitter, method : MethodCall, dest : Destination?) -> i32 {
+        site = MethodSite{code, method, dest};
+        if @frame is Nil and not scalar_result(method.typ()) and not method.derived() {
+            code.read_output();
+        }
+        calls = self.shared_calls(site);
+        result = 0;
+        if calls is CallImports { result = self.shared(site, calls, dest); }
+        else { result = self.local(site, dest); }
+        site.finish();
+        return result;
+    }
+    def local(input : MethodSite, dest : Destination?) -> i32 {
+        (code, method, operands) = (input.code(), input.method(), input.operands());
+        (typ, saved) = (method.typ(), method.saved());
+        call = 0;
+        if saved is Nil { call = begin_call(code, typ); }
+        receiver = receiver_view(code, input.receiver(), method.receiver().typ().symbol());
+        context = method.context(code, operands);
+        frame = @frame;
+        previous = 0;
+        // A saved table escapes the call, even if the target ignores it.
+        site = self.site(code, receiver, context, saved);
+        if site is GuardedCall {
+            site.place(dest);
+            frame = nil;
+        }
+        if frame is ResultFrame { previous = frame.prepare(code, receiver, dest); }
+        if saved is SavedTable {
+            saved.capture(code);
+            call = begin_call(code, typ);
+        }
+        result = site.call(method.slot(), operands, @clear_inputs);
+        if saved is SavedTable { end_call(code, typ, result); }
+        if site is GuardedCall { site.restore(); }
+        if frame is ResultFrame { frame.restore(code, previous); }
+        if saved is Nil { end_call(code, typ, result); }
+        return call;
+    }
+    // A saved table can outlive the call. Guarded calls also need the
+    // caller's complete plan for reconstructing their output when selected.
+    def shared_calls(site : MethodSite) -> CallImports? {
+        calls = site.code().out().instructions().features().imports();
+        if calls is Nil or @guard or site.operands().inputs() is Array[i32] { return nil; }
+        if site.method().saved() is SavedTable { return nil; }
+        if site.method().receiver().typ() is not NamedType { return nil; }
+        if @frame is Nil or @frame is ReceiverFrame or @frame is OutputFrame { return calls; }
+        return nil;
+    }
+    def shared(site : MethodSite, calls : CallImports, dest : Destination?) -> i32 {
+        (code, method) = (site.code(), site.method());
+        call = SharedCall{code, calls, method.slot(), site.operands()};
+        if method is GetterCall { call.layout() = method.context(code, site.operands()); }
+        frame = @frame;
+        if @clear_inputs { call.output() = null_binding(code); }
+        if frame is ReceiverFrame { call.shape().receiver_output() = true; }
+        if frame is OutputFrame {
+            if dest is Nil { dest = frame.destination(); }
+            call.output() = output_group(code, dest);
+        }
+        return call.method(site.receiver(), method.receiver().typ());
+    }
+    def site(code : Emitter, receiver : i32, context : i32, saved : SavedTable?) -> CallSite {
+        frame = @frame;
+        eligible = @guard and saved is Nil and not code.out().instructions().features().heap();
+        if eligible and frame is ResultFrame {
+            return GuardedCall{code, receiver, context, frame};
+        }
+        return CallSite{code, receiver, context};
+    }
+}
+
+class GetterCall extends MethodCall {
+    @layout : Descriptor?
+
+    def init(@receiver : Expr, @slot : MethodSlot, @layout : Descriptor) {
+        @args = [];
+        @derived = true;
+    }
+
+    def resolve(use : Invocation) { @invocation = use; }
+    def uses_receiver_storage() -> bool { return true; }
+
+    def region_path() -> String? {
+        path = @receiver.region_path();
+        if path is Nil { return nil; }
+        field = @slot.signature().name();
+        if path == "self" { return "@${field}"; }
+        return "${path}.${field}";
+    }
+
+    def context(code : Emitter, operands : Operands) -> i32 {
+        layout = @layout;
+        if layout is Descriptor { return layout.emit(code); }
+        zero = code.next_value();
+        code.out() << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        return zero;
+    }
+}
+
+class PlacedCall extends Expr {
+    @call : MethodCall
+    @storage : Destination
+
+    def init(@call : MethodCall, @storage : Destination) {}
+    def typ() -> ValueType { return @call.typ(); }
+    def width() -> i32 { return @call.width(); }
+    def trace(inputs : ValueSources) { inputs.include(@call); }
+    def emit(code : Emitter) -> i32 { return @call.emit_at(code, @storage); }
+
+}
+
+// Evaluate a fresh argument in the destinations of the field that will hold it.
+class FieldArgument extends Expr {
+    @receiver : Expr
+    @value : Expr
+    @frame : ResultFrame
+
+    def init(@receiver : Expr, @value : Expr, @frame : ResultFrame) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        receiver = receiver_view(code, @receiver.emit(code), @receiver.typ().symbol());
+        old = @frame.install(code, receiver);
+        result = @value.emit(code);
+        restore_output(code, old);
+        return result;
+    }
+}
+
+class SetterCall extends Statement {
+    @receiver : Expr
+    @slot : MethodSlot
+    @argument : Argument
+    @frame : ResultFrame
+
+    def init(@receiver : Expr, @slot : MethodSlot, @argument : Argument, @frame : ResultFrame) {}
+
+    def emit(code : Emitter) -> bool {
+        receiver = receiver_view(code, @receiver.emit(code), @receiver.typ().symbol());
+        old = @frame.install(code, receiver);
+        values = Operands{code, @slot, [@argument]};
+        restore_output(code, old);
+        CallSite{code, receiver, descriptor_array(code, values.types())}.call(@slot, values, true);
+        return false;
+    }
+}

@@ -1,0 +1,4 @@
+import pkg.types;
+alias Exported = pkg.types.Box;
+value : Exported = Exported{5};
+print(value.value());

@@ -1,0 +1,14 @@
+import io;
+IO.print(cttz(0 as i1) == 1 and cttz(-1 as i1) == 0);
+IO.print(cttz(0 as i8) == 8 and cttz(-1 as i8) == 0);
+IO.print(cttz(0 as i16) == 16 and cttz(-1 as i16) == 0);
+IO.print(cttz(0 as i32) == 32 and cttz(-1 as i32) == 0);
+IO.print(cttz(0 as i64) == 64 and cttz(-1 as i64) == 0);
+IO.print(cttz(0 as i128) == 128 and cttz(-1 as i128) == 0);
+IO.print(cttz(0 as u1) == 1 and cttz(-1 as u1) == 0);
+IO.print(cttz(0 as u8) == 8 and cttz(-1 as u8) == 0);
+IO.print(cttz(0 as u16) == 16 and cttz(-1 as u16) == 0);
+IO.print(cttz(0 as u32) == 32 and cttz(-1 as u32) == 0);
+IO.print(cttz(0 as u64) == 64 and cttz(-1 as u64) == 0);
+IO.print(cttz(0 as u128) == 128 and cttz(-1 as u128) == 0);
+IO.print(cttz((1 as u128) << (96 as u128)) == 96);

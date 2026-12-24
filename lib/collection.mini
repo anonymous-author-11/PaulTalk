@@ -1,1 +1,1 @@
-import iteration.collection;
+import iteration.collection, iteration.sequence;

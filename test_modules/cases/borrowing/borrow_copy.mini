@@ -1,0 +1,30 @@
+import array;
+
+extern def check_regions(stage : i32) ~> no_alias
+
+class Entry {
+    @key : String
+    @value : String
+    getters @key, @value
+
+    def init(key : String, value : String) {
+        @key = key;
+        @value = value.copy();
+    } ~> { @key == key }
+}
+
+def large(code : i32) -> String {
+    text = String{1048576};
+    text.append_codepoint(code);
+    return text;
+}
+
+entries = [] of Entry;
+for i in 0..2 {
+    entries.append(Entry{large(65 + i), large(97 + i)});
+    check_regions(i + 1);
+}
+for entry in entries {
+    print(entry.key());
+    print(entry.value());
+}

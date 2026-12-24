@@ -1,0 +1,36 @@
+import graph;
+import lr.codec;
+
+// Only headers and import edges participate in this phase of the compiler.
+class Project extends HeaderReader {
+    @headers : SwissMap[String, Header]
+
+    def init() { @headers = SwissMap{}; }
+    def header(path : String) -> Header { return @headers.[path]; }
+    def source(path : String) -> Source { return Source{path, ""}; }
+    def declarations(path : String) -> Syntax { return Token{0, "", 0, 0}; }
+
+    def load(graph : ImportGraph, data : Decoder) {
+        count = data.count();
+        modules = Array[String]{count};
+        for i in 0..count {
+            name = data.text().to_string();
+            header = Header{nil};
+            for local in data.texts() { header.locals().insert(local.to_string()); }
+            for typ in data.texts() { header.types().insert(typ.to_string()); }
+            for hidden in data.texts() { header.hide(hidden.to_string()); }
+            @headers.[name] = header;
+            modules.append(name);
+            graph.file(name, name);
+        }
+        for i in 0..data.count() {
+            owner = modules.[data.count()];
+            target = modules.[data.count()];
+            spelling = data.text().to_string();
+            entity = data.text().to_string();
+            if entity.is_empty() { graph.add(owner, spelling, target, nil); }
+            else { graph.add(owner, spelling, target, entity); }
+        }
+        if not data.done() { err.raise("Unread import records."); }
+    }
+}

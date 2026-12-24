@@ -1,0 +1,24 @@
+import io;
+
+class Transfer[T] {
+
+    def init() {}
+
+    def copy(data : Buffer[T], output : Writer[T]) {
+        self.pull(BufferIterator[T]{data, 1}, output);
+    }
+    def pull(input : Iterator[T], output : Writer[T]) {
+        output.write_from(input, 1);
+    }
+}
+
+numbers = [] of i32;
+words = [] of String;
+a = Buffer[i32]{1};
+b = Buffer[String]{1};
+a.[0] = 42;
+b.[0] = "hello";
+Transfer[i32]{}.copy(a, numbers.writer());
+Transfer[String]{}.copy(b, words.writer());
+IO.print(numbers.[0]);
+IO.print(words.[0]);

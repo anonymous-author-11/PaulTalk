@@ -1,0 +1,13 @@
+class Encoded {
+    @text : String
+    @bytes : Buffer[u8]
+
+    def init(@text : String) { @bytes = @text.c_string(); }
+    def first() -> i32 { return @bytes.[0] as i32; }
+
+}
+
+first = Encoded{"April"};
+other = Encoded{"May"};
+print(first.first());
+print(other.first());

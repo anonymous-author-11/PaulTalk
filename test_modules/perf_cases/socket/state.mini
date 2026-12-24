@@ -1,0 +1,83 @@
+import session;
+
+// The explicit control stores the same loop positions that exchange() keeps as locals.
+class Transfer {
+    @session : Session
+    @round : i32
+    @sent : i32
+    @received : i32
+    @start : i64
+
+    getter @session
+
+    def init(@session : Session) {
+        @round = 0;
+        @sent = 0;
+        @received = 0;
+        @start = 0 as i64;
+    }
+
+    def writing() -> bool { return @sent < @session.size(); }
+
+    def send() -> bool {
+        while @sent < @session.size() {
+            count = @session.write(@session.size() - @sent);
+            if count is Nil { return false; }
+            @sent = @sent + count;
+        }
+        return true;
+    }
+
+    def receive() -> bool {
+        while @received < @session.size() {
+            count = @session.read(@session.size() - @received);
+            if count is Nil { return false; }
+            @received = @received + count;
+        }
+        return true;
+    }
+
+    def step() -> bool {
+        while @round < @session.rounds() {
+            if @start == 0 { @start = Clock.nanoseconds(); }
+            if not self.send() { return false; }
+            if not self.receive() { return false; }
+            @session.stats().finish_round(@start);
+            @round = @round + 1;
+            @start = 0 as i64;
+            @sent = 0;
+            @received = 0;
+        }
+        return true;
+    }
+}
+
+def run_states(clients : Clients) -> i64 {
+    sessions = clients.sessions();
+    events = Selector{sessions.size()};
+    transfers = Buffer[Transfer]{sessions.size()};
+    pending = 0;
+    polls = 0 as i64;
+    for session in sessions {
+        i = session.index();
+        transfer = Transfer{session};
+        transfers.[i] = transfer;
+        if transfer.step() { continue; }
+        events.set(i, session.socket(), transfer.writing());
+        pending = pending + 1;
+    }
+    while pending > 0 {
+        polls = polls + 1;
+        if events.wait(5000) == 0 { err.raise("Transfer timed out." into IOError); }
+        for i in 0..events.size() {
+            if not events.ready(i) { continue; }
+            transfer = transfers.[i];
+            complete = transfer.step();
+            if not complete { events.set(i, transfer.session().socket(), transfer.writing()); }
+            if not complete { continue; }
+            events.clear(i);
+            pending = pending - 1;
+        }
+    }
+    return polls;
+}

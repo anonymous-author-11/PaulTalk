@@ -1,0 +1,72 @@
+import std;
+
+class Point extends Equatable[Self], Comparable[Self] {
+    @x : i32
+    def init(@x : i32) {}
+    def x() -> i32 { return @x; }
+    def ==(other : Point) -> bool { return @x == other.x(); }
+    def compare(other : Point) -> i32 {
+        if @x < other.x() { return -1; }
+        if @x > other.x() { return 1; }
+        return 0;
+    }
+}
+
+class ColoredPoint extends Point {}
+
+class Order[T] where T <: Comparable[T] {
+    @first : T
+    def init(@first : T) {}
+    def before[U](other : U) -> bool where U <: T { return @first < other; }
+}
+
+class Checks {
+    def Self.order[T](a : T, b : T) -> bool where T <: Equatable[T], T <: Comparable[T] {
+        return a == a and a != b and a < b and a <= b and b > a and b >= a and a.compare(a) == 0;
+    } ~> no_alias
+}
+
+class Matcher[T] {
+    @value : T
+    def init(@value : T) {}
+    def matches[U](other : U) -> bool where T <: Equatable[U] { return @value == other; }
+}
+
+class Hashed[T] {
+    def init() {}
+    def hash(value : T) -> i32 where T <: Hashable { return value.hash(); }
+}
+class IntHash extends Hashed[i32] {}
+class FloatHash extends Hashed[f64] {}
+
+class Source[+T] {
+    @value : T
+    def init(@value : T) {}
+    def get() -> T { return @value; } ~> { ret == @value }
+}
+
+def read(source : Source[Point]) -> i32 { return source.get().x(); }
+def equal(eq : Equatable[ColoredPoint], other : ColoredPoint) -> bool {
+    return eq == other;
+}
+
+IO.print(Checks.order(-1 as i1, 0 as i1));
+IO.print(Checks.order(-128 as i8, 127 as i8));
+IO.print(Checks.order(-32768 as i16, 32767 as i16));
+IO.print(Checks.order(-2147483648, 2147483647));
+IO.print(Checks.order(-1 as i64, 1 as i64));
+IO.print(Checks.order(-1 as i128, 1 as i128));
+IO.print(Checks.order(0 as u1, 1 as u1));
+IO.print(Checks.order(0 as u8, 255 as u8));
+IO.print(Checks.order(0 as u16, 65535 as u16));
+IO.print(Checks.order(0 as u32, 0xffffffff));
+IO.print(Checks.order(0 as u64, 1 as u64));
+IO.print(Checks.order(0 as u128, 1 as u128));
+IO.print(Checks.order(Point{1}, Point{2}));
+IO.print(Checks.order(ColoredPoint{1}, ColoredPoint{2}));
+IO.print(Order[Point]{Point{1}}.before(ColoredPoint{2}));
+IO.print(read(Source[ColoredPoint]{ColoredPoint{42}}));
+IO.print(equal(Point{7}, ColoredPoint{7}));
+IO.print(Matcher[Point]{Point{7}}.matches(ColoredPoint{7}));
+IO.print(IntHash{}.hash(42) == 42.hash());
+unused = FloatHash{};

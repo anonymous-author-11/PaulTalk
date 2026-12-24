@@ -1,0 +1,18 @@
+class Values {
+    @data : Buffer[f16]
+    getter @data
+
+    def init(@data : Buffer[f16])
+
+}
+
+def twice(x : f16) -> f16 { return x + x; }
+
+values = Values{Buffer[f16]{2}};
+data = values.data();
+data.[0] = 1.25 as f16;
+data.[1] = twice(data.[0]);
+print(sizeof(f16));
+print(data.[1]);
+print(2049 as f16 as f32);
+print(f16.max());

@@ -1,0 +1,4 @@
+def value() -> i32 { return 6; }
+
+class NativeBox { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }
+alias NativeAlias = NativeBox;

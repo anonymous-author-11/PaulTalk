@@ -1,0 +1,87 @@
+import file, bindings, slots;
+
+// Direct lookup follows a module's own imports, including implicit imports.
+// Beyond the first edge only publicly reexported imports remain visible.
+class ImportEdges {
+    @files : Array[ImportFile]
+    @reader : HeaderReader
+    @bindings : NameBindings
+    @first : Buffer[i32]
+    @ready : Buffer[bool]
+    @links : Buffer[i32]
+    @redirects : Slots[ImportEdge]
+    getters @bindings, @first, @ready, @links, @redirects
+
+    def init(@files : Array[ImportFile], @reader : HeaderReader) {
+        size = @files.size();
+        if size >= i32.max() / 2 { err.raise("Too many import files."); }
+        @bindings = NameBindings{size};
+        @first = Buffer{size + 1};
+        @ready = Buffer{size};
+        count = 0;
+        for file in @files {
+            @first.[file.index()] = 2 * count;
+            width = file.edges().size();
+            if width >= i32.max() / 2 - count { err.raise("Too many imports."); }
+            count = count + 1 + width;
+        }
+        @first.[size] = 2 * count;
+        @links = Buffer{2 * count};
+        @redirects = Slots{0};
+        for i in @files.indices() { self.index_edges(i); }
+    }
+    def index_edges(index : i32) {
+        file = @files.[index];
+        pos = @first.[index];
+        // A public lookup starts at the module itself. A direct lookup starts
+        // at the following edge and sees all of that module's imports.
+        @links.[pos] = file.index();
+        @links.[pos + 1] = -1;
+        pos = pos + 2;
+        for edge in file.edges() {
+            entity = edge.entity();
+            filter = -1;
+            if entity is String { filter = @bindings.number(edge.local_name()); }
+            if edge.qualified_only() { filter = -2; }
+            if entity is String and edge.spec().rename() is String { @redirects.[pos] = edge; }
+            @links.[pos] = edge.target().index();
+            if edge.spelling().is_empty() { @links.[pos] = -1 - @links.[pos]; }
+            @links.[pos + 1] = filter;
+            pos = pos + 2;
+        }
+    }
+    def prepare(id : i32) {
+        file = @files.get_unchecked(id);
+        header = file.header(@reader);
+        for name in header.locals() { @bindings.record(name, id, 0b0001); }
+        for name in header.types() { @bindings.record(name, id, 0b0010); }
+        for name in header.hidden() {
+            @bindings.record(name, id, 0b0100);
+            if name.contains(".") { self.index_member(name, id); }
+        }
+        for name in header.exports() { if name.contains(".") { self.index_member(name, id); } }
+        if not header.hidden().is_empty() { self.hide_edges(file, header); }
+        @ready.[id] = true;
+    } ~> all_alias
+    def hide_edges(file : ImportFile, header : Header) {
+        pos = @first.[file.index()] + 2;
+        for edge in file.edges() {
+            spelling = edge.spelling();
+            if header.hidden().contains(spelling) { @links.[pos] = -1 - edge.target().index(); }
+            pos = pos + 2;
+        }
+    }
+    def index_member(name : String, file : i32) {
+        dot = name.last_index_of(".");
+        if dot is Nil { return; }
+        member = name.slice_bytes_from(dot + 1).to_string();
+        @bindings.record(member, file, 0b1000);
+    }
+    def forward(id : i32, name : String, local : bool, routes : Array[ImportEdge]) {
+        file = @files.get_unchecked(id);
+        header = file.header(@reader);
+        for edge in file.edges() {
+            if edge.exported(header, name, local) { routes.append(edge); }
+        }
+    }
+}

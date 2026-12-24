@@ -1,0 +1,63 @@
+import declarations.imports;
+import time;
+import io;
+
+class Replay {
+    @graph : ImportGraph
+    @elapsed : i64
+    @count : i32
+
+    def init(@graph : ImportGraph) { (@elapsed, @count) = (0, 0); }
+
+    def run(trace : String) {
+        for line in trace.lines() { self.check(line); }
+        IO.print("${@count} ${@elapsed}");
+    }
+    def check(line : Text) {
+        words = [] of String;
+        for field in line.split("\t") { words.append(field.to_string()); }
+        op = words.[0];
+        (module, name) = (words.[1], words.[2]);
+        @count = @count + 1;
+        if op == "names" {
+            start = Clock.nanoseconds();
+            actual = @graph.origins(module, name);
+            self.finish(start);
+            self.check_names(words.[3], actual);
+            return;
+        }
+        expected = words.[-1];
+        if op == "type" {
+            start = Clock.nanoseconds();
+            self.answer(start, @graph.origin(module, name), expected);
+            return;
+        }
+        if op == "exported" {
+            start = Clock.nanoseconds();
+            self.answer(start, @graph.exported_type(module, name), expected);
+            return;
+        }
+        if op != "qualified" { err.raise("Unknown query in trace."); }
+        member = words.[3];
+        start = Clock.nanoseconds();
+        self.answer(start, @graph.qualified(module, name, member), expected);
+    }
+    def answer(start : i64, found : String?, expected : String) {
+        self.finish(start);
+        if found is String and found == expected { return; }
+        if found is Nil and expected.is_empty() { return; }
+        err.raise("Wrong answer to lookup ${@count}.");
+    }
+    def check_names(answer : String, found : Set[String]) {
+        if answer.is_empty() and found.is_empty() { return; }
+        count = 0;
+        for name in answer.split(",") {
+            if not found.contains(name.to_string()) { err.raise("Missing origin ${name}."); }
+            count = count + 1;
+        }
+        if count != found.size() { err.raise("Unexpected origin."); }
+    }
+
+    def finish(start : i64) { @elapsed = @elapsed + Clock.nanoseconds() - start; }
+
+}

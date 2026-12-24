@@ -1,0 +1,95 @@
+import io, queue_scheduler;
+
+class Stop {
+    def init() {}
+    def stop(value : i32) { IO.print(value); }
+}
+
+def depth() -> i32 uses also (level : i32) { return level; }
+
+def pause() { sched.yield(); }
+
+def scalar(index : i32) -> i32 uses also (level : i32) {
+    begin {
+        scratch = Buffer[i32]{4096};
+        scratch.[0] = 42;
+        begin {
+            for i in 0..index { return scratch.[0] + depth(); }
+        } with level 30;
+        return depth();
+    } with level 20;
+    return -1;
+}
+
+def leave(early : bool) uses also (level : i32) {
+    begin {
+        if early { return; }
+        IO.print(depth());
+    } with level 50;
+    IO.print(99);
+}
+
+class Maker {
+    def init() {}
+
+    def make() -> Buffer[i32] {
+        begin {
+            result = Buffer[i32]{4096};
+            result.[0] = 43;
+            sched.yield();
+            pause();
+            return result;
+        } with stop Stop{};
+        return Buffer[i32]{1};
+    }
+}
+
+def fail() -> i32 uses also (stop : Stop) {
+    stop.stop(55);
+    return -1;
+}
+
+def stopped() -> i32 {
+    begin {
+        return fail();
+    } with stop Stop{};
+    return 64;
+}
+
+def work() {
+    result = Maker{}.make();
+    IO.print(result.[0]);
+}
+
+begin {
+    IO.print(scalar(1));
+    IO.print(depth());
+    IO.print(scalar(0));
+    leave(true);
+    IO.print(depth());
+    leave(false);
+    IO.print(depth());
+} with level 7;
+result = Maker{}.make();
+for i in 0..64 {
+    scratch = Buffer[i32]{4096};
+    scratch.[0] = i;
+}
+IO.print(result.[0]);
+IO.print(stopped());
+begin {
+    fn = () => {
+        begin {
+            return 17;
+        } with level 2;
+        return 0;
+    };
+    value = fn.call();
+    IO.print(depth());
+    IO.print(value);
+} with level 1;
+queue = QueueScheduler{};
+begin {
+    queue.add(Coro{work});
+    queue.run();
+} with sched queue;

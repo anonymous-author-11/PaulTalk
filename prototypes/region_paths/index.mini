@@ -1,0 +1,93 @@
+import indexed;
+import io.chunk_writer.bytes_at;
+
+no_export memcmp;
+extern def memcmp(left : Buffer[u8], right : Buffer[u8], length : i64) -> i32 ~> no_alias
+
+// Next entry in this bucket, byte length, original slot.
+alias PathEntry = Tuple[i32, i32, i32];
+
+class PathIndex {
+    @bytes : Buffer[u8]
+    @starts : Buffer[i32]
+    @heads : Buffer[i32]
+    @entries : Buffer[PathEntry]
+    @mask : i32
+    @capacity : i32
+    @used : i32
+
+    def init(paths : Indexed[String]) {
+        count = paths.size();
+        if count >= 1 << 29 { err.raise("Too many region paths."); }
+        @starts = Buffer.new(count + 1);
+        starts = @starts;
+        (i, size) = (0, 0);
+        while i < count {
+            width = paths.get_unchecked(i).byte_length();
+            if width > i32.max() - size { err.raise("Region paths are too large."); }
+            size = size + width;
+            i = i + 1;
+            starts.[i] = size;
+        }
+        @bytes = Buffer.new(Math.max(1, size));
+        @capacity = Math.max(8, count * 2);
+        @entries = Buffer.new(@capacity);
+        @used = 1;
+        capacity = 8;
+        while capacity < @capacity { capacity = capacity * 2; }
+        @mask = capacity - 1;
+        @heads = Buffer.new(capacity);
+        self.fill(paths, count);
+    }
+    // Prepending in reverse source order puts the earliest matching slot first.
+    def fill(paths : Indexed[String], count : i32) {
+        (data, starts, i) = (@bytes, @starts, count);
+        while i > 0 {
+            i = i - 1;
+            (start, finish) = (starts.[i], starts.[i + 1]);
+            data.copy_from(paths.get_unchecked(i).c_string(), 0, start, finish - start);
+            self.add(i, start, finish);
+        }
+    } ~> no_alias
+    def add(slot : i32, start : i32, finish : i32) {
+        (data, i, hash) = (@bytes, start, 0x811c9dc5 as i32);
+        while i < finish {
+            byte = data.[i] as i32;
+            hash = (hash bit_xor byte) * 16777619;
+            i = i + 1;
+            if byte == 46 and i != finish { self.insert(slot, i - start, hash); }
+        }
+        self.insert(slot, finish - start, hash);
+    }
+    def insert(slot : i32, width : i32, hash : i32) {
+        if @used == @capacity { self.grow(); }
+        bucket = hash bit_and @mask;
+        @entries.[@used] = (@heads.[bucket], width, slot);
+        @heads.[bucket] = @used;
+        @used = @used + 1;
+    }
+    def grow() {
+        if @capacity > i32.max() / 2 { err.raise("Too many region prefixes."); }
+        capacity = @capacity * 2;
+        next = Buffer[PathEntry].new(capacity);
+        next.copy_from(@entries, 0, 0, @used);
+        (@entries, @capacity) = (next, capacity);
+    }
+    def get(path : String) -> i32? {
+        (word, size) = (path.c_string(), path.byte_length());
+        (i, hash) = (0, 0x811c9dc5 as i32);
+        while i < size {
+            hash = (hash bit_xor (word.[i] as i32)) * 16777619;
+            i = i + 1;
+        }
+        (entries, data, starts) = (@entries, @bytes, @starts);
+        entry = @heads.[hash bit_and @mask];
+        while entry != 0 {
+            (next, width, slot) = entries.[entry];
+            key = bytes_at(data, starts.[slot]);
+            if width == size and memcmp(key, word, size as i64) == 0 { return slot; }
+            entry = next;
+        }
+        return nil;
+    } ~> no_alias
+}

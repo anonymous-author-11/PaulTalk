@@ -1,0 +1,117 @@
+import ir.expression, ir.emitter, syntax.reader, ascii;
+
+// A source literal keeps its magnitude until an operand or parameter fixes its type.
+class IntegerLiteral extends ConstantExpr {
+    @magnitude : u128
+    @base : i32
+    @negative : bool
+    getters @base, @negative
+
+    def init(@magnitude : u128, @base : i32, @negative : bool) {}
+
+    def typ() -> ValueType {
+        if @base == 10 { return ValueType{32}; }
+        return UnsignedInteger{32};
+    }
+    def common(other : IntegerLiteral) -> ValueType {
+        if @negative or other.negative() { return ValueType{32}; }
+        if @base == 10 and other.base() == 10 { return ValueType{32}; }
+        return UnsignedInteger{32};
+    }
+
+    def fits(typ : ValueType) -> bool {
+        limit = integer_mask(typ.width());
+        if typ is UnsignedInteger { return not @negative and @magnitude <= limit; }
+        if @negative { return @magnitude <= (limit >> 1) + 1; }
+        return @magnitude <= (limit >> 1);
+    }
+    def fit(reader : SyntaxReader, site : Syntax, typ : ValueType) -> ScalarConstant {
+        if not self.fits(typ) { reader.fail(site, literal_range(typ)); }
+        return self.cast(typ);
+    }
+    def index() -> i32? {
+        if @negative or @magnitude > i32.max() as u128 { return nil; }
+        return @magnitude as i32;
+    }
+    def cast(typ : ValueType) -> ScalarConstant {
+        bits = @magnitude;
+        if @negative { bits = 0 - bits; }
+        return ScalarConstant{typ, integer_spelling(bits bit_and integer_mask(typ.width()))};
+    }
+
+    def emit(code : Emitter) -> i32 {
+        return self.cast(self.typ()).emit(code);
+    }
+}
+
+def integer_parameter(typ : ValueType) -> bool {
+    return typ.width() > 0 and not typ.is_bool() and typ is not FloatType;
+}
+
+def integer_mask(width : i32) -> u128 { return u128.max() >> ((128 - width) as u128); }
+
+def literal_range(typ : ValueType) -> String {
+    title = "Literal out of range for ${typ.display()}.";
+    if typ.width() > 64 { return title; }
+    high = (1 as u64) << ((typ.width() - 1) as u64);
+    lower = "-${high}";
+    upper = high - 1;
+    if typ is UnsignedInteger {
+        lower = "0";
+        upper = upper + high;
+    }
+    return "${title} Expected ${lower} to ${upper}.";
+}
+
+// MLIR reads hexadecimal constants as bit patterns. Keep all 128 bits even
+// when the low word alone would look negative in a signed decimal formatter.
+def integer_spelling(bits : u128) -> String {
+    if bits <= i64.max() as u128 { return "${bits as i64}"; }
+    result = "0x";
+    shift = 128;
+    while shift > 0 {
+        shift = shift - 4;
+        digit = (bits >> (shift as u128)) as u8;
+        result.append_codepoint(ASCII.hex_digit(digit, false) as i32);
+    }
+    return result;
+}
+
+class ScalarConstant extends ConstantExpr {
+    @typ : ValueType
+    @spelling : String
+    getter @typ
+
+    def init(value : i32) {
+        @typ = ValueType{32};
+        @spelling = "${value}";
+    }
+
+    def init(@typ : ValueType, @spelling : String) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        code.out() << "%v${id} = arith.constant ${@spelling} : ${@typ.ir_type()}\n";
+        return id;
+    }
+}
+
+class FloatIntrinsic extends Expr {
+    @name : String
+    @value : Expr
+
+    def init(@name : String, @value : Expr) {}
+    def width() -> i32 { return @value.width(); }
+    def typ() -> ValueType { return @value.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        value = @value.emit(code);
+        result = code.next_value();
+        typ = self.typ().ir_type();
+        out = code.out();
+        out << "%v${result} = \"mid.intrinsic\"(%v${value}) {call_name = \"llvm.${@name}\", ";
+        out << "num_args = 1 : i32} : (${typ}) -> ${typ}\n";
+        return result;
+    }
+}

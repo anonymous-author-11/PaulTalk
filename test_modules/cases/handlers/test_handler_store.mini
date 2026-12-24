@@ -1,0 +1,23 @@
+class Stopper {
+
+    def init() {}
+    def stop() {}
+
+}
+
+def write(buffer : Buffer[i32]) uses also (end : Stopper) {
+    buffer.[0] = 42;
+    end.stop();
+} ~> no_alias
+
+def run() {
+    data = Buffer[i32]{1};
+    data.[0] = 6;
+    begin {
+        write(data);
+        data.[0] = 50;
+    } with end Stopper{};
+    print(data.[0]);
+}
+
+run();

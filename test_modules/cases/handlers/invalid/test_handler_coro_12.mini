@@ -1,0 +1,1 @@
+def work() uses () {} job = Coro{work, 1};

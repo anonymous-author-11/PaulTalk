@@ -1,22 +1,158 @@
-import builtins;
-import pair;
+import builtins, pair, resource;
 
+// Nil ends iteration. Elements must be non-nil.
 class Iterator[T] {
-    $elems : Region
-    $nxt : Region
+    $elems : Region[T]
+    $nxt : Region[T]
 
     regions { $nxt holds $elems }
 
-	abstract def next() -> T? ~> { ret == $nxt }
+    abstract def next() -> T? ~> { ret == $nxt }
+
+    def skip(limit : i32) -> i32 {
+        skipped = 0;
+        while skipped < limit and self.next() is not Nil { skipped = skipped + 1; }
+        return skipped;
+    }
+
+    // Fill the request or return the count at end of input.
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        return output.receive(self, limit);
+    } ~> { output$dest holds $nxt }
+
+    // Terminal fallback: do not offer the same pair again.
+    def copy_to(output : Writer[T], limit : i32) -> i32 {
+        count = 0;
+        while count < limit {
+            value = self.next();
+            if value is Nil { return count; }
+            output.write(value);
+            count = count + 1;
+        }
+        return count;
+    } ~> { output$dest holds $nxt }
 
 }
 
-class ClosableIterator[T] extends Iterator[T] {
+// These iterators can supply blocks without being pulled element by element.
+class BulkIterator[T] extends Iterator[T] {}
+
+class BufferIterator[T] extends BulkIterator[T] {
+    @buffer : Buffer[T]
+    @cursor : i32
+    @end : i32
+    regions { $elems == @buffer }
+
+    def init(@buffer : Buffer[T], @end : i32) { @cursor = 0; }
+    def init(@buffer : Buffer[T], @cursor : i32, @end : i32) {}
+
+    def remaining() -> i32 { return @end - @cursor; }
+
+    def next() -> T? {
+        if @cursor >= @end { return nil; }
+        value = @buffer.[@cursor];
+        @cursor = @cursor + 1;
+        return value;
+    }
+
+    def copy_to(output : Writer[T], limit : i32) -> i32 {
+        count = self.remaining();
+        if limit < count { count = limit; }
+        if count <= 0 { return 0; }
+        output.write_block(@buffer, @cursor, count);
+        @cursor = @cursor + count;
+        return count;
+    }
+}
+
+class Sink[T] {
+    $dest : Region[T]
+
+    abstract def drain(source : Iterator[T]) ~> { $dest holds source$nxt }
+
+}
+
+class Writer[T] extends Sink[T] {
+
+    def drain(source : Iterator[T]) {
+        while self.write_from(source) == i32.max() {}
+    }
+
+    abstract def write(value : T) ~> { $dest holds value }
+    def prepare(count : i32) {}
+
+    // Writers must leave the source untouched, including in overrides of
+    // write_block and transfer. A transfer accepts a prefix. Zero declines it.
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        end = start + count;
+        while start < end {
+            self.write(source.[start]);
+            start = start + 1;
+        }
+        return count;
+    } ~> { $dest holds source }
+
+    // Finish a block, falling back to a single element whenever transfer declines.
+    def write_block(source : Buffer[T], start : i32, count : i32) {
+        end = start + count;
+        while start < end {
+            written = self.transfer(source, start, end - start);
+            start = start + written;
+            if written != 0 { continue; }
+            self.write(source.[start]);
+            start = start + 1;
+        }
+    } ~> { $dest holds source }
+
+    // Here a short count means end of input. On failure the source position is unspecified.
+    def receive(source : Iterator[T], limit : i32) -> i32 {
+        return source.copy_to(self, limit);
+    } ~> { $dest holds source$nxt }
+
+    def write_from(source : Iterator[T], max_elems : i32) -> i32 {
+        // Check the destination before consuming input, even for an empty request.
+        self.prepare(max_elems);
+        if max_elems <= 0 { return 0; }
+        return source.transfer_to(self, max_elems);
+    } ~> { $dest holds source$nxt }
+
+    def write_from(source : Iterator[T]) -> i32 {
+        return self.write_from(source, i32.max());
+    } ~> { $dest holds source$nxt }
+
+    def write_from(source : Iterable[T], max_elems : i32) -> i32 {
+        return self.write_from(source.iterator(), max_elems);
+    } ~> { $dest holds source$elems }
+
+    def write_from(source : Iterable[T]) -> i32 {
+        return self.write_from(source, i32.max());
+    } ~> { $dest holds source$elems }
+
+    def <<(source : T) -> Self {
+        self.write(source);
+        return self;
+    } ~> { $dest holds source, ret == self }
+
+    def <<(source : Iterator[T]) -> Self {
+        self.drain(source);
+        return self;
+    } ~> { $dest holds source$nxt, ret == self }
+
+    def <<(source : Iterable[T]) -> Self {
+        self.drain(source.iterator());
+        return self;
+    } ~> { $dest holds source$elems, ret == self }
+}
+
+class ClosableIterator[T] extends Iterator[T], Resource {
+
     abstract def close()
+    def release() { self.close(); }
+
 }
 
 class Iterable[T] {
-    $elems : Region
+    $elems : Region[T]
 
 	abstract def iterator() -> Iterator[T] {
     } ~> { ret$elems == $elems, ret holds self }
@@ -30,12 +166,22 @@ class Iterable[T] {
         return accumulator;
     } ~> { ret == accumulator }
 
-    def all(f : (T) -> Bool) -> Bool {
+    def all() -> bool where T <: bool {
+        for value in self { if not value { return false; } }
+        return true;
+    }
+
+    def any() -> bool where T <: bool {
+        for value in self { if value { return true; } }
+        return false;
+    }
+
+    def all(f : (T) -> bool) -> bool {
         for x in self { if not f.call(x) { return false; } }
         return true;
     } ~> no_alias
 
-    def any(f : (T) -> Bool) -> Bool {
+    def any(f : (T) -> bool) -> bool {
         for x in self { if f.call(x) { return true; } }
         return false;
     } ~> no_alias
@@ -49,12 +195,30 @@ class Iterable[T] {
         last_value = nil;
         for value in self { last_value = value; }
         return last_value;
-    }
+    } ~> { ret holds $elems }
 
-    def find(f : (T) -> Bool) -> T? {
+    def find(f : (T) -> bool) -> T? {
         for x in self { if f.call(x) { return x; } }
         return nil;
     }
+
+    def find_index(f : (T) -> bool) -> i32? {
+        i = 0;
+        for value in self {
+            if f.call(value) { return i; }
+            i = i + 1;
+        }
+        return nil;
+    } ~> no_alias
+
+    def find_index[U](key : U, match : (T, U) -> bool) -> i32? {
+        i = 0;
+        for value in self {
+            if match.call(value, key) { return i; }
+            i = i + 1;
+        }
+        return nil;
+    } ~> no_alias
 
     def at(index : i32) -> T? {
         if index < 0 { return nil; }
@@ -62,14 +226,16 @@ class Iterable[T] {
             if i == index { return x; }
         }
         return nil;
+    } ~> { ret holds $elems }
+
+    def index_of(target : T, eq : (T, T) -> bool) -> i32? {
+        return self.find_index(target, eq);
     }
 
-    def index_of(target : T, eq : (T, T) -> Bool) -> i32? {
-        for (i, x) in self.enumerate() {
-            if eq.call(x, target) { return i; }
-        }
+    def index_of(target : T) -> i32? where T <: Equatable[T] {
+        for (i, item) in self.enumerate() { if item == target { return i; } }
         return nil;
-    }
+    } ~> no_alias
     
     def enumerate() -> Iterable[Pair[i32, T]] {
         return Enumerated{self};
@@ -79,7 +245,7 @@ class Iterable[T] {
         return Mapped{self, f};
     } ~> { ret holds (self, f), ret$elems == $elems }
     
-    def filter(f : (T) -> Bool) -> Iterable[T] {
+    def filter(f : (T) -> bool) -> Iterable[T] {
         return Filtered{self, f};
     } ~> { ret holds (self, f), ret$elems == $elems }
     
@@ -121,7 +287,7 @@ class Enumerated[T] extends Iterable[Pair[i32, T]] {
 
     def iterator() -> Enumerator[T] {
         return Enumerator{@iterable.iterator()};
-    } ~> { ret.iterator holds @iterable }
+    } ~> +{ ret.iterator holds @iterable }
 }
 
 class Enumerator[T] extends Iterator[Pair[i32, T]] {
@@ -154,7 +320,7 @@ class Mapped[T, U] extends Iterable[U] {
 
     def iterator() -> Mapper[T, U] {
         return Mapper{@iterable.iterator(), @f};
-    } ~> { ret.f == @f, ret.iterator holds @iterable }
+    } ~> +{ ret.f == @f, ret.iterator holds @iterable }
 } 
 
 class Mapper[T, U] extends Iterator[U] {
@@ -174,33 +340,31 @@ class Mapper[T, U] extends Iterator[U] {
 
 class Filtered[T] extends Iterable[T] {
     @iterable : Iterable[T]
-    @f : (T) -> Bool
+    @f : (T) -> bool
 
     regions { $elems == @iterable$elems }
 
-    def init(@iterable : Iterable[T], @f : (T) -> Bool) {}
+    def init(@iterable : Iterable[T], @f : (T) -> bool) {}
 
     def iterator() -> Filterer[T] {
         return Filterer{@iterable.iterator(), @f};
-    } ~> { ret.f == @f, ret.iterator holds @iterable }
+    } ~> +{ ret.f == @f, ret.iterator holds @iterable }
 }
 
 class Filterer[T] extends Iterator[T] {
     @iterator : Iterator[T]
-    @f : (T) -> Bool
+    @f : (T) -> bool
 
     regions {
         $elems == @iterator$elems,
         $nxt == @iterator$nxt
     }
     
-    def init(@iterator : Iterator[T], @f : (T) -> Bool) {}
+    def init(@iterator : Iterator[T], @f : (T) -> bool) {}
 
     def next() -> T? {
-        next = @iterator.next();
-        while next is T {
-            if @f.call(next) { return next; }
-            next = @iterator.next();
+        for value in @iterator {
+            if @f.call(value) { return value; }
         }
         return nil;
     }
@@ -216,7 +380,7 @@ class Chained[T] extends Iterable[T] {
 
     def iterator() -> Chainer[T] {
         return Chainer{@first.iterator(), @second.iterator()};
-    } ~> {
+    } ~> +{
         ret.second$elems == @second$elems,
         ret.first$elems == @first$elems,
         ret.second holds @second,
@@ -228,7 +392,7 @@ class Chained[T] extends Iterable[T] {
 class Chainer[T] extends Iterator[T] {
     @first : Iterator[T]
     @second : Iterator[T]
-    @on_first : Bool
+    @on_first : bool
 
     regions {
         $elems holds (@first$elems, @second$elems),
@@ -241,10 +405,18 @@ class Chainer[T] extends Iterator[T] {
     def next() -> T? {
         if @on_first { 
             next = @first.next();
-            if next is T { return next; }
+            if next is not Nil { return next; }
             @on_first = false;
         }
         return @second.next();
+    }
+
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        if not @on_first { return @second.transfer_to(output, limit); }
+        count = @first.transfer_to(output, limit);
+        if count == limit or limit <= 0 { return count; }
+        @on_first = false;
+        return count + @second.transfer_to(output, limit - count);
     }
 }
 
@@ -258,7 +430,7 @@ class Interleaved[T] extends Iterable[T] {
 
     def iterator() -> Interleaver[T] {
         return Interleaver{@first.iterator(), @second.iterator()};
-    } ~> {
+    } ~> +{
         ret.second$elems == @second$elems,
         ret.first$elems == @first$elems,
         ret.second holds @second,
@@ -270,7 +442,7 @@ class Interleaved[T] extends Iterable[T] {
 class Interleaver[T] extends Iterator[T] {
     @first : Iterator[T]
     @second : Iterator[T]
-    @on_first : Bool
+    @on_first : bool
 
     regions {
         $elems holds (@first$elems, @second$elems),
@@ -283,13 +455,13 @@ class Interleaver[T] extends Iterator[T] {
     def next() -> T? {
         if @on_first {
             @on_first = false;
-            nxt = @first.next();
-            if nxt is T { return nxt; }
+            next = @first.next();
+            if next is not Nil { return next; }
             return @second.next();
         }
         @on_first = true;
-        nxt = @second.next();
-        if nxt is T { return nxt; }
+        next = @second.next();
+        if next is not Nil { return next; }
         return @first.next();
     }
 }
@@ -304,7 +476,7 @@ class Zipped[T, U] extends Iterable[Pair[T, U]] {
 
     def iterator() -> Zipper[T, U] {
         return Zipper{@first.iterator(), @second.iterator()};
-    } ~> {
+    } ~> +{
         ret.second$elems == @second$elems,
         ret.first$elems == @first$elems,
         ret.second holds @second,
@@ -344,10 +516,9 @@ class Products[T, U] extends Iterable[Pair[T, U]] {
 
     def iterator() -> Productizer[T, U] {
         return Productizer{@first.iterator(), @second};
-    } ~> {
+    } ~> +{
         ret.second == @second, 
         ret.first_iterator$elems == @first$elems,
-        ret.current_first holds @first$elems,
         ret.first_iterator holds @first
     }
 
@@ -374,9 +545,9 @@ class Productizer[T, U] extends Iterator[Pair[T, U]] {
 
     def next() -> Pair[T, U]? {
         current_first = @current_first;
-        while current_first is T {
+        while current_first is not Nil {
             second_elem = @second_iterator.next();
-            if second_elem is U { return Pair{current_first, second_elem}; }
+            if second_elem is not Nil { return Pair{current_first, second_elem}; }
             @current_first = @first_iterator.next();
             @second_iterator = @second.iterator();
             current_first = @current_first;

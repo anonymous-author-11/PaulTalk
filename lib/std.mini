@@ -1,17 +1,7 @@
-import core;
-import math;
-import range;
-import io;
-import array;
-import file_system;
-import path;
-import hash;
-import keyed;
-import swiss;
-import circle_queue;
-import program_args;
-import environment;
-import time;
+import core, math, range, io, array, bitmap;
+import file_system, path, hash, keyed, swiss, circle_queue;
+import slots, name_index;
+import program_args, environment, time;
 
 // Map and Set literals desugar to these aliases
 alias DefaultMap = swiss.SwissMap;

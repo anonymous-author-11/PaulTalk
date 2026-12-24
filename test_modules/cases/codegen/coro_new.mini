@@ -1,0 +1,31 @@
+class Step {
+
+    def init() uses () {}
+
+    def pause(continuation : Coro) uses () {
+        continuation.call();
+        print(33);
+    } ~> no_alias
+}
+
+def work() uses (step : Step) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 42;
+    step.pause();
+    print(buffer.[0]);
+} ~> no_alias
+
+begin {
+    job = Coro{work};
+    job.call();
+} with step Step{};
+
+def bound(value : i32, buffer : Buffer[i32]) uses (step : Step) {
+    step.pause();
+    print(buffer.[0] + value);
+} ~> no_alias
+begin {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 42;
+    Coro{bound, 1, buffer}.call();
+} with step Step{};

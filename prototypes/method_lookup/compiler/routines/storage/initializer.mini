@@ -1,0 +1,135 @@
+import routines.storage.locals;
+import routines.contracts.field_parameters;
+import frames.layout;
+
+class InitializerInputs extends RoutineInputs {
+    @allocations : ConstructorBuffers?
+    getter @allocations
+
+    def buffer(scope : ModuleReader, site : Syntax, dest : Destination) -> ConstructorBuffer {
+        allocations = @allocations;
+        if allocations is Nil {
+            allocations = ConstructorBuffers{scope};
+            @allocations = allocations;
+        }
+        return allocations.allocate(site, dest);
+    }
+}
+
+class ConstructorBuffers {
+    @scope : ModuleReader
+    @buffers : Array[ConstructorBuffer]
+
+    def init(@scope : ModuleReader) { @buffers = []; }
+
+    def allocate(site : Syntax, dest : Destination) -> ConstructorBuffer {
+        buffer = ConstructorBuffer{site, dest};
+        @buffers.append(buffer);
+        return buffer;
+    }
+    def retained(value : Expr, receiver : Expr, holder : String?) {
+        if holder is Nil { return; }
+        root = receiver.region_path();
+        if root is Nil or not root.starts_with("@") { return; }
+        path = projected_path(root, ".${holder.remove_prefix("@")}");
+        self.capture(value, path, false);
+    }
+    def copies(inputs : Array[Expr], typ : NamedType, sig : Signature) -> Bool {
+        for input in inputs {
+            if input.typ().is_value() { continue; }
+            local = input.underlying();
+            if local is Variable { local = local.binding(); }
+            if local is not BufferLocal { return false; }
+            if local.storage() is not ConstructorBuffer { return false; }
+        }
+        lookup = MemberLookup{@scope, typ};
+        if not lookup.private_initializer(sig) { return false; }
+        fields = lookup.copied_fields(sig);
+        for p in sig.params() {
+            if p.typ().is_value() { continue; }
+            if not copied_parameter(p, fields).name().starts_with("@") { return false; }
+        }
+        return true;
+    }
+    def capture(value : Expr, path : String, exact : Bool) {
+        item = value.underlying();
+        if item is TypedArgument { item = item.value().underlying(); }
+        if item is Variable { item = item.binding(); }
+        if item is BufferLocal {
+            storage = item.storage();
+            if storage is ConstructorBuffer { storage.require(path, exact); }
+            return;
+        }
+        if item is ConstructedLocal { item = item.construction(); }
+        if item is NullableValue {
+            payload = item.value();
+            if payload is Expr { self.capture(payload, path, exact); }
+            return;
+        }
+        if item is not PlacedResult { return; }
+        record = item.value();
+        if record is not Construction { return; }
+        typ = record.typ();
+        if typ is not NamedType { return; }
+        sig = record.slot().signature();
+        copies = MemberLookup{@scope, typ}.copied_fields(sig);
+        for (i, arg) in record.args().enumerate() {
+            if arg is not TypedArgument { continue; }
+            param = sig.params().[i];
+            name = copied_parameter(param, copies).name();
+            if not name.starts_with("@") { continue; }
+            child = path;
+            if exact { child = "${path}.${field_spelling(name)}"; }
+            self.capture(arg.value(), child, exact);
+        }
+    }
+    def resolve(owner : NamedType, proof : CallRelations, calls : ResolvedCalls?) {
+        for buffer in @buffers {
+            path = buffer.destination(@scope, proof);
+            if path is Nil { continue; }
+            field = ".${path.remove_prefix("@")}";
+            place = field_region(@scope, owner, field, 0);
+            attached = buffer.use(path, place);
+            if not attached { @scope.fail(buffer.site(), "Conflicting buffer regions."); }
+            if calls is ResolvedCalls { calls.placement(buffer.site(), path); }
+        }
+    }
+}
+
+// All uses of a fresh initializer-local buffer share this placement. A field
+// copy fixes its region; a retaining call only requires it to live long enough.
+class ConstructorBuffer extends LocalPlacement {
+    @site : Syntax
+    @copies : Array[String]
+    @holders : Array[String]
+    getter @site
+
+    def init(@site : Syntax, @chosen : Destination) {
+        @copies = [];
+        @holders = [];
+    }
+    def require(path : String, exact : Bool) {
+        paths = @holders;
+        if exact { paths = @copies; }
+        if not paths.contains(path) { paths.append(path); }
+    }
+    def missing(path : String, proof : CallRelations) -> String? {
+        for copy in @copies {
+            if not proof.permits(copy, path, true) { return "${copy} == ${path}"; }
+        }
+        for holder in @holders {
+            if not proof.permits(holder, path, false) { return "${holder} holds ${path}"; }
+        }
+        return nil;
+    }
+    def destination(scope : ModuleReader, proof : CallRelations) -> String? {
+        candidates = @copies;
+        if candidates.is_empty() { candidates = @holders; }
+        if candidates.is_empty() { return nil; }
+        for path in candidates { if self.missing(path, proof) is Nil { return path; } }
+        missing = self.missing(candidates.[0], proof);
+        prefix = "Missing buffer retention contract";
+        if missing is String { scope.fail(@site, "${prefix}: ${missing}."); }
+        return nil;
+    }
+}

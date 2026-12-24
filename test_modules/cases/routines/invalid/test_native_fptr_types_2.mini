@@ -1,0 +1,2 @@
+address = 1 as i64;
+f = address as ();

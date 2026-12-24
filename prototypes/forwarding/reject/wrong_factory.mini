@@ -1,0 +1,15 @@
+class Parent {
+    @x : i32
+
+    def init(@x : i32)
+    def Self.make() -> Self { return Self{2}; }
+
+}
+
+class Wrapper extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+
+}

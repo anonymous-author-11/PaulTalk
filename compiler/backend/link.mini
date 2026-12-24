@@ -1,0 +1,208 @@
+import objects, release_modules, program, backend.coff.writer;
+import project.request, project.link_inputs, digest.sha256, text.output;
+
+class NativeLink {
+    @tools : Toolchain
+    @target : Target
+    @work : Path
+    @request : BuildRequest
+    @cpu : Array[String]
+    @optimizer : Optimizer
+
+    def init(@tools : Toolchain, @target : Target, @work : Path, @request : BuildRequest) {
+        @cpu = [];
+        @optimizer = Optimizer{@tools, @target, @work, @request.keep_intermediates()};
+        if @request.native_release() { @cpu = host_cpu_flags(); }
+    }
+
+    def modules(options : LoweringOptions, key : SHA256) -> ModuleOutput {
+        if not @request.debug() { return BitcodeOutput{options, @target.triple()}; }
+        files = self.runtime();
+        runtime = self.cache_key(files).hex();
+        runtime.write_to(key);
+        if @request.object() { key.write(1); }
+        directory = @request.directory() / "debug" / runtime;
+        support = DebugRuntime{@tools, @target, directory, files};
+        return DebugOutput{options, support, @request.object()};
+    }
+    def build(inputs : LinkInputs, output : ModuleOutput) {
+        if output is DebugOutput { output.prepare(inputs, @work, @request.jobs()); }
+        if output is DebugOutput and not @request.object() {
+            output.link(inputs, @request, @work);
+            return;
+        }
+        binary = self.binary(inputs, self.runtime());
+        if @request.emit_bitcode() {
+            file = @request.bitcode();
+            FileSystem.create_dirs(file.dirname());
+            FileSystem.publish(file, ObjectFile{self.bitcode(binary)});
+        }
+        self.publish(binary);
+    }
+
+    // Single objects and partitioned archives can have different optimized IR.
+    def bitcode(binary : Path) -> Path {
+        return Path{"${binary}.bc"};
+    }
+
+    def available(binary : Path) -> bool {
+        if not FileSystem.exists(binary) { return false; }
+        return not @request.emit_bitcode() or FileSystem.exists(self.bitcode(binary));
+    }
+    def binary(inputs : LinkInputs, files : Array[Path]) -> Path {
+        object = self.object_path(inputs, files);
+        archive = object.with_extension(".a");
+        if not @request.keep_intermediates() {
+            if self.available(object) { return object; }
+            if not @request.object() and self.available(archive) { return archive; }
+        }
+        binary = object;
+        taking stage = TempDir{object.dirname()} {
+            saved = stage.path() / "program.o";
+            code = self.generate(inputs, files, saved);
+            if code is ParallelCodegen { binary = self.archive(code, object); }
+            else { FileSystem.publish_if_absent(saved, object); }
+        }
+        if @request.emit_bitcode() {
+            FileSystem.publish_if_absent(@work / "final.bc", self.bitcode(binary));
+        }
+        return binary;
+    }
+    def generate(inputs : LinkInputs, files : Array[Path], output : Path) -> ParallelCodegen? {
+        if @request.debug() {
+            self.debug_object(inputs.files(), output);
+            return nil;
+        }
+        modules = ReleaseModules{@tools, @target, @request.directory()};
+        modules.compile(inputs.files(), @request.jobs(), @work);
+        header = self.header();
+        entry = self.prepare_entry(header, files, modules.entry(inputs.entry()));
+        main = @optimizer.runtime(entry);
+        code = self.partition(main, modules.library(inputs), output.dirname());
+        if code is Nil { self.object(@work / "final.bc", output); }
+        return code;
+    }
+    def archive(code : ParallelCodegen, object : Path) -> Path {
+        files = code.optimize(@optimizer.release_flags(code.passes().local()));
+        if @request.keep_intermediates() or @request.emit_bitcode() {
+            self.link_modules(files.copy().extend(["-o", (@work / "final.bc").to_string()]));
+        }
+        archive = object.with_extension(".a");
+        code.archive(files, archive, self.object_flags());
+        return archive;
+    }
+    def partition(main : Path, files : Indexed[Path], work : Path) -> ParallelCodegen? {
+        plan = @optimizer.release_pipeline();
+        taking link = ReleaseProgram{@optimizer, plan}, input = link.prepare(main, files) {
+            passes = link.schedule(@request.object());
+            code = ParallelCodegen{@tools, @request.jobs(), work, passes};
+            if link.optimize(input, code) { return code; }
+            return nil;
+        }
+    }
+    def runtime() -> Array[Path] {
+        data = @tools.runtime();
+        files = [] of Path;
+        for name in @target.runtime(@request.allocator()) { files.append(data / "${name}.ll"); }
+        if @request.profiling() {
+            files.append(data / "region_profile.ll");
+            if @target.system() == "windows" { files.append(data / "profile_windows.ll"); }
+            else { files.append(data / "profile_posix.ll"); }
+        }
+        return files;
+    }
+    def cache_key(files : Array[Path]) -> SHA256 {
+        hash = SHA256{};
+        out = TextWriter{hash};
+        out << @target.triple() << "\0" << @target.layout() << "\0" << @request.allocator() << "\0";
+        for flag in @cpu { out << flag << "\0"; }
+        out << @tools.identity() << @tools.mlir_digest();
+        for file in files { hash << SHA256.digest(file); }
+        if @request.debug() {
+            out << @tools.digest(@tools.path("llvm-extract"));
+            external = @request.object() or TargetMachine.lookup(@target) == 0;
+            if external { out << @tools.digest(@tools.path("llc")); }
+            return hash;
+        }
+        programs = ["opt", "llc", "llvm-link", "llvm-extract", "ptalk-lto", "llvm-ar"];
+        for name in programs { out << @tools.digest(@tools.path(name)); }
+        return hash;
+    }
+    def object_path(inputs : LinkInputs, files : Array[Path]) -> Path {
+        hash = self.cache_key(files);
+        TextWriter{hash} << inputs.checksum();
+        directory = @request.directory() / "objects";
+        FileSystem.create_dirs(directory);
+        return directory.join("${hash.hex()}.o");
+    }
+    def header() -> Path {
+        header = @optimizer.header();
+        // Link the target-neutral runtime first. The prepared release entry
+        // supplies the layout, and debug objects get it from ObjectWriter.
+        FileSystem.write(header, @target.runtime_header());
+        return header;
+    }
+    // The workers already simplified each unit with its own copy of the
+    // runtime declarations. Only the final object needs a common LLVM context.
+    def debug_object(inputs : Indexed[Path], output : Path) {
+        taking ctx = LLVMContext{}, all = ctx.module("llvm-link") {
+            all.target(@target.triple(), @target.layout());
+            taking linker = LLVMLinker{all} { linker.include(ctx, inputs); }
+            self.write_debug(ctx, all, output);
+        }
+    }
+    def write_debug(ctx : LLVMContext, all : LLVMModule, output : Path) {
+        taking live = @optimizer.debug(ctx, all) {
+            if self.split_debug(live, output) { return; }
+            taking writer = ObjectWriter{@tools, @target} { writer.write(live, output); }
+        }
+    }
+    def split_debug(program : LLVMModule, output : Path) -> bool {
+        if @target.system() != "windows" or @target.architecture() != "x86_64" { return false; }
+        writer = CoffWriter{@tools, @target, @request.jobs()};
+        return writer.write(program, output);
+    }
+    def prepare_entry(header : Path, files : Array[Path], entry : Path) -> Path {
+        source = @work / "entry.bc";
+        args = Array[String]{files.size() + 4};
+        args.append(header.to_string());
+        for file in files { args.append(file.to_string()); }
+        args.append(entry.to_string());
+        self.link_modules(args.append("-o").append(source.to_string()));
+        return source;
+    }
+    def publish(object : Path) {
+        output = @request.output();
+        if @request.object() {
+            FileSystem.publish(output, ObjectFile{object});
+            return;
+        }
+        command = @target.linker(@tools, object.to_string(), output, @request.allocator());
+        command.args(@request.libraries()).status().check();
+    }
+    def link_modules(args : Array[String]) {
+        // Windows limits process command lines to 32K UTF-16 code units.
+        list = @work / "link.rsp";
+        write_arguments(list, args);
+        @tools.run("llvm-link", ["@${list}"]);
+    }
+    def object_flags() -> Array[String] {
+        args = @target.codegen_flags(false);
+        args.extend(["-O=3", "-fp-contract=fast"]).extend(@cpu);
+        return args.extend(["-filetype=obj", "-mtriple=${@target.triple()}"]);
+    }
+    def object(input : Path, output : Path) {
+        args = self.object_flags().extend([input.to_string(), "-o", output.to_string()]);
+        @tools.run("llc", args);
+    }
+}
+
+class ObjectFile extends FileContents {
+    @path : Path
+
+    def init(@path : Path) {}
+
+    def write_to(out : Writer[u8]) {
+        taking file = File{@path, "rb"} { out << file; }
+    }
+}

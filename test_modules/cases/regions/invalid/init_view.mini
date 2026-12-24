@@ -1,0 +1,14 @@
+import array;
+
+class Columns {
+    @names : Array[TextView]
+
+    def init(source : String) {
+        @names = [];
+        for line in source.lines() {
+            pair = line.split_once(",");
+            if pair is Nil { continue; }
+            @names.append(pair.second());
+        }
+    } ~> no_alias
+}

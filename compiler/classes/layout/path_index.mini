@@ -1,0 +1,198 @@
+import indexed, io.chunk_writer.bytes_at, spellings, span, array;
+import bytes;
+
+// One entry per path. Inserting backwards preserves the first occurrence
+// when two slots have the same public name.
+class PathIndex {
+    @names : PackedStrings
+    @heads : Buffer[i32]
+    @next : Buffer[i32]
+    @mask : i32
+    @count : i32
+    @prefixes : Buffer[Tuple[i32, i32]]
+    getter @names
+
+    def init(paths : Indexed[String]) {
+        count = paths.size();
+        if count >= 1 << 29 { err.raise("Too many region paths."); }
+        @count = count;
+        @names = PackedStrings{paths};
+        @next = Buffer{count};
+        @prefixes = Buffer{count};
+        capacity = 8;
+        while capacity < count * 2 { capacity = capacity * 2; }
+        @mask = capacity - 1;
+        @heads = Buffer{capacity};
+        while count > 0 {
+            count = count - 1;
+            (bucket, dot, parent) = self.buckets(@names.bytes(count), @names.width(count));
+            @prefixes.[count] = (dot, parent);
+            @next.[count] = @heads.[bucket];
+            @heads.[bucket] = count + 1;
+        }
+    }
+    // Keep the hash at the last separator to look up the parent without
+    // making another pass over its bytes.
+    def buckets(word : Buffer[u8], size : i32) -> Tuple[i32, i32, i32] {
+        (dot, parent) = (-1, 0);
+        (i, hash) = (0, 0x811c9dc5 as i32);
+        while i < size {
+            byte = word.[i] as i32;
+            if byte == 46 { (dot, parent) = (i, hash bit_and @mask); }
+            hash = (hash bit_xor byte) * 16777619;
+            i = i + 1;
+        }
+        return (hash bit_and @mask, dot, parent);
+    } ~> no_alias
+    def find(word : Buffer[u8], size : i32, bucket : i32) -> i32? {
+        slot = @heads.[bucket] - 1;
+        while slot >= 0 {
+            matches = @names.width(slot) == size;
+            if matches and equal_bytes(@names.bytes(slot), word, size) { return slot; }
+            slot = @next.[slot] - 1;
+        }
+        return nil;
+    } ~> no_alias
+
+    def get(path : String) -> i32? {
+        (word, size) = (path.c_string(), path.byte_length());
+        return self.find(word, size, self.buckets(word, size).[0]);
+    } ~> no_alias
+    def parent(slot : i32) -> i32? {
+        (dot, bucket) = @prefixes.[slot];
+        if dot < 0 { return nil; }
+        return self.find(@names.bytes(slot), dot, bucket);
+    }
+
+    def last_dot(slot : i32) -> i32 { return @prefixes.[slot].[0]; }
+
+    // Frame slots are ordered by their UTF-8 spellings. A range can
+    // include descendants even if the parent itself has no physical slot.
+    def subtree(root : String) -> PathRange? {
+        (data, width) = (root.c_string(), root.byte_length());
+        start = self.find(data, width, self.buckets(data, width).[0]);
+        if start is Nil { start = self.first("${root}."); }
+        if start is Nil { return nil; }
+        end = start + 1;
+        while end < @count and @names.under(end, data, width) { end = end + 1; }
+        return PathRange{start, end, width};
+    } ~> no_alias
+    def first(prefix : String) -> i32? {
+        (bytes, size) = (prefix.c_string(), prefix.byte_length());
+        (start, end) = (0, @count);
+        while start < end {
+            mid = start + (end - start) / 2;
+            order = compare_bytes(@names.bytes(mid), @names.width(mid), bytes, size);
+            if order < 0 { start = mid + 1; }
+            else { end = mid; }
+        }
+        if start == @count or @names.width(start) < size { return nil; }
+        if not equal_bytes(@names.bytes(start), bytes, size) { return nil; }
+        return start;
+    } ~> no_alias
+    def [](path : String) -> i32 {
+        slot = self.get(path);
+        if slot is i32 { return slot; }
+        err.raise(KeyNotFound{});
+    } ~> no_alias
+}
+
+// A contiguous range of slots with a common path prefix, including the
+// root whenever the root has a physical slot.
+class PathRange {
+    @first : i32
+    @end : i32
+    @prefix : i32
+    getters @first, @end, @prefix
+
+    def init(@first : i32, @end : i32, @prefix : i32) {}
+
+}
+
+class PackedStrings {
+    @bytes : Buffer[u8]
+    @starts : Buffer[i32]
+
+    def init(words : Indexed[String]) {
+        count = words.size();
+        if count == i32.max() { err.raise("Too many strings."); }
+        @starts = Buffer{count + 1};
+        starts = @starts;
+        (i, size) = (0, 0);
+        while i < count {
+            width = words.get_unchecked(i).byte_length();
+            if width > i32.max() - size { err.raise("String table is too large."); }
+            size = size + width;
+            i = i + 1;
+            starts.[i] = size;
+        }
+        @bytes = Buffer{Math.max(1, size)};
+        (i, data) = (0, @bytes);
+        while i < count {
+            start = starts.[i];
+            data.copy_from(words.get_unchecked(i).c_string(), 0, start, starts.[i + 1] - start);
+            i = i + 1;
+        }
+    }
+    def bytes(i : i32) -> Buffer[u8] {
+        return bytes_at(@bytes, @starts.[i]);
+    } ~> { ret == @bytes }
+
+    def under(slot : i32, prefix : Buffer[u8], count : i32) -> bool {
+        width = self.width(slot);
+        if width < count { return false; }
+        data = self.bytes(slot);
+        if width > count and data.[count] != 46 { return false; }
+        return equal_bytes(data, prefix, count);
+    } ~> no_alias
+    def compare(i : i32, a : PathRange, j : i32, b : PathRange) -> i32 {
+        offset = @starts.[i] + a.prefix();
+        other = @starts.[j] + b.prefix();
+        left = @starts.[i + 1] - offset;
+        right = @starts.[j + 1] - other;
+        return compare_bytes(bytes_at(@bytes, offset), left, bytes_at(@bytes, other), right);
+    }
+    def contains(first : i32, prefix : String, inner : PackedStrings, count : i32) -> bool {
+        (head, size) = (prefix.c_string(), prefix.byte_length());
+        for i in 0..count {
+            suffix = inner.width(i);
+            if self.width(first + i) != size + suffix { return false; }
+            bytes = self.bytes(first + i);
+            if not equal_bytes(bytes, head, size) { return false; }
+            if not equal_bytes(bytes_at(bytes, size), inner.bytes(i), suffix) { return false; }
+        }
+        return true;
+    } ~> no_alias
+
+    def width(i : i32) -> i32 { return @starts.[i + 1] - @starts.[i]; }
+
+}
+
+// Paths through different objects share the same small vocabulary of fields.
+class FieldNames {
+    @paths : PackedStrings
+    @parts : Spellings
+    @names : Array[String]
+
+    def init(@paths : PackedStrings) {
+        @parts = Spellings{};
+        @names = [];
+    }
+    def number(slot : i32, split : i32) -> i32 {
+        start = split + 1;
+        bytes = bytes_at(@paths.bytes(slot), start);
+        return @parts.intern(bytes, @paths.width(slot) - start);
+    }
+    def field(slot : i32, split : i32) -> String {
+        start = split + 1;
+        size = @paths.width(slot) - start;
+        bytes = bytes_at(@paths.bytes(slot), start);
+        id = self.number(slot, split);
+        if id == @names.size() {
+            name = String.from_bytes(Span{bytes, size});
+            if not name.starts_with("$") { name = "@${name}"; }
+            @names.append(name);
+        }
+        return @names.get_unchecked(id);
+    }
+}

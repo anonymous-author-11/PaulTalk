@@ -1,0 +1,11 @@
+def widen(value : u8) -> i32 { return value as i32; }
+
+mask = 0b1010_0101;
+if mask is u32 { print(mask); }
+print(0b0);
+print(0b0010 bit_or 0b1000);
+print(0bit_or 1);
+print(widen(0b1111_1111));
+print((0b1111_1111 as i8) as i32);
+print(0b11111111_11111111_11111111_11111111 as i64);
+print(0b1_00000000_00000000_00000000_00000000 as i64);

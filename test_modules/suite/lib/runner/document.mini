@@ -1,0 +1,95 @@
+import peek, text.json, swiss;
+
+// Reports, event streams and the benchmark manifest contain small objects.
+// Read scalars on request and walk past nested values without building a tree.
+class Document {
+    @input : Peeker[i32]
+    @reader : JSONReader
+    regions { all_alias(@input, @reader) }
+
+    def init(text : Text) {
+        @input = text.codepoints().iterator() into Peeker;
+        @reader = JSONReader{@input};
+    } ~> all_alias
+
+    def finish() { @reader.finish(); }
+
+    def open(token : Character) {
+        @reader.space();
+        @reader.expect(token.codepoint());
+        @reader.space();
+    }
+    def accept(token : Character) -> bool {
+        @reader.space();
+        next = @input.peek();
+        if next is Nil or next != token.codepoint() { return false; }
+        @reader.take();
+        return true;
+    } ~> no_alias
+    def key() -> String {
+        name = @reader.string();
+        @reader.space();
+        @reader.expect(':'.codepoint());
+        @reader.space();
+        return name;
+    } ~> no_alias
+    def more(end : Character) -> bool {
+        if self.accept(end) { return false; }
+        @reader.expect(','.codepoint());
+        @reader.space();
+        return true;
+    } ~> no_alias
+    def fields() -> SwissMap[String, String] {
+        self.open('{');
+        fields = SwissMap[String, String]{};
+        if self.accept('}') { return fields; }
+        while true {
+            name = self.key();
+            next = @input.peek();
+            if next is Nil { err.raise("Missing value for '${name}'."); }
+            if next == '{'.codepoint() or next == '['.codepoint() { self.skip(); }
+            else { fields.[name] = self.scalar(); }
+            if not self.more('}') { break; }
+        }
+        return fields;
+    }
+    def scalar() -> String {
+        @reader.space();
+        first = @input.peek();
+        if first is i32 and first == '"'.codepoint() { return @reader.string(); }
+        text = String{};
+        while true {
+            next = @input.peek();
+            if next is Nil or next <= 32 or next == ','.codepoint() { break; }
+            if next == '}'.codepoint() or next == ']'.codepoint() { break; }
+            text.append_codepoint(@reader.take());
+        }
+        if text.is_empty() { err.raise("Expected a JSON scalar."); }
+        return text;
+    } ~> no_alias
+    def skip() {
+        @reader.space();
+        if self.accept('{') {
+            if not self.accept('}') { self.skip_fields(); }
+            return;
+        }
+        if self.accept('[') {
+            if not self.accept(']') { self.skip_items(); }
+            return;
+        }
+        self.scalar();
+    }
+    def skip_fields() {
+        while true {
+            self.key();
+            self.skip();
+            if not self.more('}') { return; }
+        }
+    }
+    def skip_items() {
+        while true {
+            self.skip();
+            if not self.more(']') { return; }
+        }
+    }
+}

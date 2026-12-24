@@ -1,0 +1,78 @@
+import iteration.buffer_writer, resource, error;
+
+// One scoped writer; release flushes but does not close the supplied destination.
+class BufferedWriter[T] extends Writer[T], Resource {
+    @output : Writer[T]
+    @values : BufferWriter[T]
+    @flushing : bool
+    @closed : bool
+    regions { $dest == @output$dest == @values$dest }
+
+    def Self.new(output : Writer[T]) -> Self { return Self{output, 4096}; }
+    ~> { ret.output == output }
+
+    // Capacity is measured in elements, not bytes.
+    def init(@output : Writer[T], capacity : i32) {
+        if capacity <= 0 { err.raise("Buffered writer capacity must be positive." into IOError); }
+        @values = BufferWriter{capacity};
+        @flushing = false;
+        @closed = false;
+    }
+
+    def acquire() {
+        if @closed { err.raise("Buffered writer is closed." into IOError); }
+        if @flushing { err.raise("Buffered writer has an unfinished flush." into IOError); }
+    }
+
+    def prepare(count : i32) { self.acquire(); }
+
+    def prepare_direct(count : i32) {
+        self.flush();
+        @output.prepare(count);
+    }
+
+    def write(value : T) {
+        self.acquire();
+        @values.write(value);
+        if @values.size() == @values.capacity() { self.flush(); }
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        if count >= @values.capacity() {
+            self.prepare_direct(count);
+            return @output.transfer(source, start, count);
+        }
+        self.acquire();
+        written = @values.transfer(source, start, count);
+        if @values.size() == @values.capacity() { self.flush(); }
+        return written;
+    }
+
+    def receive(source : BulkIterator[T], limit : i32) -> i32 {
+        self.acquire();
+        if limit < @values.capacity() { return source.copy_to(self, limit); }
+        self.prepare_direct(limit);
+        return @output.receive(source, limit);
+    }
+
+    def receive(source : BufferIterator[T], limit : i32) -> i32 {
+        self.acquire();
+        return source.copy_to(self, limit);
+    }
+
+    def flush() {
+        self.acquire();
+        if @values.size() == 0 { return; }
+        // An interrupted transfer may have written a prefix. Never retry that batch.
+        @flushing = true;
+        @output.write_from(@values.iterator(), @values.size());
+        @values.clear();
+        @flushing = false;
+    }
+
+    def release() {
+        if @closed { return; }
+        if not @flushing { self.flush(); }
+        @closed = true;
+    }
+}

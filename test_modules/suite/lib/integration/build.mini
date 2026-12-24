@@ -1,0 +1,324 @@
+import runner.cases, peers.children;
+
+// Each build invocation starts from the same four equally named inputs in
+// separate directories. The first destination already has a valid object.
+class BuildTree {
+    @root : Path
+    @source : Path
+    @out : Path
+    @state : Path
+    @work : Path
+    regions { all_alias(@root, @source, @out, @state, @work) }
+    getters @source, @out, @state
+
+    def Self.new(project : Project, mode : String) -> Self {
+        return Self{FileSystem.current_dir() / project.directory() / mode};
+    }
+    def init(@root : Path) {
+        (@source, @out) = (@root / "src", @root / "out");
+        (@state, @work) = (@root / "state", @root / "child cwd");
+    } ~> all_alias
+    def setup(count : i32) {
+        FileSystem.create_dirs(@state);
+        FileSystem.create_dirs(@work);
+        FileSystem.create_dirs(@out / "a");
+        for i in 0..count {
+            letter = ["a", "b", "c", "d"].[i];
+            FileSystem.create_dirs(@source / letter);
+            FileSystem.write(@source / letter / "same.c", "${i}");
+        }
+        FileSystem.write(@out / "a/same.o", "old");
+    } ~> all_alias
+    def configure(command : Command, mode : String) -> Command {
+        command.env("BUILD_INHERITED", "yes").env("LC_ALL", "ignored");
+        command.arg("--source").arg(@source).arg("--output");
+        if mode == "overlap" { command.arg(@source); }
+        else { command.arg(@out); }
+        command.arg("--directory").arg(@work).arg("--").arg(Process.current_executable());
+        return command.arg("--build-peer").arg(@state).arg(mode).arg("two words");
+    } ~> all_alias
+    def cleanup(count : i32) {
+        markers = 0;
+        taking entries = FileSystem.glob(@state, "start-*") {
+            for entry in entries { markers = markers + self.finished(entry.path()); }
+        }
+        if markers != count { err.raise("Expected ${count} children, found ${markers}."); }
+    } ~> all_alias
+    def finished(marker : Path) -> i32 {
+        pair = FileSystem.read(marker).split_once("\n");
+        if pair is Nil { err.raise("Incomplete child marker ${marker}."); }
+        work = Path{pair.second().to_string()};
+        if FileSystem.exists(work) { err.raise("Leaked temporary directory: ${work}"); }
+        expect_closed("127.0.0.1", pair.first() into i32);
+        return 1;
+    } ~> all_alias
+    def count_objects() -> i32 {
+        n = 0;
+        taking entries = FileSystem.glob(@out, "**/*.o") {
+            for entry in entries { n = n + 1; }
+        }
+        return n;
+    } ~> all_alias
+    def require_file(path : String, text : String) {
+        actual = FileSystem.read(@root / path);
+        if actual != text { err.raise("Expected '${text}' in ${path}, found '${actual}'."); }
+    } ~> all_alias
+}
+
+class BuildTests extends Scenario {
+    @modes : Array[String]
+    @invalid : Array[Array[String]]
+    @input : String
+
+    def init() {
+        @modes = ["pass", "fail", "missing"];
+        @input = "parent input";
+        @invalid = [["--jobs", "0"], ["--jobs", "bad"]];
+        @invalid.append(["--pattern", "**/*"]).append(["--extension", "c"]);
+    }
+    def check(test : Test, project : Project) {
+        project.compile();
+        for i in @modes.indices() {
+            child = project.feed(self.batch(project, i), @input);
+            self.verify(project, child, i);
+        }
+        self.options(test, project);
+        tree = ClangTree{project, "clang"};
+        IncrementalBuild{project, tree}.check();
+    }
+    def batch(project : Project, index : i32) -> Command {
+        mode = @modes.[index];
+        tree = BuildTree{project, mode};
+        tree.setup(4);
+        return tree.configure(project.command(), mode);
+    } ~> all_alias
+    def verify(project : Project, child : Capture, index : i32) {
+        mode = @modes.[index];
+        tree = BuildTree{project, mode};
+        if mode == "pass" { child.success("Parallel build"); }
+        if mode != "pass" and child.code() != 1 { err.raise("Expected failure for ${mode}."); }
+        count = 2;
+        if mode == "pass" { count = 4; }
+        tree.cleanup(count);
+        BuildLog{tree, mode}.check(child.errors(), count);
+    } ~> all_alias
+    def options(test : Test, project : Project) {
+        help = project.run(self.help(project));
+        help.success("Build help");
+        test.contains(help.text(), "-j, --jobs VALUE (default: 2)");
+        self.prepare_invalid(project);
+        for i in @invalid.indices() {
+            child = project.run(self.invalid(project, i));
+            test.equal(child.code(), 1);
+        }
+        self.unchanged(project);
+        empty = project.run(self.absent(project));
+        empty.success("No matching files");
+        test.contains(empty.text(), "Built 0 target(s).");
+    } ~> { all_alias(self, project), cont holds (project, err) }
+
+    def help(project : Project) -> Command { return project.command().arg("--help"); }
+
+    def prepare_invalid(project : Project) {
+        tree = BuildTree{project, "invalid"};
+        tree.setup(4);
+        FileSystem.write(tree.source() / "a/same.h", "unused");
+    } ~> all_alias
+    def invalid(project : Project, index : i32) -> Command {
+        tree = BuildTree{project, "invalid"};
+        command = project.command().args(@invalid.[index]);
+        mode = "pass";
+        if @invalid.[index].[0] == "--extension" { mode = "overlap"; }
+        return tree.configure(command, mode);
+    } ~> all_alias
+    def unchanged(project : Project) {
+        tree = BuildTree{project, "invalid"};
+        tree.cleanup(0);
+        tree.require_file("out/a/same.o", "old");
+        tree.require_file("src/a/same.c", "0");
+    } ~> all_alias
+    def absent(project : Project) -> Command {
+        tree = BuildTree{project, "invalid"};
+        return tree.configure(project.command().arg("--pattern").arg("**/*.absent"), "pass");
+    } ~> all_alias
+}
+
+// Each edit must rebuild exactly its dependents. Keep this sequence in
+// one place so the state that each assertion observes is apparent.
+class IncrementalBuild {
+    @project : Project
+    @tree : ClangTree
+    @optimized : bool
+
+    def init(@project : Project, @tree : ClangTree) { @optimized = false; }
+
+    def check() {
+        @tree.prepare();
+        self.build(2);
+        self.build(0);
+        @tree.edit_source();
+        self.build(1);
+        @tree.edit_header();
+        self.build(1);
+        @tree.remove_object();
+        self.build(1);
+        @optimized = true;
+        self.build(2);
+        @tree.break_source();
+        result = @project.run(@tree.command(@project.command(), @optimized));
+        if result.code() != 1 { err.raise("Expected Clang failure."); }
+        @tree.check_failure();
+        @tree.restore();
+        self.build(0);
+        @tree.corrupt_manifest();
+        self.build(1);
+    } ~> { all_alias(@tree, @project), cont holds (@project, err) }
+    def build(count : i32) {
+        require_built(@project.run(@tree.command(@project.command(), @optimized)), count);
+        @tree.check_objects();
+    } ~> { all_alias(@tree, @project), cont holds (@project, err) }
+}
+
+class ClangTree extends BuildTree {
+    def prepare() {
+        self.setup(2);
+        self.restore();
+        FileSystem.write(@source / "b/same.c", "int f1(void) { return 1; }");
+        FileSystem.write(@source / "shared #$.h", "#define VALUE 42\n");
+    } ~> all_alias
+    def command(command : Command, optimize : bool) -> Command {
+        path = FileSystem.current_dir() / Path{tool("clang")};
+        command.arg("--source").arg(@source).arg("--output").arg(@out);
+        command.arg("--").arg(path).arg("-c");
+        if optimize { command.arg("-O1"); }
+        return command;
+    } ~> all_alias
+
+    def remove_object() { FileSystem.remove(@out / "b/same.o"); } ~> all_alias
+
+    def edit_header() {
+        FileSystem.write(@source / "shared #$.h", "#define VALUE 43\n");
+    } ~> all_alias
+    def edit_source() {
+        path = @source / "b/same.c";
+        time = FileSystem.info(path).modified();
+        FileSystem.write(path, "int f1(void) { return 2; }");
+        set_modified(path, time);
+    } ~> all_alias
+    def break_source() {
+        self.save(@out / "a/same.o");
+        self.save(@out / "a/same.o.build");
+        FileSystem.write(@source / "a/same.c", "#error deliberate failure\n");
+    } ~> all_alias
+    def restore() {
+        code = "#include \"../shared #$.h\"\nint f0(void) { return VALUE; }";
+        FileSystem.write(@source / "a/same.c", code);
+    } ~> all_alias
+    def corrupt_manifest() {
+        FileSystem.write(@out / "a/same.o.build", "broken\nnot a rule\n");
+    } ~> all_alias
+    def check_objects() {
+        if self.count_objects() != 2 { err.raise("Expected two objects."); }
+        for letter in ["a", "b"] {
+            object = @out / letter / "same.o";
+            if FileSystem.info(object).byte_length() <= 64 { err.raise("Incomplete ${object}"); }
+        }
+    } ~> all_alias
+    def check_failure() {
+        self.preserved(@out / "a/same.o");
+        self.preserved(@out / "a/same.o.build");
+    } ~> all_alias
+    def save(path : Path) {
+        taking file = File{path, "rb"}, copy = File{"${path}.saved", "wb"} {
+            copy.writer().write_from(file);
+        }
+    } ~> all_alias
+    def preserved(path : Path) {
+        taking file = File{path, "rb"}, saved = File{"${path}.saved", "rb"} {
+            if file.size() == saved.size() and file.starts_with(saved) { return; }
+            err.raise("Failed build replaced ${path}");
+        }
+    } ~> all_alias
+}
+
+class CancelBuild extends BuildTests {
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run(self.hold(project));
+        child.success("Cancelled build");
+        test.equal(child.text().trim(), "cancelled");
+        self.cleanup(project);
+    }
+    def hold(project : Project) -> Command {
+        tree = BuildTree{project, "hold"};
+        tree.setup(4);
+        return tree.configure(project.command(), "hold");
+    } ~> all_alias
+    def cleanup(project : Project) {
+        tree = BuildTree{project, "hold"};
+        tree.cleanup(1);
+        if FileSystem.exists(tree.state() / "expired") { err.raise("Child was never cancelled."); }
+        tree.require_file("out/a/same.o", "old");
+    } ~> all_alias
+}
+
+class BuildLog {
+    @tree : BuildTree
+    @mode : String
+    @seen : SwissSet[String]
+
+    def init(@tree : BuildTree, @mode : String) { @seen = SwissSet{}; }
+
+    def check(log : StreamLog, count : i32) {
+        // The raw streams contain both a NUL and deliberately invalid UTF-8.
+        data = log.bytes();
+        total = 0;
+        start = data.index_of('[' as u8);
+        while start is i32 {
+            next = data.index_from('[' as u8, start + 1);
+            end = data.size();
+            if next is i32 { end = next; }
+            self.block(data.slice(start, end));
+            total = total + 1;
+            start = next;
+        }
+        if total != count or @seen.size() != count { err.raise("Unexpected build log count."); }
+        if @tree.count_objects() != count { err.raise("Unexpected output count."); }
+    } ~> all_alias
+    def block(data : Indexed[u8]) {
+        end = data.index_of(10);
+        if end is Nil { err.raise("Missing build header."); }
+        header = String.from_bytes(data.slice(0, end)).trim();
+        for (i, letter) in ["a", "b", "c", "d"].enumerate() {
+            failed = @mode != "pass" and i == 0;
+            state = "ok";
+            if failed { state = "failed"; }
+            if header != "[${state}] ${letter}/same.c" { continue; }
+            @seen.put(letter);
+            self.channel(data, "OUT ${i}", "o");
+            self.channel(data, "ERR ${i}", "e");
+            expected = "object ${i}";
+            if failed { expected = "old"; }
+            @tree.require_file("out/${letter}/same.o", expected);
+            return;
+        }
+        err.raise("Unexpected build header ${header}.");
+    } ~> all_alias
+    def channel(data : Indexed[u8], prefix : String, fill : String) {
+        pattern = Array[u8]{65560};
+        pattern.extend(prefix.bytes()).append(10).append(0);
+        pattern.extend(fill.repeat(65536).bytes()).append(255).append(254);
+        start = data.index_of(prefix.byte_at(0));
+        if start is Nil { err.raise("Missing channel ${prefix}."); }
+        end = start + pattern.size();
+        if end > data.size() or data.slice(start, end) != pattern {
+            err.raise("Incomplete child output: ${prefix}");
+        }
+    }
+}
+
+def require_built(result : Capture, count : i32) {
+    result.success("Build exhibit");
+    message = "Built ${count} target(s).";
+    if not result.text().contains(message) { err.raise("Missing ${message}"); }
+} ~> all_alias

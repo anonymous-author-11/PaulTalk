@@ -1,0 +1,267 @@
+import native, io.error, io.timed, string, array;
+import socket, address.Address, lookup.HostLookup, selector.Selector, resources.Resources;
+import time, watcher.{SingleWatcher, await_socket};
+
+no_export Attempts;
+
+// Each transport handles its own readiness waits and returns the first
+// available block. The two-argument TCP read and write remain nonblocking.
+class Transport extends Resource {
+
+    abstract def receive(buffer : Buffer[u8], count : i32, deadline : Timer?) -> i32 ~> no_alias
+    abstract def send(buffer : Buffer[u8], count : i32, deadline : Timer?) -> i32 ~> no_alias
+    abstract def close()
+
+}
+
+// A successful upgrade transfers ownership of the connected socket.
+class Encryption {
+
+    abstract def wrap(socket : TcpSocket, host : String) -> Transport
+
+}
+
+// String construction completes a connection; Address construction starts a single attempt.
+class TcpSocket extends Socket, Transport {
+    @connected : bool
+
+    getter @connected
+
+    def Self.new(host : String, port : i32) -> Self {
+        return Self{host, port, nil};
+    } ~> no_alias
+
+    def Self.new(host : String, port : i32, deadline : Timer?) -> Self {
+        if port < 1 or port > 65535 {
+            err.raise("TCP port must be between 1 and 65535." into IOError);
+        }
+        if deadline is Timer and deadline.ready() {
+            err.raise("TCP connection deadline expired." into Timeout);
+        }
+        taking lookup = HostLookup{host, port} {
+            return Self.connect(lookup.addresses(deadline), deadline);
+        }
+    } ~> { cont holds deadline }
+
+    def Self.new(source : Collection[Address]) -> Self {
+        return Self.connect(source, nil);
+    } ~> no_alias
+
+    def Self.connect(source : Collection[Address], deadline : Timer?) -> Self {
+        if source.is_empty() { err.raise("No TCP addresses were supplied." into IOError); }
+        taking attempts = Attempts{source.size(), deadline} {
+            socket = Self{attempts.connect(source)};
+            attempts.check_deadline();
+            attempts.take();
+            return socket;
+        }
+    } ~> { cont holds deadline }
+
+    def init(source : Address) {
+        if source.port() == 0 { err.raise("TCP destination port cannot be zero." into IOError); }
+        @handle = socket_open(source.native_family(), 1);
+        @connected = source.connect(@handle);
+        @open = true;
+        @control = 0;
+    }
+
+    def Self.new(source : i64) -> Self { return Self{source, true}; }
+
+    def init(@handle : i64, @connected : bool) {
+        @open = true;
+        @control = 0;
+    }
+    def await(writing : bool, deadline : Timer?) {
+        if deadline is Nil {
+            await_socket(self, writing);
+            return;
+        }
+        watch = SingleWatcher{self, writing};
+        taking active = TimedWatcher{watch, deadline} { active.await_ready(); }
+    } ~> no_alias
+
+    // Call after write readiness if the constructor left the connection pending.
+    def finish_connect() {
+        code = socket_error(self.native_handle());
+        if code != 0 { err.raise(IOError{"connect socket", code}); }
+        @connected = true;
+    }
+
+    def read(buffer : Buffer[u8], count : i32) -> i32? {
+        if count < 0 { err.raise("Negative socket read size." into IOError); }
+        if count == 0 { return 0; }
+        return socket_read(self.native_handle(), buffer, count);
+    } ~> no_alias
+
+    def write(buffer : Buffer[u8], count : i32) -> i32? {
+        if count < 0 { err.raise("Negative socket write size." into IOError); }
+        if count == 0 { return 0; }
+        return socket_write(self.native_handle(), buffer, count);
+    } ~> no_alias
+
+    def connect(deadline : Timer?) {
+        if @connected { return; }
+        self.await(true, deadline);
+        if not @connected { self.finish_connect(); }
+    } ~> no_alias
+    def receive(buffer : Buffer[u8], count : i32, deadline : Timer?) -> i32 {
+        self.connect(deadline);
+        while true {
+            size = self.read(buffer, count);
+            if size is i32 { return size; }
+            self.await(false, deadline);
+        }
+    }
+    def send(buffer : Buffer[u8], count : i32, deadline : Timer?) -> i32 {
+        self.connect(deadline);
+        while true {
+            size = self.write(buffer, count);
+            if size is i32 { return size; }
+            self.await(true, deadline);
+        }
+    }
+
+    def nodelay(enabled : bool) { socket_nodelay(self.native_handle(), enabled); }
+
+}
+
+class Attempts extends Resource {
+    @sockets : Array[TcpSocket]
+    @events : Selector
+    @owned : Resources
+    @active : i32
+    @winner : i32
+    @error : i32
+    @deadline : Timer?
+
+    regions { @owned.items$elems holds @sockets$elems }
+
+    def init(count : i32, @deadline : Timer?) {
+        @sockets = [];
+        @events = Selector{count};
+        @owned = Resources{};
+        @active = 0;
+        @winner = -1;
+        @error = 0;
+    }
+
+    def connected() -> bool { return @winner >= 0; }
+    def pending() -> bool { return @active > 0; }
+
+    def check_deadline() {
+        deadline = @deadline;
+        if deadline is Timer and deadline.ready() {
+            err.raise("TCP connection deadline expired." into Timeout);
+        }
+    }
+
+    def connect(addresses : Collection[Address]) -> i64 {
+        self.check_deadline();
+        // Alternate families, preserving the resolver's order within each family.
+        first = [] of Address;
+        second = [] of Address;
+        ipv6 = false;
+        for address in addresses {
+            if first.is_empty() { ipv6 = address.ipv6(); }
+            if address.ipv6() == ipv6 { first.append(address); }
+            else { second.append(address); }
+        }
+        due = 0 as i64;
+        for address in first.interleave(second) {
+            self.wait_until(due);
+            self.check_deadline();
+            if self.connected() { break; }
+            due = 0 as i64;
+            if self.start(address) { due = Clock.milliseconds() + 250; }
+        }
+        while self.pending() and not self.connected() {
+            self.wait(-1);
+            self.check();
+        }
+        self.check_deadline();
+        if not self.connected() { err.raise(IOError{"connect TCP", @error}); }
+        return @sockets.[@winner].native_handle();
+    } ~> { cont holds (@events, @deadline) }
+
+    def wait_until(due : i64) {
+        while self.pending() and not self.connected() {
+            if self.check() or self.connected() { return; }
+            delay = due - Clock.milliseconds();
+            if delay <= 0 { return; }
+            self.wait(delay);
+        }
+    } ~> { cont holds (@events, @deadline) }
+
+    def start(address : Address) -> bool {
+        if address.port() == 0 { err.raise("TCP destination port cannot be zero." into IOError); }
+        code = Buffer[i32]{1};
+        handle = socket_try_open(address.native_family(), 1, code);
+        if handle == -1 {
+            @error = code.[0];
+            return false;
+        }
+        socket = TcpSocket{handle, false};
+        @owned.add(socket);
+        index = @sockets.size();
+        @sockets.append(socket);
+        status = address.begin_connect(handle);
+        if status == 0 {
+            socket.finish_connect();
+            @winner = index;
+            return true;
+        }
+        if status > 0 {
+            @error = status;
+            socket.close();
+            return false;
+        }
+        @events.set(index, socket, true);
+        @active = @active + 1;
+        return true;
+    } ~> no_alias
+
+    def check() -> bool {
+        if @active == 0 { return false; }
+        @events.wait(0);
+        failed = false;
+        for i in 0..@sockets.size() {
+            if not @events.ready(i) { continue; }
+            socket = @sockets.[i];
+            code = socket_error(socket.native_handle());
+            @events.clear(i);
+            @active = @active - 1;
+            if code == 0 { @winner = i; }
+            if self.connected() { break; }
+            @error = code;
+            socket.close();
+            failed = true;
+        }
+        if self.connected() { @sockets.[@winner].finish_connect(); }
+        return failed;
+    }
+
+    def wait(delay : i64) {
+        self.check_deadline();
+        timer = @deadline;
+        if delay >= 0 and (timer is Nil or delay < timer.poll_timeout()) { timer = Timer{delay}; }
+        taking events = @events {
+            if timer is Nil { events.await(); }
+            else { TimedWatcher{events, timer}.await(); }
+        }
+        self.check_deadline();
+    } ~> { cont holds (@events, @deadline) }
+
+    def take() -> i64 {
+        @events.detach();
+        for i in 0..@sockets.size() {
+            if i != @winner { @sockets.[i].close(); }
+        }
+        handle = @sockets.[@winner].take_handle();
+        @owned.clear();
+        return handle;
+    }
+
+    def release() {
+        taking owned = @owned { @events.detach(); }
+    }
+}

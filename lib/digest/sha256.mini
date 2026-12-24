@@ -1,0 +1,20 @@
+import sha256_writer, file_system.file, file_hash, block_hash;
+
+no_export hash_bytes, file_digest, SHA256Writer;
+
+class SHA256 extends SHA256Writer {
+
+    def Self.digest(source : Text) -> Array[u8] {
+        return Self.digest(source.c_string(), source.byte_length());
+    } ~> no_alias
+    def Self.digest(bytes : Buffer[u8], count : i32) -> Array[u8] {
+        if count < 0 { err.raise("Negative digest length."); }
+        return hash_bytes(bytes, count);
+    } ~> no_alias
+
+    def Self.digest(source : File) -> Array[u8] { return file_digest(source); } ~> no_alias
+
+    def Self.digest(source : Path) -> Array[u8] {
+        taking file = File{source, "rb"} { return file_digest(file); }
+    } ~> no_alias
+}

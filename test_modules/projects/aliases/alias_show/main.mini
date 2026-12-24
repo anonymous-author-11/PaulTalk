@@ -1,0 +1,3 @@
+import wrapper;
+value : Exported = Exported{41};
+print(value.value());

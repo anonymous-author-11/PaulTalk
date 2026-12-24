@@ -1,0 +1,142 @@
+import frames.results.stored, frames.reads;
+
+class RegionProjection extends IRDefinition {
+    @name : String
+    @sources : Slots[StoredRegion]
+    @groups : RegionGroups
+    @missing : Array[i32]
+
+    def init(@name : String, layout : StorageGroups, @missing : Array[i32]) {
+        (@sources, @groups) = (layout.sources(), layout.groups());
+    } ~> { @sources == layout.sources, @groups == layout.groups }
+
+    def write_aliases(out : IRWriter) -> bool {
+        count = @sources.extent();
+        identity = true;
+        for i in 0..count {
+            if @groups.root(i) == i { continue; }
+            identity = false;
+            break;
+        }
+        if identity { return false; }
+        map = "@\"_projection_slots_${@name}\"";
+        out << "llvm.mlir.global private constant " << map << "(dense<[";
+        for i in 0..count {
+            if i > 0 { out << ", "; }
+            out.number(@groups.root(i));
+        }
+        out << "]> : tensor<${count}xi32>) : !llvm.array<${count} x i32>\n";
+        return true;
+    }
+    def emit(out : IRWriter) {
+        count = @sources.extent();
+        mapped = self.write_aliases(out);
+        out << "func.func @\"_project_${@name}\"(%desc: !ptr, %v0: !ptr, ";
+        out << "%table: !ptr, %storage: !ptr) {\n";
+        if mapped {
+            out << "%map = llvm.mlir.addressof @\"_projection_slots_${@name}\" : !ptr\n";
+        }
+        else { out << "%map = llvm.mlir.zero : !ptr\n"; }
+        out << "%count = arith.constant ${count} : i64\n";
+        out << "llvm.call @InitProjection(%table, %storage, %map, %count)";
+        out << " : (!ptr, !ptr, !ptr, i64) -> ()\n";
+        reads = self.reads();
+        code = Emitter{out, 0, 1};
+        plan = reads.plan();
+        if plan is ProjectionPlan { plan.apply(code, 0, "%table"); }
+        else { reads.emit(code, 0, reads.size(), 0, 0, true); }
+        if not @missing.is_empty() { self.inherit(code); }
+        out << "func.return\n}\n";
+    }
+    def inherit(code : Emitter) {
+        group = code.current_output();
+        out = code.out();
+        for i in @missing {
+            cell = output_cell(code, group, i);
+            out << "%dest${i} = arith.constant ${i} : i64\n";
+            out << "\"mid.region_store\"(%table, %dest${i}, %v${cell}) : (!ptr, i64, !ptr) -> ()\n";
+        }
+    }
+
+    def reads() -> ProjectionReads {
+        // Store slot + 1 so zero means the group has no unconditional source.
+        first = Buffer[i32]{@sources.extent()};
+        for i in @sources.indices() {
+            src = @sources.get(i);
+            if src is Nil or src.guarded() { continue; }
+            if src.nullable() { continue; }
+            group = @groups.root(i);
+            if first.[group] == 0 { first.[group] = i + 1; }
+        }
+        reads = ProjectionReads{};
+        for i in @sources.indices() {
+            src = @sources.get(i);
+            choice = first.[@groups.root(i)];
+            if src is Nil or choice != 0 and choice != i + 1 { continue; }
+            reads.add(src, i);
+        }
+        return reads;
+    }
+}
+
+
+// A fixed projector only needs the slot count and vtable. In particular a
+// getter in a closure need not capture a type argument just to locate them.
+def projection_descriptor(scope : ModuleReader, typ : NamedType) -> Descriptor {
+    if typ is not AppliedType { return scope.descriptor(typ); }
+    symbol = typ.symbol();
+    scope.require_vtable(symbol);
+    count = scope.output_paths(typ).size();
+    return ConstantDescriptor{StaticType{"${symbol}$regions", symbol, count}};
+}
+
+def projectable(scope : ModuleReader, typ : NamedType) -> bool {
+    if typ is ReceiverType { return false; }
+    shape = scope.specialization(typ).shape();
+    known = shape.projectable();
+    if known is bool { return known; }
+    // One projector serves every application of a generic class. A fixed
+    // layout for just this particular substitution is insufficient.
+    if typ is AppliedType {
+        head = scope.types().declaration_type(typ);
+        original = scope.specialization(head).shape();
+        complete = original.fixed() and original.matches(shape) and can_project(scope, head);
+        shape.projectable() = complete;
+        return complete;
+    }
+    return can_project(scope, typ);
+}
+
+def can_project(scope : ModuleReader, typ : NamedType) -> bool {
+    shape = scope.specialization(typ).shape();
+    paths = shape.paths();
+    if paths.size() == 1 { return true; }
+    layout = scope.types().storage(typ, paths);
+    complete = missing_slots(layout).is_empty();
+    shape.projectable() = complete;
+    return complete;
+}
+
+def missing_slots(layout : StorageGroups) -> Array[i32] {
+    (sources, groups) = (layout.sources(), layout.groups());
+    found = Buffer[bool]{sources.extent()};
+    for i in sources.indices() {
+        if sources.get(i) is StoredRegion { found.[groups.root(i)] = true; }
+    }
+    missing = [] of i32;
+    for i in sources.indices() {
+        if not found.[groups.root(i)] { missing.append(i); }
+    }
+    return missing;
+}
+
+def emit_projection(out : IRWriter, scope : ModuleReader, cls : ClassDef) {
+    typ = cls.typ();
+    full = projectable(scope, typ);
+    if not full and not cls.vtable().projects_receiver() { return; }
+    layout = scope.types().storage(typ, scope.output_paths(typ));
+    missing = [] of i32;
+    if not full { missing = missing_slots(layout); }
+    scope.require_vtable("nil_typ");
+    out.define(RegionProjection{typ.symbol(), layout, missing});
+}

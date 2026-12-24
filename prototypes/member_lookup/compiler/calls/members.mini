@@ -1,0 +1,862 @@
+import declarations.module;
+import calls.member_types;
+import calls.generic_slot;
+import calls.selection;
+import classes.descriptor;
+import calls.arguments;
+import calls.overloads;
+import classes.region_use;
+import classes.intercepts;
+
+class MemberLookup {
+    @scope : ModuleReader
+    @owner : NamedType
+    getter @owner
+
+    def init(@scope : ModuleReader, @owner : NamedType) {}
+
+    def select(layout : Selectors, name : String, arity : i32) -> SelectedMember {
+        return self.select_group(layout, name, self.group(layout, name, arity));
+    }
+    def select_group(layout : Selectors, name : String, group : Signatures) -> SelectedMember {
+        if same_signature(group, @scope.imports()) { return self.direct(layout, name, group); }
+        if name == "init" { return self.initializers(layout, group.[0].params().size()); }
+        err.raise("Unsupported overload: ${name}.");
+    }
+    def check_reads(site : Syntax, name : String, arity : i32) {
+        methods = self.group(@scope.selectors(@owner), name, arity);
+        self.check_effects(site, name, methods, nil);
+    }
+    def check_effects(site : Syntax, name : String, methods : Signatures, calls : ResolvedCalls?) {
+        for method in contracts(@scope, methods) {
+            problem = retention_error(method, @scope, @owner);
+            if problem is Nil { continue; }
+            if calls is Nil { @scope.fail(site, problem); }
+            if calls is ResolvedCalls { calls.defer(site, name); }
+            return;
+        }
+    }
+    def require_concrete(group : Signatures) {
+        for (i, method) in group.enumerate() {
+            node = method.source();
+            if node is not Tree or node.label() != "method" { continue; }
+            mode = node.children().[1];
+            if mode is not Tree or mode.label() != "abstract" { continue; }
+            replaced = false;
+            for j in 0..i { replaced = replaced or group.[j].matches(@scope.imports(), method); }
+            if not replaced { err.raise("Cannot call an abstract class method."); }
+        }
+    }
+    // An unannotated initializer has no implicit all_alias contract. A field parameter
+    // stores the argument in the new object. The argument cannot retain the new object.
+    def private_initializer(sig : Signature) -> Bool {
+        layout = @scope.selectors(@owner);
+        matched = false;
+        for m in self.group(layout, "init", sig.params().size()) {
+            if not m.params().corresponds(sig.params(), same_type) { continue; }
+            matched = true;
+            source = m.source();
+            if source is not Tree { return false; }
+            decl = MethodDecl{source};
+            term = decl.term(@scope);
+            if term is Tree and term.label() == "no_contract" { continue; }
+            if is_independent(term) { continue; }
+            if not stores_arguments(@scope, term, m.params()) { return false; }
+        }
+        if not matched { return false; }
+        for view in @scope.specialization(@owner).views().values() {
+            if mentions_receiver(view.node().children().[7]) { return false; }
+        }
+        return true;
+    }
+    def reads_initializer_inputs(sig : Signature) -> Bool {
+        for p in sig.params() { if p.width() == 0 and p.name().starts_with("@") { return false; } }
+        layout = @scope.selectors(@owner);
+        for m in self.group(layout, "init", sig.params().size()) {
+            if not m.params().corresponds(sig.params(), same_type) { continue; }
+            src = @scope.tree(m.source(), "method");
+            term = MethodDecl{src}.term(@scope);
+            return is_independent(term) or (term is Tree and term.label() == "no_contract");
+        }
+        return false;
+    }
+    def copied_fields(fn : Signature) -> RegionRules {
+        for p in fn.params() {
+            if p.typ().is_value() or p.name().starts_with("@") { continue; }
+            return self.initializer_rules(fn);
+        }
+        return [] of RegionRelation;
+    }
+    def initializer_rules(fn : Signature) -> RegionRules {
+        group = self.group(@scope.selectors(@owner), "init", fn.params().size());
+        for arm in group {
+            if not arm.params().corresponds(fn.params(), same_type) { continue; }
+            decl = MethodDecl{@scope.tree(arm.source(), "method")};
+            rules = decl.regions(@scope).rules();
+            if rules is RegionRules { return rules; }
+            break;
+        }
+        return [] of RegionRelation;
+    }
+    def candidates(layout : Selectors, name : String, arity : i32) -> Signatures {
+        start = Clock.nanoseconds();
+        instance = @scope.specialization(@owner);
+        family = instance.family(layout, name, arity);
+        receiver = @owner is ReceiverType;
+        saved = family.get(receiver);
+        if self.contextual() { saved = nil; }
+        if saved is Signatures {
+            @scope.types().layouts().lookups().finish(start);
+            return saved;
+        }
+        methods = [] of MemberSignature;
+        for entry in family.declarations() {
+            self.add_members(methods, entry.view(), name, entry.nodes());
+        }
+        if not self.contextual() { family.put(receiver, methods); }
+        @scope.types().layouts().lookups().finish(start);
+        return methods;
+    }
+
+    def contextual() -> Bool { return false; }
+
+    def generic(layout : Selectors, name : String, arity : i32) -> Bool {
+        for entry in @scope.specialization(@owner).declarations(layout, name, arity) {
+            if generic_declaration(entry.nodes()) { return true; }
+        }
+        return false;
+    }
+    def group(layout : Selectors, name : String, arity : i32) -> Signatures {
+        methods = self.candidates(layout, name, arity);
+        if methods.is_empty() {
+            err.raise("No ${descriptor_name(@owner)}.${name} with ${arity} arguments.");
+        }
+        uses = methods.[0].handlers();
+        for method in methods {
+            same = same_handlers(uses, method.handlers());
+            if not same { err.raise("Handler requirements differ."); }
+        }
+        if uses is Handlers { @scope.types().use_handlers(); }
+        return methods;
+    }
+    def direct(layout : Selectors, name : String, methods : Signatures) -> SelectedMember {
+        first = methods.[0];
+        native = methods.[-1];
+        params = first.params();
+        if methods.size() > 1 and not params.corresponds(native.params(), same_type) {
+            params = params.copy();
+            inherit_callbacks(params, native.params());
+        }
+        sig = InstanceSignature{"", "", name, params, first.result()};
+        sig.require(first.handlers());
+        at = layout.slot(name, first.params().size());
+        boxed = self.erased_inputs(layout, name, methods);
+        slot = GenericSlot{sig, at, boxed, native.erased_result()};
+        if first.source() is Token and first.params().is_empty() {
+            return SelectedGetter{slot, first.source(), @owner};
+        }
+        return SelectedMember{slot, contract_source(@scope, methods), @owner};
+    }
+    def erased_inputs(layout : Selectors, name : String, group : Signatures) -> Array[Bool] {
+        native = group.[-1];
+        arity = native.params().size();
+        if arity == 0 { return native.erased(); }
+        entries = @scope.specialization(@owner).declarations(layout, name, arity);
+        count = 0;
+        for entry in entries { count = count + entry.nodes().size(); }
+        if count == group.size() { return native.erased(); }
+        // Bounds filter available overloads. A bounded parent's generic parameter
+        // still determines the physical entry type used by its family.
+        boxed = native.erased().copy();
+        for entry in entries { mark_erased(entry.view(), entry.nodes(), boxed); }
+        return boxed;
+    }
+    def initializers(layout : Selectors, arity : i32) -> SelectedMember {
+        sigs = [] of MemberSignature;
+        allowed = [] of Bool;
+        views = @scope.specialization(@owner).views();
+        order = layout.order(@owner.symbol());
+        required = [] of String;
+        for symbol in order {
+            if needs_init(views.[symbol].node().children().[6]) { required.append(symbol); }
+        }
+        for symbol in order {
+            view = views.[symbol];
+            variants = self.members(view, "init", arity);
+            complete = true;
+            for owner in required { complete = complete and layout.order(symbol).contains(owner); }
+            for m in variants { add_init_choice(m, complete, sigs, allowed); }
+        }
+        slot = InitChoice{@owner, sigs, layout.slot("init", arity), allowed};
+        return SelectedMember{slot, layout.declaration(), @owner};
+    }
+    def scalar_slot(group : Signatures, key : String, at : i32, arg : ValueType) -> SelectedMember {
+        result = group.[0].result();
+        accepted = false;
+        for method in group {
+            valid = not method.erased_result() and method.result() == result;
+            if not valid { err.raise("Incompatible results for '${key}'."); }
+            formal = method.params().[0].typ();
+            if satisfies(@scope.imports(), arg, formal) { accepted = true; }
+        }
+        if not accepted { err.raise("No overload of '${key}' accepts '${arg.name()}'."); }
+        abi = arg;
+        types = Array[NamedType]{group.size()};
+        erased = false;
+        for method in group {
+            erased = erased or method.erased().[0];
+            formal = method.params().[0].typ();
+            if formal is NamedType and formal is not AppliedType { types.append(formal); }
+        }
+        packed = true;
+        objects = not erased and types.size() == group.size();
+        for typ in types {
+            if not objects or not covers(@scope, typ, types) { continue; }
+            abi = typ;
+            packed = false;
+            break;
+        }
+        if not erased and types.size() != group.size() { packed = erased_position(group, 0, arg); }
+        sig = InstanceSignature{"", "", key, [Variable{"arg", 0, abi}], result};
+        sig.require(group.[0].handlers());
+        return SelectedMember{GenericSlot{sig, at, [packed], false}, group.[0].source(), @owner};
+    }
+    def index_setter(layout : Selectors, args : Array[Expr], group : Signatures) -> MethodSlot {
+        found : MemberSignature? = nil;
+        for method in group {
+            if not method.result().is_void() { err.raise("An index setter must return void."); }
+            if found is Nil and self.accepts(method, args) { found = method; }
+        }
+        if found is Nil { err.raise("No index setter accepts those arguments."); }
+        erased = Array[Bool]{args.size()};
+        for (i, param) in found.params().enumerate() {
+            erased.append(erased_position(group, i, param.typ()));
+        }
+        sig = InstanceSignature{"", "", "[]=", found.params(), found.result()};
+        sig.require(found.handlers());
+        return GenericSlot{sig, layout.slot("[]=", args.size()), erased, false};
+    }
+    def accepts(method : MemberSignature, args : Array[Expr]) -> Bool {
+        for (i, arg) in args.enumerate() {
+            actual = arg.typ();
+            formal = method.params().[i].typ();
+            if not accepts_value(@scope.imports(), actual, formal) { return false; }
+        }
+        return true;
+    }
+    def members(view : ClassScope, name : String, arity : i32) -> Signatures {
+        found = [] of MemberSignature;
+        key = "${name}/${arity}";
+        nodes = @scope.selectors(@owner).family(view.typ().symbol(), key);
+        if nodes is Array[Tree] { self.add_members(found, view, name, nodes); }
+        return found;
+    }
+    def add_members(found : Signatures, view : ClassScope, name : String, nodes : Array[Tree]) {
+        for member in nodes {
+            if member.label() == "method" { self.add_method(found, view, MethodDecl{member}); }
+            else { found.append(self.accessor(view, name)); }
+        }
+    }
+    def accessor(view : ClassScope, name : String) -> MemberSignature {
+        cache = @scope.specialization(view.typ()).members().accessors();
+        original = cache.get(name);
+        if original is Nil {
+            original = accessor_type(view, name);
+            cache.[name] = original;
+        }
+        (source, params) = (original.source(), original.params());
+        (result, erased) = (original.result(), original.erased());
+        sig = MemberSignature{source, params, result, erased};
+        sig.require(original.handlers());
+        if original.erased_result() { sig.erase_result(); }
+        return sig;
+    }
+    def add_method(group : Signatures, view : ClassScope, method : MethodDecl) {
+        header = self.header(view, method);
+        if not self.available(header, view, nil) {
+            self.inherit_unavailable(group, view, method);
+            return;
+        }
+        self.include(group, view, header);
+    }
+    // Bounds govern whether an arm can run. An overriding declaration still
+    // inherits that arm's written contract when their domains overlap.
+    def inherit_unavailable(group : Signatures, view : ClassScope, method : MethodDecl) {
+        if group.is_empty() or method.generic() { return; }
+        term = method.term(view);
+        if term is not Tree or term.label() != "contract" { return; }
+        excluded = [] of MemberSignature;
+        self.add_declared(excluded, view, method);
+        parent = excluded.[0];
+        for fn in group {
+            if fn.has_contract(@scope) { continue; }
+            if fn.intercepts(@scope.imports(), parent) { fn.inherit(parent); }
+        }
+    }
+    def add_declared(group : Signatures, view : ClassScope, method : MethodDecl) {
+        self.include(group, view, self.header(view, method));
+    }
+    def include(group : Signatures, view : ClassScope, header : MethodHeader) {
+        cache = @scope.specialization(@owner).members().declared();
+        origin = @scope.imports().number(view.typ());
+        key = (origin as u64 << 32) bit_or (header.method().node().end() as u64 << 1);
+        if @owner is ReceiverType { key = key bit_or 1; }
+        saved = cache.get(key);
+        if saved is MemberSignature {
+            group.append(saved);
+            return;
+        }
+        start = Clock.nanoseconds();
+        sig = self.signature(view, header);
+        @scope.types().layouts().lookups().declared(start);
+        if not sig.params().is_empty() { sig.declared_in(view); }
+        cache.[key] = sig;
+        group.append(sig);
+    }
+    def signature(view : ClassScope, header : MethodHeader) -> MemberSignature {
+        cache = @scope.specialization(view.typ()).members();
+        key = header.method().node().end();
+        bound = cache.bound().get(key);
+        if bound is BoundMember { return bound.bind(@owner); }
+        bound = self.bind(view, header, cache.prepared().get(key));
+        cache.bound().[key] = bound;
+        return bound.bind(@owner);
+    }
+    def bind(view : ClassScope, header : MethodHeader, source : CheckedMember?) -> BoundMember {
+        types = MemberTypes{view, view, nil};
+        if source is CheckedMember { return CheckedBinding{types, source}.read(); }
+        return types.bind(header.template());
+    }
+    def header(view : ClassScope, method : MethodDecl) -> MethodHeader {
+        return @scope.types().layouts().headers(view).method(method);
+    }
+    def available(header : MethodHeader, view : ClassScope, facts : TypeBounds?) -> Bool {
+        return header.available(view, facts);
+    }
+    def overload(group : Signatures, name : String, at : i32, arg : NamedType) -> SelectedMember {
+        types = Array[NamedType]{group.size()};
+        owners = [] of NamedType;
+        erased = false;
+        views = @scope.specialization(@owner).views();
+        for symbol in @scope.selectors(@owner).order(@owner.symbol()).reversed() {
+            view = views.[symbol];
+            before = types.size();
+            members = self.members(view, name, 1);
+            adds_erased = self_parameters(@scope, members, types);
+            if types.size() > before or adds_erased { owners.append(view.typ()); }
+            erased = erased or adds_erased;
+        }
+        accepts = false;
+        abi = arg;
+        boxed = true;
+        for typ in types {
+            if conforms(@scope.imports(), arg, typ) { accepts = true; }
+            if erased or not covers(@scope, typ, types) { continue; }
+            abi = typ;
+            boxed = false;
+        }
+        if not accepts { err.raise("No overload of '${name}' accepts '${arg.name()}'."); }
+        params = [Variable{"arg", 0, abi}];
+        sig = InstanceSignature{"", "", name, params, @owner};
+        sig.require(group.[0].handlers());
+        slot = GenericSlot{sig, at, [boxed], union_self_result(@scope, owners)};
+        return SelectedMember{slot, group.[-1].source(), @owner};
+    }
+}
+
+def builtin_interface(m : ModuleReader, typ : ValueType, name : String, arity : i32) -> NamedType {
+    module = imported(m.imports(), "lib.builtins");
+    cls = module.class_node(typ.name());
+    if cls is Nil { err.raise("Missing primitive method declaration."); }
+    found : NamedType? = nil;
+    for item in parent_types(module, cls) {
+        view = module.value_type(item);
+        if view is not NamedType or not m.selectors(view).has(name, arity) { continue; }
+        if found is NamedType { err.raise("Multiple primitive interfaces supply '${name}'."); }
+        found = view;
+    }
+    if found is Nil { err.raise("Unknown primitive method '${name}'."); }
+    m.require_vtable(found.symbol());
+    m.require_vtable(typ.symbol());
+    return found;
+}
+
+def read_relation(reader : SyntaxReader, node : Syntax, params : Locals) -> Bool {
+    if node is not Tree { return false; }
+    parts = node.children();
+    left = reader.inner(parts.[0]);
+    if node.label() == "holds" {
+        if left is Token and left.text() == "ret" { return true; }
+        right = reader.inner(parts.[2]);
+        if right is not Token { return false; }
+        for param in params {
+            if right.text() == param.name() and param.typ().width() > 0 { return true; }
+        }
+        return false;
+    }
+    if node.label() != "equality" { return false; }
+    tail = parts.[1];
+    if tail is not Tree or tail.label() != "equal_path" { return false; }
+    right = reader.inner(tail.children().[1]);
+    if left is not Token or right is not Token { return false; }
+    return (left.text() == "ret" and right.text() == "self")
+        or (left.text() == "self" and right.text() == "ret");
+}
+
+def declare_allocator(scope : ModuleReader, typ : NamedType) {
+    name = "@\"_allocate_self_${typ.symbol()}\"";
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    params = [Variable{"descriptor", 0, ptr}];
+    scope.declare_external(Signature{name, "allocate", params, typ});
+}
+
+def default_independent(method : MemberSignature) -> Bool {
+    sig = Signature{"", "", method.params(), method.result()};
+    return sig.independent_inputs();
+}
+
+def retention_error(method : MemberSignature, reader : ModuleReader, owner : NamedType) -> String? {
+    site = method.source();
+    if site is SetterName and not method.params().[0].typ().is_value() {
+        return "The setter retains its argument.";
+    }
+    if site is Token { return nil; }
+    decl = MethodDecl{reader.tree(site, "method")};
+    if borrows_argument(reader, decl.contract()) { return nil; }
+    clause = decl.regions(reader);
+    if clause.omitted() {
+        // Only the receiver participates. A returned reference stays within
+        // the isolated expression unless a later, separately checked call retains it.
+        for p in method.params() {
+            if p.typ().is_value() { continue; }
+            if inherited_independence(reader, method, decl) { return nil; }
+            name = "${owner.name()}.${decl.name(reader)}";
+            return "'${name}' can retain '${p.name()}'.";
+        }
+        return nil;
+    }
+    if clause.independent() { return nil; }
+    parts = clause.items();
+    if retains_only_in_result(reader, parts) { return nil; }
+    result = ResultRelations{reader, parts};
+    if result.source() is String { return nil; }
+    if result.receiver_field() is String or result.returned_field() is String {
+        return nil;
+    }
+    for rel in parts {
+        if projected_relation(reader, rel) { continue; }
+        if read_relation(reader, rel, method.params()) { continue; }
+        if rel is Tree and not retains_input(method, reader, owner, rel) { continue; }
+        name = "${owner.name()}.${decl.name(reader)}";
+        return "Cannot establish no_alias across '${name}'.";
+    }
+    return nil;
+}
+
+def retains_only_in_result(reader : SyntaxReader, parts : Nodes) -> Bool {
+    for part in parts {
+        if part is not Tree or part.label() != "holds" { return false; }
+        left = binding_path(reader, part.children().[0]);
+        if left != "ret" and not left.starts_with("ret.") { return false; }
+    }
+    return not parts.is_empty();
+}
+
+def projected_relation(r : SyntaxReader, rel : Syntax) -> Bool {
+    if rel is not Tree or rel.label() != "equality" { return false; }
+    paths = equal_paths(r, rel);
+    for i in 1..paths.size() {
+        edge = region_equality(r, paths.[i - 1], paths.[i]);
+        if method_projection(edge) is not Projection { return false; }
+    }
+    return true;
+}
+
+def retains_input(m : MemberSignature, r : ModuleReader, owner : NamedType, rel : Tree) -> Bool {
+    if rel.label() != "holds" and rel.label() != "many_hold" and rel.label() != "equality" {
+        return true;
+    }
+    rules = [] of RegionRelation;
+    append_relation(r, rel, rules);
+    use = RegionUse{r, owner, m.params(), m.result()};
+    for edge in rules { if use.active(edge) { return true; } }
+    return false;
+}
+
+def generic_declaration(nodes : Array[Tree]) -> Bool {
+    for node in nodes {
+        if node.label() == "method" and MethodDecl{node}.generic() { return true; }
+    }
+    return false;
+}
+
+def mark_erased(view : ClassScope, nodes : Array[Tree], boxed : Array[Bool]) {
+    for node in nodes {
+        if node.label() != "method" { continue; }
+        method = MethodDecl{node};
+        bounds = node.children().[11];
+        if bounds is not Tree or bounds.label() == "no_bounds" or method.generic() { continue; }
+        for (i, formal) in view.parameter_nodes(method.params(), true).enumerate() {
+            param = view.inner(formal);
+            if param is Tree and view.erased(param.children().[2]) { boxed.[i] = true; }
+        }
+    }
+}
+
+def method_type(view : ClassScope, method : MethodDecl, self_type : NamedType) -> MemberSignature {
+    return MemberTypes{view, view, nil}.read(complete_method(view, method), self_type);
+}
+
+def applicable(imports : Imports, view : ClassScope, method : MethodDecl) -> Bool {
+    method.check_parameters(view);
+    return satisfies_bounds(view, method.node().children().[11]);
+}
+
+// Inside a factory, construction invokes init when it would call that same
+// definition again. This also applies when a subclass inherits the factory.
+def direct_initializer(m : ModuleReader, typ : NamedType, n : i32, current : Signature?) -> Bool {
+    layout = m.selectors(typ);
+    if not layout.has("Self.new", n) { return true; }
+    if current is not MethodSignature or current.has_receiver() { return false; }
+    if current.name() != "new" or current.params().size() != n { return false; }
+    methods = m.specialization(typ).declarations(layout, "Self.new", n);
+    if methods.is_empty() or methods.[0].nodes().size() != 1 { return false; }
+    if methods.[0].view().typ().symbol() != current.owner_symbol() { return false; }
+    for group in methods {
+        (view, declarations) = (group.view(), group.nodes());
+        for node in declarations {
+            params = view.parameters(MethodDecl{node}.params(), true);
+            if not params.corresponds(current.params(), same_type) { return false; }
+        }
+    }
+    return true;
+}
+
+def getter_type(view : ClassScope, name : String) -> MemberSignature {
+    node = view.node().children().[6];
+    while node is Tree and node.label() != "no_fields" {
+        parts = node.children();
+        if node.label() == "field" and view.spelling(parts.[1]) == name {
+            typ = parts.[3];
+            result = MemberTypes{view, view, nil}.specialized(typ, view.value_type(typ));
+            sig = MemberSignature{parts.[1], [] of Variable, result, [] of Bool};
+            if view.erased(typ) { sig.erase_result(); }
+            return sig;
+        }
+        node = parts.[0];
+    }
+    view.fail(view.node(), "Missing getter field '${name}'.");
+}
+
+def accessor_type(view : ClassScope, name : String) -> MemberSignature {
+    if not name.starts_with("_set_") { return getter_type(view, "@${name}"); }
+    field = "@${name.remove_prefix("_set_")}";
+    getter = getter_type(view, field);
+    source = view.setter_name(getter.source(), view.node().children().[6]);
+    param = Parameter{"value", 0, getter.result(), source.parameter()};
+    return MemberSignature{source, [param] of Variable, ValueType{0}, [getter.erased_result()]};
+}
+
+// A body inherits the nearest explicit contract on its selector. Initializers
+// can share an arity with a disjoint initializer, so compare their parameter types.
+def inherited_contract(scope : ModuleReader, cls : ClassDef, sig : Signature) -> Tree? {
+    inherited = sig.inheritance();
+    if inherited is Nil { return nil; }
+    if inherited.checked() { return inherited.term(); }
+    result = parent_contract(scope, cls, sig);
+    inherited.bind(result);
+    return result;
+}
+
+def parent_contract(scope : ModuleReader, cls : ClassDef, sig : Signature) -> Tree? {
+    layout = scope.selectors(cls.typ());
+    views = scope.specialization(cls.typ()).views();
+    key = sig.selector_key();
+    for base in cls.bases() {
+        view = views.[base.symbol()];
+        contract = declared_contract(view, layout.family(base.symbol(), key), sig);
+        if contract is Tree { return contract; }
+    }
+    return nil;
+}
+
+// A method returning a view may inherit the relationships on that view.
+// Its body and its callers must agree on the same return destinations.
+def returning_view(m : ModuleReader, cls : ClassDef, sig : Signature, decl : MethodDecl) -> Tree {
+    node = decl.node();
+    result = sig.result();
+    if result_object(result) is Nil or result is ReceiverType or not sig.has_receiver() {
+        return node;
+    }
+    clause = m.tree(decl.contract(), "method_contract");
+    written = clause.children().[0];
+    if written is not Tree or written.label() != "no_contract" { return node; }
+    base = inherited_contract(m, cls, sig);
+    if base is Nil or base.label() != "contract" { return node; }
+    rule = base.children().[1];
+    if rule is not Tree or rule.label() != "contract_relations" { return node; }
+    for edge in region_relations(m, rule.children().[1]) {
+        if not view_path(edge.left()) or not view_path(edge.right()) { return node; }
+    }
+    children = node.children() into Array;
+    children.[13] = syntax_at(clause, "method_contract", [base] of Syntax);
+    return syntax_at(node, "method", children);
+}
+
+def view_path(path : String) -> Bool {
+    if path == "self" or path == "ret" or path.starts_with("ret.") { return true; }
+    return path.starts_with("@") or path.starts_with("$");
+}
+
+def declared_contract(view : ClassScope, members : Array[Tree]?, sig : Signature) -> Tree? {
+    if members is Nil { return nil; }
+    for member in members {
+        if member.label() != "method" { continue; }
+        method = complete_method(view, MethodDecl{member});
+        term = method.term(view);
+        if term is not Tree or term.label() == "no_contract" { continue; }
+        if sig is not InitSignature { return term; }
+        other = view.method_signature(view.module().module(), view.typ().name(), member);
+        if sig.same_selector(other) { return term; }
+    }
+    return nil;
+}
+
+// The called view supplies the result type. A complete annotation on its override
+// supplies the contract; unannotated overrides inherit the parent's contract.
+def contract_source(reader : SyntaxReader, methods : Signatures) -> Syntax {
+    return effective_method(reader, methods).source();
+}
+
+def arm_contract(r : SyntaxReader, methods : Signatures, index : i32) -> MemberSignature {
+    arm = methods.[index];
+    for i in index..methods.size() {
+        method = methods.[i];
+        if i != index and not arm.params().corresponds(method.params(), same_type) { continue; }
+        site = method.source();
+        if site is Token { return method; }
+        decl = MethodDecl{r.tree(site, "method")};
+        term = decl.term(r);
+        if term is Tree and term.label() == "contract" { return method; }
+    }
+    return arm;
+}
+
+def contracts(m : ModuleReader, group : Signatures) -> Signatures {
+    if group.size() == 1 and group.[0].inherited() is Nil { return group; }
+    seen = Signatures{group.size()};
+    result = Signatures{group.size()};
+    for (i, fn) in group.enumerate() {
+        if shadowed(m, fn, seen) { continue; }
+        seen.append(fn);
+        inherited = arm_contract(m, group, i);
+        if inherited.source() is Token or inherited.has_contract(m) {
+            result.append(inherited);
+            continue;
+        }
+        count = result.size();
+        excluded = fn.inherited();
+        if excluded is Signatures { result.extend(excluded); }
+        for parent in group {
+            if not fn.intercepts(m.imports(), parent) { continue; }
+            if parent.has_contract(m) { result.append(parent); }
+        }
+        if count == result.size() { result.append(fn); }
+    }
+    return result;
+}
+
+def effective_method(reader : SyntaxReader, methods : Signatures) -> MemberSignature {
+    for method in methods {
+        source = method.source();
+        if source is Token { return method; }
+        decl = MethodDecl{reader.tree(source, "method")};
+        term = decl.term(reader);
+        if term is Tree and term.label() == "contract" { return method; }
+    }
+    return methods.[-1];
+}
+
+def initializer_signature(method : MemberSignature) -> Signature {
+    sig = InstanceSignature{"", "", "init", method.params(), method.result()};
+    sig.require(method.handlers());
+    return sig;
+}
+
+class InitChoice extends MethodSlot {
+    @owner : NamedType
+    @methods : Signatures
+    @allowed : Array[Bool]
+    getters @owner, @methods, @allowed
+
+    def init(@owner : NamedType, @methods : Signatures, @offset : i32, @allowed : Array[Bool]) {
+        @signature = initializer_signature(@methods.[0]);
+        @size = @offset + 1;
+    }
+}
+
+def needs_init(node : Syntax) -> Bool {
+    while node is Tree and node.label() != "no_fields" {
+        parts = node.children();
+        field = node.label() == "field";
+        node = parts.[0];
+        if not field { continue; }
+        typ = parts.[3];
+        while typ is Tree and typ.children().size() == 1 { typ = typ.children().[0]; }
+        if typ is not Tree or typ.label() != "nullable" { return true; }
+    }
+    return false;
+}
+
+def add_init_choice(method : MemberSignature, ok : Bool, group : Signatures, flags : Array[Bool]) {
+    for prior in group { if method.params().corresponds(prior.params(), same_type) { return; } }
+    group.append(method);
+    flags.append(ok);
+}
+
+def self_parameters(scope : ModuleReader, group : Signatures, types : Array[NamedType]) -> Bool {
+    erased = false;
+    for method in group {
+        self_parameter(scope, method, types);
+        erased = erased or method.erased().[0];
+    }
+    return erased;
+}
+
+def self_parameter(scope : ModuleReader, method : MemberSignature, types : Array[NamedType]) {
+    typ = method.params().[0].typ();
+    if method.erased_result() { err.raise("Erased overload result."); }
+    decl = MethodDecl{scope.tree(method.source(), "method")};
+    result = scope.tree(decl.result(), "result").children().[1];
+    if scope.spelling(result) != "Self" { err.raise("Expected Self overloads."); }
+    if typ is NamedType and has_type(types, typ) { return; }
+    facts = decl.regions(scope).items();
+    if not ResultRelations{scope, facts}.returns_self() { err.raise("Expected an alias of self."); }
+    if typ is NamedType and not has_type(types, typ) { types.append(typ); }
+    if typ is not NamedType and not method.erased().[0] { err.raise("Expected object overload."); }
+}
+
+// An override keeps the return ABI of the class that introduced its signature.
+// Native Self results merge before substituting the receiver's type arguments.
+def union_self_result(scope : ModuleReader, owners : Array[NamedType]) -> Bool {
+    if owners.size() == 1 { return false; }
+    for owner in owners {
+        if owner is not AppliedType and covers(scope, owner, owners) { return false; }
+    }
+    for owner in owners {
+        if owner is not AppliedType or not covers(scope, owner, owners) { continue; }
+        view = scope.specialization(owner).views().[owner.symbol()];
+        node = view.tree(view.node().children().[2], "type_parameters").children().[1];
+        invariant = false;
+        while node is Tree {
+            sign = node.children().[-2];
+            if sign is Tree and sign.label() == "no_variance" { invariant = true; }
+            if node.label() == "type_parameter" { break; }
+            node = node.children().[0];
+        }
+        concrete = false;
+        for other in owners { if other is not AppliedType { concrete = true; } }
+        // A concrete descendant fixes each invariant argument; its result cannot
+        // be a subtype of the ancestor applied to the ancestor's free parameter.
+        if not invariant or not concrete { err.raise("Unresolved generic Self return ABI."); }
+    }
+    return true;
+}
+
+// A declaration shadowed by an override cannot supply the contract for a
+// call through the overriding class. Other argument signatures still can.
+def shadowed(scope : ModuleReader, method : MemberSignature, earlier : Signatures) -> Bool {
+    for prior in earlier { if prior.matches(scope.imports(), method) { return true; } }
+    return false;
+}
+
+// A concrete literal cannot acquire a more specific argument type at runtime.
+// Look at the contract of its exact overload before reclaiming it after the call.
+def erased_position(group : Signatures, index : i32, typ : ValueType) -> Bool {
+    uniform = true;
+    for method in group {
+        if method.erased().[index] { return true; }
+        uniform = uniform and typ == method.params().[index].typ();
+    }
+    if not uniform { err.raise("Unsupported overload parameter ABI."); }
+    return false;
+}
+
+def mentions_receiver(node : Syntax) -> Bool {
+    if node is Token { return node.text() == "self"; }
+    if node is not Tree { return false; }
+    for child in node.children() { if mentions_receiver(child) { return true; } }
+    return false;
+}
+
+def stores_arguments(r : SyntaxReader, term : Syntax, params : Locals) -> Bool {
+    if term is not Tree or term.label() != "contract" { return false; }
+    rule = term.children().[1];
+    if rule is not Tree or rule.label() != "contract_relations" { return false; }
+    for item in r.comma_list(rule.children().[1], "one_relation", "more_relations") {
+        if item is not Tree or item.label() != "equality" { return false; }
+        paths = equal_paths(r, item);
+        if paths.size() != 2 { return false; }
+        a = binding_path(r, paths.[0]);
+        b = binding_path(r, paths.[1]);
+        if initializer_projection(a, b, params) is Projection { continue; }
+        if initializer_projection(b, a, params) is Projection { continue; }
+        if b.starts_with("@") {
+            swap = a;
+            a = b;
+            b = swap;
+        }
+        if not a.starts_with("@") or a.contains(".") { return false; }
+        matched = false;
+        for param in params { matched = matched or param.name() == b; }
+        if not matched { return false; }
+    }
+    return true;
+}
+
+def initializer_projection(dest : String, source : String, params : Locals) -> Projection? {
+    if dest.contains(".") { return nil; }
+    if not dest.starts_with("$") and not dest.starts_with("@") { return nil; }
+    for p in params {
+        name = p.name();
+        if p.typ() is not NamedType or not source.starts_with("${name}.") { continue; }
+        suffix = source.remove_prefix(name).to_string();
+        if suffix.slice_bytes_from(1).contains(".") { continue; }
+        return Projection{name, suffix, ".${field_spelling(dest)}"};
+    }
+    return nil;
+}
+
+def has_type(types : Array[NamedType], typ : NamedType) -> Bool {
+    for t in types { if t == typ { return true; } }
+    return false;
+}
+
+def covers(scope : ModuleReader, typ : NamedType, others : Array[NamedType]) -> Bool {
+    for other in others { if not conforms(scope.imports(), other, typ) { return false; } }
+    return true;
+}
+
+// Each declaration of the overridden selector must promise the default
+// all_alias relationship. Explicit view or field contracts need distinct cells.
+def require_shared_result(scope : ModuleReader, owner : ClassDef, sig : Signature) {
+    if shared_result(scope, owner, sig) { return; }
+    name = "${owner.typ().name()}.${sig.name()}";
+    err.raise("Method ${name} requires separate input and result regions.");
+}
+
+def shared_result(scope : ModuleReader, owner : ClassDef, sig : Signature) -> Bool {
+    typ = owner.typ();
+    lookup = MemberLookup{scope, typ};
+    name = sig.name();
+    if not sig.has_receiver() { name = "Self.${name}"; }
+    for entry in lookup.group(scope.selectors(typ), name, sig.params().size()) {
+        if not sig.has_receiver() and sig.reference_inputs() == 0 { return false; }
+        source = entry.source();
+        if source is Token { return false; }
+        method = MethodDecl{scope.tree(source, "method")};
+        term = method.term(scope);
+        if term is not Tree or term.label() != "no_contract" { return false; }
+    }
+    return true;
+}

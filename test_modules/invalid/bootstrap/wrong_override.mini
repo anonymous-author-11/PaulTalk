@@ -1,0 +1,7 @@
+import ir.statement, ir.expression;
+
+class Bad extends Statement {
+
+    def emit(code : Emitter) -> i32 { return 3; }
+
+}

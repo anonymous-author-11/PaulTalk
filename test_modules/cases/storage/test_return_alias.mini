@@ -1,0 +1,25 @@
+class Item {
+    @number : i32
+    getter @number
+
+    def init(@number : i32) {}
+
+}
+
+def select(flag : bool) -> Item {
+    item = Item{17};
+    if flag { item = Item{42}; }
+    result = item;
+    return result;
+} ~> no_alias
+
+def saved() -> Item {
+    item = Item{23};
+    result = item;
+    item = Item{71};
+    return result;
+} ~> no_alias
+
+print(select(true).number());
+print(select(false).number());
+print(saved().number());

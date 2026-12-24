@@ -1,0 +1,40 @@
+import io;
+
+class Prompt {
+    @answer : (Coro[i32]) uses also (prompt : Prompt) ~> no_alias
+
+    def init(@answer : (Coro[i32]) uses also (prompt : Prompt) ~> no_alias) {}
+
+    def ask(c : Coro[i32]) uses also (prompt : Prompt) {
+        @answer.call(c);
+    } ~> no_alias
+}
+
+def work() uses also (prompt : Prompt) {
+    begin {
+        kept = Buffer[i32]{17};
+        kept.[0] = 7;
+        value = prompt.ask();
+        IO.print(value);
+        IO.print(kept.[0]);
+    } with prompt (c : Coro[i32]) uses also (prompt : Prompt) => {
+        kept = Buffer[i32]{33};
+        kept.[0] = 98;
+        value = prompt.ask();
+        IO.print(value);
+        c.call(value + 1);
+        IO.print(kept.[0]);
+    };
+    IO.print(97);
+} ~> no_alias
+
+begin {
+    work();
+    IO.print(96);
+} with prompt (c : Coro[i32]) uses also (prompt : Prompt) => {
+    kept = Buffer[i32]{65};
+    kept.[0] = 99;
+    c.call(41);
+    IO.print(kept.[0]);
+} into Prompt;
+IO.print(100);

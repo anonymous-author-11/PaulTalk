@@ -1,0 +1,135 @@
+import tools;
+import branches;
+import machine;
+
+class Optimizer {
+    @tools : Toolchain
+    @work : Path
+    @flags : Array[String]
+
+    def init(@tools : Toolchain, @work : Path) {
+        @flags = ["--disable-tail-calls", "--inline-threshold=1000",
+            "--inline-cold-callsite-threshold=1000",
+            "--max-devirt-iterations=200", "--abort-on-max-devirt-iterations-reached",
+            "--inline-enable-cost-benefit-analysis", "--compute-dead=false",
+            "--dse-memoryssa-walklimit=512", "--dse-memoryssa-scanlimit=512",
+            "--memdep-block-scan-limit=128", "--hotcoldsplit-max-params=100",
+            "--hotcoldsplit-threshold=-1", "--enable-cold-section", "--import-instr-limit=10000000",
+            "--attributor-simplify-all-loads", "--attributor-annotate-decl-cs=false",
+            "--attributor-enable-call-site-specific-deduction=true",
+            "--max-heap-to-stack-size=1024", "--attributor-manifest-internal",
+            "--attributor-assume-closed-world=false",
+            "--attributor-max-iterations=96", "--locally-hot-callsite-threshold=525"];
+    }
+    def pipeline(source : Path, passes : String, infer : Bool) -> String {
+        args = self.arguments(passes, infer);
+        args.extend([source.to_string(), "--print-pipeline-passes", "--disable-output"]);
+        return @tools.output("opt", args).trim().to_string();
+    }
+    def arguments(passes : String, infer : Bool) -> Array[String] {
+        mode = "none";
+        if infer { mode = "module"; }
+        return @flags.copy().extend(["--passes=${passes}", "--attributor-enable=${mode}"]);
+    }
+    def import_calls(input : Path, entry : Path, library : Path) -> Path? {
+        taking ctx = LLVMContext{}, module = ctx.open(input) {
+            if not module.can_import() { return nil; }
+        }
+        @tools.run("llvm-extract", [input.to_string(), "--delete", "-o", library.to_string()]);
+        passes = InliningPasses{self.pipeline(entry, "lto-pre-link<O3>", false)};
+        args = [library.to_string(), entry.to_string(), "-"];
+        args.extend(passes.parts()).extend(@flags).append("--attributor-enable=none");
+        result = @work / "selected.bc";
+        @tools.run("ptalk-lto", args.extend(["-o", result.to_string()]));
+        return result;
+    }
+    def apply(path : Path, passes : String, name : String, infer : Bool) -> Path {
+        output = @work / "${name}.bc";
+        args = self.arguments(passes, infer);
+        @tools.run("opt", args.extend([path.to_string(), "-o", output.to_string()]));
+        return output;
+    }
+    def prelink(path : Path) -> Path {
+        // Runtime stack and heap paths ask whether a value is known after inlining.
+        // Leave unresolved queries in the IR until the linked program is optimized.
+        passes = self.pipeline(path, "lto-pre-link<O3>", false);
+        return self.apply(path, passes.replace("lower-constant-intrinsics,", ""), "prelink", false);
+    }
+    def branches(path : Path, switches : Bool) -> Path {
+        name = "branches.bc";
+        if switches { name = "switches.bc"; }
+        destination = @work / name;
+        taking ctx = LLVMContext{}, program = ctx.open(path), branches = Branches{program} {
+            branches.convert(program, switches);
+            program.save(destination);
+        }
+        return destination;
+    }
+    def runtime(path : Path) -> Path {
+        annotated = self.apply(self.branches(path, true), "attributor", "runtime-attributes", true);
+        restored = self.branches(annotated, false);
+        entry = @work / "entry-optimized.bc";
+        args = [restored.to_string(), "--thinlto-bc", "--unified-lto", "-o", entry.to_string()];
+        @tools.run("opt", args);
+        return entry;
+    }
+    def release_passes() -> ReleasePasses {
+        return ReleasePasses{self.pipeline(@work / "entry.ll", "default<O3>", true)};
+    }
+    def attributes(path : Path, passes : ReleasePasses) -> Path {
+        prepared = self.apply(path, passes.prefix(), "prepared", true);
+        attributed = self.apply(self.branches(prepared, true), "attributor", "attributes", true);
+        return self.branches(attributed, false);
+    }
+    def finish(path : Path, passes : ReleasePasses) -> Path {
+        return self.apply(path, "hotcoldsplit,${passes.final()}", "release", false);
+    }
+}
+
+class ReleasePasses {
+    @prefix : String
+    @final : String
+    getters @prefix, @final
+
+    def init(@prefix : String, @final : String) {}
+
+    def Self.new(pipeline : String) -> Self {
+        parts = pipeline.split_once(",attributor,");
+        if parts is Nil { err.raise("LLVM's O3 pipeline contains no module Attributor pass."); }
+        (prefix, suffix) = (parts.first(), parts.second());
+        return Self{prefix.to_string(), InliningPasses{"${prefix},${suffix}"}.restrict_licm()};
+    }
+}
+
+class InliningPasses {
+    @pipeline : String
+    @start : i32
+    @end : i32
+
+    def init(@pipeline : String) {
+        start = @pipeline.index_of("cgscc(");
+        if start is Nil { err.raise("LLVM's pipeline contains no CGSCC pass."); }
+        @start = start;
+        @end = start + 6;
+        depth = 1;
+        for byte in @pipeline.slice_bytes_from(@end).bytes() {
+            @end = @end + 1;
+            if byte == 40 { depth = depth + 1; }
+            if byte == 41 { depth = depth - 1; }
+            if depth == 0 { return; }
+        }
+        err.raise("Malformed LLVM pass pipeline.");
+    }
+    def parts() -> Array[String] {
+        prefix = @pipeline.slice_bytes(0, @start - 1).to_string();
+        group = @pipeline.slice_bytes(@start, @end).to_string();
+        return [prefix, group, @pipeline.slice_bytes_from(@end + 1).to_string()];
+    }
+    // Only restrict speculation during devirtualization and inlining.
+    // Later loop passes still hoist once the caller and callee have been combined.
+    def restrict_licm() -> String {
+        parts = self.parts();
+        parts.[1] = parts.[1].replace("licm<allowspeculation>", "licm<no-allowspeculation>");
+        return ",".join(parts);
+    }
+}

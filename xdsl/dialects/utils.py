@@ -154,7 +154,8 @@ def print_func_op_like(
     arg_attrs: ArrayAttr[DictionaryAttr] | None = None,
     reserved_attr_names: Sequence[str],
 ):
-    printer.print(f" @{sym_name.data}")
+    printer.print(" @")
+    printer.print_identifier_or_string_literal(sym_name.data)
     if body.blocks:
         printer.print("(")
         if arg_attrs is not None:

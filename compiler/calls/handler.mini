@@ -1,0 +1,199 @@
+import calls.overloads, calls.site, calls.arguments, frames.cells;
+
+class RaisedValue extends Expr {
+    @value : Expr
+    @storage : TrackedRegion
+
+    def init(@value : Expr, @storage : TrackedRegion) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        @storage.enter(code, false);
+        return @value.emit(code);
+    }
+}
+
+class Raise extends Statement {
+    @call : HandlerAbort
+
+    def init(@call : HandlerAbort) {}
+    
+    def emit(code : Emitter) -> bool {
+        out = code.out();
+        id = code.next_value();
+        reads = code.output_reads();
+        out << "cf.br ^prepare_raise${id}\n^raise${id}:\n";
+        out << "scf.execute_region {\n";
+        @call.invoke(code);
+        out << "scf.yield\n} {ptalk.call, ptalk.cold}\nllvm.unreachable\n";
+        out.mark_call();
+        out << "^prepare_raise${id}:\n";
+        if reads == code.output_reads() {
+            // Keep the argument and continuation cells. A raise whose operands
+            // have independent storage cannot allocate a result for its caller.
+            inputs = code.next_value();
+            out << "%v${inputs} = \"mid.region_inputs\"() : () -> !ptr\n";
+            install_frame(code, null_binding(code), inputs);
+        }
+        out << "cf.br ^raise${id}\n";
+        return true;
+    }
+}
+
+class HandlerValue extends Expr {
+    @effect : HandlerType
+    getter @effect
+
+    def init(@effect : HandlerType) {}
+    def typ() -> ValueType { return @effect.typ(); }
+    def width() -> i32 { return @effect.typ().width(); }
+    def region_path() -> String? { return @effect.region_name(); }
+
+    def emit(code : Emitter) -> i32 {
+        binding = named_binding(code, @effect.name());
+        return self.load(code, binding);
+    }
+    def load(code : Emitter, binding : i32) -> i32 {
+        value = code.next_value();
+        id = code.next_value();
+        out = code.out();
+        out << "%v${value} = func.call @EffectValue(%v${binding}) : (!ptr) -> !ptr\n";
+        typ = @effect.typ();
+        out << "%v${id} = llvm.load %v${value} {handler_value} : !ptr -> ${typ.ir_type()}\n";
+        if typ is not NamedType { return id; }
+        fat = receiver_type();
+        out << "%data${id} = llvm.extractvalue %v${id}[1] : ${fat}\n";
+        out << "llvm.call @EffectPublish(%data${id}) : (!ptr) -> ()\n";
+        return receiver_view(code, id, typ.symbol());
+    }
+}
+
+class HandlerRegion extends Destination {
+    @name : String
+
+    def init(@name : String) {}
+
+    def region(code : Emitter) -> i32 {
+        binding = named_binding(code, @name);
+        storage = code.next_value();
+        out = code.out();
+        out << "%v${storage} = func.call @EffectValue(%v${binding}) : (!ptr) -> !ptr\n";
+        return object_region(code, storage);
+    }
+}
+
+class HandlerAbort {
+    @receiver : HandlerValue
+    @slot : MethodSlot
+    @args : Array[Argument]
+    @caller : Signature
+
+    def init(@receiver : HandlerValue, @slot : MethodSlot, @args : CallArgs, @caller : Signature) {}
+
+    def invoke(code : Emitter) {
+        name = @receiver.effect().name();
+        binding = named_binding(code, name);
+        receiver = @receiver.load(code, binding);
+        args = Operands{code, @slot, @args};
+        types = descriptor_array(code, args.types());
+        (out, locals) = (code.out(), code.locals());
+        if locals is ScopedLocals { locals.publish(code); }
+        out << "func.call @ResourceAbort(%v${binding}) : (!ptr) -> ()\n";
+        id = code.next_value();
+        out << "%boundary${id} = \"mid.alloc\"() {typ = !llvm.struct<(ptr, ptr, ptr)>} ";
+        out << ": () -> !ptr\n";
+        out << "func.call @EnterHandlerBoundary(%boundary${id}) : (!ptr) -> ()\n";
+        outside = code.frame();
+        dispatch_handlers(code, @slot.signature(), name, binding);
+        CallSite{code, receiver, types}.call(@slot, args, true);
+        out << "func.call @EffectAbort(%v${binding}) : (!ptr) -> ()\n";
+        code.frame() = outside;
+    }
+    // The caller may have a store after this call that would overwrite an
+    // argument. That store does not run when control jumps to its handler.
+    def observe_inputs(code : Emitter) {
+        if @caller.has_receiver() and @caller.name() != "init" {
+            self.observe(code, "%receiver", receiver_type(), 1);
+        }
+        for (i, param) in @caller.params().enumerate() {
+            typ = param.typ();
+            if typ is BufferType { self.observe(code, "%arg${i}", typ.ir_type(), 0); }
+            if typ is NamedType { self.observe(code, "%arg${i}", typ.ir_type(), 1); }
+        }
+    }
+    def observe(code : Emitter, input : String, typ : String, index : i32) {
+        id = code.next_value();
+        code.out() << "%v${id} = llvm.extractvalue ${input}[${index}] : ${typ}\n";
+        code.out() << "llvm.call @ObserveProgram(%v${id}) : (!ptr) -> ()\n";
+    }
+}
+
+class HandlerExit extends Statement {
+    @call : HandlerAbort
+    @result : ValueType
+
+    def init(@call : HandlerAbort, @result : ValueType) {}
+
+    def emit(code : Emitter) -> bool {
+        @call.observe_inputs(code);
+        @call.invoke(code);
+        // The runtime jumps to the installation. Its opaque fallthrough edge
+        // keeps this routine eligible for inlining. No source statements run
+        // after the transfer, and no value returns through the native ABI.
+        if @result.is_void() { code.out() << "func.return\n"; }
+        else {
+            typ = @result.ir_type();
+            id = code.next_value();
+            code.out() << "%unused${id} = llvm.mlir.undef : ${typ}\n";
+            code.out() << "func.return %unused${id} : ${typ}\n";
+        }
+        return true;
+    }
+}
+
+def handler_arguments(code : Emitter, sig : Signature, name : String, binding : i32) -> Array[i32] {
+    required = effective_handlers(sig.handlers());
+    have = effective_handlers(code.handlers());
+    ids = Array[i32]{required.size()};
+    for effect in required {
+        slot = required_slot(have, effect);
+        if effect.name() != name { ids.append(effect_binding(code, slot)); }
+        else {
+            parent = code.next_value();
+            code.out() << "%v${parent} = func.call @EffectParent(%v${binding})";
+            code.out() << " : (!ptr) -> !ptr\n";
+            ids.append(parent);
+        }
+    }
+    return ids;
+}
+
+def dispatch_handlers(code : Emitter, sig : Signature, name : String, binding : i32) {
+    ids = handler_arguments(code, sig, name, binding);
+    if not ids.is_empty() { use_frame(code, effect_frame(code, ids)); }
+    code.receive(sig.handlers());
+}
+
+def abort_api() -> Array[Signature] {
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    index = ValueType{32};
+    none = ValueType{0};
+    functions = Array[Signature]{13};
+    functions.append(runtime_function("EffectBinding", [index], ptr));
+    for name in ["EffectValue", "EffectParent", "SetEffectFrame"] {
+        functions.append(runtime_function(name, [ptr] of ValueType, ptr));
+    }
+    for name in ["EffectPublish", "EffectMemory", "ObserveProgram"] {
+        marker = runtime_function(name, [ptr] of ValueType, none);
+        functions.append(NativeSignature{marker.symbol(), name, marker.params(), none});
+    }
+    for name in ["ResourceAbort", "EnterHandlerBoundary", "EffectAbort"] {
+        functions.append(runtime_function(name, [ptr] of ValueType, none));
+    }
+    slot = [ptr, index, ptr] of ValueType;
+    functions.append(runtime_function("InitEffectSlot", slot, none));
+    functions.extend(temporary_api());
+    return functions;
+}
+

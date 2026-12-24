@@ -1,0 +1,20 @@
+class Animal {
+
+    def init() {}
+
+}
+class Car {
+
+    def init() {}
+
+}
+class Box[T] {
+
+    def init() {}
+    def put(value : T) {}
+
+}
+def test() {
+    box = Box[Animal].new();
+    box.put(Car{});
+}

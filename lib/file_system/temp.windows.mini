@@ -1,0 +1,23 @@
+import error, unicode.wide.wide_c_string;
+
+no_export rand_s, CreateDirectoryW, GetLastError;
+
+extern def rand_s(value : Buffer[u32]) -> i32
+extern def CreateDirectoryW(name : Buffer[u8], security : i64) -> i32
+extern def GetLastError() -> i32
+
+def temp_dir(parent : String) -> String {
+    random = Buffer[u32]{1};
+    for attempt in 0..128 {
+        name = "${parent}/.ptalk";
+        for i in 0..4 {
+            code = rand_s(random);
+            if code != 0 { err.raise(FSErr{"name temporary directory", code}); }
+            name.extend("-${random.[0]}");
+        }
+        if CreateDirectoryW(wide_c_string(name), 0) != 0 { return name; }
+        code = GetLastError();
+        if code != 183 { err.raise(FSErr{"create temporary directory", name, code}); }
+    }
+    err.raise("Could not find an unused temporary directory name." into FSErr);
+} ~> no_alias

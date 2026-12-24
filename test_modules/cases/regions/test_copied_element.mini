@@ -1,0 +1,12 @@
+import array, io;
+
+def names(input : String) -> Array[String] {
+    result = ["one"];
+    result.extend(["two", input.copy()]);
+    return result;
+} ~> no_alias
+
+input = "three";
+values = names(input);
+input.append('!');
+for value in values { IO.print(value); }

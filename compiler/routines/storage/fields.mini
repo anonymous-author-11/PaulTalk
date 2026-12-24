@@ -1,0 +1,252 @@
+import routines.context;
+
+class FieldWrites {
+    @reader : RoutineContext
+    @module : ModuleReader
+    @bindings : LocalBindings
+
+    def init(@reader : RoutineContext) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+    } ~> { @module == @reader.module, @bindings == @reader.bindings }
+
+    def value(field : Field, node : Syntax) -> Expr {
+        typ = field.typ();
+        init = @reader.initializing();
+        if init and typ.width() > 0 { return @reader.scalar_value(node, typ); }
+        root = @reader.inner(node);
+        if not init and typ is NamedType and empty_replacement(@module, typ, root) {
+            dest = replaced_field(@module, @reader.owner().typ(), field.name(), typ);
+            return @reader.object_value(root, typ, dest);
+        }
+        call = root is Tree and root.label() == "call";
+        if typ is BufferType and root is Tree and (call or constructs_buffer(root)) {
+            return self.buffer_field(field, root, typ);
+        }
+        payload = result_object(typ);
+        if root is Tree and root.label() == "string" and payload is NamedType {
+            return self.text_field(field, root, payload);
+        }
+        fresh = root is Tree and (constructs_object(root) or root.label() == "array");
+        placing = init and (fresh or call);
+        if placing and typ is NullableType and payload is NamedType {
+            dest = self.field_storage(field, true);
+            if fresh { return self.fresh(node, typ, dest); }
+            previous = @reader.temporary();
+            @reader.place_in(dest);
+            value = @reader.assignment_value(node, typ);
+            @reader.place_in(previous);
+            return value;
+        }
+        if @reader.initializing() and typ is NamedType and root is Tree {
+            shared = fresh or call or scalar_operator(root.label());
+            dest = self.field_storage(field, shared);
+            value = @reader.object_value(node, typ, dest);
+            if call { self.place_field_receiver(root, value, field, dest); }
+            return value;
+        }
+        value = @reader.assignment_value(node, typ);
+        if call and root is Tree and value is MethodCall and typ is NamedType {
+            self.place_field_value(field, root, value, typ);
+        }
+        return value;
+    }
+    def fresh(node : Syntax, typ : NullableType, dest : Destination) -> Expr {
+        target = nominal(@reader, node, typ.element());
+        value = @reader.object_value(node, target, dest);
+        return @reader.coerce(node, value, typ);
+    }
+    def field_storage(field : Field, fresh : bool) -> Destination {
+        owner = @reader.owner();
+        dest = FieldParameters{@reader.signature().params()}.field_result(@module, owner, field);
+        rules = @bindings.permissions();
+        if not fresh or rules is Nil { return dest; }
+        name = field.name();
+        proof = CallRelations{"self", rules.rules()};
+        if proof.shares(name, name) { return SharedField{dest, name}; }
+        return dest;
+    }
+    def buffer_field(field : Field, call : Tree, typ : BufferType) -> Expr {
+        path = ".${field_spelling(field.name())}";
+        owner = @reader.owner().typ();
+        if not @reader.initializing() and not constructs_buffer(call) {
+            return @reader.assignment_value(call, typ);
+        }
+        if not @reader.initializing() {
+            buffer = @reader.buffer(call, typ);
+            return PlacedResult{buffer, ReceiverStorage{stored_region(@module, owner, path)}};
+        }
+        dest = field_region(@module, owner, path, 0);
+        if constructs_buffer(call) { return PlacedResult{@reader.buffer(call, typ), dest}; }
+        if not simple_call(@reader, call) {
+            value = @reader.assignment_value(call, typ);
+            if value is MethodCall and value.output() is IndependentOutput { value.place(dest); }
+            return value;
+        }
+        saved = @reader.temporary();
+        @reader.place_in(dest);
+        value = @reader.convert(call, @reader.expression(call), typ);
+        @reader.place_in(saved);
+        return value;
+    }
+    def text_field(field : Field, text : Tree, typ : NamedType) -> Expr {
+        owner = @reader.owner();
+        if @reader.initializing() {
+            return @reader.object_value(text, typ, field_destination(@module, owner, field));
+        }
+        dest = self.replacement_region(field);
+        if dest is Nil { return @reader.assignment_value(text, field.typ()); }
+        return @reader.object_value(text, typ, dest);
+    }
+
+    def place_field_value(field : Field, node : Tree, call : MethodCall, typ : NamedType) {
+        result = result_object(@reader.signature().result());
+        perms = @bindings.permissions();
+        if result is Nil or perms is Nil { return; }
+        root = field.name();
+        if not constrains_field(perms.rules(), root) { return; }
+        backing = stored_region(@module, @reader.owner().typ(), ".${field_spelling(root)}");
+        target = FieldTarget{root, ReceiverStorage{backing}};
+        @reader.bind_field_call(node, call, FieldPlacement{@module, result, target, perms.rules()});
+    }
+    def place_field_receiver(site : Tree, value : Expr, field : Field, dest : Destination) {
+        outer = value.underlying();
+        if outer is not MethodCall { return; }
+        inner = outer.receiver().underlying();
+        if inner is not MethodCall { return; }
+        frame = inner.output();
+        if frame is Nil or not frame.supplies_root() { return; }
+        slot = outer.slot().signature();
+        call = @reader.resolved(site.children().[2], slot.name());
+        if call is Nil { return; }
+        path = held_receiver(@reader, call.contracts(@module));
+        if path is Nil { return; }
+        if not path.is_empty() {
+            typ = field.typ();
+            if typ is not NamedType { return; }
+            child = field_region(@module, typ, path, 0);
+            child.relative_to(dest);
+            dest = child;
+        }
+        inner.place(ResultRegion{dest, 0});
+        call.place_receiver(ReceiverPlacement{"${field.name()}${path}", not path.is_empty()});
+    }
+
+    def checked(node : Syntax, field : Field, value : Expr) -> Expr {
+        name = field.name();
+        if field is ForwardTarget and not @reader.fields().can_initialize(field) {
+            @reader.fail(node, "Initialize forwarding target '${name}' once in init.");
+        }
+        checked = @reader.isolated() or @bindings.checks_field(name);
+        if not @reader.initializing() and not value.typ().is_value() {
+            self.place_replacement(field, value);
+        }
+        calls = @reader.calls();
+        field_source = value is Field or value is RegionLocal;
+        if not @reader.initializing() and calls is CallSites and field_source {
+            source = value.region_path();
+            if source is String { calls.at(node).store(source); }
+        }
+        if checked and not value.typ().is_value() and not self.permits_field(name, value) {
+            defer = @reader.initializing() and self.pending(value.underlying());
+            if not defer or calls is Nil { @reader.fail(node, "Unproven storage for '${name}'."); }
+            if calls is CallSites { calls.defer(node, name); }
+        }
+        value = @reader.convert(node, value, field.typ());
+        @reader.fields().assign(field);
+        return value;
+    }
+    def pending(value : Expr) -> bool {
+        if value is MethodCall { return true; }
+        if value is NullableValue {
+            inner = value.value();
+            return inner is Expr and self.pending(inner.underlying());
+        }
+        if value is not Variable { return false; }
+        slot = @reader.locals().[value.slot()];
+        return slot is LocalSlot and slot.definitions() is not Nil;
+    }
+
+    def place_replacement(field : Field, value : Expr) {
+        raw = value.underlying();
+        if raw is NullableValue {
+            inner = raw.value();
+            if inner is Expr { self.place_replacement(field, inner); }
+            return;
+        }
+        // A caller can give a field a longer lifetime than its receiver.
+        // Move fresh allocations only. A borrowed result keeps its own region.
+        if result_object(field.typ()) is Nil { return; }
+        fresh = raw is PlacedResult and raw.value() is Construction and raw.value().movable();
+        separate = raw is MethodCall and raw.output() is IndependentOutput;
+        if not fresh and not separate { return; }
+        dest = self.replacement_region(field);
+        if dest is Nil { return; }
+        if raw is PlacedResult { raw.place(dest); }
+        if raw is MethodCall { raw.place(dest); }
+    }
+    def replacement_region(field : Field) -> ReceiverStorage? {
+        owner = @reader.owner().typ();
+        path = ".${field_spelling(field.name())}";
+        paths = @module.specialization(owner).shape().paths();
+        if not stored_groups(@module, owner, paths).uniform(path) { return nil; }
+        return ReceiverStorage{stored_region(@module, owner, path)};
+    }
+    def permits_field(name : String, value : Expr) -> bool {
+        value = value.underlying();
+        // An independent native buffer has no PaulTalk input lifetime to preserve.
+        if value is DirectCall and value.typ() is BufferType {
+            return value.callee() is IndependentExternal;
+        }
+        if value is MethodCall {
+            dest = value.independent_storage();
+            if dest is ReceiverStorage and dest.replaces(name) { return true; }
+            if dest is Destination and dest.in_field() and @reader.initializing() { return true; }
+        }
+        if value is MethodCall and value.output() is FieldOutput {
+            root = value.root_destination();
+            if root is ReceiverStorage and root.replaces(name) { return true; }
+        }
+        if value is FunctionAddress { return true; }
+        if value is GetterCall and self.reads_stored_field(value, name) { return true; }
+        if value is NullableValue {
+            payload = value.value();
+            if payload is Nil { return true; }
+            return self.permits_field(name, payload);
+        }
+        if value is Variable and value.name() == name { return true; }
+        if value is PlacedResult {
+            dest = value.destination();
+            if dest.in_field() and @reader.initializing() { return true; }
+            if dest is ReceiverStorage and dest.replaces(name) { return true; }
+        }
+        rules = @bindings.permissions();
+        source = value.region_path();
+        if rules is Nil or source is Nil { return false; }
+        if not rules.stable(source) {
+            if @reader.initializing() or not source.starts_with("@") { return false; }
+            if value is not Field and value is not RegionLocal { return false; }
+            // Replacing a field must preserve the equalities declared by its class.
+            same = class_bindings(@module, @reader.owner()).allowed();
+            return CallRelations{"self", same}.permits(name, source, true);
+        }
+        return @reader.effect_context("self", rules.rules()).permits(name, source, true);
+    }
+    def reads_stored_field(call : GetterCall, name : String) -> bool {
+        local = call.receiver();
+        if local is not ConstructedLocal { return false; }
+        made = local.construction().value();
+        if made is not Construction { return false; }
+        typ = made.typ();
+        init = made.slot().initializer();
+        if typ is not NamedType or not init.fields_only() { return false; }
+        field = "@${call.slot().signature().name()}";
+        for (i, p) in init.params().enumerate() {
+            if p.name() != field { continue; }
+            arg = made.args().[i];
+            if arg is not TypedArgument { return false; }
+            stored = arg.value().underlying();
+            return stored is Field and stored.name() == name;
+        }
+        return false;
+    }
+}

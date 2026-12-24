@@ -1,0 +1,227 @@
+import routines.context, literals.numbers, literals.vector;
+
+class Arithmetic {
+    @reader : RoutineContext
+
+    def init(@reader : RoutineContext) {}
+
+    def negate(node : Syntax) -> Expr {
+        arg = @reader.ungroup(node);
+        if arg is Token {
+            words = @reader.words();
+            if words.integer_base(arg) != 0 { return integer_literal(@reader, arg, true); }
+            if arg.symbol() == words.float() { return negative_float(arg); }
+        }
+        value = @reader.expression(arg);
+        lane = lane_type(value.typ());
+        if lane is FloatType { return FloatNegation{value}; }
+        if lane.width() == 0 or lane.is_bool() { @reader.fail(node, "Expected a number."); }
+        if lane is UnsignedInteger { @reader.fail(node, "Cannot negate unsigned input."); }
+        typ = value.typ();
+        if typ is TupleType { return Binary{"arith.subi", ZeroVector{typ}, value}; }
+        return Binary{"arith.subi", ScalarConstant{typ, "0"}, value};
+    }
+    def invert(node : Syntax) -> Expr {
+        value = @reader.expression(node);
+        typ = value.typ();
+        if typ is TupleType and typ.bit_vector_width() > 0 {
+            return Binary{"arith.xori", value, Splat{Truth{true}, typ}};
+        }
+        return negate_bool(@reader.coerce(node, value, ValueType{1}));
+    }
+    def binary(node : Tree, left : Expr) -> Expr {
+        return self.combine(node, left, @reader.pending(node.children().[2]));
+    }
+    def combine(node : Tree, left : Expr, right : Expr) -> Expr {
+        label = node.label();
+        (lhs, rhs) = (left.typ(), right.typ());
+        if lhs is TupleType and rhs is TupleType {
+            same = lhs.elements().size() == rhs.elements().size();
+            if not same { @reader.fail(node, "Tuple lengths differ."); }
+            // LLVM's powi takes a scalar exponent, even for a vector base.
+            vector = lhs.vector() and rhs.vector();
+            if label == "power" and lane_type(rhs) is not FloatType { vector = false; }
+            if not vector { return self.tuple(node, left, right); }
+        }
+        else {
+            if lhs is TupleType or rhs is TupleType { self.incompatible(node, lhs, rhs); }
+            if label == "power" and rhs is not FloatType { return self.power(node, left, right); }
+        }
+        if left is IntegerLiteral and right is IntegerLiteral {
+            lhs = left.common(right);
+            rhs = lhs;
+        }
+        left = @reader.fit_literal(node.children().[0], left, rhs);
+        right = @reader.fit_literal(node.children().[2], right, lhs);
+        a = lane_type(left.typ());
+        b = lane_type(right.typ());
+        if a is FloatType and b is not FloatType {
+            if not exact_in_float(b, a) { self.incompatible(node, lhs, rhs); }
+        }
+        if b is FloatType and a is not FloatType {
+            if not exact_in_float(a, b) { self.incompatible(node, lhs, rhs); }
+        }
+        if a.width() > 1 and a.width() < b.width() { left = Cast{left, right.typ()}; }
+        if b.width() > 1 and b.width() < a.width() { right = Cast{right, left.typ()}; }
+        if left.typ() != right.typ() { self.incompatible(node, left.typ(), right.typ()); }
+        element = lane_type(left.typ());
+        if element is FloatType { return floating_operation(@reader, node, left, right); }
+        if element.width() == 0 { @reader.fail(node, "Expected integer operands."); }
+        if label == "equal" { return Comparison{"arith.cmpi eq,", left, right}; }
+        if label == "not_equal" { return Comparison{"arith.cmpi ne,", left, right}; }
+        if label == "bit_and" { return Binary{"arith.andi", left, right}; }
+        if label == "bit_or" { return Binary{"arith.ori", left, right}; }
+        if label == "bit_xor" { return Binary{"arith.xori", left, right}; }
+        if element.is_bool() { @reader.fail(node, "Expected integer operands."); }
+        if label == "add" { return Binary{"arith.addi", left, right}; }
+        if label == "subtract" { return Binary{"arith.subi", left, right}; }
+        if label == "multiply" { return Binary{"arith.muli", left, right}; }
+        sign = "s";
+        if element is UnsignedInteger { sign = "u"; }
+        if label == "divide" { return Binary{"arith.div${sign}i", left, right}; }
+        if label == "modulo" { return Binary{"arith.rem${sign}i", left, right}; }
+        if label == "shift_left" { return Binary{"arith.shli", left, right}; }
+        if label == "shift_right" { return Binary{"arith.shr${sign}i", left, right}; }
+        if label == "less" { return Comparison{"arith.cmpi ${sign}lt,", left, right}; }
+        if label == "greater" { return Comparison{"arith.cmpi ${sign}gt,", left, right}; }
+        if label == "greater_equal" { return Comparison{"arith.cmpi ${sign}ge,", left, right}; }
+        if label == "less_equal" { return Comparison{"arith.cmpi ${sign}le,", left, right}; }
+        err.raise(@reader.error(node, "Unsupported expression: ${label}."));
+    }
+    def power(node : Tree, base : Expr, exponent : Expr) -> Expr {
+        if base is IntegerLiteral { @reader.check_default(node.children().[0], base); }
+        if exponent is IntegerLiteral { @reader.check_default(node.children().[2], exponent); }
+        (x, n) = (base.typ(), exponent.typ());
+        if x.width() == 0 or n.width() == 0 or x.is_bool() or n.is_bool() {
+            self.incompatible(node, x, n);
+        }
+        if exponent is IntegerLiteral and exponent.index() is i32 {
+            return Power{base, exponent};
+        }
+        if x is FloatType {
+            width = Math.max(32, signed_width(n));
+            return Power{base, Cast{exponent, ValueType{width}}};
+        }
+        // ipowi takes two signed operands of the same width. Widen before
+        // exponentiation and keep the low bits of the base's original type.
+        common = ValueType{Math.max(signed_width(x), signed_width(n))};
+        value = Power{Cast{base, common}, Cast{exponent, common}};
+        return Cast{value, x};
+    }
+    def incompatible(node : Tree, left : ValueType, right : ValueType) {
+        op = @reader.spelling(node.children().[1]);
+        title = "Cannot apply '${op}' to ${left.display()} and ${right.display()}.";
+        @reader.fail(node.children().[2], title);
+    }
+    def tuple(node : Tree, left : Expr, right : Expr) -> Expr {
+        a = TupleOperand{left};
+        b = TupleOperand{right};
+        count = a.tuple().elements().size();
+        values = Array[Expr]{count};
+        types = Array[ValueType]{count};
+        for i in 0..count {
+            value = self.combine(node, a.at(i), b.at(i));
+            values.append(value);
+            types.append(value.typ());
+        }
+        return TupleOperation{a, b, TupleLiteral{values, TupleType{types}}};
+    }
+}
+
+def signed_width(typ : ValueType) -> i32 {
+    if typ is UnsignedInteger { return typ.width() + 1; }
+    return typ.width();
+}
+
+def exact_in_float(integer : ValueType, target : ValueType) -> bool {
+    if integer.width() <= 1 { return false; }
+    precision = 11;
+    if target.width() == 32 { precision = 24; }
+    if target.width() == 64 { precision = 53; }
+    bits = integer.width();
+    if integer is not UnsignedInteger { bits = bits - 1; }
+    return bits <= precision;
+}
+
+def floating_operation(r : SyntaxReader, at : Tree, left : Expr, right : Expr) -> Expr {
+    op = at.label();
+    if op == "add" { return Binary{"arith.addf", left, right}; }
+    if op == "subtract" { return Binary{"arith.subf", left, right}; }
+    if op == "multiply" { return Binary{"arith.mulf", left, right}; }
+    if op == "power" { return Binary{"math.powf", left, right}; }
+    if op == "divide" { return Binary{"arith.divf", left, right}; }
+    if op == "equal" { return Comparison{"arith.cmpf oeq,", left, right}; }
+    if op == "not_equal" { return Comparison{"arith.cmpf one,", left, right}; }
+    if op == "less" { return Comparison{"arith.cmpf olt,", left, right}; }
+    if op == "less_equal" { return Comparison{"arith.cmpf ole,", left, right}; }
+    if op == "greater" { return Comparison{"arith.cmpf ogt,", left, right}; }
+    if op == "greater_equal" { return Comparison{"arith.cmpf oge,", left, right}; }
+    operator = at.children().[1];
+    name = r.spelling(operator);
+    err.raise(r.error(operator, "Operator '${name}' does not accept floating-point operands."));
+}
+
+def integer_literal(reader : SyntaxReader, token : Token, negative : bool) -> Expr {
+    base = reader.words().integer_base(token);
+    if negative and base != 10 { reader.fail(token, "Cannot negate an unsigned literal."); }
+    magnitude = reader.magnitude(token, base);
+    return IntegerLiteral{magnitude, base, negative and magnitude != 0};
+}
+
+def negative_float(arg : Token) -> Expr {
+    digits = arg.text().replace("_", "");
+    return ScalarConstant{FloatType{64}, "-${digits}"};
+}
+
+def numeric_limit(reader : RoutineContext, member : Tree, args : Syntax) -> Expr? {
+    node = reader.inner(member.children().[0]);
+    if node is not Token { return nil; }
+    name = node.text().to_string();
+    op = reader.name(member.children().[2]);
+    typ = reader.scalar_type(name);
+    if typ is Nil and (op == "min" or op == "max") and reader.names_class(node) {
+        typ = reader.value_type(node);
+    }
+    if typ is Nil or typ.width() == 0 or typ.is_bool() { return nil; }
+    if reader.local(name) is Variable { return nil; }
+    if op != "min" and op != "max" {
+        if reader.module().namespace(name) or reader.handler(node) is HandlerType { return nil; }
+        if reader.module().find_function(node, name) is Signature { return nil; }
+        names = Suggestions{op};
+        for bound in ["min", "max"] { names.consider(bound); }
+        title = "${name} has no class method '${op}'.";
+        site = member.children().[2];
+        err.raise(reader.suggestion(site, title, names));
+    }
+    if args is not Tree or args.label() != "no_expressions" {
+        reader.fail(args, "'${name}.${op}' takes no arguments.");
+    }
+    if typ is FloatType { return float_limit(typ, op); }
+    limit = integer_mask(typ.width());
+    if typ is not UnsignedInteger { limit = limit >> 1; }
+    if op == "min" and typ is UnsignedInteger { return ScalarConstant{typ, "0"}; }
+    if op == "min" { limit = limit + 1; }
+    return ScalarConstant{typ, integer_spelling(limit)};
+}
+
+def float_limit(typ : FloatType, op : String) -> Expr {
+    if typ.width() == 16 and op == "min" { return ScalarConstant{typ, "0xFBFF"}; }
+    if typ.width() == 16 { return ScalarConstant{typ, "0x7BFF"}; }
+    if typ.width() == 32 and op == "min" { return ScalarConstant{typ, "0xFF7FFFFF"}; }
+    if typ.width() == 32 { return ScalarConstant{typ, "0x7F7FFFFF"}; }
+    if op == "min" { return ScalarConstant{typ, "0xFFEFFFFFFFFFFFFF"}; }
+    return ScalarConstant{typ, "0x7FEFFFFFFFFFFFFF"};
+}
+
+def float_intrinsic(r : RoutineContext, member : Tree, args : Syntax) -> Expr {
+    nodes = r.argument_nodes(args);
+    if nodes.size() != 1 { r.fail(args, "Expected one intrinsic operand."); }
+    value = r.expression(nodes.[0]);
+    if value.typ() is not FloatType { r.fail(args, "Expected floating-point operand."); }
+    name = r.name(member.children().[2]);
+    for op in ["sqrt", "floor", "ceil", "round"] {
+        width = value.width();
+        if name == "${op}_f${width}" { return FloatIntrinsic{"${op}.f${width}", value}; }
+    }
+    err.raise(r.error(member, "Unsupported floating-point intrinsic."));
+}

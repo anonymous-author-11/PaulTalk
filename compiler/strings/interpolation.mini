@@ -1,0 +1,130 @@
+import strings.parts, syntax.escapes, routines.expressions;
+
+def read_string(body : ExpressionReader, node : Tree) -> StringLiteral {
+    scope = body.module();
+    typ = scope.literal_class(node, "String");
+    parts = string_parts(node);
+    text = String{};
+    if decode_literal(body, parts, text) {
+        return body.text_literal(node, typ, LiteralText{scope, text});
+    }
+    plan = Interpolation{node, parts.size()};
+    contents = plan.read(body, typ, parts);
+    return body.text_literal(node, typ, contents);
+}
+
+def formatted_scalar(body : ExpressionReader, site : Syntax, value : Expr) -> StringLiteral {
+    scope = body.module();
+    plan = Interpolation{site, 1};
+    plan.scalar(scope, value);
+    return body.text_literal(site, scope.literal_class(site, "String"), plan);
+}
+
+def string_parts(node : Tree) -> Nodes {
+    parts = node.children().[1];
+    items = [] of Syntax;
+    while parts is Tree and parts.label() != "no_string_parts" {
+        if parts.label() == "string_interpolation" { items.append(parts); }
+        else { items.append(parts.children().[1]); }
+        parts = parts.children().[0];
+    }
+    return items.reverse();
+}
+
+def decode_literal(body : SyntaxReader, parts : Nodes, text : String) -> bool {
+    for part in parts { if part is not Token { return false; } }
+    for part in parts { if part is Token { EscapeReader{body, part}.decode(text); } }
+    return true;
+}
+
+class Interpolation extends StringContents {
+    @parts : Array[StringPart]
+    @storage : ExpressionRegion
+    @last : i32
+
+    def init(site : Syntax, capacity : i32) {
+        @parts = Array{capacity};
+        @storage = ExpressionRegion{site.start(), nil};
+        @last = -1;
+    }
+
+    def read(body : ExpressionReader, typ : NamedType, items : Nodes) -> StringContents {
+        scope = body.module();
+        literal = String{};
+        for item in items {
+            input = self.evaluate(body, item, literal);
+            if input is Nil { continue; }
+            self.flush(scope, literal);
+            literal = String{};
+            @last = @parts.size();
+            self.substitute(body, typ, input);
+        }
+        if @parts.is_empty() { return LiteralText{scope, literal}; }
+        self.flush(scope, literal);
+        bound = 0 as i64;
+        for part in @parts { bound = bound + part.static_bound(); }
+        if bound >= i32.max() { body.fail(items.[-1], "Interpolated string may be too large."); }
+        body.graph().track(@storage);
+        return self;
+    }
+    // Fold adjacent literal runs, including embedded NULs, nil and quoted strings.
+    def evaluate(body : ExpressionReader, item : Syntax, literal : String) -> ValueSite? {
+        if item is Token {
+            EscapeReader{body, item}.decode(literal);
+            return nil;
+        }
+        part = body.tree(item, "string_interpolation");
+        node = body.ungroup(part.children().[2]);
+        if node is Tree and node.label() == "string" {
+            if decode_literal(body, string_parts(node), literal) { return nil; }
+        }
+        value = body.expression_in(node, @storage);
+        if value is not NilLiteral { return ValueSite{node, value}; }
+        literal.extend("nil");
+        return nil;
+    }
+    def flush(scope : ModuleReader, text : String) {
+        if not text.is_empty() { @parts.append(LiteralPart{LiteralText{scope, text}}); }
+    }
+    def scalar(scope : ModuleReader, value : Expr) {
+        part = ScalarPart{value};
+        scope.declare_external(part.formatter());
+        @parts.append(part);
+    }
+    def substitute(body : ExpressionReader, target : NamedType, input : ValueSite) {
+        (node, value) = (input.site(), input.value());
+        if value.width() > 0 {
+            self.scalar(body.module(), value);
+            return;
+        }
+        if value.typ() != target { value = body.convert_to(input, target, @storage.select()); }
+        source = SavedOperand{value};
+        bytes = body.applied(node, source, "byte_length", [] of Expr);
+        chars = body.applied(node, source, "char_length", [] of Expr);
+        buffer = OperandSlot{BufferType{UnsignedInteger{8}}};
+        offset = OperandSlot{ValueType{32}};
+        copy = body.applied(node, source, "copy_into", [buffer, offset] of Expr);
+        if bytes.typ() != offset.typ() or chars.typ() != offset.typ() {
+            body.fail(node, "Text lengths must be i32.");
+        }
+        if not copy.typ().is_void() { body.fail(node, "Expected void copy_into."); }
+        @parts.append(TextPart{source, bytes, chars, CopyCall{copy, buffer, offset}});
+        for fn in temporary_api() { body.module().declare_external(fn); }
+    }
+
+    def storage(code : Emitter, bytes : i32) -> StringStorage {
+        if @storage.used() { @storage.enter(code, false); }
+        layout = StringLayout{code, @parts.size(), ScalarConstant{0}.emit(code)};
+        for (i, part) in @parts.enumerate() { part.prepare(layout, i == @last); }
+        result = layout.finish(bytes);
+        if @storage.used() { @storage.release(code); }
+        return result;
+    }
+}
+
+def temporary_argument(scope : ModuleReader, site : Syntax, value : Result) -> TemporaryArgument {
+    typ = nominal(scope, site, value.typ());
+    scope.check_visible(site, typ);
+    for fn in temporary_api() { scope.declare_external(fn); }
+    return TemporaryArgument{value, scope.descriptor(typ)};
+}

@@ -1,0 +1,11 @@
+print((0 - 0x1) as i64);
+print((0b0 - 1) as i64);
+print((1 + 0xffff_ffff) as i64);
+print((0xffff_ffff + 1) as i64);
+print((0b10 + -3) as i64);
+print((-3 + 0x2) as i64);
+x = 7 as u8;
+print((0b1111_1111 + x) as i32);
+print((x + 0xff) as i32);
+if -1 < 0x10 { print(1); }
+if 0b10 > -1 { print(2); }

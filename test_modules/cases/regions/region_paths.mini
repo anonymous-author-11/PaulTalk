@@ -1,0 +1,67 @@
+import array;
+
+class Item {
+
+    def init() uses () {}
+    def test(flag : bool) -> bool uses () { return flag; }
+
+}
+class Box {
+    @item : Item
+
+    def init(@item : Item) uses () {}
+
+}
+
+def fresh() -> Item uses () { return Item{}; }
+
+class Holder {
+    @box : Box?
+
+    def init(@box : Box?) uses () {}
+
+    def make() -> Item? uses () {
+        box = @box;
+        if box is Box { return fresh(); }
+        return nil;
+    } ~> { ret == @box.item }
+}
+def read(holder : Holder) -> bool uses () {
+    return holder.make() is Item;
+}
+print(read(Holder{Box{Item{}}}));
+print(read(Holder{nil}));
+
+def early(flag : bool) -> bool uses () {
+    if Item{}.test(flag) { return true; }
+    return false;
+}
+print(early(true));
+print(early(false));
+
+class Slot {
+    @text : String?
+    regions { all_alias(@text) }
+    getter @text
+
+    def init() {}
+    def fill() { @text = "${42}"; }
+    def clear() { @text = nil; }
+    def both_empty(other : Slot) -> bool { return @text is Nil and other.text() is Nil; }
+
+}
+slot = Slot{};
+slot.fill();
+slot.clear();
+slot.fill();
+text = slot.text();
+if text is String { print(text); }
+
+def slot_count(value : Slot, second : Slot) -> i32 {
+    slots = Array[Slot]{2};
+    slots.append(value);
+    for slot in slots { if slot.both_empty(second) { return slots.size(); } }
+    slots.append(second);
+    return slots.size();
+}
+print(slot_count(slot, Slot{}));

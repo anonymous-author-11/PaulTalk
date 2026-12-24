@@ -1,0 +1,16 @@
+class Item {}
+
+class Base {
+
+    def take(x : Item) {} ~> no_alias
+
+}
+
+class Middle extends Base {}
+
+class Leaf extends Middle {
+    @saved : Item?
+
+    def take(x : Item) { @saved = x; }
+
+}

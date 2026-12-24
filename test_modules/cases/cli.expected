@@ -1,0 +1,49 @@
+compiler
+true
+out.bc
+cache
+region
+8
+main.mini
+values
+true
+true
+true
+true
+true
+true
+iterator
+true
+true
+true
+true
+true
+true
+true
+true
+defaults
+true
+true
+true
+true
+errors
+true
+Unknown option --unknown.
+true
+Unknown option -x.
+true
+Missing value for --jobs.
+true
+Missing value for --output.
+true
+Option --debug takes no value.
+true
+Option --debug takes no value.
+true
+Repeated option --jobs.
+true
+Repeated option --debug.
+Option -o is already declared.
+ok
+Missing option --jobs.
+Option --debug takes no value.

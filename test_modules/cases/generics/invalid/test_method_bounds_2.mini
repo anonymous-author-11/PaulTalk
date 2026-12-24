@@ -1,0 +1,7 @@
+class Check[T] {
+
+    def init() {}
+    def hash(value : T) -> i32 where T <: Hashable { return value.hash(); }
+
+}
+Check[f64]{}.hash(1.0);

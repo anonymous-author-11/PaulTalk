@@ -1,0 +1,24 @@
+import array;
+
+class Item {
+    @name : String
+    getter @name
+
+    def init(name : String) { @name = name.copy(); } ~> no_alias
+
+}
+
+class Catalog {
+    @items : Array[Item]
+
+    def init() { @items = []; }
+    def save(name : String) { @items.append(Item{name}); } ~> no_alias
+    def first() -> Item { return @items.[0]; }
+
+}
+
+items = Catalog{};
+name = "saved";
+items.save(name);
+name.append('!');
+print(items.first().name());

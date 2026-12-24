@@ -1,0 +1,112 @@
+import string, iteration, span;
+
+no_export span, Digits, FormatDecimal;
+
+extern def FormatDecimal(buffer : Buffer[u8], value : f64) -> i32 ~> no_alias
+
+// Use this representation for data exchange, including negative zero.
+def decimal(value : f64) -> String {
+    if not (value >= f64.min() and value <= f64.max()) { err.raise("Expected a finite number."); }
+    bytes = Buffer[u8]{32};
+    size = FormatDecimal(bytes, value);
+    if size <= 0 { err.raise("Could not format a decimal number."); }
+    return String{bytes, size, size, 32};
+} ~> no_alias
+
+class TextWriter {
+    $dest : Region[u8]
+
+    def Self.new(output : Writer[u8] | String) -> TextWriter {
+        if output is String { return StringTextWriter{output}; }
+        return UTF8Writer{output};
+    } ~> { ret holds output, ret$dest == output$dest }
+
+    abstract def write(value : Character) ~> no_alias
+    abstract def write(value : Text) ~> no_alias
+
+    def <<(source : Character) -> Self {
+        self.write(source);
+        return self;
+    } ~> { ret == self }
+
+    def <<(source : Text) -> Self {
+        self.write(source);
+        return self;
+    } ~> { ret == self }
+
+    // Unlike byte writes, number() always formats decimal text, including for u8.
+    def number(value : i64) -> Self {
+        self.write(Digits{value});
+        return self;
+    } ~> { ret == self }
+    def number(value : f64) -> Self {
+        self.write(decimal(value));
+        return self;
+    } ~> { ret == self }
+
+    def separated[T](values : Iterable[T], separator : Text) -> Self where T <: Text {
+        self.separated(values, separator, (text : T, out : TextWriter) => { out.write(text); });
+        return self;
+    } ~> { ret == self }
+    def separated[T](values : Iterable[T], separator : Text, format : (T, TextWriter)) {
+        first = true;
+        for value in values {
+            if not first { self << separator; }
+            format.call(value, self);
+            first = false;
+        }
+    } ~> no_alias
+}
+
+class UTF8Writer extends TextWriter {
+    @output : Writer[u8]
+    regions { $dest == @output$dest }
+
+    def init(@output : Writer[u8]) {}
+    def write(value : Character) { value.write_into(@output); }
+    def write(value : Text) { value.write_to(@output); }
+
+}
+
+class StringTextWriter extends TextWriter {
+    @output : String
+    regions { $dest == @output$bytes }
+
+    def init(@output : String) {}
+    def write(value : Character) { @output.append(value); }
+    def write(value : Text) { @output.extend(value); }
+
+}
+
+class Digits extends Text {
+    @buffer : Buffer[u8]
+    @start : i32
+    regions { $bytes == @buffer }
+
+    def init(value : i64) {
+        @buffer = Buffer{20};
+        @start = 20;
+        rest = value;
+        // Keep the magnitude negative so i64.min() is representable.
+        if rest > 0 { rest = -rest; }
+        while true {
+            @start = @start - 1;
+            @buffer.[@start] = (48 - rest % 10) as u8;
+            rest = rest / 10;
+            if rest == 0 { break; }
+        }
+        if value < 0 {
+            @start = @start - 1;
+            @buffer.[@start] = '-' as u8;
+        }
+    }
+
+    def byte_length() -> i32 { return 20 - @start; }
+    def byte_at(index : i32) -> u8 { return @buffer.[@start + index]; }
+    def char_length() -> i32 { return self.byte_length(); }
+    def bytes() -> Collection[u8] { return Span{@buffer, self.byte_length(), @start}; }
+
+    def write_to(output : Writer[u8]) {
+        output.write_from(BufferIterator{@buffer, @start, 20});
+    }
+}

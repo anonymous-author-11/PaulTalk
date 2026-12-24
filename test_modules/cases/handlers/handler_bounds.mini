@@ -1,0 +1,62 @@
+import io;
+
+def print_value(value : Any) {
+    if value is i32 {
+        IO.print(value);
+        return;
+    }
+    if value is i64 {
+        IO.print(value);
+        return;
+    }
+    IO.print(-1);
+} ~> no_alias
+
+class Keeper {
+    @pending : Coro?
+    def init() uses () { @pending = nil; }
+    def save(job : Coro) uses () { @pending = job; } ~> { @pending == job }
+    def pending() -> Coro? uses () { return @pending; } ~> { ret == @pending }
+}
+
+def scalar(owner : Keeper, value : i32) {
+    begin {
+        keep.save();
+        IO.print(value);
+        IO.print(value + 1);
+    } with keep owner;
+} ~> { owner.pending holds (owner, err, sched) }
+
+class Work {
+    def init() uses () {}
+    def start[T](owner : Keeper, data : Buffer[T]) {
+        begin {
+            keep.save();
+            print_value(data.[0]);
+            print_value(data.[1]);
+        } with keep owner;
+    } ~> { owner.pending holds (owner, data, err, sched) }
+
+    def pick[T](owner : Keeper, first : T, second : T) {
+        data = Buffer[T]{2};
+        data.[0] = first;
+        data.[1] = second;
+        begin self.start(owner, data) with unused self;
+    } ~> { owner.pending holds (owner, first, second, err, sched) }
+}
+
+first = Keeper{};
+second = Keeper{};
+scalar(first, 10);
+scalar(second, 20);
+last = second.pending();
+if last is Coro { last.call(); }
+earlier = first.pending();
+if earlier is Coro { earlier.call(); }
+work = Work{};
+work.pick(first, 40, 41);
+work.pick(second, 70 as i64, 71 as i64);
+last = second.pending();
+if last is Coro { last.call(); }
+earlier = first.pending();
+if earlier is Coro { earlier.call(); }

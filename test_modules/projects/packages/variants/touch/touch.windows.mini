@@ -1,0 +1,1 @@
+extern def touch(left : String, right : String) ~> { all_alias(left, right) }

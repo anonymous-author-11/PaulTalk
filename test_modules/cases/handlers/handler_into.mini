@@ -1,0 +1,68 @@
+import io, exception;
+
+class Catcher {
+    @catch_fn : (Exception) uses also (fail : Catcher) ~> no_alias
+
+    def init(@catch_fn : (Exception) uses also (fail : Catcher) ~> no_alias) {}
+
+    def raise(e : Exception) uses also (fail : Catcher) {
+        @catch_fn.call(e);
+    } ~> no_alias
+
+    def raise(e : String) uses also (fail : Catcher) {
+        self.raise(Exception{e});
+    } ~> no_alias
+}
+
+def forward() uses also (fail : Catcher) {
+    begin {
+        fail.raise("forwarded");
+        IO.print(999);
+    } with fail (e : Exception) uses also (fail : Catcher) => {
+        IO.print(42);
+        fail.raise(e);
+        IO.print(998);
+    };
+    IO.print(997);
+} ~> no_alias
+
+terminal = (e : Exception) uses also (fail : Catcher) => {
+    // The outermost invocation has no parent fail binding. This scope must not dereference it.
+    begin {} with unused 0;
+    IO.print(e.message().size());
+    IO.print(17);
+};
+begin {
+    forward();
+    IO.print(996);
+} with fail terminal into Catcher;
+IO.print(99);
+
+class Counter {
+    @value : i32
+    def init(@value : i32) {}
+    def value() -> i32 { return @value; }
+    def bump() { @value = @value + 1; }
+}
+
+class Stop {
+    def init() {}
+    def stop() {}
+}
+
+def modify() uses also (counter : Counter, stop : Stop) {
+    object = counter;
+    object.bump();
+    stop.stop();
+} ~> no_alias
+
+def check() uses also (counter : Counter) {
+    begin modify() with stop Stop{};
+    // counter was passed through TLS without loading its value in this scope.
+    object = counter;
+    IO.print(object.value());
+} ~> no_alias
+
+counter = Counter{41};
+begin check() with counter counter;
+IO.print(counter.value());

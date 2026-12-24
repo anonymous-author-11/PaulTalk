@@ -1,0 +1,81 @@
+import classes.definition;
+
+// Multiply the enclosing position by the variance of each type argument.
+// An invariant position stays invariant under either sign.
+class Variance {
+    @imports : Imports
+    @parameters : Indexed[ValueType]
+    @signs : Array[i32]
+
+    def init(@imports : Imports, @parameters : Indexed[ValueType], @signs : Array[i32]) {}
+
+    def check(typ : ValueType, position : i32) {
+        if typ is ClassParameter {
+            i = typ.index();
+            own = i < @parameters.size() and @parameters.[i] == typ;
+            if not own { return; }
+            sign = @signs.[i];
+            if sign != 0 and sign != position { err.raise("Unsafe variance of '${typ.name()}'."); }
+            return;
+        }
+        if typ is AppliedType {
+            module = class_source(@imports, typ);
+            node = module.class_node(typ.name());
+            if node is Nil { err.raise("Missing generic class declaration."); }
+            signs = parameter_signs(module, node);
+            for (i, arg) in typ.arguments().enumerate() { self.check(arg, signs.[i] * position); }
+        }
+        if typ is FunctionType {
+            for p in typ.inputs() { self.check(p.typ(), 0 - position); }
+            self.check(typ.result(), position);
+            for e in effective_handlers(typ.handlers()) { self.check(e.typ(), 0 - position); }
+        }
+        if typ is NullableType { self.check(typ.element(), position); }
+        if typ is UnionType { self.check(typ.left(), position); }
+        if typ is UnionType { self.check(typ.right(), position); }
+        if typ is TupleType { for t in typ.elements() { self.check(t, position); } }
+        if typ is BufferType { self.check(typ.element(), 0); }
+        if typ is CoroType {
+            input = typ.input_type();
+            if input is ValueType { self.check(input, 0); }
+        }
+    }
+    def method(fn : Signature) {
+        for p in fn.params() { self.check(p.typ(), -1); }
+        self.check(fn.result(), 1);
+        uses = fn.handlers();
+        if uses is Handlers { for effect in uses { self.check(effect.typ(), -1); } }
+        if fn is not GenericMethod { return; }
+        for p in fn.formals() { for bound in p.bounds() { self.check(bound, -1); } }
+    }
+    def bounds(view : ClassScope, node : Syntax) {
+        if node is Tree and node.label() == "no_bounds" { return; }
+        item = view.tree(node, "bounds").children().[1];
+        while item is Tree {
+            parts = item.children();
+            self.check(view.value_type(parts.[-3]), 1);
+            self.check(view.value_type(parts.[-1]), -1);
+            if item.label() == "bound" { return; }
+            item = view.tree(item, "more_bounds").children().[0];
+        }
+    }
+}
+
+def check_variance(imports : Imports, cls : ClassDef) {
+    owner = cls.typ();
+    if owner is not AppliedType { return; }
+    module = class_source(imports, owner);
+    signs = parameter_signs(module, cls.node());
+    if not signs.contains(1) and not signs.contains(-1) { return; }
+    check = Variance{imports, owner.arguments(), signs};
+    view = ClassScope{module, cls.node(), owner};
+    for node in parent_types(module, cls.node()) { check.check(view.value_type(node), 1); }
+    for fn in cls.table().methods() {
+        if fn.has_receiver() and fn.name() != "init" { check.method(fn); }
+    }
+    for (i, decl) in cls.members().enumerate() {
+        sig = cls.methods().[i];
+        if decl is not Tree or not sig.has_receiver() or sig.name() == "init" { continue; }
+        if sig is not GenericMethod { check.bounds(view, decl.children().[11]); }
+    }
+}

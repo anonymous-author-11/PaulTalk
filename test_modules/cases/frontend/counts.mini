@@ -1,0 +1,50 @@
+import advance, wide_counter, resource_return, io;
+
+class Tagged extends Counter {
+    @mark : i64
+
+    def init(@next : i32) { @mark = i64.max(); }
+    def mark() -> i64 { return @mark; }
+
+}
+
+class Fixed extends Counter {
+
+    def take() -> i32 { return 42; }
+
+}
+
+class CountedResource extends Resource {
+    @sequence : i32
+    getter @sequence
+
+    def init() { @sequence = 0; }
+    def acquire() { @sequence = @sequence * 10 + 1; }
+    def release() { @sequence = @sequence * 10 + 2; }
+
+}
+
+a = Counter{10};
+b = Counter{40};
+IO.print(advance(a));
+IO.print(advance(b));
+IO.print(a.take());
+IO.print(a.take());
+IO.print(b.take());
+
+wide = WideCounter{i64.max() - (2)};
+IO.print(wide.tag() as i32);
+IO.print(wide.take());
+IO.print(wide.take());
+IO.print(wide.tag() as i32);
+
+tagged = Tagged.at(7);
+IO.print(advance(tagged));
+IO.print(tagged.take());
+IO.print(tagged.mark());
+IO.print(advance(Fixed{0}));
+IO.print(CounterCopy{23}.take());
+IO.print(copy_counter(Counter{29}).take());
+handle = CountedResource{};
+IO.print(resource_return(handle));
+IO.print(handle.sequence());

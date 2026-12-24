@@ -1,0 +1,161 @@
+import strings.copy, ir.operators.Truth, ir.casts.Cast;
+
+// Evaluate each substitution once, in source order. Defer only the writes
+// that need the final buffer's address.
+class StringLayout {
+    @code : Emitter
+    @copies : Array[TextCopy]
+    @temps : Temporaries
+    @zero : i32
+    @bytes : i32
+    @chars : i32
+    getters @code, @bytes, @zero
+
+    def init(@code : Emitter, capacity : i32, @zero : i32) {
+        @copies = Array{capacity};
+        @temps = Temporaries{};
+        @bytes = @zero;
+        @chars = @zero;
+    }
+
+    def add(copy : TextCopy, bytes : i32, chars : i32) {
+        @copies.append(copy);
+        same = @bytes == @chars and bytes == chars;
+        @bytes = self.sum(@bytes, bytes);
+        if same { @chars = @bytes; }
+        else { @chars = self.sum(@chars, chars); }
+    }
+    def sum(left : i32, right : i32) -> i32 {
+        if left == @zero { return right; }
+        id = @code.next_value();
+        @code.out() << "%v${id} = arith.addi %v${left}, %v${right} : i32\n";
+        return id;
+    }
+    def widen(count : i32) -> i32 {
+        id = @code.next_value();
+        @code.out() << "%v${id} = arith.extui %v${count} : i32 to i64\n";
+        return id;
+    }
+    def snapshot(call : CopyCall, count : i32) -> ByteCopy {
+        region = @temps.region(@code);
+        size = self.widen(count);
+        saved = allocate_bytes(@code, region, size);
+        call.emit(@code, saved, @zero);
+        return ByteCopy{byte_pointer(@code, saved), size, @bytes};
+    }
+    def finish(region : i32) -> StringStorage {
+        capacity = self.sum(@bytes, ScalarConstant{1}.emit(@code));
+        buffer = allocate_bytes(@code, region, self.widen(capacity));
+        for copy in @copies { copy.emit(@code, buffer); }
+        @temps.release(@code);
+        return StringStorage{buffer, @bytes, @chars, capacity};
+    }
+}
+
+// Only literals and formatted scalars have a known bound. Text substitutions
+// contribute their lengths at runtime.
+class StringPart {
+
+    abstract def prepare(layout : StringLayout, last : bool)
+    def static_bound() -> i32 { return 0; }
+
+}
+
+class LiteralPart extends StringPart {
+    @text : LiteralText
+
+    def init(@text : LiteralText) {}
+    def static_bound() -> i32 { return @text.text().byte_length(); }
+
+    def prepare(layout : StringLayout, last : bool) {
+        n = self.static_bound();
+        bytes = ScalarConstant{n}.emit(layout.code());
+        chars = bytes;
+        length = @text.text().char_length();
+        if length != n { chars = ScalarConstant{length}.emit(layout.code()); }
+        layout.add(LiteralCopy{@text, layout.bytes()}, bytes, chars);
+    }
+}
+
+class TextPart extends StringPart {
+    @text : SavedOperand
+    @bytes : Expr
+    @chars : Expr
+    @copy : CopyCall
+
+    def init(@text : SavedOperand, @bytes : Expr, @chars : Expr, @copy : CopyCall) {}
+
+    def prepare(layout : StringLayout, last : bool) {
+        code = layout.code();
+        @text.evaluate(code);
+        bytes = @bytes.emit(code);
+        chars = @chars.emit(code);
+        // A later substitution can mutate this string before the final copy.
+        if last { layout.add(StringCopy{@copy, layout.bytes()}, bytes, chars); }
+        else { layout.add(layout.snapshot(@copy, bytes), bytes, chars); }
+    }
+}
+
+class ScalarPart extends StringPart {
+    @value : Expr
+    @formatter : Signature
+    @capacity : i32
+    @signed : bool
+    getter @formatter
+
+    def init(@value : Expr, @formatter : Signature, @capacity : i32, @signed : bool) {}
+
+    def Self.new(value : Expr) -> Self {
+        typ = value.typ();
+        ptr = NativeType{"ptr", "ptr", "!ptr"};
+        if typ.is_bool() {
+            args = [ptr, typ] of ValueType;
+            return Self{value, runtime_function("FormatBool", args, ValueType{32}), 5, false};
+        }
+        if typ is FloatType {
+            args = [ptr, FloatType{64}] of ValueType;
+            fn = runtime_function("FormatFloat", args, ValueType{32});
+            return Self{Cast{value, FloatType{64}}, fn, 320, false};
+        }
+        width = Math.max(64, value.width());
+        capacity = 20;
+        name = "FormatInteger";
+        if width == 128 {
+            name = "FormatWideInteger";
+            capacity = 40;
+        }
+        params = [ptr, ValueType{width}, ValueType{1}] of ValueType;
+        fn = runtime_function(name, params, ValueType{32});
+        return Self{Cast{value, ValueType{width}}, fn, capacity, typ is not UnsignedInteger};
+    }
+
+    def static_bound() -> i32 { return @capacity; }
+
+    def prepare(layout : StringLayout, last : bool) {
+        code = layout.code();
+        value = @value.emit(code);
+        start = code.next_value();
+        out = code.out();
+        out << "%v${start} = \"mid.alloc\"() {typ = !llvm.array<${@capacity} x i8>} : () -> !ptr\n";
+        length = code.next_value();
+        source = start;
+        symbol = @formatter.symbol();
+        typ = @value.typ();
+        if integer_parameter(typ) {
+            // Integer digits grow backwards from the end of the scratch buffer.
+            end = code.next_value();
+            out << "%v${end} = llvm.getelementptr %v${start}[${@capacity}] : (!ptr) -> !ptr, i8\n";
+            sign = Truth{@signed}.emit(code);
+            out << "%v${length} = func.call ${symbol}(%v${end}, %v${value}, %v${sign}) ";
+            out << ": (!ptr, ${typ.ir_type()}, i1) -> i32\n";
+            offset = code.next_value();
+            out << "%v${offset} = arith.subi %v${layout.zero()}, %v${length} : i32\n";
+            source = byte_offset(code, end, offset);
+        }
+        else {
+            out << "%v${length} = func.call ${symbol}(%v${start}, %v${value}) ";
+            out << ": (!ptr, ${typ.ir_type()}) -> i32\n";
+        }
+        layout.add(ByteCopy{source, layout.widen(length), layout.bytes()}, length, length);
+    }
+}

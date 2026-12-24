@@ -1,0 +1,3 @@
+import array; class Plain { def init() {} }
+values = [Plain{}];
+values.sort();

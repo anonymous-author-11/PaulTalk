@@ -1,0 +1,27 @@
+import core;
+import io;
+import file_system;
+
+old_name = "files_dir_é_日";
+new_name = "files_dir_é_日_moved";
+if FileSystem.exists(old_name) { FileSystem.remove_dir(old_name); }
+if FileSystem.exists(new_name) { FileSystem.remove_dir(new_name); }
+
+original = FileSystem.current_dir();
+FileSystem.create_dir(old_name);
+IO.print(FileSystem.entry(old_name) is DirEntry);
+FileSystem.rename(Path{old_name}, Path{new_name});
+IO.print(FileSystem.get_entry(old_name) is Nil);
+IO.print(FileSystem.entry(new_name) is DirEntry);
+FileSystem.change_dir(new_name);
+IO.print(FileSystem.current_dir().basename() == new_name);
+FileSystem.change_dir(original);
+FileSystem.remove_dir(Path{new_name});
+IO.print(FileSystem.get_entry(new_name) is Nil);
+begin {
+    FileSystem.remove_dir(new_name);
+    IO.print("unexpected success");
+} with err (e : Exception) => {
+    IO.print(e is FSErr);
+};
+IO.print("caught");

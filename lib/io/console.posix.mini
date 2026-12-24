@@ -1,0 +1,18 @@
+import output;
+
+no_export isatty;
+
+extern def isatty(fd : i32) -> i32
+
+def console_mode(handle : i64) -> u32? {
+    if isatty(handle as i32) == 0 { return nil; }
+    return 0;
+}
+
+// No mode change is needed for escape sequences on a tty.
+def ansi_mode(mode : u32) -> u32 {
+    return mode;
+}
+
+def set_console_mode(handle : i64, mode : u32) -> bool { return false; }
+def write_console(handle : i64, text : Text) { text.write_to(Output{handle}); } ~> no_alias

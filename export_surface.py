@@ -8,6 +8,7 @@ from variants import Variants
 @dataclass(frozen=True)
 class ResolvedExport:
     path: Path
+    partial: bool = field(default=False, compare=False, kw_only=True)
 
     def name(self) -> str:
         raise NotImplementedError
@@ -25,9 +26,10 @@ class ResolvedClassExport(ResolvedExport):
 @dataclass(frozen=True)
 class ResolvedFunctionExport(ResolvedExport):
     definition: object = field(compare=False)
+    binding: str | None = None
 
     def name(self) -> str:
-        return self.definition.name
+        return self.binding or self.definition.name
 
 @dataclass(frozen=True)
 class ResolvedAliasExport(ResolvedExport):
@@ -67,7 +69,13 @@ class ExportSurface:
         self.items = {}
 
     def add(self, item: ResolvedExport):
-        self.items.setdefault(item.name(), set()).add(item)
+        entries = self.items.setdefault(item.name(), set())
+        # A platform-specific re-export must not hide a portable route to
+        # the same declaration. Qualified lookup still checks its own route.
+        if not item.partial and item in entries:
+            previous = next(entry for entry in entries if entry == item)
+            if previous.partial: entries.remove(previous)
+        entries.add(item)
 
     def add_class(self, cls):
         self.add(ResolvedClassExport(logical_module_path(cls.info.filepath), cls))
@@ -89,7 +97,10 @@ class ExportSurface:
         return (item.definition for item in self.values() if isinstance(item, ResolvedClassExport))
 
     def function_values(self):
-        return (item.definition for item in self.values() if isinstance(item, ResolvedFunctionExport))
+        return (item.definition for item in self.function_entries())
+
+    def function_entries(self):
+        return (item for item in self.values() if isinstance(item, ResolvedFunctionExport))
 
     def alias_entries(self):
         return (

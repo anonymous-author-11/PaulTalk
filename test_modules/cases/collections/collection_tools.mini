@@ -1,0 +1,170 @@
+import io, io.buffered_writer, swiss, bytes;
+
+class Destination extends Writer[u8] {
+    @bytes : Array[u8]
+    @calls : i32
+    @fail : bool
+    regions { $dest == @bytes$elems }
+    getters @calls, @bytes
+
+    def init(@fail : bool) {
+        @bytes = Array{5000};
+        @calls = 0;
+    }
+    def write(value : u8) {
+        @calls = @calls + 1;
+        if @fail { err.raise("write failed"); }
+        @bytes.append(value);
+    }
+}
+
+values = [1, 2, 3, 4];
+joined = [1, 2].chain([3, 4]);
+IO.print(values.compare(joined) == 0 and joined.compare(values) == 0);
+IO.print(joined.compare([1, 2]) > 0 and joined.compare([1, 2, 4]) < 0);
+indexed_hit = values.index_from(3, 1);
+sequential_hit = joined.index_from(3, 1);
+IO.print(indexed_hit is i32 and indexed_hit == 2 and sequential_hit is i32 and sequential_hit == 2);
+IO.print(values.index_from(2, 2) is Nil and joined.index_from(2, 2) is Nil);
+next = (a : i32, b : i32) => { a + 1 == b; };
+IO.print(values.corresponds([2, 3, 4, 5], next) and not values.corresponds([2, 3, 5, 4], next));
+IO.print(not values.corresponds([2, 3, 4], next) and not [1, 2].corresponds([2, 3, 4], next));
+IO.print(([] of i32).corresponds([] of i32, next));
+odd = (n : i32, flag : bool) => { (n % 2 == 1) == flag; };
+IO.print([0, 3].corresponds([false, true], odd) and not [0, 4].corresponds([false, true], odd));
+iter = [0, 3].iterator();
+first_value = iter.next();
+second_value = iter.next();
+IO.print(first_value is i32 and first_value == 0 and second_value is i32
+    and second_value == 3 and iter.next() is Nil);
+filled = Array[i32].filled(3, 4);
+backwards = filled.reversed();
+filled.[0] = 7;
+IO.print(filled == [7, 4, 4] and backwards == [4, 4, 7]);
+first = filled.index_of(4);
+IO.print(first is i32 and first == 1 and filled.contains(7) and not filled.contains(9));
+filled.fill(-1);
+shared = "x";
+copies = Array[String].filled(2, shared);
+shared.append('y');
+IO.print(backwards == [-1, -1, -1] and Array[i32].filled(0, 4).is_empty()
+    and copies == ["xy", "xy"]);
+data = Array[u8].filled(9, 0);
+data.[1] = 255;
+data.[8] = 128;
+IO.print(read_u64_le(data, 1) == (0x80000000000000FF as u64));
+IO.print(not equal_bytes("a\0x".c_string(), "a\0y".c_string(), 3));
+tail = values.pop(2);
+values.append(9);
+IO.print(tail == [3, 4] and values == [1, 2, 9]);
+IO.print(tail.hash() == [3, 4].hash());
+values.truncate(1);
+IO.print(values == [1] and values.pop(0).is_empty());
+begin values.pop(2) with err (e : Exception) => {
+    IO.print(e.message() == "Invalid stack count.");
+};
+begin values.truncate(-1) with err (e : Exception) => {
+    IO.print(e.message() == "Invalid stack size.");
+};
+IO.print(values == [1]);
+set = SwissSet[i32]{};
+IO.print(set.insert([1, 2, 2]) and not set.insert([2, 1]) and set.size() == 2);
+IO.print(tail != [3] and tail != [3, 5] and tail == [0, 3, 4].slice(1, 3));
+popped = values.pop();
+IO.print(popped is i32 and popped == 1 and values.pop() is Nil);
+
+class Item extends Hashable, Equatable[Self] {
+    @id : i32
+    getter @id
+
+    def init(@id : i32) {}
+    def hash() -> i32 { return @id; }
+    def ==(other : Item) -> bool { return @id == other.id(); }
+
+}
+
+class Batch extends Iterable[Item], Item {
+    @items : Array[Item]
+    regions { $elems == @items$elems }
+
+    def init(@id : i32, @items : Array[Item]) {}
+    def iterator() -> Iterator[Item] { return @items.iterator(); }
+
+}
+
+item = Item{1};
+batch = Batch{2, [item]};
+items = SwissSet[Item]{};
+IO.print(items.insert(batch) and items.contains(item) and not items.contains(batch));
+items.clear();
+IO.print(items.insert([batch] of Item) and items.contains(batch) and not items.contains(item));
+copied = [batch] of Item into SwissSet;
+IO.print(copied.size() == 1 and copied.contains(batch));
+
+destination = Destination{false};
+taking output = destination into BufferedWriter {
+    for i in 0..4097 { output.write('x' as u8); }
+    IO.print(destination.calls() == 4096);
+    output.flush();
+    output.flush();
+    output.write('y' as u8);
+}
+destination.write('z' as u8);
+IO.print(destination.calls() == 4099 and destination.bytes().[-1] == 'z' as u8);
+small = Destination{false};
+taking output = BufferedWriter{small, 2} {
+    output.write('x' as u8);
+    IO.print(small.calls() == 0);
+    output.write('y' as u8);
+    IO.print(small.calls() == 2);
+    output.write('z' as u8);
+}
+IO.print(small.calls() == 3);
+for capacity in [0, -1] {
+    begin BufferedWriter{small, capacity} with err (e : Exception) => {
+        IO.print(e.message() == "Buffered writer capacity must be positive.");
+    };
+}
+failed = Destination{true};
+begin {
+    taking output = failed into BufferedWriter {
+        output.write('x' as u8);
+        output.flush();
+    }
+} with err (e : Exception) => { IO.print(e.message() == "write failed"); };
+IO.print(failed.calls() == 1);
+
+class Pending extends Scheduler {
+    @next : Coro?
+    getter @next
+
+    def init() { @next = nil; }
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+    def wait(condition : Waitable, next : Coro) { @next = next; } ~> { @next == next }
+
+}
+
+class Pausing extends Writer[u8] {
+    @calls : i32
+    getter @calls
+
+    def init() { @calls = 0; }
+
+    def write(value : u8) {
+        @calls = @calls + 1;
+        sched.yield();
+    }
+}
+
+pending = Pending{};
+pausing = Pausing{};
+begin {
+    taking output = pausing into BufferedWriter {
+        output.write('x' as u8);
+        output.flush();
+    }
+} with sched pending;
+job = pending.next();
+if job is Nil { err.raise("Expected a suspended flush."); }
+job.cancel();
+IO.print(pausing.calls() == 1);

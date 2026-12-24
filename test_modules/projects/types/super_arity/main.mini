@@ -1,0 +1,2 @@
+import pkg.types;
+class Child extends pkg.types.Box[i32, i64] { def init() {} }

@@ -1,0 +1,52 @@
+import frontend;
+import scalar_tables;
+import program_args;
+import time;
+import stages;
+
+// Execute the usual frontend stages in one worker, retaining its import
+// environment across modules. Output bytes have the same writer as ModuleJob.
+class FrontendProfile extends Frontend {
+    def measure(id : String, path : String, main : Bool) {
+        start = Clock.nanoseconds();
+        source = self.source(path);
+        loaded = Clock.nanoseconds();
+        tree = @parser.parse(source);
+        parsed = Clock.nanoseconds();
+        project = @project;
+        if project is Nil { err.raise("Missing import graph."); }
+        module = TimedModule{source, @parser.grammar(), id, ModuleTypes{project}};
+        decls = module.declare(tree);
+        symbol : String? = nil;
+        if main { symbol = "main"; }
+        entry = entry_point(module, tree, symbol);
+        declared = Clock.nanoseconds();
+        routines = read_bodies(module, decls);
+        checked = Clock.nanoseconds();
+        bytes = Array[u8]{source.text().byte_length()};
+        ir = IRWriter{bytes.writer(), module.types().constants()};
+        write_ir(module, routines, ir, entry);
+        emitted = Clock.nanoseconds();
+        out = TextWriter{IO.stdout()};
+        out << id << " " << "${loaded - start} ${parsed - loaded} ${declared - parsed} ";
+        out << "${checked - declared} ${emitted - checked} ${bytes.size()}\n";
+    }
+    def batch(manifest : String) {
+        words = packet(manifest);
+        i = 0;
+        while i < words.size() {
+            self.measure(words.[i], words.[i + 1], words.[i + 2] == "--main");
+            i = i + 4;
+        }
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+parser = make_parser();
+cache = DeclarationCache{Path{args.[1]}, sources.[0]};
+reader = FileParser{parser, cache};
+profile = FrontendProfile{reader};
+profile.open_project(packet((stage / "imports").to_string()));
+profile.batch(args.[2]);

@@ -1,0 +1,22 @@
+import std;
+
+def prefix(value : String) -> String { return "--${value}"; } ~> no_alias
+
+class Label {
+    @value : String
+
+    def init(@value : String) {}
+    def to_string() -> String { return "label:${@value}"; }
+
+}
+
+text = "name";
+view = text.to_view();
+label = Label{"box"};
+converted = 5 into String;
+IO.print("view=${view}");
+IO.print("label=${label}");
+IO.print("text=${text}, number=${converted}, nil=${nil}");
+copied = prefix("saved");
+IO.print(copied);
+IO.print(copied == "--saved");

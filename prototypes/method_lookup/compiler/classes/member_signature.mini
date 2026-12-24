@@ -1,0 +1,210 @@
+import types.conformance;
+import types.bounds;
+
+class MemberSignature {
+    @params : Locals
+    @result : ValueType
+    @erased : Array[Bool]
+    @erased_result : Bool
+    @source : Syntax
+    @handlers : Handlers?
+    @domain : Locals?
+    @declaration : ClassScope?
+    @inherited : Signatures?
+    getters @params, @result, @erased, @erased_result, @source, @handlers, @declaration, @inherited
+
+    def init(@source : Syntax, @params : Locals, @result : ValueType, @erased : Array[Bool]) {
+        @erased_result = false;
+    }
+
+    def erase_result() { @erased_result = true; }
+    def require(handlers : Handlers?) { @handlers = handlers; }
+    def declared_in(view : ClassScope) { @declaration = view; }
+
+    def same_erasure(other : MemberSignature) -> Bool {
+        if @erased_result != other.erased_result() or @erased.size() != other.erased().size() {
+            return false;
+        }
+        for (i, flag) in @erased.enumerate() { if flag != other.erased().[i] { return false; } }
+        return true;
+    }
+    def region_rules(r : SyntaxReader) -> RegionRules? {
+        site = @source;
+        if site is not Tree or site.label() != "method" { return nil; }
+        return MethodDecl{site}.regions(r).rules();
+    }
+    def only_retains(r : SyntaxReader, i : i32) -> Bool {
+        rules = self.region_rules(r);
+        if rules is Nil { return false; }
+        name = @params.[i].name();
+        for rule in rules {
+            if not rule.involves(name) { continue; }
+            if rule is not Retention or rule.right() != name { return false; }
+        }
+        return true;
+    }
+    def inherit(parent : MemberSignature) {
+        arms = @inherited;
+        if arms is Nil { arms = [] of MemberSignature; }
+        owner = parent.declaration();
+        for arm in arms {
+            if arm.source().start() != parent.source().start() { continue; }
+            view = arm.declaration();
+            if view is ClassScope and owner is ClassScope and view.typ() == owner.typ() { return; }
+        }
+        arms.append(parent);
+        @inherited = arms;
+    }
+
+    def domain() -> Locals {
+        params = @domain;
+        if params is Locals { return params; }
+        view = @declaration;
+        source = @source;
+        if view is Nil or source is not Tree { return @params; }
+        owner = view.typ();
+        if owner is not AppliedType { return @params; }
+        open = generic_class(view, view.node(), owner);
+        raw = ClassScope{view.module(), view.node(), open};
+        method = MethodDecl{source};
+        if method.generic() { return @params; }
+        domain = raw.parameters(method.params(), true);
+        @domain = domain;
+        return domain;
+    }
+
+    def has_contract(r : SyntaxReader) -> Bool {
+        site = @source;
+        if site is not Tree { return false; }
+        term = MethodDecl{site}.term(r);
+        return term is Tree and term.label() == "contract";
+    }
+    def intercepts(imports : Imports, other : MemberSignature) -> Bool {
+        owner = @declaration;
+        parent = other.declaration();
+        if owner is Nil or parent is Nil { return false; }
+        if owner.typ().symbol() == parent.typ().symbol() { return false; }
+        if not conforms(imports, owner.typ(), parent.typ()) { return false; }
+        inherited = other.params();
+        if separate_domains(imports, @params, inherited) { return false; }
+        narrower = true;
+        covers = true;
+        for (i, p) in @params.enumerate() {
+            narrower = narrower and satisfies(imports, p.typ(), inherited.[i].typ());
+            covers = covers and satisfies(imports, inherited.[i].typ(), p.typ());
+        }
+        return narrower or not covers;
+    }
+    def matches(imports : Imports, other : MemberSignature) -> Bool {
+        result = @result;
+        base = other.result();
+        if result != base {
+            if result is not NamedType or base is not NamedType { return false; }
+            if not conforms(imports, result, base) { return false; }
+            if @erased_result != other.erased_result() { return false; }
+        }
+        return callback_parameters_match(@params, other.params());
+    }
+}
+
+alias Signatures = Array[MemberSignature];
+
+def common_parameter(group : Signatures, index : i32) -> ValueType? {
+    first = group.[0].params().[index].typ();
+    for member in group {
+        if first != member.params().[index].typ() { return nil; }
+    }
+    return first;
+}
+
+alias MemberDeclarations = Array[Pair[ClassScope, Array[Tree]]];
+
+// Keep the written types before override checking adapts callback parameters.
+class DeclaredMethods {
+    @entries : Map[i32, MemberSignature]
+    @scope : ClassScope?
+    getter @entries
+
+    def init() { @entries = SwissMap{}; }
+
+    def remember(nodes : Array[Syntax], methods : Array[Signature]) {
+        if nodes.size() != methods.size() { return; }
+        for (i, node) in nodes.enumerate() {
+            if node is not Tree or MethodDecl{node}.generic() { continue; }
+            method = methods.[i];
+            params = method.params().copy();
+            erased = Array[Bool]{params.size()};
+            for p in params { erased.append(p.typ().region_type() is ClassParameter); }
+            result = method.result();
+            sig = MemberSignature{node, params, result, erased};
+            sig.require(method.handlers());
+            if result.region_type() is ClassParameter { sig.erase_result(); }
+            @entries.[node.end()] = sig;
+        }
+    }
+    def scope(view : ClassScope) -> ClassScope {
+        saved = @scope;
+        if saved is not Nil { return saved; }
+        if view.typ() is not AppliedType { return view; }
+        cls = view.node();
+        open = ClassScope{view.module(), cls, generic_class(view, cls, view.typ())};
+        @scope = open;
+        return open;
+    }
+}
+
+// All declarations at one selector, in the receiver's inheritance order.
+class CandidateGroup {
+    @declarations : MemberDeclarations
+    @ordinary : Signatures?
+    @receiver : Signatures?
+    @contextual : Bool
+    getter @declarations
+
+    def init() {
+        @declarations = [];
+        @contextual = false;
+    }
+    def add(view : ClassScope, nodes : Array[Tree]) {
+        @declarations.append(Pair{view, nodes});
+        for node in nodes {
+            if node.label() != "method" { continue; }
+            bounds = node.children().[11];
+            if MethodDecl{node}.generic() { @contextual = true; }
+            if bounds is Tree and bounds.label() == "no_bounds" { continue; }
+            if BoundVariables{}.present(view.typ()) { @contextual = true; }
+        }
+    }
+    def get(owner : NamedType) -> Signatures? {
+        if owner is ReceiverType { return @receiver; }
+        return @ordinary;
+    }
+    def save(owner : NamedType, methods : Signatures) {
+        if @contextual { return; }
+        if owner is ReceiverType { @receiver = methods; }
+        else { @ordinary = methods; }
+    }
+}
+
+// A bound can depend on a parameter nested inside a tuple or an applied type.
+class BoundVariables extends TypeVisitor {
+    @found : Bool
+
+    def init() { @found = false; }
+
+    def present(typ : ValueType) -> Bool {
+        self.visit(typ);
+        return @found;
+    }
+    def visit(typ : ValueType) {
+        if @found { return; }
+        if typ is TypeParameter { @found = true; }
+        else { typ.visit_children(self); }
+    }
+}
+
+def same_signature(methods : Signatures, imports : Imports) -> Bool {
+    first = methods.[0];
+    for i in 1..methods.size() { if not first.matches(imports, methods.[i]) { return false; } }
+    return true;
+}

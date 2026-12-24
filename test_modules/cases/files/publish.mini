@@ -1,0 +1,70 @@
+import std, queue_scheduler;
+
+def done() {}
+def fail() { err.raise("stop"); }
+def pause() { sched.yield(); }
+
+class Contents extends FileContents {
+    @text : String
+    @finish : ()
+
+    def init(@text : String, @finish : ()) {}
+
+    def write_to(out : Writer[u8]) {
+        out << @text.bytes();
+        @finish.call();
+    }
+}
+
+class ShortReads extends File {
+    def read(offset : i64, target : Buffer[u8], count : i32) -> i32 {
+        if count == 0 or offset >= 4 { return 0; }
+        target.[0] = offset as u8;
+        return 1;
+    }
+}
+
+path = Path{"artifact"};
+text = "a".repeat(65536);
+text.extend("\0β");
+FileSystem.publish(path, Contents{text, done});
+begin FileSystem.publish(path, Contents{"failed", fail}) with err (e : Exception) => {
+    IO.print(e.message());
+};
+taking queue = QueueScheduler{} {
+    begin FileSystem.publish(path, Contents{"cancelled", pause}) with sched queue;
+    queue.cancel();
+}
+taking file = File{"artifact", "rb"} {
+    prefix = text.slice_bytes(0, 4);
+    IO.print(file.starts_with(text) and file.starts_with(prefix) and file.starts_with(file));
+    different = "a".repeat(65536).extend("x");
+    IO.print(not file.starts_with("${text}!") and not file.starts_with(different));
+    tail = Buffer[u8]{4};
+    IO.print(file.read_exact(65536 as i64, tail, 3) and tail.[0] == 0);
+    IO.print(not file.read_exact(65536 as i64, tail, 4));
+    taking other = File{"prefix", "wb+"} {
+        other.write("a");
+        IO.print(file.starts_with(other));
+        other.write("b");
+        IO.print(not file.starts_with(other));
+    }
+}
+taking file = ShortReads{"artifact", "rb"} {
+    bytes = Buffer[u8]{3};
+    IO.print(file.read_exact(1 as i64, bytes, 3) and bytes.[0] == 1 and bytes.[2] == 3);
+}
+FileSystem.remove(path);
+FileSystem.remove("prefix");
+staged = Path{"staged"};
+FileSystem.write(staged, "first");
+IO.print(FileSystem.publish_if_absent(staged, path) and not FileSystem.exists(staged));
+FileSystem.write(staged, "second");
+IO.print(not FileSystem.publish_if_absent(staged, path));
+IO.print(FileSystem.read(path) == "first" and FileSystem.read(staged) == "second");
+taking reader = File{path, "rb"} {
+    FileSystem.publish(path, Contents{"replacement", done});
+    IO.print(reader.starts_with("first") and FileSystem.read(path) == "replacement");
+}
+FileSystem.remove(staged);
+FileSystem.remove(path);

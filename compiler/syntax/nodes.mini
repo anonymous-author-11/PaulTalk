@@ -1,0 +1,84 @@
+import tables;
+
+class SyntaxBuffer {
+    @nodes : Buffer[i32]
+    @children : Buffer[i32]
+    @capacity : i32
+    @slots : i32
+    @count : i32
+    @edges : i32
+    getters @nodes, @children, @count, @edges, @capacity, @slots
+
+    def init(bytes : i32) {
+        @capacity = Math.max(32, Math.min(bytes / 2, 32768));
+        @slots = @capacity;
+        @nodes = Buffer{@capacity * 4};
+        @children = Buffer{@slots};
+        (@count, @edges) = (0, 0);
+    }
+    def init(@count : i32, @edges : i32) {
+        (@capacity, @slots) = (@count, @edges);
+        @nodes = Buffer{@count * 4};
+        @children = Buffer{@edges};
+    }
+    def finish(count : i32, edges : i32) {
+        (@count, @edges) = (count, edges);
+    }
+    def grow_nodes(used : i32) -> i32 {
+        if @capacity > i32.max() / 8 { err.raise("Syntax tree is too large."); }
+        @capacity = @capacity * 2;
+        next = Buffer[i32]{@capacity * 4};
+        next.copy_from(@nodes, 0, 0, used * 4);
+        @nodes = next;
+        return @capacity;
+    }
+
+    def child(id : i32, index : i32) -> i32 {
+        return @children.[@nodes.[id * 4 + 3] + index];
+    }
+    def statements(rules : TopLevel) -> StatementIndices {
+        statements = self.child(@count - 1, 1);
+        list = -1;
+        if @nodes.[statements * 4] == rules.list() { list = self.child(statements, 0); }
+        return StatementIndices{self, list, rules.more()};
+    } ~> { ret.tree == self }
+    // The reverse walk reports the earliest misplaced group of imports.
+    def late_import(rules : TopLevel) -> i32 {
+        (pending, bad) = (-1, -1);
+        for index in self.statements(rules) {
+            stmt = index * 4;
+            if @nodes.[stmt] == rules.imported() { pending = @nodes.[stmt + 1]; }
+            else { if pending >= 0 { (bad, pending) = (pending, -1); } }
+        }
+        return bad;
+    } ~> no_alias
+    def grow_edges(used : i32, count : i32) -> i32 {
+        if @slots > i32.max() / 2 { err.raise("Too many syntax edges."); }
+        @slots = Math.max(@slots * 2, used + count);
+        next = Buffer[i32]{@slots};
+        next.copy_from(@children, 0, 0, used);
+        @children = next;
+        return @slots;
+    }
+}
+
+// A left-recursive list gives us the final statement and its predecessors.
+class StatementIndices extends Iterator[i32] {
+    @tree : SyntaxBuffer
+    @list : i32
+    @more : i32
+
+    def init(@tree : SyntaxBuffer, @list : i32, @more : i32)
+
+    def next() -> i32? {
+        if @list < 0 { return nil; }
+        first = @tree.child(@list, 0);
+        if @tree.nodes().[@list * 4] == @more {
+            statement = @tree.child(@list, 1);
+            @list = first;
+            return statement;
+        }
+        @list = -1;
+        return first;
+    }
+}

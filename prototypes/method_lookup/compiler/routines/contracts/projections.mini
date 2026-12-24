@@ -1,0 +1,390 @@
+import frames.class_regions;
+
+// Compare the effects a caller can observe through its declared receiver and
+// result types. A private field can connect two visible paths indirectly.
+class ContractView {
+    @scope : ModuleReader
+    @visible : Set[String]
+    @paths : Set[String]
+    @parameters : Set[String]
+    @declared : RegionRules
+    @actual : RegionRules
+    @private_root : String?
+    @locals : Set[String]?
+
+    def init(@scope : ModuleReader) {
+        @paths = SwissSet{};
+        @visible = SwissSet{};
+        @parameters = SwissSet{};
+        @declared = [];
+        @actual = [];
+    }
+    def parameters(base : Locals, actual : Locals) -> Bool {
+        for (j, p) in actual.enumerate() {
+            if not self.object(p.name(), base.[j].typ(), p.typ()) { return false; }
+        }
+        return true;
+    }
+    def object(root : String, base : ValueType, actual : ValueType) -> Bool {
+        root = self.include(root);
+        @visible.insert(root);
+        return self.layout(root, base, true) and self.layout(root, actual, false);
+    }
+    def layout(root : String, value : ValueType, visible : Bool) -> Bool {
+        root = self.include(root);
+        if value is TypeParameter {
+            @parameters.insert(root);
+            if visible { @visible.insert(root); }
+            return true;
+        }
+        obj = result_object(value);
+        if obj is Nil { return scalar_result(value) or value is BufferType; }
+        shape = @scope.specialization(obj).shape();
+        if shape.ambiguous() { return false; }
+        parameters = shape.parameters();
+        if parameters is RegionParameters { self.include_parameters(root, parameters, visible); }
+        for path in shape.paths() {
+            name = self.include("${root}${path}");
+            if visible { @visible.insert(name); }
+        }
+        rules = self.class_rules(obj, root);
+        for edge in rules {
+            self.include(edge.left());
+            self.include(edge.right());
+        }
+        if visible { @declared.extend(rules); }
+        else { @actual.extend(rules); }
+        return true;
+    }
+    def class_rules(obj : NamedType, root : String) -> RegionRules {
+        rules = object_relations(@scope, obj, root);
+        paths = @scope.specialization(obj).paths();
+        groups = stored_groups(@scope, obj, paths);
+        for (i, path) in paths.enumerate() {
+            j = groups.root(i);
+            if i != j { rules.append(Equality{"${root}${path}", "${root}${paths.[j]}"}); }
+        }
+        return rules;
+    }
+    def given(name : String, typ : ValueType) {
+        obj = result_object(typ);
+        if obj is Nil { return; }
+        rules = self.class_rules(obj, name);
+        for rule in rules {
+            edge = rule.with_paths(self.include(rule.left()), self.include(rule.right()));
+            @declared.append(edge);
+            @actual.append(edge);
+        }
+    }
+    def include_parameters(root : String, parameters : RegionParameters, visible : Bool) {
+        for path in parameters.keys() {
+            name = self.include("${root}${path}");
+            @parameters.insert(name);
+            if visible { @visible.insert(name); }
+        }
+    }
+    def difference(base : RegionRules, own : RegionRules, projected : Paths) -> String? {
+        if not self.add(base, @declared) or not self.add(own, @actual) {
+            return "all_alias includes a variable-width region.";
+        }
+        unresolved = self.unresolved_field();
+        if unresolved is String { return "Unknown generic field '${unresolved}'."; }
+        paths = @paths into Array;
+        paths.sort();
+        known = ContractGraph{paths, @declared};
+        child = ContractGraph{paths, @actual};
+        visible = Array[i32]{@visible.size()};
+        for (i, path) in paths.enumerate() { if @visible.contains(path) { visible.append(i); } }
+        if not projected.is_empty() {
+            bindings = known.projections(paths, projected, visible);
+            if not bindings.preserves(child) { return "Two existing regions would be merged."; }
+            bindings.refine(child, @declared);
+            known = ContractGraph{paths, @declared};
+            if not bindings.preserves(known) { return "Projected fields merge existing regions."; }
+        }
+        for i in visible {
+            j = child.difference(i, visible, known);
+            if j is Nil { continue; }
+            if child.same(i, j) { return "'${paths.[i]}' and '${paths.[j]}' can share a region."; }
+            return "'${paths.[i]}' can retain '${paths.[j]}'.";
+        }
+        return nil;
+    }
+    // Equalities and retention at a type parameter's root are visible for
+    // every instantiation. Its internal field graph depends on the actual type.
+    def unresolved_field() -> String? {
+        if @parameters.is_empty() { return nil; }
+        for path in @paths { if self.inside_parameter(path) { return path; } }
+        return nil;
+    }
+    def inside_parameter(path : String) -> Bool {
+        dot = path.last_index_of(".");
+        while dot is i32 {
+            path = path.slice_bytes(0, dot).to_string();
+            if @parameters.contains(path) { return true; }
+            dot = path.last_index_of(".");
+        }
+        return false;
+    }
+    def produces(allowed : RegionRules, effects : RegionRules) -> Bool {
+        return self.produces(allowed, effects, [] of String);
+    }
+    def produces(allowed : RegionRules, effects : RegionRules, projected : Paths) -> Bool {
+        return self.violation(allowed, effects, projected) is Nil;
+    }
+    def violation(allowed : RegionRules, effects : RegionRules, projected : Paths) -> String? {
+        for edge in allowed { self.observe(edge); }
+        for edge in effects { self.observe(edge); }
+        if not self.add(allowed, @actual) { return "all_alias includes a variable-width region."; }
+        return self.difference(allowed, effects, projected);
+    }
+    def private_object(root : String, typ : NamedType) -> Bool {
+        @private_root = root;
+        return self.layout(root, typ, false);
+    }
+
+    def hide_path(path : String) { @private_root = path; }
+
+    def hide(locals : Set[String]) { @locals = locals; }
+
+    def observe(edge : RegionRelation) {
+        self.observe_path(edge.left());
+        self.observe_path(edge.right());
+    }
+    def observe_path(path : String) {
+        if path == "ret" or path.starts_with("ret.") { return; }
+        if self.private_path(path) { return; }
+        name = self.path(path);
+        while true {
+            @visible.insert(name);
+            dot = name.last_index_of(".");
+            if dot is Nil { return; }
+            name = name.slice_bytes(0, dot).to_string();
+        }
+    }
+    def add(rules : RegionRules, target : RegionRules) -> Bool {
+        for rule in rules {
+            if rule is SharedStorage and not @parameters.is_empty() { return false; }
+            target.append(self.mapped(rule));
+        }
+        return true;
+    }
+    def mapped(rule : RegionRelation) -> RegionRelation {
+        return rule.with_paths(self.path(rule.left()), self.path(rule.right()));
+    }
+    // Add ancestors even when a layout exposes a descendant through an alias.
+    // Only the caller of this method decides which names are public.
+    def include(path : String) -> String {
+        if path.starts_with("@") { path = "self.${path.remove_prefix("@")}"; }
+        if path.starts_with("$") { path = "self.${path}"; }
+        include_region(@paths, path);
+        return path;
+    }
+    def path(path : String) -> String {
+        path = self.include(path);
+        // Named parameters, handlers and the continuation are visible to both declarations.
+        if not self.private_path(path) {
+            name = path;
+            dot = path.index_of(".");
+            if dot is i32 { name = path.slice_bytes(0, dot).to_string(); }
+            @visible.insert(name);
+            if name != "self" and name != "ret" { @visible.insert(path); }
+        }
+        return path;
+    }
+    def private_path(path : String) -> Bool {
+        root = @private_root;
+        if root is String and (path == root or path.starts_with("${root}.")) { return true; }
+        locals = @locals;
+        if locals is Nil or not path.starts_with("#") { return false; }
+        dot = path.index_of(".");
+        if dot is i32 { return locals.contains(path.slice_bytes(0, dot).to_string()); }
+        return locals.contains(path);
+    }
+}
+
+// A temporary result can borrow several inputs. The call itself must preserve
+// the relationships between the inputs, including through fields of the result.
+def temporary_result(scope : ModuleReader, owner : NamedType, methods : Signatures) -> Bool {
+    for method in contracts(scope, methods) {
+        if retention_error(method, scope, owner) is Nil { continue; }
+        source = method.source();
+        if source is not Tree { return false; }
+        rules = MethodDecl{source}.regions(scope).rules();
+        result = result_object(method.result());
+        if rules is Nil or result is Nil { return false; }
+        view = ContractView{scope};
+        if not view.private_object("ret", result) or not view.object("self", owner, owner) {
+            return false;
+        }
+        if not view.parameters(method.params(), method.params()) { return false; }
+        if not view.produces([] of RegionRelation, rules) { return false; }
+    }
+    return true;
+}
+
+// A private record can borrow an input that lives for the entire local scope.
+// Its equality slots must already be supplied by the initializer's input frame.
+def borrows_inputs(m : ModuleReader, typ : NamedType, sig : Signature) -> Bool {
+    lookup = MemberLookup{m, typ};
+    rules = lookup.initializer_rules(sig);
+    if rules.is_empty() { return false; }
+    mapped = RegionRules{rules.size()};
+    for rule in rules {
+        (left, right) = (region_name(rule.left()), region_name(rule.right()));
+        mapped.append(rule.with_paths(left, right));
+        borrow = rule is Retention and left.starts_with("self.");
+        if borrow and below_parameter(sig, right) { continue; }
+        if rule is not Equality { return false; }
+        copied = initializer_projection(rule.left(), rule.right(), sig.params());
+        if copied is Projection { continue; }
+        if initializer_projection(rule.right(), rule.left(), sig.params()) is Nil { return false; }
+    }
+    view = ContractView{m};
+    if not view.private_object("self", typ) or not view.parameters(sig.params(), sig.params()) {
+        return false;
+    }
+    return view.produces([] of RegionRelation, mapped);
+}
+
+def below_parameter(sig : Signature, path : String) -> Bool {
+    for p in sig.params() {
+        if path == p.name() or path.starts_with("${p.name()}.") { return true; }
+    }
+    return false;
+}
+
+// A field first exposed by specializing T can use backing reachable from T.
+// Check all the previously visible regions before granting any such equality.
+class ProjectionBounds {
+    @paths : Paths
+    @roots : SlotPairs
+    @fixed : Array[i32]
+    @base : ContractGraph
+
+    def init(@paths : Paths, @roots : SlotPairs, @fixed : Array[i32], @base : ContractGraph) {}
+
+    def preserves(child : ContractGraph) -> Bool {
+        for i in @fixed { if child.difference(i, @fixed, @base) is i32 { return false; } }
+        return true;
+    }
+    def refine(child : ContractGraph, rules : RegionRules) {
+        for (i, root) in @roots { self.bind(child, i, root, rules); }
+    }
+    def bind(child : ContractGraph, i : i32, root : i32, rules : RegionRules) {
+        backing = @base.reachable(root);
+        for j in @fixed {
+            if @base.same(root, j) or not backing.contains(@base.root(j)) { continue; }
+            if @paths.[j].starts_with("${@paths.[root]}.") { continue; }
+            (a, b) = (@paths.[i], @paths.[j]);
+            if child.same(i, j) { rules.append(Equality{a, b}); }
+            if child.same(i, j) { continue; }
+            if child.reachable(j).contains(child.root(i)) { rules.append(Retention{b, a}); }
+            if child.reachable(i).contains(child.root(j)) { rules.append(Retention{a, b}); }
+        }
+    }
+}
+
+def projection_prefix(paths : Paths, index : i32, prefixes : Paths) -> i32? {
+    path = paths.[index];
+    for prefix in prefixes { if path.starts_with("${prefix}.") { return paths.index_of(prefix); } }
+    return nil;
+}
+
+class ContractGraph {
+    @groups : RegionGroups
+    @edges : Array[Array[i32]]
+
+    def init(@groups : RegionGroups, @edges : Array[Array[i32]]) {}
+
+    def Self.new(paths : Array[String], rules : RegionRules) -> Self {
+        groups = RegionGroups{paths};
+        edges = Array[Array[i32]]{paths.size()};
+        for rule in rules {
+            if rule is Equality { groups.join(rule.left(), rule.right()); }
+            if rule is not SharedStorage { continue; }
+            for path in paths { if rule.covers(path) { groups.join(rule.left(), path); } }
+        }
+        groups.link_children();
+        for path in paths { edges.append([] of i32); }
+        indices = groups.indices();
+        for (i, path) in paths.enumerate() {
+            end = path.last_index_of(".");
+            if end is Nil { continue; }
+            parent = path.slice_bytes(0, end).to_string();
+            edges.[groups.root(indices.[parent])].append(groups.root(i));
+        }
+        for rule in rules {
+            if rule is not Retention { continue; }
+            edges.[groups.root(indices.[rule.left()])].append(groups.root(indices.[rule.right()]));
+        }
+        return Self{groups, edges};
+    }
+
+    def root(index : i32) -> i32 { return @groups.root(index); }
+    def same(i : i32, j : i32) -> Bool { return self.root(i) == self.root(j); }
+
+    def projections(paths : Paths, prefixes : Paths, visible : Array[i32]) -> ProjectionBounds {
+        roots = SlotPairs{visible.size()};
+        fixed = Array[i32]{visible.size()};
+        for i in visible {
+            root = projection_prefix(paths, i, prefixes);
+            if root is i32 { roots.append(Pair{i, root}); }
+            else { fixed.append(i); }
+        }
+        return ProjectionBounds{paths, roots, fixed, self};
+    }
+
+    def reachable(index : i32) -> Set[i32] {
+        pending = [self.root(index)];
+        seen = SwissSet[i32]{};
+        while not pending.is_empty() {
+            i = pending.pop();
+            if i is i32 and seen.insert(i) { pending.extend(@edges.[i]); }
+        }
+        return seen;
+    }
+    def difference(i : i32, visible : Array[i32], base : ContractGraph) -> i32? {
+        allowed = base.reachable(i);
+        actual = self.reachable(i);
+        for j in visible {
+            if self.same(i, j) and not base.same(i, j) { return j; }
+            if not actual.contains(self.root(j)) { continue; }
+            if not allowed.contains(base.root(j)) { return j; }
+        }
+        return nil;
+    }
+}
+
+// Retention can cross an equality at any step, including at a field below an equal root.
+def regions_permit(rules : RegionRules, left : String, right : String, equal : Bool) -> Bool {
+    names = SwissSet[String]{};
+    mapped = RegionRules{rules.size()};
+    for rule in rules {
+        a = region_name(rule.left());
+        b = region_name(rule.right());
+        include_region(names, a);
+        include_region(names, b);
+        mapped.append(rule.with_paths(a, b));
+    }
+    left = region_name(left);
+    right = region_name(right);
+    include_region(names, left);
+    include_region(names, right);
+    paths = names into Array;
+    paths.sort();
+    graph = ContractGraph{paths, mapped};
+    a = paths.index_of(left);
+    b = paths.index_of(right);
+    if a is Nil or b is Nil { err.raise("Missing region in contract graph."); }
+    if equal { return graph.same(a, b); }
+    return graph.reachable(a).contains(graph.root(b));
+}
+
+def include_region(paths : Set[String], name : String) {
+    while paths.insert(name) {
+        dot = name.last_index_of(".");
+        if dot is Nil { return; }
+        name = name.slice_bytes(0, dot).to_string();
+    }
+}

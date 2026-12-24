@@ -1,8 +1,4 @@
-import builtins;
-import writer;
-import exception;
-import string;
-import unicode;
+import builtins, iteration, exception, string, unicode;
 
 no_export exception;
 no_export string;
@@ -11,14 +7,12 @@ no_export string;
 
 class Unicode16 {
 
-    def Self.is_high_surrogate(unit : u16) -> Bool {
-        value = unit as i32;
-        return value >= 0xD800 and value <= 0xDBFF;
+    def Self.is_high_surrogate(unit : u16) -> bool {
+        return unit >= 0xD800 and unit <= 0xDBFF;
     }
 
-    def Self.is_low_surrogate(unit : u16) -> Bool {
-        value = unit as i32;
-        return value >= 0xDC00 and value <= 0xDFFF;
+    def Self.is_low_surrogate(unit : u16) -> bool {
+        return unit >= 0xDC00 and unit <= 0xDFFF;
     }
 
     // Assumes codepoint is a supplementary Unicode scalar value.
@@ -30,7 +24,7 @@ class Unicode16 {
     // Assumes codepoint is a supplementary Unicode scalar value.
     def Self.low_surrogate(codepoint : i32) -> u16 {
         cp = codepoint - 0x10000;
-        return (0xDC00 + (cp bit_and 0x3FF)) as u16;
+        return (0xDC00 + (cp bit_and 0b11_1111_1111)) as u16;
     }
 
 }
@@ -40,19 +34,14 @@ class Unicode16 {
 // Meaning both UTF16 and WTF16 can be valid subtypes
 class Unicode16Encoder extends UnicodeEncoder {
 
-    def Self.strict_replacer() -> (Writer[i8]) {
-        replacer = (writer : Writer[i8]) => { yield(InvalidUnicodeError{}); return; };
-        return replacer;
+    def init(@writer : Writer[u8]) {
+        @replacer = (output : Writer[u8]) => { err.raise(InvalidUnicodeError{}); };
     }
 
-    def init(@writer : Writer[i8]) {
-        @replacer = Self.strict_replacer();
-    }
+    def init(@writer : Writer[u8], @replacer : (Writer[u8])) {}
 
-    def init(@writer : Writer[i8], @replacer : (Writer[i8])) {}
 
-    // Helper to write a 16-bit unit as 2 bytes
-    abstract def write_unit(unit : u16) ~> no_alias
+    abstract def write_unit(unit : u16)
 
     def write(value : i32) {
         width = self.encoded_width(value);
@@ -71,86 +60,53 @@ class Unicode16Encoder extends UnicodeEncoder {
 
 class Unicode16EncoderLE extends Unicode16Encoder {
 
-    def Self.lossy_replacer() -> (Writer[i8]) {
-        replacer = (writer : Writer[i8]) => {
-            writer.write(0xFD as i8);
-            writer.write(0xFF as i8);
-            return;
-        };
-        return replacer;
-    }
-
     def write_unit(unit : u16) {
-        value = unit as i32;
-        @writer.write((value bit_and 0xFF) as i8);
-        @writer.write(((value >> 8) bit_and 0xFF) as i8);
-    } ~> no_alias
+        @writer.write(unit as u8);
+        @writer.write((unit >> 8) as u8);
+    }
 
 }
 
 class Unicode16EncoderBE extends Unicode16Encoder {
 
-    def Self.lossy_replacer() -> (Writer[i8]) {
-        replacer = (writer : Writer[i8]) => {
-            writer.write(0xFF as i8);
-            writer.write(0xFD as i8);
-            return;
-        };
-        return replacer;
-    }
-
     def write_unit(unit : u16) {
-        value = unit as i32;
-        @writer.write(((value >> 8) bit_and 0xFF) as i8);
-        @writer.write((value bit_and 0xFF) as i8);
-    } ~> no_alias
+        @writer.write((unit >> 8) as u8);
+        @writer.write(unit as u8);
+    }
 
 }
 
 class Unicode16Decoder extends Iterator[i32] {
-    @iterator : Iterator[i8]
+    @iterator : Iterator[u8]
     @replacer : (u16) -> i32
     @pending_unit : u16?
-    @truncated : Bool
+    @truncated : bool
 
-    def Self.lossy_replacer() -> (u16) -> i32 {
-        replacer = (unit : u16) => { Unicode.replacement_codepoint(); };
-        return replacer;
-    }
-
-    def Self.strict_replacer() -> (u16) -> i32 {
-        replacer = (unit : u16) => { yield(InvalidUnicodeError{}); return -1; };
-        return replacer;
-    }
-
-    def init(@iterator : Iterator[i8]) {
-        @replacer = Self.strict_replacer();
-        @pending_unit = nil;
+    def init(@iterator : Iterator[u8]) {
+        @replacer = (unit : u16) => { err.raise(InvalidUnicodeError{}); return -1; };
         @truncated = false;
     }
 
-    def init(@iterator : Iterator[i8], @replacer : (u16) -> i32) {
-        @pending_unit = nil;
+    def init(@iterator : Iterator[u8], @replacer : (u16) -> i32) {
         @truncated = false;
     }
 
-    abstract def make_unit(first : i32, second : i32) -> u16 ~> no_alias
-    abstract def invalid_standalone(unit : u16) -> Bool ~> no_alias
-    abstract def unpaired_result(unit : u16) -> i32? ~> no_alias
+    abstract def make_unit(first : u8, second : u8) -> u16
+    abstract def unpaired_result(unit : u16) -> i32?
 
     def next() -> i32? {
         unit = self.first_unit();
 
         if unit is Nil { return nil; }
-        if @truncated { return self.truncated_result(unit); }
-        if self.invalid_standalone(unit) { return self.unpaired_result(unit); }
+        if @truncated { return @replacer.call(unit); }
+        if Unicode16.is_low_surrogate(unit) { return self.unpaired_result(unit); }
         if not Unicode16.is_high_surrogate(unit) { return unit as i32; }
 
         next_unit = self.read_unit();
         if next_unit is Nil { return self.unpaired_result(unit); }
 
         // Check if followed by valid low surrogate
-        if not Unicode16.is_low_surrogate(next_unit) {
+        if @truncated or not Unicode16.is_low_surrogate(next_unit) {
             @pending_unit = next_unit; // Buffer the read unit
             return self.unpaired_result(unit);
         }
@@ -165,7 +121,7 @@ class Unicode16Decoder extends Iterator[i32] {
         unit = @pending_unit;
         @pending_unit = nil;
         return unit;
-    } ~> no_alias
+    }
 
     def read_unit() -> u16? {
         @truncated = false;
@@ -175,31 +131,35 @@ class Unicode16Decoder extends Iterator[i32] {
 
         if b2 is Nil {
             @truncated = true;
-            first = (b1 as i32) bit_and 0xFF;
-            return self.make_unit(first, 0);
+            return self.make_unit(b1, 0);
         }
 
-        first = (b1 as i32) bit_and 0xFF;
-        second = (b2 as i32) bit_and 0xFF;
-        
-        return self.make_unit(first, second);
-    } ~> no_alias
-
-    def truncated_result(unit : u16) -> i32? {
-        return @replacer.call(unit);
-    } ~> no_alias
+        return self.make_unit(b1, b2);
+    }
 }
 
 class Unicode16DecoderLE extends Unicode16Decoder {
 
-    def make_unit(first : i32, second : i32) -> u16 {
-        return ((second << 8) bit_or first) as u16;
+    def make_unit(first : u8, second : u8) -> u16 {
+        return ((second as u16) << 8) bit_or first;
     }
 }
 
 class Unicode16DecoderBE extends Unicode16Decoder {
 
-    def make_unit(first : i32, second : i32) -> u16 {
-        return ((first << 8) bit_or second) as u16;
+    def make_unit(first : u8, second : u8) -> u16 {
+        return ((first as u16) << 8) bit_or second;
     }
 }
+
+def write_replacement_le(out : Writer[u8]) {
+    out.write(0xFD);
+    out.write(0xFF);
+}
+
+def write_replacement_be(out : Writer[u8]) {
+    out.write(0xFF);
+    out.write(0xFD);
+}
+
+def replace_unit(unit : u16) -> i32 { return Unicode.replacement_codepoint(); }

@@ -1,0 +1,73 @@
+import routines.contracts.retention;
+
+// A captured local may be created in the parent handler's storage. Before
+// doing so, check which caller inputs could be reachable through that local.
+// Join names used in the same statement conservatively, including assignments
+// on either side of a branch. A no_alias producer breaks the connection.
+class CapturedLocals {
+    @independent : Set[i32]
+    @inputs : Set[String]
+    @captured : Set[String]
+    @parent : String
+    getter @parent
+
+    def init(@independent : Set[i32], @inputs : Set[String], @parent : String) {
+        @captured = SwissSet{};
+    }
+
+    def add(name : String) { @captured.insert(name); }
+    def contains(name : String) -> bool { return @captured.contains(name); }
+
+    def check(r : SyntaxReader, block : Tree) {
+        if @inputs.is_empty() { return; }
+        groups = [] of Set[String];
+        for stmt in r.statements(block) {
+            names = SwissSet[String]{};
+            if self.fresh_assignment(r, stmt) { continue; }
+            self.names(r, stmt, names);
+            groups.append(names);
+        }
+        changed = true;
+        while changed {
+            changed = false;
+            for group in groups { changed = self.connect(group) or changed; }
+        }
+        for name in @captured {
+            if not @inputs.contains(name) { continue; }
+            r.fail(block, "Unproven capture of '${name}' by '${@parent}'.");
+        }
+    }
+    def connect(group : Set[String]) -> bool {
+        for name in group {
+            if not @inputs.contains(name) { continue; }
+            size = @inputs.size();
+            @inputs.insert(group);
+            return size != @inputs.size();
+        }
+        return false;
+    }
+    def fresh_assignment(r : SyntaxReader, stmt : Syntax) -> bool {
+        if stmt is not Tree or stmt.label() != "assignment" { return false; }
+        parts = stmt.children();
+        if r.inner(parts.[0]) is not Token { return false; }
+        call = r.inner(parts.[2]);
+        if call is not Tree or call.label() != "call" or not @independent.contains(call.end()) {
+            return false;
+        }
+        member = r.inner(call.children().[0]);
+        if member is not Tree or member.label() != "member" { return false; }
+        if r.inner(member.children().[0]) is not Token { return false; }
+        return r.argument_nodes(call.children().[2]).is_empty();
+    }
+    def names(r : SyntaxReader, node : Syntax, found : Set[String]) {
+        if node is Token and r.words().is_identifier(node) {
+            found.insert(node.text().to_string());
+        }
+        if node is not Tree { return; }
+        if node.label() == "member" {
+            self.names(r, node.children().[0], found);
+            return;
+        }
+        for child in node.children() { self.names(r, child, found); }
+    }
+}

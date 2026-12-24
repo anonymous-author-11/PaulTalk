@@ -1,0 +1,125 @@
+import runtime.borrows;
+
+class Schedule extends Measured {
+    def inspect(test : Test, stats : Readings) {
+        stats.switches(test, 21);
+        test.at_most(stats.["snapshots"], 7 as i64);
+    }
+}
+
+class Routes extends Measured {
+    def check(test : Test, project : Project) {
+        project.compile();
+        stats = self.measure(project, project.command());
+        test.equal(stats.output(), @expected);
+        if not project.debug() { return; }
+        dropped = stats.["caller_saves"] > stats.["caller_restores"];
+        test.require(dropped, "Expected the discarded caller to have a saved stack.");
+    }
+}
+
+class TailCalls extends Measured {
+    def inspect(test : Test, stats : Readings) {
+        if not stats.regions() { return; }
+        test.at_most(stats.["caller_regions"], 16 as i64);
+        test.at_most(stats.["buckets"], 32 as i64);
+        test.at_most(stats.["input_refs"], 16 as i64);
+    }
+}
+
+class StackCopies extends Measured {
+    @forced : bool
+
+    def init(@expected : String, @forced : bool)
+
+    def prepare(project : Project) {
+        path = project.compiler().runtime() / "copies-${@forced}";
+        regions = project.compiler().backend() == "region";
+        Instruments{path, regions, @forced, false}.count_copies();
+        project.options().append("--runtime-dir").append(path.to_string());
+    }
+
+    def inspect(test : Test, stats : Readings) {
+        test.equal(stats.["stack_saves"], stats.["stack_restores"]);
+        test.equal(stats.["stack_saves_bytes"], stats.["stack_restores_bytes"]);
+        if @forced { test.require(stats.["stack_saves"] > 0, "Expected a parked continuation."); }
+        else { test.equal(stats.["stack_saves"], 0 as i64); }
+    }
+}
+
+class CapturedLog extends Tracked {
+    def inspect(test : Test, stats : Readings) {
+        if not stats.regions() { return; }
+        test.require(stats.["borrow_records"] > 0, "Expected a borrowed input.");
+    }
+}
+
+// Compare executions of the same image, varying only the input arguments.
+class Growth extends Measured {
+    @arguments : Array[String]
+    @later : String
+
+    def init(@expected : String, @arguments : Array[String], @later : String)
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        first = self.measure(project, project.command());
+        test.equal(first.output(), @expected);
+        last = self.measure(project, self.second(project));
+        test.equal(last.output(), @later);
+        self.compare(test, first, last);
+    }
+    def second(project : Project) -> Command {
+        command = project.command();
+        command.args(@arguments);
+        return command;
+    } ~> all_alias
+
+    abstract def compare(test : Test, first : Readings, last : Readings) ~> no_alias
+
+}
+
+class WaitStorage extends Growth {
+    def compare(test : Test, first : Readings, last : Readings) {
+        if first.regions() { test.equal(last.["bucket_bytes"], first.["bucket_bytes"]); }
+    }
+}
+
+class Backups extends Growth {
+    def compare(test : Test, first : Readings, last : Readings) {
+        // Quadrupling handler depth should cost at most five times as many references.
+        if first.regions() { test.at_most(last.["input_refs"], 5 * first.["input_refs"]); }
+    }
+}
+
+class Churn extends Growth {
+    def compare(test : Test, first : Readings, last : Readings) {
+        test.require(last.["job_saves"] > first.["job_saves"], "Expected more suspensions.");
+        if not first.regions() { return; }
+        test.at_most(last.["growth"], first.["growth"]);
+        test.at_most(last.["buckets"], first.["buckets"]);
+    }
+}
+
+class StackReuse extends Growth {
+    def compare(test : Test, first : Readings, last : Readings) {
+        test.require(last.["job_saves"] > first.["job_saves"], "Expected more suspensions.");
+        if first.regions() { test.equal(last.["snapshots"], first.["snapshots"]); }
+    }
+}
+
+class QueueStorage extends Growth {
+
+    def lifetimes() -> bool { return true; }
+
+    def compare(test : Test, first : Readings, last : Readings) {
+        first.switches(test, 5);
+        last.switches(test, 10);
+        test.at_most(first.["snapshots"], 2 as i64);
+        test.equal(last.["snapshots"], first.["snapshots"]);
+        if not first.regions() { return; }
+        test.equal(first.["borrow_records"], 0 as i64);
+        test.equal(last.["buckets"], first.["buckets"]);
+        test.equal(last.["bucket_bytes"], first.["bucket_bytes"]);
+    }
+}

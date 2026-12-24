@@ -1,0 +1,104 @@
+import frames.results.paths;
+import classes.dispatch.selectors;
+import calls.site;
+import calls.members;
+
+class ProjectedCall extends Expr {
+    @receiver : Expr
+    @args : TypedInputs
+    @slot : MethodSlot
+    @frame : ProjectedFrame
+
+    def init(@receiver : Expr, @args : TypedInputs, @slot : MethodSlot, @frame : ProjectedFrame) {}
+    def width() -> i32 { return 0; }
+    def typ() -> ValueType { return @slot.signature().result(); }
+
+    def emit(code : Emitter) -> i32 {
+        raw = Array[i32]{@args.size()};
+        types = Array[i32]{@args.size()};
+        inputs = Array[i32]{@args.size() + 1};
+        inputs.append(0);
+        for arg in @args {
+            value = arg.emit(code);
+            typ = arg.typ();
+            if typ is NamedType { value = receiver_view(code, value, typ.symbol()); }
+            if typ is NamedType { inputs.append(wrapped_value(code, value)); }
+            else { inputs.append(0); }
+            raw.append(value);
+            types.append(arg.descriptor().emit(code));
+        }
+        receiver = receiver_view(code, @receiver.emit(code), @receiver.typ().symbol());
+        inputs.[0] = wrapped_value(code, receiver);
+        descriptors = descriptor_array(code, types);
+        previous = @frame.install(code, inputs);
+        result = CallSite{code, receiver, descriptors}.invoke(@slot, raw, false);
+        restore_output(code, previous);
+        return result;
+    }
+}
+
+
+def projected_method(prefix : Selectors, name : String, arity : i32) -> MethodDecl {
+    module = prefix.module();
+    found : MethodDecl? = nil;
+    member = prefix.declaration().children().[8];
+    while member is Tree and member.label() != "no_methods" {
+        node = member;
+        member = node.children().[0];
+        if node.label() != "method" { continue; }
+        method = MethodDecl{node};
+        if method.is_static() or method.name(module) != name { continue; }
+        if module.parameter_nodes(method.params(), true).size() != arity { continue; }
+        if found is MethodDecl { module.fail(node, "Ambiguous projected method."); }
+        found = method;
+    }
+    if found is MethodDecl { return found; }
+    module.fail(prefix.declaration(), "Missing method '${name}'.");
+}
+
+def projected_call(scope : ModuleReader, site : Tree, rec : Expr, args : Array[Expr]) -> Expr {
+    owner = nominal(scope, site, rec.typ());
+    prefix = scope.selectors(owner);
+    method = projected_method(prefix, scope.name(site.children().[2]), args.size());
+    module = prefix.module();
+    method.check_header(module);
+    params = module.parameters(method.params(), true);
+    values = Array[TypedArgument]{args.size()};
+    for (i, param) in params.enumerate() {
+        typ = args.[i].typ();
+        if typ != param.typ() { scope.fail(site, "Wrong call argument."); }
+        scope.check_visible(site, typ);
+        values.append(TypedArgument{args.[i], scope.descriptor(typ)});
+    }
+    result = module.tree(method.result(), "result").children().[1];
+    typ = nominal(module, result, module.value_type(result));
+    visible = scope.value_type(result);
+    if visible.symbol() != typ.symbol() { scope.fail(result, "Result type is not visible."); }
+    slot = prefix.method_slot(method, params, typ);
+    paths = ResultPaths{scope, typ};
+    inputs = Array[Variable]{params.size() + 1};
+    inputs.append(Variable{"self", 0, owner});
+    inputs.extend(params);
+    term = method.term(module);
+    terms = module.tree(term, "contract").children().[1];
+    list = module.tree(terms, "contract_relations").children().[1];
+    for rel in module.comma_list(list, "one_relation", "more_relations") {
+        bind_projection(module, paths, rel, inputs);
+    }
+    return ProjectedCall{rec, values, slot, paths.frame()};
+}
+
+def bind_projection(module : Declarations, paths : ResultPaths, rel : Syntax, inputs : Locals) {
+    pair = module.tree(rel, "equality").children();
+    left = module.tree(pair.[0], "region_field").children();
+    if module.spelling(left.[0]) != "ret" { module.fail(rel, "Expected a result field."); }
+    field = module.name(left.[2]);
+    right = module.tree(pair.[1], "equal_path").children().[1];
+    name = module.spelling(right);
+    for (i, param) in inputs.enumerate() {
+        if param.name() != name { continue; }
+        paths.bind(field, i, nominal(module, right, param.typ()));
+        return;
+    }
+    module.fail(right, "Expected self or a reference parameter.");
+}

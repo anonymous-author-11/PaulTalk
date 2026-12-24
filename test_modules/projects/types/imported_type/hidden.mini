@@ -1,0 +1,12 @@
+import types;
+no_export Hidden;
+
+class Box[T] {
+    @value : T
+    getter @value
+
+    def init(@value : T)
+
+}
+
+def make() -> Box[Hidden] { return Box{Hidden{}}; }

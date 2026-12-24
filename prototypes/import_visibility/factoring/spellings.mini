@@ -1,0 +1,19 @@
+import catalog;
+
+// Callers own mutable strings. Take a snapshot only when adding a spelling.
+class Spellings {
+    @names : Catalog[String]
+
+    def init() { @names = Catalog{}; }
+
+    def intern(name : String) -> i32 {
+        existing = @names.id(name);
+        if existing is i32 { return existing; }
+        return @names.intern(name.copy());
+    } ~> no_alias
+    def find(name : String) -> i32 {
+        existing = @names.id(name);
+        if existing is i32 { return existing; }
+        return -1;
+    } ~> no_alias
+}

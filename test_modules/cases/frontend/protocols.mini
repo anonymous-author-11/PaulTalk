@@ -1,0 +1,47 @@
+import string, array;
+
+class Named {
+    @text : String
+    getter @text
+
+    def init(@text : String) {}
+
+}
+
+class Marker {}
+
+class Label extends Named, Marker {
+
+    def text() -> String { return @text; }
+
+}
+
+class Key extends Hashable, Equatable[Self] {
+    @code : i32
+    getter @code
+
+    def init(@code : i32) {}
+    def hash() -> i32 { return @code; }
+    def ==(other : Key) -> bool { return @code == other.code(); }
+
+}
+
+class Identity {
+
+    def init() {}
+    def keep[T](value : T) -> T { return value; }
+    def Self.text[T](value : T) -> T where T <: Text { return value; }
+
+}
+
+def put(target : Array[Text], i : i32, value : Text) {
+    if target.[i].byte_length() != 0 { err.raise("Occupied slot: ${i}."); }
+    target.[i] = value;
+} ~> { target$elems holds value }
+
+def show(value : String) { print(value); }
+
+def swapped(left : i32, right : i32) -> i32 {
+    (left, right) = (right, left);
+    return 10 * left + right;
+}

@@ -1,0 +1,29 @@
+import io;
+
+class Named {
+
+    abstract def name() -> String
+
+}
+
+class Person extends Named {
+    @name : String
+
+    def init(@name : String)
+    def name() -> String { return @name; }
+
+}
+
+class Label extends Named {
+    @source : Named
+    forwards @source
+
+    def init(@source : Named)
+
+}
+
+def display(item : Named) { IO.print(item.name()); }
+
+person = Person{"Livia"};
+display(Label{person});
+display(Label{Label{person}});

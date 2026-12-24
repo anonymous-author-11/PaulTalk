@@ -1,0 +1,35 @@
+no_export ioctl, poll, setsockopt, htons;
+
+extern def ioctl(handle : i32, request : i64, value : Buffer[i32]) -> i32
+extern def poll(data : Buffer[i64], count : i32, timeout : i32) -> i32
+extern def setsockopt(
+    h : i32, level : i32, option : i32, value : Buffer[i32], size : u32
+) -> i32
+extern def htons(value : u16) -> u16
+
+def address_family(ipv6 : bool) -> u16 {
+    if ipv6 { return htons(0x1C1E); }
+    return htons(0x1002);
+}
+
+def address_header_kind(header : u16) -> i32 { return (htons(header) as i32) bit_and 0xff; }
+def ipv6_family() -> i32 { return 30; }
+def ipv6_only_option() -> i32 { return 27; }
+def socket_level() -> i32 { return 65535; }
+def socket_error_option() -> i32 { return 0x1007; }
+def socket_pending(code : i32) -> bool { return code == 36; }
+def socket_blocked(code : i32) -> bool { return code == 35; }
+def socket_disconnected(code : i32) -> bool { return code == 32 or code == 53 or code == 54; }
+def socket_send_flags() -> i32 { return 0; }
+
+def socket_nonblock(handle : i32, value : Buffer[i32]) -> i32 {
+    return ioctl(handle, 0x8004667E, value);
+}
+
+def socket_sigpipe(handle : i32, value : Buffer[i32]) -> i32 {
+    return setsockopt(handle, 65535, 0x1022, value, 4);
+}
+
+def poll_native(data : Buffer[i64], count : i32, timeout : i32) -> i32 {
+    return poll(data, count, timeout);
+}

@@ -1,0 +1,7 @@
+import runtime.readings;
+
+class PendingRead extends Measured {
+    def check(test : Test, project : Project) {
+        test.skip("The pending overlapped file read requires Windows.");
+    }
+}

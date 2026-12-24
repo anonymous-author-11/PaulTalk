@@ -1,0 +1,16 @@
+import series;
+
+items = [2, 5, 7];
+part = Series[i32]{items};
+numbers = Numbers{items};
+print(part.lower_bound(4));
+print(numbers.lower_bound(6));
+print(part.get_unchecked(1));
+print(numbers.values().size());
+first = part.map((i : i32) => { i + 1; }).first();
+last = numbers.map((i : i32) => { i + 3; }).last();
+if first is i32 { print(first); }
+if last is i32 { print(last); }
+entries = [Unordered{}];
+print(Series[Unordered]{entries}.size());
+print(Entries{entries}.size());

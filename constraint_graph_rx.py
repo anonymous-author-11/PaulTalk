@@ -356,10 +356,9 @@ def transform_until_stable(G: DiGraph, var_mapping: dict, parameter_names: list)
          then A.foo will be added to the target node if not already present.
        - This ensures parameter attributes propagate through reference chains.
 
-    2. Postfix-Based Successor Merging with Prefix Check
-       - If a node points to two nodes containing X.postfix and Y.postfix (same postfix),
-         they will be merged ONLY IF both X and Y exist in the pointing node.
-       - This prevents spurious merges by verifying prefix coexistence in the parent node.
+    2. Postfix-Based Merging with Prefix Check
+       - X.postfix and Y.postfix are merged when X and Y belong to the same node.
+       - The field may already belong to its parent's node; a self-edge is not required.
 
     Args:
         G: DiGraph representing constraint relationships.
@@ -418,12 +417,11 @@ def transform_until_stable(G: DiGraph, var_mapping: dict, parameter_names: list)
         propagations = []
         for rep_idx, variables in rep_to_vars_map.items():
             params = variables & param_set
-            non_params = variables - param_set
-            if not params or not non_params: continue
-            successor_indices = rep_to_successors_map.get(rep_idx, ())
+            if not params: continue
+            successor_indices = {rep_idx, *rep_to_successors_map.get(rep_idx, ())}
             successors = ((uf[index], var) for index in successor_indices for var in rep_to_vars_map.get(uf[index], ()) if "." in var)
             paths = ((rep, var.rsplit(".", 1)) for rep, var in successors)
-            propagations.extend((rep, f"{param}.{suffix}") for rep, (prefix, suffix) in paths if prefix in non_params for param in params)
+            propagations.extend((rep, f"{param}.{suffix}") for rep, (prefix, suffix) in paths if prefix in variables for param in params)
 
         unmapped = ((rep, var) for rep, var in propagations if var in param_set and var not in current_var_mapping)
         new_vars = {var:rep for rep, var in unmapped}
@@ -438,21 +436,17 @@ def transform_until_stable(G: DiGraph, var_mapping: dict, parameter_names: list)
             existing_rep_idx = uf[node_to_int[existing_rep_node]]
             changes_made += uf.union(existing_rep_idx, succ_rep_idx)
         
-        # --- Rule 2: Postfix-Based Successor Merging with Prefix Check ---
-        # If Node(X, Y) -> Node(X.foo) and Node(X, Y) -> Node(Y.foo), merge the two successor nodes.
-        successor_reps = {rep:{uf[index] for index in indices} for rep, indices in rep_to_successors_map.items()}
-        parent_successors = ((variables, successor_reps.get(rep, ())) for rep, variables in rep_to_vars_map.items())
-        paired_successors = ((variables, combinations(sorted(reps), 2)) for variables, reps in parent_successors)
-        successor_pairs = ((variables, first, second) for variables, pairs in paired_successors for first, second in pairs)
-        for variables_in_parent, b_rep_idx, c_rep_idx in successor_pairs:
-            if uf[b_rep_idx] == uf[c_rep_idx]: continue
-            b_paths = [var.rsplit('.', 1) for var in rep_to_vars_map.get(b_rep_idx, ()) if '.' in var]
-            c_paths = [var.rsplit('.', 1) for var in rep_to_vars_map.get(c_rep_idx, ()) if '.' in var]
-            b_postfixes = {postfix for prefix, postfix in b_paths if prefix in variables_in_parent}
-            c_postfixes = {postfix for prefix, postfix in c_paths if prefix in variables_in_parent}
-            should_merge = not b_postfixes.isdisjoint(c_postfixes)
-            if not should_merge: continue
-            changes_made += uf.union(b_rep_idx, c_rep_idx)
+        # --- Rule 2: Postfix-Based Merging with Prefix Check ---
+        # Include fields in the parent node itself, since equality removes their self-edges.
+        field_regions = {}
+        for name, region in current_var_mapping.items():
+            if "." not in name: continue
+            prefix, postfix = name.rsplit(".", 1)
+            if prefix not in current_var_mapping: continue
+            parent = uf[node_to_int[current_var_mapping[prefix]]]
+            child = uf[node_to_int[region]]
+            previous = field_regions.setdefault((parent, postfix), child)
+            changes_made += uf.union(child, previous)
         
         if changes_made == 0:
             break

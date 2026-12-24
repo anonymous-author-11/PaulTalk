@@ -1,0 +1,10 @@
+class Table[T] {
+    @items : Buffer[T]
+
+    def init(@items : Buffer[T])
+
+    def first() -> T {
+        value = @items.[0];
+        return value;
+    } ~> no_alias
+}

@@ -1,0 +1,4 @@
+import a.box;
+import b.box;
+first : a.box.Box = a.box.Box{1};
+second : b.box.Box = first;

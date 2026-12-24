@@ -1,0 +1,6 @@
+import io, array;
+
+values = [1, 2, 3, 4];
+result = Array[i32]{2};
+result.writer().write_from(values.slice(1, 4), 2);
+IO.print(result.[0] + result.[1]);

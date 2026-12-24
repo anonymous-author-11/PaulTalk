@@ -29,7 +29,7 @@ class SwissTable[K, V] extends HashMap[K, V] {
     @entries_len: i32
     @size: i32
     @hasher: (K) -> i32
-    @eq: (K, K) -> Bool
+    @eq: (K, K) -> bool
 
     getters @size, @entries_len
 
@@ -42,14 +42,14 @@ class SwissTable[K, V] extends HashMap[K, V] {
         return group_width() * 4;
     }
 
-    def init(@hasher: (K) -> i32, @eq: (K, K) -> Bool) {
+    def init(@hasher: (K) -> i32, @eq: (K, K) -> bool) {
         // Minimum capacity must be >= group_width for SIMD loads
         initial_capacity = Self.min_capacity();
         // Allocate extra group for safe SIMD loads near end
         padded_capacity = initial_capacity + group_width();
         
-        @entries = Buffer[Entry[K,V]?].new(padded_capacity);
-        @metadata = Buffer[i8].new(padded_capacity);
+        @entries = Buffer{padded_capacity};
+        @metadata = Buffer{padded_capacity};
         @entries_len = initial_capacity;
         @size = 0;
         for i in initial_capacity..padded_capacity {
@@ -205,8 +205,8 @@ class SwissTable[K, V] extends HashMap[K, V] {
 
         // Allocate with padding for safe SIMD loads
         padded_capacity = new_capacity + group_width();
-        @entries = Buffer[Entry[K,V]?].new(padded_capacity);
-        @metadata = Buffer[i8].new(padded_capacity);
+        @entries = Buffer{padded_capacity};
+        @metadata = Buffer{padded_capacity};
         @entries_len = new_capacity;
         @size = 0;
 
@@ -229,8 +229,8 @@ class SwissTable[K, V] extends HashMap[K, V] {
     def clear() {
         initial_capacity = Self.min_capacity();
         padded_capacity = initial_capacity + group_width();
-        @entries = Buffer[Entry[K,V]?].new(padded_capacity);
-        @metadata = Buffer[i8].new(padded_capacity);
+        @entries = Buffer{padded_capacity};
+        @metadata = Buffer{padded_capacity};
         @entries_len = initial_capacity;
         @size = 0;
 

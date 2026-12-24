@@ -1,0 +1,27 @@
+class Item {
+    @number : i32
+    getter @number
+
+    def init(@number : i32)
+
+}
+
+class Packet {
+    @value : Item
+    @copy : Item
+    @extra : Item
+    @other : Item
+    getter @extra
+
+    def init(@value : Item, @other : Item) {
+        @copy = @value;
+        @extra = @value;
+    } ~> { @copy == @extra == @value }
+}
+
+def read(other : Item) -> i32 {
+    packet = Packet{Item{42}, other};
+    return packet.extra().number();
+}
+
+print(read(Item{1}));

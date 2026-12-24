@@ -1,0 +1,119 @@
+import io.error;
+import io.event_state.{native_alloc, native_free, native_words};
+
+no_export dlsym, strcpy, freeaddrinfo, memcpy, poll, ptalk_errno, atomic_load32, atomic_store32;
+no_export resolution_channel, resolution_notifier, resolution_drain, resolution_epoch;
+
+extern def dlsym(module : i64, name : Buffer[u8]) -> i64
+extern def strcpy(target : i64, source : Buffer[u8]) -> i64 ~> no_alias
+extern def freeaddrinfo(result : i64)
+extern def memcpy(target : Buffer[u16], source : i64, size : i64) -> Buffer[u16]
+    ~> { ret == target }
+extern def ptalk_errno() -> i32
+extern def poll(data : Buffer[i64], count : i64, timeout : i32) -> i32
+extern def atomic_load32(address : i64) -> i64
+extern def atomic_store32(address : i64, value : i64)
+extern def resolution_channel() -> i32
+extern def resolution_notifier() -> i64
+extern def resolution_drain() -> i64
+extern def resolution_epoch() -> i64
+
+// Header: event, result, error, done, observed wake epoch, three libc function addresses.
+// gaicb at 64, addrinfo hints at 128, pointer list at 176, sigevent at 184, strings at 256.
+def resolution_open(host : String, port : i32) -> i64 {
+    submit = dlsym(0, "getaddrinfo_a".c_string());
+    error = dlsym(0, "gai_error".c_string());
+    cancel = dlsym(0, "gai_cancel".c_string());
+    if submit == 0 or error == 0 or cancel == 0 {
+        err.raise("Asynchronous resolution requires glibc getaddrinfo_a support." into IOError);
+    }
+    event = resolution_channel();
+    if event < 0 { err.raise(IOError{"create resolver wake channel", ptalk_errno()}); }
+    name = host.c_string();
+    service_text = "${port}";
+    service = service_text.c_string();
+    name_size = host.byte_length() as i64 + 1;
+    service_size = service_text.byte_length() as i64 + 1;
+    address = native_alloc(256 + name_size + service_size);
+    if address == 0 { err.raise("Could not allocate resolver storage." into IOError); }
+    state = native_words(address);
+    state.[0] = event as i64;
+    state.[4] = resolution_epoch();
+    state.[5] = submit;
+    state.[6] = error;
+    state.[7] = cancel;
+    query = native_words(address + 64);
+    query.[0] = address + 256;
+    query.[1] = address + 256 + name_size;
+    query.[2] = address + 128;
+    strcpy(query.[0], name);
+    strcpy(query.[1], service);
+    atomic_store32(address + 128, 0x400);
+    atomic_store32(address + 136, 1);
+    atomic_store32(address + 140, 6);
+    state.[22] = address + 64;
+    atomic_store32(address + 196, 2); // SIGEV_THREAD. The callback ignores sigev_value.
+    state.[25] = resolution_notifier();
+    start = submit as (i32, Buffer[i64], i32, Buffer[i64]) -> i32 uses ();
+    code = start.call(1, native_words(address + 176), 1, native_words(address + 184));
+    if code == 0 { return address; }
+    // An error can accompany an already queued request; cancel/wait before releasing its inputs.
+    resolution_close(address);
+    err.raise(IOError{"start host resolution", code});
+}
+
+def resolution_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[3] != 0 { return true; }
+    epoch = resolution_drain();
+    if epoch < 0 { err.raise(IOError{"read resolver wake channel", ptalk_errno()}); }
+    state.[4] = epoch;
+    error = state.[6] as (Buffer[i64]) -> i32 uses ();
+    code = error.call(native_words(address + 64));
+    if code == -100 { return false; }
+    state.[1] = native_words(address + 64).[3];
+    state.[2] = code as i64;
+    state.[3] = 1;
+    return true;
+}
+
+def resolution_timeout(address : i64) -> i32 {
+    // Another query may have drained a wake after this query's status was checked.
+    if native_words(address).[4] != resolution_epoch() { return 0; }
+    return 1000;
+}
+
+def resolution_wait(address : i64) {
+    event = native_words(address).[0];
+    data = Buffer[i64]{1};
+    while not resolution_ready(address) {
+        data.[0] = event bit_or ((1 as i64) << 32);
+        if poll(data, 1, resolution_timeout(address)) >= 0 { continue; }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        err.raise(IOError{"wait for host resolution", code});
+    }
+}
+
+def resolution_close(address : i64) {
+    state = native_words(address);
+    if state.[3] == 0 {
+        cancel = state.[7] as (Buffer[i64]) -> i32 uses ();
+        code = cancel.call(native_words(address + 64));
+        if code == -102 { resolution_wait(address); }
+    }
+    result = native_words(address + 64).[3];
+    if result != 0 { freeaddrinfo(result); }
+    native_free(address);
+}
+
+def resolution_next(entry : i64) -> i64 { return native_words(entry).[5]; }
+
+def resolution_copy(entry : i64, target : Buffer[u16]) -> bool {
+    family = atomic_load32(entry + 4);
+    if family != 2 and family != 10 { return false; }
+    size = 16;
+    if family == 10 { size = 28; }
+    memcpy(target, native_words(entry).[3], size as i64);
+    return true;
+}

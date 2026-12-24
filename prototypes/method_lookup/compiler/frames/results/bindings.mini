@@ -1,0 +1,191 @@
+import frames.results.call;
+import frames.inputs.receiver;
+import classes.layout.frame_mapping.input_backing;
+
+// A method returning a receiver region must pass the same cells as both
+// its result and the matching subtree of the receiver's input frame.
+class ReturnCells {
+    @root : RegionGetter
+    @width : RegionWidth
+
+    def init(@root : RegionGetter, @width : RegionWidth) {}
+
+    def table(code : Emitter, ptr : i32, dest : Destination) -> i32 {
+        cell = region_cell(code, @root.load(code, ptr));
+        size = @width.emit(code);
+        output = region_table(code, size);
+        zero = code.next_value();
+        code.out() << "%v${zero} = arith.constant 0 : i64\n";
+        copy_cells(code, output, zero, output_group(code, dest), size);
+        put_cell(code, output, zero, cell);
+        return output;
+    }
+}
+
+class BoundReturn extends ResultFrame {
+    @dest : Destination
+
+    def supplies(path : String) -> Bool { return path.is_empty(); }
+
+}
+
+// A typed receiver region occupies a contiguous part of its input table.
+// A caller that supplied that part chose the destination for every child of T.
+class InputReturn extends ResultFrame {
+    @slot : i32
+    @offset : RegionWidth
+    @width : RegionWidth
+    @fallback : BoundReturn
+
+    def init(@slot : i32, @offset : RegionWidth, @width : RegionWidth, @fallback : BoundReturn) {}
+    def supplies(path : String) -> Bool { return @fallback.supplies(path); }
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        group = input_group(code, @slot);
+        width = @width.emit(code);
+        out = code.out();
+        zero = null_binding(code);
+        id = code.next_value();
+        out << "%present${id} = llvm.icmp \"ne\" %v${group}, %v${zero} : !ptr\n";
+        out << "%zero${id} = arith.constant 0 : i64\n";
+        out << "%stored${id} = arith.cmpi ne, %v${width}, %zero${id} : i64\n";
+        out << "%supplied${id} = arith.andi %present${id}, %stored${id} : i1\n";
+        out << "%v${id} = scf.if %supplied${id} -> (!ptr) {\n";
+        at = @offset.emit(code);
+        slice = code.next_value();
+        out << "%v${slice} = \"mid.region_slice\"(%v${group}, %v${at}) : (!ptr, i64) -> !ptr\n";
+        saved = install_frame(code, slice, cell_table(code, [group]));
+        out << "scf.yield %v${saved} : !ptr\n} else {\n";
+        previous = @fallback.install(code, receiver);
+        out << "scf.yield %v${previous} : !ptr\n}\n";
+        return id;
+    }
+}
+
+class ExpandedReturn extends BoundReturn {
+    @cells : ReturnCells
+    @inputs : ReceiverInputs
+
+    def init(@cells : ReturnCells, @dest : Destination, @inputs : ReceiverInputs) {}
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        ptr = wrapped_value(code, receiver);
+        output = @cells.table(code, ptr, @dest);
+        table = @inputs.table(code, ptr, output, null_binding(code));
+        return install_frame(code, output, cell_table(code, [table]));
+    }
+}
+
+class FixedReturn extends BoundReturn {
+    @root : RegionGetter
+    @count : i32
+    @inputs : FixedInputs
+
+    def init(@dest : Destination, @root : RegionGetter, @count : i32, @inputs : FixedInputs) {}
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        object = wrapped_value(code, receiver);
+        cells = Array[i32]{@count};
+        cells.append(region_cell(code, @root.load(code, object)));
+        if @count > 1 {
+            group = output_group(code, @dest);
+            for i in 1..@count { cells.append(output_cell(code, group, i)); }
+        }
+        inputs = @inputs.from_cells(code, object, cells);
+        return install_frame(code, cell_table(code, cells), cell_table(code, [inputs]));
+    }
+}
+
+class ReturnBinding {
+    @scope : ModuleReader
+    @owner : NamedType
+    @shape : RegionShape
+    @result : ValueType
+    @root : String
+
+    def init(@scope : ModuleReader, @owner : NamedType, @result : ValueType, @root : String) {
+        @shape = @scope.specialization(@owner).shape();
+    }
+    def Self.new(m : ModuleReader, fn : SelectedMember, key : String) -> Self {
+        result = fn.slot().signature().result().region_type();
+        return Self{m, fn.owner(), result, ".${key}"};
+    }
+    def frame(dest : Destination) -> BoundReturn {
+        width = self.width();
+        root = @scope.types().region(@owner, @root.remove_prefix(".").to_string());
+        count = width.constant();
+        if @shape.fixed() and count is i32 {
+            return FixedReturn{dest, root, count, self.fixed_inputs(count)};
+        }
+        aliases = ClassRegions{object_relations(@scope, @owner, "self")};
+        keys = @shape.parts();
+        parts = Array[CellTransfer]{keys.size()};
+        for key in keys { parts.append(self.part(key, aliases)); }
+        size = @scope.types().region_width(@shape, nil);
+        inputs = ExpandedInputs{size, parts, [] of i32};
+        return ExpandedReturn{ReturnCells{root, width}, dest, inputs};
+    }
+    def frame(dest : Destination, slot : i32?, receiver : ValueType) -> ResultFrame {
+        fallback = self.frame(dest);
+        if slot is Nil or receiver is not NamedType { return fallback; }
+        shape = @scope.specialization(receiver).shape();
+        element = shape.parameter(@root);
+        if element is Nil or element != @result { return fallback; }
+        offset = @scope.types().region_width(shape, @root);
+        width = RegionWidth{RegionCount{0, [0]}, [@scope.descriptor(element)]};
+        return InputReturn{slot, offset, width, fallback};
+    }
+    def fixed_inputs(count : i32) -> FixedInputs {
+        keys = @shape.paths();
+        groups = stored_groups(@scope, @owner, keys);
+        children : Indexed[String] = [""];
+        if count > 1 { children = @scope.output_paths(@result); }
+        slots = groups.result_slots(@root, @result, children);
+        cells = Slots[InputBacking]{keys.size()};
+        for (i, key) in keys.enumerate() {
+            if slots.[i] < 0 { cells.append(input_backing(@scope.types(), @owner, key)); }
+            else { cells.append(nil); }
+        }
+        return FixedInputs{slots, cells, [] of i32};
+    }
+    def width() -> RegionWidth {
+        typ = @result;
+        if typ is TypeParameter { return RegionWidth.new(@scope.descriptor(typ)); }
+        if typ is NamedType {
+            shape = @scope.specialization(typ).shape();
+            if shape.fixed() { return self.constant(shape.paths().size()); }
+            return @scope.types().region_width(shape, nil);
+        }
+        size = @scope.stored_regions(typ);
+        if size <= 1 { return self.constant(1); }
+        return self.constant(size);
+    }
+    def constant(n : i32) -> RegionWidth {
+        return RegionWidth{RegionCount{n, [] of i32}, [] of Descriptor};
+    }
+
+    def part(key : String, aliases : ClassRegions) -> CellTransfer {
+        from = self.source(key, aliases);
+        fallback = input_backing(@scope.types(), @owner, key);
+        part = CellTransfer{@scope.types().region_width(@shape, key), from, fallback};
+        element = @shape.parameter(key);
+        if element is ValueType {
+            rooted = @shape.paths().contains(key);
+            part.expand(@scope.descriptor(element), rooted, from is RegionWidth);
+        }
+        return part;
+    }
+    def source(key : String, aliases : ClassRegions) -> RegionWidth? {
+        for alias in aliases.equivalents("self${key}") {
+            path = alias.remove_prefix("self").to_string();
+            if path == @root { return self.constant(0); }
+            if not path.starts_with("${@root}.") { continue; }
+            typ = @result;
+            if typ is not NamedType { continue; }
+            shape = @scope.specialization(typ).shape();
+            suffix = path.remove_prefix(@root).to_string();
+            if shape.parts().contains(suffix) { return @scope.types().region_width(shape, suffix); }
+        }
+        return nil;
+    }
+}

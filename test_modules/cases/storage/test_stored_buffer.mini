@@ -1,0 +1,22 @@
+import array, io;
+
+class Appender {
+    @pages : Array[Buffer[u8]]
+
+    def init(@pages : Array[Buffer[u8]]) {}
+
+    def add() {
+        page = Buffer[u8]{8};
+        page.[0] = 42;
+        @pages.append(page);
+    }
+}
+
+def fill(output : Array[Buffer[u8]]) {
+    appender = Appender{output};
+    appender.add();
+}
+
+pages = Array[Buffer[u8]]{1};
+fill(pages);
+IO.print(pages.[0].[0] as i32);

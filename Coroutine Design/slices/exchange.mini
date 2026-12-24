@@ -1,0 +1,60 @@
+import program_args, time, io;
+
+alias Handle = Buffer[u8];
+alias Words = Buffer[i32];
+alias Args = Buffer[Words];
+alias Handler = (Words, Handle, Words) uses ();
+alias Body = (Handle, Args) uses ();
+
+extern def CreateRegion() -> Handle
+extern def RemoveRegionExact(owner : Handle)
+extern def deferred(owner : Handle, body : Body, args : Args, bytes : i64) -> Handle
+extern def defer_request(owner : Handle, args : Args, bytes : i64) -> Handle
+extern def scoped(owner : Handle, body : Body, args : Args)
+extern def ask(task : Handle, fn : Handler, obj : Words, arg : Words, to : Words, size : i64)
+extern def resume(task : Handle, reply : Words)
+
+def answer(state : Words, next : Handle, reply : Words) uses () {
+    reply.[0] = state.[0] + 1;
+    state.[0] = 10;
+    resume(next, reply);
+    state.[0] = state.[0] + 3;
+} ~> no_alias
+
+def request(task : Handle, args : Args) uses () {
+    (state, reply, result) = (args.[0], args.[1], args.[2]);
+    local = state.[0] + 14;
+    ask(task, answer, state, reply, result, 4);
+    state.[0] = state.[0] + result.[0] + local;
+} ~> no_alias
+
+def measure(count : i32, later : bool, named : bool) {
+    owner = CreateRegion();
+    state = Buffer[i32]{1};
+    reply = Buffer[i32]{1};
+    args = Buffer[Words]{3};
+    args.[0] = state;
+    args.[1] = reply;
+    args.[2] = Buffer[i32]{1};
+    bytes = 3 * sizeof(Words);
+    total = 0 as i64;
+    start = Clock.nanoseconds();
+    i = 0;
+    while i < count {
+        state.[0] = i;
+        if later {
+            if named { resume(defer_request(owner, args, bytes as i64), reply); }
+            else { resume(deferred(owner, request, args, bytes as i64), reply); }
+        } else { scoped(owner, request, args); }
+        total = total + state.[0] as i64;
+        i = i + 1;
+    }
+    elapsed = Clock.nanoseconds() - start;
+    RemoveRegionExact(owner);
+    if total != (count as i64) * ((count + 27) as i64) { err.raise("Lost an update."); }
+    IO.print(elapsed);
+}
+
+args = ProgramArgs{};
+mode = args.[1];
+measure(args.[0] into i32, mode != "scoped", mode == "named");

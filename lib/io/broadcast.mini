@@ -1,0 +1,77 @@
+import notifier, error;
+
+// A condition changed by another coroutine on the same scheduler. There is
+// no OS event to wait for when the calling thread is its only producer.
+class Signal extends Notifier {
+
+    def attach(port : i64) -> bool { return self.ready(); }
+
+    def wait() {
+        if not self.ready() { err.raise("Waiting for a signal requires a scheduler."); }
+    }
+}
+
+// Latest non-nil value. Each subscriber tracks its own position, so a slow
+// consumer cannot block a publisher or build up a queue of obsolete values.
+class Broadcast[T] {
+    @value : T?
+    @version : i64
+    @subscribers : i32
+    @error : Exception?
+    getters @version, @subscribers, @error
+
+    def init() { (@version, @subscribers) = (0, 0); }
+
+    def subscribe() -> Subscription[T] {
+        if @error is Exception { err.raise("Broadcast has ended."); }
+        @subscribers = @subscribers + 1;
+        return Subscription[T]{self, @version};
+    } ~> { ret.source == self }
+    def unsubscribe() {
+        if @subscribers == 0 { err.raise("No subscriber to release."); }
+        @subscribers = @subscribers - 1;
+    }
+    def publish(value : T) {
+        if @error is Exception { err.raise("Broadcast has ended."); }
+        @value = value;
+        @version = @version + 1;
+    } ~> { @value == value }
+    def latest() -> T {
+        failure = @error;
+        if failure is Exception { err.raise(failure); }
+        value = @value;
+        if value is Nil { err.raise("No value has been published."); }
+        return value;
+    } ~> { ret == @value }
+    def fail(error : Exception) {
+        @error = error;
+        @version = @version + 1;
+    } ~> { @error == error }
+}
+
+class Subscription[T] extends Signal {
+    @source : Broadcast[T]
+    @seen : i64
+    @open : bool
+
+    def init(@source : Broadcast[T], @seen : i64) { @open = true; }
+    def ready() -> bool { return not @open or @source.version() != @seen; }
+    def error() -> Exception? { return @source.error(); } ~> { ret == @source.error }
+
+    def skipped() -> i64 {
+        count = @source.version() - @seen;
+        if count == 0 { return 0; }
+        return count - 1;
+    }
+    def receive() -> T {
+        self.await();
+        if not @open { err.raise("Subscription is closed."); }
+        @seen = @source.version();
+        return @source.latest();
+    } ~> { ret == @source.value, sched holds self }
+    def close() {
+        if not @open { return; }
+        @open = false;
+        @source.unsubscribe();
+    }
+}

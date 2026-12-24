@@ -1,0 +1,6 @@
+class Item {
+
+    def init()
+    def value() -> i32 { return 17; }
+
+}

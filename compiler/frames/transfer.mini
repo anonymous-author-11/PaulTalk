@@ -1,0 +1,134 @@
+import frames.access, frames.results.frame, swiss.swiss_map;
+
+class InputBacking {
+    @path : String
+    @storage : StoredRegion
+
+    def init(@path : String, @storage : StoredRegion) {}
+
+    def guarded() -> bool { return @storage.guarded(); }
+
+    def cell(code : Emitter, object : i32, cache : Map[String, i32]) -> i32 {
+        saved = cache.get(@path);
+        if saved is i32 { return saved; }
+        cell = @storage.emit(code, object);
+        cache.[@path] = cell;
+        return cell;
+    }
+}
+
+// An input table can refer to the same field more than once. Read its
+// region handle once while assembling the table for this receiver.
+class InputHandles {
+    @code : Emitter
+    @object : i32
+    @default : i32
+    @handles : Map[String, i32]
+
+    def init(@code : Emitter, @object : i32, @default : i32) { @handles = SwissMap{}; }
+
+    def cell(backing : InputBacking?) -> i32 {
+        if backing is Nil { return @default; }
+        return backing.cell(@code, @object, @handles);
+    }
+}
+
+class FrameCells {
+    @code : Emitter
+    @table : i32
+    @group : i32
+    @zero : i32
+    @handles : InputHandles
+    getters @code, @table, @group, @zero, @handles
+
+    def init(@code : Emitter, @table : i32, object : i32, @group : i32, default : i32) {
+        @zero = null_binding(@code);
+        @handles = InputHandles{@code, object, default};
+    } ~> { @handles.code == @code }
+    def fill(at : i32, cell : i32, size : i32) {
+        out = @code.out();
+        out << "\"mid.region_fill\"(%v${@table}, %v${at}, %v${cell}, %v${size}) ";
+        out << ": (!ptr, i64, !ptr, i64) -> ()\n";
+    }
+}
+
+class CellTransfer {
+    @start : RegionWidth
+    @source : RegionWidth?
+    @backing : InputBacking?
+    @element : Descriptor?
+    @rooted : bool
+    @copy : bool
+
+    def init(@start : RegionWidth, @source : RegionWidth?, @backing : InputBacking?) {
+        @rooted = false;
+        @copy = false;
+    }
+    def expand(element : Descriptor, rooted : bool, copy : bool) {
+        (@element, @rooted, @copy) = (element, rooted, copy);
+    }
+    def write(target : FrameCells) {
+        self.write(target, target.handles().cell(@backing));
+    }
+
+    def copies_group() -> bool { return @copy; }
+
+    def fixed_slot() -> i32? {
+        if @element is Descriptor { return nil; }
+        return @start.constant();
+    }
+    def write(target : FrameCells, fallback : i32) {
+        code = target.code();
+        at = @start.emit(code);
+        source = @source;
+        index = 0;
+        cell = fallback;
+        if source is RegionWidth {
+            index = source.emit(code);
+            if not @copy { cell = input_cell(code, target.group(), index, cell); }
+        }
+        self.store_at(target, at, index, cell);
+    }
+
+    def store(target : FrameCells, index : i32, cell : i32) {
+        self.store_at(target, @start.emit(target.code()), index, cell);
+    }
+    def store_at(target : FrameCells, at : i32, index : i32, cell : i32) {
+        code = target.code();
+        (table, group) = (target.table(), target.group());
+        element = @element;
+        if element is Nil {
+            put_cell(code, table, at, cell);
+            return;
+        }
+        size = code.next_value();
+        descriptor = element.emit(code);
+        out = code.out();
+        out << "%v${size} = \"mid.region_size\"(%v${descriptor}) ";
+        out << "{base = 0 : i64, minimum = 0 : i64}";
+        out << " : (!ptr) -> i64\n";
+        if @rooted { put_cell(code, table, at, cell); }
+        if not @copy {
+            target.fill(at, cell, size);
+            return;
+        }
+        present = code.next_value();
+        slice = code.next_value();
+        out << "%v${present} = llvm.icmp \"ne\" %v${group}, %v${target.zero()} : !ptr\n";
+        out << "scf.if %v${present} {\n";
+        out << "%v${slice} = \"mid.region_slice\"(%v${group}, %v${index}) ";
+        out << ": (!ptr, i64) -> !ptr\n";
+        copy_cells(code, table, at, slice, size);
+        out << "} else {\n";
+        target.fill(at, cell, size);
+        out << "}\n";
+    }
+}
+
+def input_cell(code : Emitter, group : i32, offset : i32, fallback : i32) -> i32 {
+    result = code.next_value();
+    out = code.out();
+    out << "%v${result} = \"mid.region_input_cell\"(%v${group}, %v${offset}, %v${fallback}) ";
+    out << ": (!ptr, i64, !ptr) -> !ptr\n";
+    return result;
+}

@@ -1,0 +1,23 @@
+import array, io;
+
+class Label {
+    @text : String?
+    getter @text
+
+    def init(@text : String?) {}
+
+}
+
+class Labels {
+    @items : Array[Label]
+    getter @items
+
+    def init() { @items = [Label{"root"}]; }
+
+}
+
+first = Labels{};
+second = Labels{}.items().[0].text();
+if second is String { second.append('!'); }
+value = first.items().[0].text();
+if value is String { IO.print(value); }

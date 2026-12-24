@@ -1,0 +1,3 @@
+import pieces;
+
+def index() -> i32 { return marker() + from_core(); }

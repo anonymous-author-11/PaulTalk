@@ -1,0 +1,28 @@
+import file_system;
+import time;
+import program_args;
+import digest.sha256;
+import text.output;
+import syntax.source_file;
+
+def sample(name : String, owned : Bool) -> i64 {
+    start = Clock.nanoseconds();
+    text = "";
+    taking file = File{name, "rb"} {
+        if owned { text = SourceBytes{file}.text(); }
+        else { text = file.read(); }
+    }
+    elapsed = Clock.nanoseconds() - start;
+    out = TextWriter{IO.stdout()};
+    out << SHA256{text.bytes()}.hex() << " ";
+    out.number(text.char_length() as i64) << "\n";
+    return elapsed;
+}
+
+args = ProgramArgs{} into Array;
+paths = FileSystem.read(args.[0]).lines() into Array;
+owned = args.[1] != "stream";
+out = TextWriter{IO.stdout()};
+elapsed = 0 as i64;
+for path in paths { elapsed = elapsed + sample(path.to_string(), owned); }
+out.number(elapsed) << "\n";

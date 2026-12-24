@@ -1,0 +1,361 @@
+import declarations.module, syntax.document.node_id, calls.generic_slot, calls.type_context;
+import frames.results.frame, calls.indirect;
+
+class CallbackInference {
+
+    abstract def literal_signature(arg : CallbackArgument, node : Tree) -> Signature
+
+}
+
+class CallbackArgument extends Expr {
+    @site : Syntax
+    @named : Signature?
+    @stem : String
+    @context : TypeContext?
+    @storage : Destination?
+    @reader : CallbackInference?
+    @inferred : Signature?
+    getters @site, @named, @stem, @context, @storage
+
+    def init(@site : Syntax, @named : Signature?, owner : Signature) {
+        symbol = owner.symbol();
+        head = symbol.slice_bytes(2, symbol.byte_length() - 1);
+        @stem = "${head}_${node_id(@site)}";
+    }
+    def capture(context : TypeContext, storage : Destination) {
+        @context = context;
+        @storage = storage;
+    }
+
+    def read_with(reader : CallbackInference) { @reader = reader; }
+
+    def declaration() -> Signature? {
+        if @named is Signature { return @named; }
+        if @inferred is Signature { return @inferred; }
+        reader = @reader;
+        node = @site;
+        if reader is CallbackInference and node is Tree {
+            @inferred = reader.literal_signature(self, node);
+        }
+        return @inferred;
+    }
+    def types(scope : ModuleReader) -> DeclarationReader {
+        context = @context;
+        if context is TypeContext { return context.reader(scope); }
+        return scope;
+    }
+    
+    def emit(code : Emitter) -> i32 {
+        fn = @named;
+        if fn is Signature { return function_address(code, fn.symbol()); }
+        err.raise("Function literal requires a callback parameter.");
+    }
+
+}
+
+// A symbol address has no storage to trace. CapturedFunction represents
+// a callback that also needs an environment.
+class FunctionAddress extends Expr {
+    @typ : FunctionType
+    @target : String
+    @function : Signature
+    getters @typ, @function
+
+    def init(@typ : FunctionType, @target : String, @function : Signature) {}
+    def width() -> i32 { return 0; }
+
+    def trace(inputs : ValueSources) {}
+    def emit(code : Emitter) -> i32 { return function_address(code, @target); }
+
+}
+
+def function_address(code : Emitter, target : String) -> i32 {
+    pointer = code.next_value();
+    code.out() << "%v${pointer} = llvm.mlir.addressof ${target} : !ptr\n";
+    return function_value(code, pointer);
+}
+
+def function_value(code : Emitter, pointer : i32) -> i32 {
+    result = code.next_value();
+    empty = code.next_value();
+    out = code.out();
+    out << "%v${empty} = llvm.mlir.undef : !llvm.struct<(ptr)>\n";
+    out << "%v${result} = llvm.insertvalue %v${pointer}, %v${empty}[0] : !llvm.struct<(ptr)>\n";
+    return result;
+}
+
+class CapturedFunction extends Result {
+    @typ : FunctionType
+    @entry : String
+    @context : TypeContext
+    @function : Signature
+    getters @typ, @function
+
+    def init(@typ : FunctionType, @entry : String, @context : TypeContext, @function : Signature) {}
+    def width() -> i32 { return 0; }
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        if not @function.needs_environment() { return function_address(code, @entry); }
+        region = destination.region(code);
+        context = @context.emit(code, region);
+        address = code.next_value();
+        pointer = code.next_value();
+        out = code.out();
+        out << "%v${address} = llvm.mlir.addressof " << @entry << " : !ptr\n";
+        out << "%v${pointer} = \"mid.trampoline\"(%v${address}, %v${context}, %v${region}) : ";
+        out << "(!ptr, !ptr, !ptr) -> !ptr\n";
+        return function_value(code, pointer);
+    }
+}
+
+class LiteralSignature extends Signature {
+    @literal : Tree
+    @independent : bool
+    @context : TypeContext?
+    getters @literal, @independent, @context
+
+    def init(@name : String, id : Text, @params : Locals, @result : ValueType, @literal : Tree) {
+        @symbol = "@\"_${@name}_${id}\"";
+        @independent = false;
+    }
+
+    def isolate() { @independent = true; }
+    def capture(context : TypeContext?) { @context = context; }
+    def captures_types() -> bool { return @context is TypeContext; }
+
+    // Type checking sees all enclosing parameters. Only a runtime use needs a closure.
+    def needs_environment() -> bool {
+        context = @context;
+        return context is TypeContext and not context.is_empty();
+    }
+}
+
+// The first reading resolves local names, overloads and handlers exactly as
+// in a normal body. Its statements are discarded once the result type is known.
+class InferredLiteral extends LiteralSignature {
+    @observed : ValueType?
+
+    def observe(typ : ValueType) {
+        before = @observed;
+        if before is Nil  {
+            @observed = typ;
+            return;
+        }
+        if before == typ { return; }
+        if typ is NilType and object_payload(before) {
+            @observed = NullableType{before};
+            return;
+        }
+        if before is NilType and object_payload(typ) {
+            @observed = NullableType{typ};
+            return;
+        }
+        if before is NullableType and (typ is NilType or before.element() == typ) {
+            return;
+        }
+        err.raise("Function literal returns incompatible types.");
+    }
+    def inferred() -> ValueType {
+        typ = @observed;
+        if typ is ValueType { return typ; }
+        return ValueType{0};
+    }
+}
+
+class CallbackAdapter extends Signature {
+    @target : Signature
+    @type : FunctionType
+    regions { @params == @type.inputs, @result == @type.result, @name == @symbol }
+
+    def init(@symbol : String, @target : Signature, @type : FunctionType) {
+        @name = @symbol;
+        @params = @type.inputs();
+        @result = @type.result();
+    }
+    def header(out : TextWriter, external : bool) {
+        inputs = Array[String]{@params.size()};
+        types = Array[String]{@params.size()};
+        out << "func.func " << @symbol << "(";
+        if @target.needs_environment() {
+            out << "%capture: !ptr {llvm.nest}";
+            if not @params.is_empty() { out << ", "; }
+            inputs.append("%capture");
+            types.append("!ptr");
+        }
+        for (i, p) in @params.enumerate() {
+            if i > 0 { out << ", "; }
+            native = p.typ().ir_type();
+            target = @target.params().[i].typ();
+            types.append(target.ir_type());
+            if @type.erased().[i] { native = erased_argument(); }
+            out << "%in${i}: ${native}";
+            arg = "%in${i}";
+            if self.unboxes(i) or p.typ() is NamedType { arg = "%arg${i}"; }
+            if widens(p.typ(), target) { arg = "%wide${i}"; }
+            inputs.append(arg);
+        }
+        ret = @result.ir_type();
+        if @type.erased_result() { ret = erased_argument(); }
+        out << ")";
+        if not @result.is_void() { out << " -> " << ret; }
+        out << " attributes {passthrough = [\"alwaysinline\"]} {\n";
+        for (i, p) in @params.enumerate() {
+            if self.unboxes(i) { narrow_init_arg(out, p.typ(), i); }
+            else { adjust_callback_input(out, p.typ(), i); }
+            target = @target.params().[i].typ();
+            if not widens(p.typ(), target) { continue; }
+            arg = "%in${i}";
+            if self.unboxes(i) { arg = "%arg${i}"; }
+            op = extension(p.typ());
+            out << "%wide${i} = ${op} ${arg} : ${p.typ().ir_type()} to ${target.ir_type()}\n";
+        }
+        if not @result.is_void() { out << "%value = "; }
+        out << "func.call " << @target.symbol() << "(";
+        out.separated(inputs, ", ") << ") : (";
+        out.separated(types, ", ") << ") -> " << @target.result().ir_type() << "\n";
+        emit_callback_return(out, @type, @target.result());
+        out << "}\n";
+    }
+
+    def unboxes(i : i32) -> bool {
+        return @type.erased().[i] and @params.[i].typ() is not TypeParameter;
+    }
+}
+
+def adjust_callback_input(out : TextWriter, typ : ValueType, i : i32) {
+    if typ is not NamedType { return; }
+    write_view(out, "%arg${i}", "%in${i}", receiver_type(), typ.symbol());
+}
+
+def emit_callback_return(out : TextWriter, type : FunctionType, result : ValueType) {
+    if result.is_void() {
+        out << "func.return\n";
+        return;
+    }
+    typ = result.ir_type();
+    if result == type.result() and (not type.erased_result() or result is TypeParameter) {
+        out << "func.return %value : ${typ}\n";
+        return;
+    }
+    wide = erased_argument();
+    out << "%p = \"mid.wrap\"(%value) : (${typ}) -> !ptr\n";
+    slot = "%p";
+    if result is not NamedType {
+        out << "%box = \"mid.box\"(%p) {from_typ = ${typ}, to_typ = ${wide}, ";
+        out << "from_typ_name = \"${result.symbol()}\", to_typ_name = \"any_typ\", ";
+        out << "from_typ_size = ${result.width()} : i32} : (!ptr) -> !ptr\n";
+        slot = "%box";
+    }
+    ret = type.result().ir_type();
+    if type.erased_result() { ret = wide; }
+    out << "%raw = \"mid.unwrap\"(${slot}) : (!ptr) -> ${ret}\n";
+    out << "func.return %raw : ${ret}\n";
+}
+
+def bind_callback(scope : ModuleReader, arg : CallbackArgument, type : FunctionType) -> Expr {
+    (site, stem) = (arg.site(), arg.stem());
+    fn = arg.named();
+    if fn is Nil and site is Tree {
+        parts = site.children();
+        reader = arg.types(scope);
+        params = reader.parameters(parts.[1], false);
+        result = type.result();
+        captured = arg.context();
+        if captured is TypeContext { result = captured.inner().apply(result); }
+        literal = LiteralSignature{"literal", stem, params, result, site};
+        literal.capture(arg.context());
+        if type.independent() { literal.isolate(); }
+        literal.require(scope.handlers(parts.[4]), reader.yield_type(parts.[3]));
+        fn = literal;
+    }
+    if fn is Nil { err.raise("Missing callback body."); }
+    if type.independent() and fn is not LiteralSignature and not fn.independent_inputs() {
+        scope.fail(site, "Callback may retain an input.");
+    }
+    if not type.accepts(fn) { scope.fail(site, "Incompatible callback signature."); }
+    if type.result() is AnyType and fn.result().width() > 0 {
+        scope.require_vtable(fn.result().symbol());
+    }
+    if fn is LiteralSignature { scope.declare_external(fn); }
+    if fn is EffectFunction and not fn.captures_handlers_only() {
+        scope.fail(site, "Callback retains an input through a handler.");
+    }
+    symbol = "@\"_adapter_${stem}\"";
+    scope.declare_external(CallbackAdapter{symbol, fn, type});
+    (context, storage) = (arg.context(), arg.storage());
+    if context is TypeContext and storage is Destination {
+        return PlacedResult{CapturedFunction{type, symbol, context, fn}, storage};
+    }
+    return FunctionAddress{type, symbol, fn};
+}
+
+class NativeAddress extends Expr {
+    @value : Expr
+    @typ : FunctionType
+    getter @typ
+
+    def init(@value : Expr, @typ : FunctionType) {}
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        address = @value.emit(code);
+        raw = code.next_value();
+        empty = code.next_value();
+        result = code.next_value();
+        out = code.out();
+        out << "%v${raw} = llvm.inttoptr %v${address} : i64 to !ptr\n";
+        out << "%v${empty} = llvm.mlir.undef : ${@typ.ir_type()}\n";
+        out << "%v${result} = llvm.insertvalue %v${raw}, %v${empty}[0] : ${@typ.ir_type()}\n";
+        return result;
+    }
+}
+
+class CallbackCall extends Expr {
+    @pointer : Expr
+    @slot : GenericSlot
+    @args : Array[Expr]
+    @destination : Destination?
+    @input : i32?
+
+    def init(@pointer : Expr, @slot : GenericSlot, @args : Array[Expr]) {}
+    def typ() -> ValueType { return @slot.signature().result(); }
+    def width() -> i32 { return @slot.signature().result().width(); }
+    def place(dest : Destination) { @destination = dest; }
+    def uses_output() -> bool { return @destination is CallerResult; }
+    def borrow(index : i32) { @input = index; }
+
+    def emit(code : Emitter) -> i32 {
+        raw = function_pointer(code, @pointer);
+        values = Array[i32]{@args.size()};
+        saved : i32? = nil;
+        backing : i32? = nil;
+        input = @input;
+        for (i, arg) in @args.enumerate() {
+            value = arg.emit(code);
+            values.append(@slot.pack(code, i, value));
+            if input is not i32 or i != input { continue; }
+            ptr = code.spill(value, arg.typ().ir_type());
+            backing = object_region(code, ptr);
+        }
+        abi = @slot.result_ir();
+        dest = @destination;
+        if dest is Destination { saved = install_output(code, output_group(code, dest)); }
+        if backing is i32 { saved = install_output(code, uniform_group(code, backing)); }
+        if saved is Nil and not effective_handlers(@slot.signature().handlers()).is_empty() {
+            saved = forward_continuation(code);
+        }
+        previous = pass_handlers(code, @slot.signature().handlers());
+        value = IndirectCall{@slot, values}.emit(code, raw, abi);
+        restore_handlers(code, previous);
+        if saved is i32 { restore_output(code, saved); }
+        if abi == self.typ().ir_type() { return value; }
+        return @slot.unpack(code, value);
+    }
+}
+
+def function_pointer(code : Emitter, function : Expr) -> i32 {
+    value = function.emit(code);
+    raw = code.next_value();
+    code.out() << "%v${raw} = llvm.extractvalue %v${value}[0] : !llvm.struct<(ptr)>\n";
+    return raw;
+}

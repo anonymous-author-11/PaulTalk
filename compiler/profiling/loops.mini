@@ -1,0 +1,196 @@
+import routines.storage.guards, profiling.survey, profiling.regions;
+
+// Use the lifetime checker's reaching definition. The local holding an
+// element can have the same lifetime as the collection without owning it.
+class LoopAdvice {
+    @plan : Destinations
+    @calls : Array[LoopCall]
+    @survey : Survey?
+    @observer : LoopObserver?
+
+    def init(@plan : Destinations, profile : RegionProfile) {
+        @calls = [];
+        @observer = profile.observer();
+        if @observer is Nil { @survey = Survey{@plan.reader()}; }
+    } ~> all_alias
+
+    def loop(loop : LoopSite) {
+        if @survey is Nil { return; }
+        for step in loop.body().steps() {
+            if step is not CompactSite { continue; }
+            reader = @plan.reader();
+            line = reader.location(loop.site()).line();
+            key = "${reader.source().name()}\t${step.target().name()}@${line}";
+            step.action().label(reader.module(), key);
+        }
+    }
+    // Inspect only resolved calls that stand on their own. Testing an edit
+    // after a call inside a larger expression would change its meaning.
+    def statement(value : Expr, definitions : Definitions) {
+        observer = @observer;
+        if observer is Nil { return; }
+        inputs = LocalInputs{@plan, definitions, observer};
+        inputs.inspect(value.underlying());
+    }
+    def call(receiver : Expr, id : i32, at : Syntax) {
+        site = @plan.site();
+        if site is Nil or id < 0 { return; }
+        loop = site.repeated();
+        if loop is Nil { return; }
+        if receiver is Receiver or receiver is Field {
+            self.record(loop, at, ObjectSlot{}, nil);
+            return;
+        }
+        if receiver is not Variable or receiver is LoopLocal { return; }
+        if id == 0 and receiver is Parameter { self.record(loop, at, ObjectSlot{receiver}, nil); }
+        item = @plan.definition(receiver, id);
+        if item is Nil { return; }
+        origin = item.site();
+        if origin.statement().start() >= loop.statement().start() { return; }
+        if not origin.contains(loop.statement()) { return; }
+        self.record(loop, at, ObjectSlot{receiver}, item);
+    }
+    def record(site : AllocationSite, at : Syntax, slot : ObjectSlot, origin : Allocation?) {
+        loop = site.operation();
+        if loop is not LoopSite or loop.body().exits() { return; }
+        name = slot.name();
+        for call in @calls { if call.matches(loop, name) { return; } }
+        for step in loop.body().steps() {
+            if step is CompactSite and step.target().name() == name { return; }
+        }
+        reader = @plan.reader();
+        @calls.append(LoopCall{site, slot, reader.location(at), origin});
+    }
+    def binding(local : Variable, id : i32) {
+        survey = @survey;
+        site = @plan.site();
+        if survey is Nil or site is Nil { return; }
+        item = @plan.definition(local, id);
+        if item is Nil or item.site().index() != site.index() { return; }
+        if item.site().statement().start() != site.statement().start() { return; }
+        survey.binding(local, item);
+    }
+    def report(scoped : Array[ScopedUse]?) {
+        survey = @survey;
+        if survey is Nil and @calls.is_empty() { return; }
+        paths = @plan.graph().dependencies();
+        if survey is Survey { survey.owners(paths); }
+        if @calls.is_empty() { return; }
+        observer = @observer;
+        for call in @calls {
+            if observer is LoopObserver { call.explain(observer, @plan.reader()); }
+            local = call.candidate(paths, scoped, observer);
+            if survey is Survey { call.measure(survey, local); }
+            if local and observer is LoopObserver { call.report(observer); }
+        }
+    } ~> all_alias
+}
+
+class LoopCall {
+    @site : AllocationSite
+    @slot : ObjectSlot
+    @call : Location
+    @origin : Allocation?
+
+    def init(@site : AllocationSite, @slot : ObjectSlot, @call : Location, @origin : Allocation?) {}
+
+    def matches(loop : LoopSite, name : String) -> bool {
+        return @site.statement().start() == loop.site().start() and @slot.name() == name;
+    }
+    def candidate(paths : Reachability, scoped : Array[ScopedUse]?, out : LoopObserver?) -> bool {
+        origin = @origin;
+        if origin is Nil { return false; }
+        id = origin.id();
+        if retains_region(paths, 0, id) { return false; }
+        if not self.iterating(scoped, paths, id) { return true; }
+        if out is LoopObserver { out.active(@call, @slot.name()); }
+        return false;
+    }
+    def iterating(scoped : Array[ScopedUse]?, paths : Reachability, id : i32) -> bool {
+        if scoped is Nil { return false; }
+        for use in scoped {
+            if not use.iterating(@site.statement().end() - 1) { continue; }
+            if retains_region(paths, use.id(), id) { return true; }
+        }
+        return false;
+    }
+    def key() -> String {
+        line = @call.source().line_number(@site.statement().start());
+        return "${@slot.name()}@${line}";
+    }
+    def measure(survey : Survey, local : bool) {
+        label = @slot.name();
+        if local { label = self.key(); }
+        survey.measure(@site, @slot, label);
+    }
+    def explain(out : LoopObserver, reader : RoutineReader) {
+        if @origin is Allocation { return; }
+        out.borrowed(reader.signature(), reader.location(@site.statement()), @slot.name());
+    }
+    // A local is a possibility. Only checking the edited routine can prove
+    // that all references can be updated at the proposed statement.
+    def report(out : LoopObserver) {
+        origin = @origin;
+        if origin is Nil { return; }
+        line = @call.source().line_number(origin.site().statement().start());
+        out.candidate(self.key(), line, @site.statement().end() - 1);
+    }
+}
+
+class LocalInputs {
+    @plan : Destinations
+    @definitions : Definitions
+    @observer : LoopObserver
+
+    def init(@plan : Destinations, @definitions : Definitions, @observer : LoopObserver) {}
+
+    def inspect(value : Expr) {
+        if value is DirectCall { self.arguments(value.callee(), value.arguments()); }
+        if value is not MethodCall { return; }
+        use = value.invocation();
+        if use is Nil { return; }
+        target = self.declaration(use);
+        if target is Nil { return; }
+        self.observe(target, "self", use.receiver());
+        self.arguments(target, use.call().arguments());
+    }
+    // A dispatch slot may carry a synthetic signature. Match the selected
+    // source declaration in this module, including its declaring class.
+    def declaration(use : Invocation) -> Signature? {
+        methods = use.call().methods();
+        if methods.size() != 1 { return nil; }
+        method = methods.[0];
+        owner = use.owner();
+        view = method.declaration();
+        if view is ClassScope { owner = view.typ(); }
+        cls = @plan.reader().module().local_class(owner.name());
+        if cls is Nil or cls.typ().symbol() != owner.symbol() { return nil; }
+        // Left-recursive member lists share a start offset.
+        end = method.source().end();
+        for (i, member) in cls.members().enumerate() {
+            if member.end() == end { return cls.methods().[i]; }
+        }
+        return nil;
+    }
+    def arguments(target : Signature, values : Array[Expr]) {
+        if target.params().size() != values.size() { return; }
+        for (i, value) in values.enumerate() {
+            self.observe(target, target.params().[i].name(), value);
+        }
+    }
+    def observe(target : Signature, name : String, value : Expr) {
+        local = value.underlying();
+        if local is not Variable or local is LoopLocal { return; }
+        item = @plan.definition(local, @definitions.at(local.slot()));
+        if item is Nil { return; }
+        current = @plan.site();
+        if current is Nil or current.operation() is not Discard { return; }
+        call = current.statement();
+        if not item.site().contains(call) { return; }
+        reader = @plan.reader();
+        definition = reader.location(item.site().statement());
+        caller = reader.signature().name();
+        use = LocalUse{caller, local.name(), definition, reader.location(call)};
+        @observer.caller(target, name, use);
+    }
+}

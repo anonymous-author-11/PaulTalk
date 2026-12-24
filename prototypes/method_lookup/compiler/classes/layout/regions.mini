@@ -1,0 +1,618 @@
+import classes.scope;
+import swiss.swiss_set;
+import classes.layout.names;
+
+alias Paths = Indexed[String];
+
+class FieldLayout {
+    @imports : Imports
+    @declarations : Map[i32, RegionDeclaration]
+    @paths : Set[i32]
+    @names : FrameNames
+    @active : Map[i32, Array[NamedType]]
+    @parameters : RegionParameters?
+    @ambiguous : Bool
+    @typed_inputs : Bool
+    @input_paths : Array[String]?
+    getters @parameters, @ambiguous, @typed_inputs, @input_paths
+
+    def init(@imports : Imports) {
+        @declarations = SwissMap{};
+        @paths = SwissSet{};
+        @names = FrameNames{};
+        @active = SwissMap{};
+        @ambiguous = false;
+        @typed_inputs = false;
+    }
+    def count(typ : NamedType) -> i32 {
+        @paths.clear();
+        @active.clear();
+        @parameters = nil;
+        @ambiguous = false;
+        @typed_inputs = false;
+        @input_paths = nil;
+        self.object(layout_owner(typ), 0);
+        return @paths.size();
+    }
+    def names(typ : NamedType) -> Array[String] {
+        self.count(typ);
+        return @names.ordered(@paths);
+    }
+    def shape(typ : NamedType) -> RegionShape {
+        paths = self.names(typ);
+        return RegionShape{paths, self};
+    }
+
+    def object(typ : NamedType, path : i32) {
+        @paths.insert(path);
+        id = @imports.number(typ);
+        parents = @active.get_or_insert_with(id, (key : i32) => { [] of NamedType; });
+        for parent in parents { if not contains_argument(parent, typ) { return; } }
+        parents.append(typ);
+        decl = self.declaration(typ);
+        decl.apply(typ).expand(self, path, decl);
+        parents.pop();
+    }
+    def declaration(typ : NamedType) -> RegionDeclaration {
+        id = @imports.number(typ);
+        known = @declarations.get(id);
+        if known is RegionDeclaration { return known; }
+        module = class_source(@imports, typ);
+        cls = module.class_node(typ.name());
+        if cls is Nil { err.raise("Missing field declaration for '${typ.symbol()}'."); }
+        decl = RegionDeclaration{module, cls};
+        @declarations.[id] = decl;
+        return decl;
+    }
+
+    def child(path : i32, name : String) -> i32 { return @names.child(path, name); }
+    def include(path : i32) { @paths.insert(path); }
+
+    def projections(typ : ValueType, names : Array[String], path : i32) {
+        if not typ.is_void() and not typ.is_value() { @typed_inputs = true; }
+        payload = typ;
+        if typ is NullableType { payload = typ.element(); }
+        input = payload is TypeParameter or payload is BufferType or reference_result(payload);
+        if input { self.add_inputs(path, names); }
+        for name in names {
+            child = @names.child(path, name);
+            self.expand(typ, child);
+            @paths.insert(child);
+        }
+    }
+    def add_inputs(path : i32, names : Array[String]) {
+        inputs = @input_paths;
+        if inputs is Nil { inputs = Array[String]{names.size()}; }
+        if path == 0 { inputs.extend(names); }
+        else {
+            prefix = @names.name(path).remove_prefix(".");
+            for name in names { inputs.append("${prefix}.${name}"); }
+        }
+        @input_paths = inputs;
+    }
+    def expand(typ : ValueType, path : i32) {
+        if typ is NullableType { typ = typ.element(); }
+        if typ is TypeParameter { self.parameter(path, typ); }
+        if typ is BufferType { @paths.insert(path); }
+        if typ is CoroutineType { self.coroutine_paths(typ, path); }
+        if typ is CoroType {
+            @paths.insert(path);
+            input = typ.input_type();
+            if input is ValueType { self.expand(input, @names.child(path, "$input")); }
+        }
+        if typ is NamedType { self.object(typ, path); }
+        if typ is UnionType { self.union_paths(typ, path); }
+    }
+    def coroutine_paths(typ : CoroutineType, path : i32) {
+        saved = @paths;
+        parameters = @parameters;
+        @paths = SwissSet{};
+        @parameters = nil;
+        self.expand(typ.result(), 0);
+        if @parameters is RegionParameters {
+            err.raise("The coroutine result has a dynamic region count.");
+        }
+        count = @paths.size();
+        @parameters = parameters;
+        @paths = saved;
+        @paths.insert(path);
+        for i in 0..count { @paths.insert(@names.child(path, "$ret${i}")); }
+    }
+    def parameter(path : i32, typ : TypeParameter) {
+        terms = @parameters;
+        if terms is Nil { terms = SwissMap[String, TypeParameter]{}; }
+        key = @names.name(path);
+        prior = terms.get(key);
+        if prior is TypeParameter and prior != typ { @ambiguous = true; }
+        terms.[key] = typ;
+        @parameters = terms;
+    }
+    def union_paths(typ : UnionType, path : i32) {
+        saved = @paths;
+        @paths = SwissSet{};
+        self.expand(typ.left(), path);
+        left = @paths;
+        @paths = SwissSet{};
+        self.expand(typ.right(), path);
+        right = @paths;
+        @paths = saved;
+        if @parameters is RegionParameters { @ambiguous = true; }
+        // A type parameter expands to the union's public return frame.
+        if typ is UnionTypeArgument {
+            for part in left { if right.contains(part) { @paths.insert(part); } }
+            return;
+        }
+        // A field declared as a union reserves space for either variant's fields.
+        @paths.insert(left);
+        @paths.insert(right);
+    }
+    def check_path(view : ClassScope, site : Tree, relative : String, root : i32) {
+        path = @names.follow(root, relative);
+        if @paths.contains(path) { return; }
+        parameters = @parameters;
+        key = @names.name(path);
+        if parameters is RegionParameters and parameters.has_key(key) { return; }
+        if self.declares_region(view.typ(), relative) { @paths.insert(path); }
+        else { view.fail(site, "No declared region at '${@names.spelling(path)}'."); }
+    }
+    def declares_region(owner : NamedType, relative : String) -> Bool {
+        names = [] of String;
+        for part in relative.split(".") {
+            if part.byte_length() > 0 { names.append(part.to_string()); }
+        }
+        return self.declares_path(owner, names, 0);
+    }
+    def declares_path(owner : NamedType, names : Array[String], index : i32) -> Bool {
+        if index >= names.size() { return false; }
+        layout = self.declaration(owner).apply(owner);
+        for field in layout.fields() {
+            if field.name() != names.[index] { continue; }
+            typ = field.type();
+            if index + 1 == names.size() { return typ is Nil or not typ.is_value(); }
+            if typ is Nil { typ = region_element(layout.scope(), field.site()); }
+            if typ is not NamedType { return false; }
+            return self.declares_path(typ, names, index + 1);
+        }
+        for parent in layout.parents() {
+            if self.declares_path(parent, names, index) { return true; }
+        }
+        return false;
+    }
+}
+
+class RegionShape {
+    @paths : Array[String]
+    @parameters : RegionParameters?
+    @ambiguous : Bool
+    @typed_inputs : Bool
+    @input_paths : Array[String]?
+    @projectable : Bool?
+    @positions : Map[String, i32]?
+    @parts : Array[String]?
+    getters @paths, @parameters, @ambiguous, @typed_inputs, @input_paths, @projectable
+    setter @projectable
+
+    def init() {
+        @paths = [""];
+        @ambiguous = false;
+        @typed_inputs = false;
+    }
+    def init(@paths : Array[String], layout : FieldLayout) {
+        (@parameters, @ambiguous) = (layout.parameters(), layout.ambiguous());
+        (@typed_inputs, @input_paths) = (layout.typed_inputs(), layout.input_paths());
+    } ~> { @parameters == layout.parameters, @input_paths == layout.input_paths }
+
+    def receiver_inputs() -> Bool { return @input_paths is Array[String]; }
+
+    def fixed() -> Bool { return @parameters is Nil; }
+
+    def parts() -> Array[String] {
+        params = @parameters;
+        if params is Nil { return @paths; }
+        saved = @parts;
+        if saved is Array[String] { return saved; }
+        keys = @paths.copy();
+        for key in params.keys() { if not keys.contains(key) { keys.append(key); } }
+        keys.sort();
+        @parts = keys;
+        return keys;
+    }
+    def parameter(path : String) -> ValueType? {
+        params = @parameters;
+        if params is Nil { return nil; }
+        return params.get(path);
+    }
+
+    def expands(path : String) -> Bool {
+        params = @parameters;
+        if params is Nil { return false; }
+        prefix = "${path}.";
+        for key in params.keys() { if key == path or key.starts_with(prefix) { return true; } }
+        return false;
+    }
+    def offset(path : String) -> i32 {
+        positions = @positions;
+        if positions is Nil {
+            positions = SwissMap[String, i32]{};
+            for (i, key) in @paths.enumerate() { positions.get_or_insert(key, i); }
+            @positions = positions;
+        }
+        index = positions.get(path);
+        if index is i32 { return index; }
+        params = @parameters;
+        if params is Nil or not params.has_key(path) { err.raise("Unknown region '${path}'."); }
+        // A field of type T contributes zero fixed slots when T may be a scalar.
+        for (i, next) in @paths.enumerate() { if next > path { return i; } }
+        return @paths.size();
+    }
+    def width(formals : Indexed[ValueType], before : String?) -> RegionCount {
+        return self.width(formals, before, nil);
+    }
+    def width(formals : Indexed[ValueType], before : String?, start : String?) -> RegionCount {
+        if @ambiguous { err.raise("Conflicting symbolic result regions."); }
+        fixed = @paths.size();
+        if before is String { fixed = self.offset(before); }
+        if start is String { fixed = fixed - self.offset(start); }
+        fields = [] of i32;
+        width = RegionCount{fixed, fields};
+        params = @parameters;
+        if params is Nil { return width; }
+        for path in params.keys() {
+            if before is String and path.compare(before) >= 0 { continue; }
+            if start is String and path.compare(start) < 0 { continue; }
+            i = formal_index(formals, params.[path]);
+            if @paths.contains(path) { width.rooted(i); }
+            else { fields.append(i); }
+        }
+        return width;
+    }
+    def parameters_before(path : String) -> Array[ValueType] {
+        params = @parameters;
+        if params is Nil { return [] of ValueType; }
+        types = Array[ValueType]{params.size()};
+        for name in params.keys() {
+            if name.compare(path) >= 0 { continue; }
+            p = params.[name];
+            if not types.contains(p) { types.append(p); }
+        }
+        return types;
+    }
+
+    def matches(other : RegionShape) -> Bool {
+        if @ambiguous or other.ambiguous() { return false; }
+        if @paths != other.paths() { return false; }
+        return self.same_parameters(other, nil);
+    }
+    def input_end() -> i32 {
+        end = 0;
+        for (i, path) in @paths.enumerate() { if path.contains(".$") { end = i + 1; } }
+        return end;
+    }
+    def matches_inputs(other : RegionShape) -> Bool {
+        if @ambiguous or other.ambiguous() { return false; }
+        end = self.input_end();
+        if end != other.input_end() { return false; }
+        if end == 0 { return true; }
+        for i in 0..end { if @paths.[i] != other.paths().[i] { return false; } }
+        path = @paths.[end - 1];
+        return self.same_parameters(other, path) and other.same_parameters(self, path);
+    }
+    def same_parameters(other : RegionShape, end : String?) -> Bool {
+        left = @parameters;
+        right = other.parameters();
+        if left is Nil { return end is String or right is Nil; }
+        if end is Nil and (right is Nil or left.size() != right.size()) { return false; }
+        for key in left.keys() {
+            if end is String and key.compare(end) > 0 { continue; }
+            if right is Nil { return false; }
+            param = right.get(key);
+            if param is Nil or left.[key] != param { return false; }
+        }
+        return true;
+    }
+
+}
+
+alias RegionParameters = Map[String, TypeParameter];
+
+// A field contributes its root and the addressable region paths beneath it.
+// Distinct names still occupy distinct frame slots when they name the same region.
+def formal_index(types : Indexed[ValueType], t : ValueType) -> i32 {
+    for (i, p) in types.enumerate() { if p == t { return i; } }
+    err.raise("Missing argument for symbolic region width.");
+}
+
+// Result contracts and parent declarations are independent of the applied type
+// and of the path through which a class is reached.
+alias Projections = Array[Pair[Syntax, Array[String]]];
+
+alias LayoutMembers = Array[LayoutMember];
+
+class LayoutMember {
+
+    abstract def expand(layout : FieldLayout, path : i32)
+
+}
+
+class LayoutField extends LayoutMember {
+    @name : String
+    @site : Syntax
+    @type : ValueType?
+    getters @name, @site, @type
+
+    def init(@name : String, @site : Syntax, @type : ValueType?) {}
+
+    def expand(layout : FieldLayout, path : i32) {
+        child = layout.child(path, @name);
+        typ = @type;
+        if typ is ValueType { layout.expand(typ, child); }
+        else { layout.include(child); }
+    }
+}
+
+class LayoutProjection extends LayoutMember {
+    @type : ValueType
+    @names : Array[String]
+
+    def init(@type : ValueType, @names : Array[String]) {}
+    def expand(layout : FieldLayout, path : i32) { layout.projections(@type, @names, path); }
+
+}
+
+class DeclaredPath extends LayoutMember {
+    @scope : ClassScope
+    @site : Tree
+    @name : String
+
+    def init(@scope : ClassScope, @site : Tree, @name : String) {}
+    def expand(layout : FieldLayout, path : i32) { layout.check_path(@scope, @site, @name, path); }
+
+}
+
+// Record the successful declaration walk in its original order. Expanding a
+// nested object still consults the currently active classes on every use.
+class LayoutWalk {
+    @layout : FieldLayout
+    @path : i32
+    @seen : Set[String]
+    @members : LayoutMembers
+    getter @members
+
+    def init(@layout : FieldLayout, @path : i32) {
+        @seen = SwissSet{};
+        @members = [];
+    }
+    def inherit(typ : NamedType) {
+        if not @seen.insert(typ.symbol()) { return; }
+        decl = @layout.declaration(typ);
+        self.read(decl, decl.apply(typ));
+    }
+    def root(decl : RegionDeclaration, applied : AppliedRegions) {
+        @seen.insert(applied.scope().typ().symbol());
+        self.read(decl, applied);
+    }
+    def read(decl : RegionDeclaration, applied : AppliedRegions) {
+        for (i, result) in decl.results().enumerate() {
+            self.visit(LayoutProjection{applied.projections().[i], result.second()});
+        }
+        for field in applied.fields() {
+            name = field.name();
+            duplicate = name.starts_with("@") and not @seen.insert(name);
+            if duplicate { applied.scope().fail(field.site(), "Unsupported field refinement."); }
+            self.visit(field);
+        }
+        for parent in applied.parents() { self.inherit(parent); }
+        for (site, name) in decl.paths() { self.visit(DeclaredPath{applied.scope(), site, name}); }
+    }
+    def visit(member : LayoutMember) {
+        member.expand(@layout, @path);
+        @members.append(member);
+    }
+}
+
+class AppliedRegions {
+    @scope : ClassScope
+    @projections : Array[ValueType]
+    @fields : Array[LayoutField]
+    @parents : Array[NamedType]
+    @members : LayoutMembers?
+    getters @scope, @fields, @parents, @projections
+
+    def init(@scope : ClassScope) {
+        @projections = [];
+        @fields = [];
+        @parents = [];
+    }
+    def expand(layout : FieldLayout, path : i32, decl : RegionDeclaration) {
+        members = @members;
+        if members is LayoutMembers {
+            for member in members { member.expand(layout, path); }
+            return;
+        }
+        walk = LayoutWalk{layout, path};
+        walk.root(decl, self);
+        @members = walk.members();
+    }
+    def read(decl : RegionDeclaration) {
+        for p in decl.results() {
+            node = @scope.inner(@scope.tree(p.first(), "result").children().[1]);
+            if node is Tree and node.label() == "nullable" { node = node.children().[0]; }
+            @projections.append(@scope.value_type(node));
+        }
+        fields = decl.node().children().[6];
+        while fields is Tree and fields.label() != "no_fields" {
+            parts = fields.children();
+            name = @scope.spelling(parts.[1]);
+            if fields.label() == "region" { @fields.append(LayoutField{name, fields, nil}); }
+            else { @fields.append(self.physical(name, parts.[3])); }
+            fields = parts.[0];
+        }
+        for node in decl.parents() {
+            @parents.append(nominal(@scope, node, @scope.value_type(node)));
+        }
+    }
+    def physical(name : String, node : Syntax) -> LayoutField {
+        node = @scope.inner(node);
+        if node is Tree and node.label() == "nullable" { node = node.children().[0]; }
+        if node is Tree and node.label() == "function_type" { return LayoutField{name, node, nil}; }
+        if node is Tree and node.label() == "generic_type" {
+            if @scope.name(node.children().[0]) == "Buffer" { return LayoutField{name, node, nil}; }
+        }
+        return LayoutField{name, node, @scope.value_type(node)};
+    }
+}
+
+class RegionDeclaration {
+    @module : Declarations
+    @node : Tree
+    @parents : Array[Syntax]
+    @results : Projections
+    @applications : Array[AppliedRegions]
+    @paths : Array[Pair[Tree, String]]
+    getters @module, @node, @parents, @results, @paths
+
+    def init(@module : Declarations, @node : Tree, @parents : Nodes, @results : Projections) {
+        @applications = [];
+        @paths = [];
+    }
+    def read_paths(node : Syntax) {
+        pending = [node];
+        while not pending.is_empty() {
+            item = pending.pop();
+            if item is not Tree { continue; }
+            label = item.label();
+            field = label == "region_field" or label == "region_at_field";
+            path = field or label == "region_virtual";
+            if path { @paths.append(Pair{item, region_path(@module, item)}); }
+            else { pending.extend(item.children().reversed()); }
+        }
+    }
+
+    def Self.new(module : Declarations, node : Tree) -> Self {
+        results = [] of Pair[Syntax, Array[String]];
+        member = node.children().[8];
+        while member is Tree and member.label() != "no_methods" {
+            entry = member;
+            member = member.children().[0];
+            if entry.label() != "method" { continue; }
+            method = MethodDecl{entry};
+            names = [] of String;
+            result_regions(module, method.contract(), names);
+            if not names.is_empty() { results.append(Pair{method.result(), names}); }
+        }
+        declaration = Self{module, node, parent_types(module, node), results};
+        declaration.read_paths(node.children().[7]);
+        return declaration;
+    }
+    def apply(typ : NamedType) -> AppliedRegions {
+        // A substituted union and a written union have different frame expansions.
+        reusable = not has_union_argument(typ);
+        if reusable {
+            for prior in @applications { if prior.scope().typ().same_shape(typ) { return prior; } }
+        }
+        applied = AppliedRegions{ClassScope{@module, @node, typ}};
+        applied.read(self);
+        if reusable { @applications.append(applied); }
+        return applied;
+    }
+}
+
+def region_element(scope : ClassScope, site : Syntax) -> ValueType? {
+    if site is not Tree or site.label() != "region" { return nil; }
+    decl = scope.inner(site.children().[3]);
+    if decl is not Tree or decl.label() != "generic_type" { return nil; }
+    return scope.value_type(type_arguments(scope, decl).[0]);
+}
+
+// Preserve where substitution occurred while traversing applied parent and
+// field types. A separately declared union with the same members stays distinct.
+class UnionTypeArgument extends UnionType {}
+
+def layout_owner(typ : NamedType) -> NamedType {
+    if typ is not AppliedType or not has_union_argument(typ) { return typ; }
+    args = Array[ValueType]{typ.arguments().size()};
+    for arg in typ.arguments() { args.append(layout_argument(arg)); }
+    return bound_application(typ, args);
+}
+
+def has_union_argument(typ : ValueType) -> Bool {
+    if typ is UnionType { return true; }
+    if typ is NullableType { return has_union_argument(typ.element()); }
+    if typ is AppliedType {
+        for arg in typ.arguments() { if has_union_argument(arg) { return true; } }
+    }
+    return false;
+}
+
+def layout_argument(typ : ValueType) -> ValueType {
+    if typ is UnionType { return UnionTypeArgument{typ.left(), typ.right()}; }
+    if typ is NamedType { return layout_owner(typ); }
+    if typ is NullableType { return NullableType{layout_argument(typ.element())}; }
+    return typ;
+}
+
+def contains_argument(typ : ValueType, other : NamedType) -> Bool {
+    if typ is NullableType {
+        value = typ.element();
+        return value == other or contains_argument(value, other);
+    }
+    if typ is not AppliedType { return false; }
+    for arg in typ.arguments() {
+        if arg == other or contains_argument(arg, other) { return true; }
+    }
+    return false;
+}
+
+def region_path(module : Declarations, node : Syntax) -> String {
+    term = module.inner(node);
+    if term is Token {
+        name = term.text().to_string();
+        if name == "self" { return ""; }
+        return ".${name}";
+    }
+    if term is Tree {
+        parts = term.children();
+        path = region_path(module, parts.[0]);
+        name = module.spelling(parts.[-1]);
+        if term.label() == "region_field" { return "${path}.@${name}"; }
+        return "${path}.${name}";
+    }
+    module.fail(node, "Expected a region path.");
+}
+
+// Equating a returned object to a virtual region can add its child paths to
+// the receiver. Inspect only contracts; no method body participates in layout.
+def result_regions(module : Declarations, node : Syntax, regions : Array[String]) {
+    if node is not Tree { return; }
+    if node.label() == "equality" {
+        paths = [node.children().[0]];
+        right = node.children().[1];
+        while right is Tree {
+            paths.append(right.children().[-1]);
+            if right.label() == "equal_path" { break; }
+            right = right.children().[0];
+        }
+        matches = false;
+        for path in paths {
+            root = module.inner(path);
+            if root is Token and root.text() == "ret" { matches = true; }
+        }
+        if not matches { return; }
+        for path in paths {
+            if not names_region(module, path) { continue; }
+            root = module.inner(path);
+            if root is not Token { module.fail(path, "Nested return projection is unsupported."); }
+            regions.append(module.spelling(path));
+        }
+        return;
+    }
+    for child in node.children() { result_regions(module, child, regions); }
+}
+
+def names_region(module : Declarations, path : Syntax) -> Bool {
+    if path is Token { return module.grammar().symbols().[path.symbol()] == "REGION"; }
+    if path is Tree {
+        for child in path.children() { if names_region(module, child) { return true; } }
+    }
+    return false;
+}

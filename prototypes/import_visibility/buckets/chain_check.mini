@@ -1,0 +1,21 @@
+import chains;
+import io;
+
+rows = BucketChains[String]{};
+missing = rows.values(3);
+rows.add(3, "first");
+held = rows.values(3);
+rows.add(0, "zero");
+rows.add(3, "again");
+rows.add(8, "eight");
+rows.add(3, "first");
+cursor = held.iterator();
+for expected in ["first", "again", "first"] {
+    value = cursor.next();
+    if value is Nil or value != expected { err.raise("Wrong shared chain."); }
+}
+if cursor.next() is String { err.raise("Too many values."); }
+if missing.iterator().next() is String { err.raise("Earlier miss acquired a value."); }
+zero = rows.values(0).iterator().next();
+if zero is Nil or zero != "zero" { err.raise("Mixed rows."); }
+IO.print("passed");

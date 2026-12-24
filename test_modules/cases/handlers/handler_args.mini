@@ -1,0 +1,28 @@
+import io;
+
+// The two scopes share a native frame. Each outstanding call still needs
+// its own arguments when the continuation returns.
+class Trace {
+
+    def init()
+
+    def step(id : i32, a : i32, b : i32, c : i32, d : i32, reply : Coro) {
+        IO.print(id);
+        reply.call();
+        IO.print(-id);
+        IO.print(a + b + c + d);
+    } ~> no_alias
+}
+
+trace = Trace{};
+begin {
+    outer.step(1, 1, 2, 3, 4);
+    begin {
+        outer.step(2, 2, 4, 6, 8);
+        inner.step(3, 3, 6, 9, 12);
+        outer.step(4, 4, 8, 12, 16);
+        IO.print(5);
+    } with inner trace;
+    IO.print(6);
+} with outer trace;
+IO.print(7);

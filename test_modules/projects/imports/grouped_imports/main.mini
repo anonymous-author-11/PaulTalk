@@ -1,0 +1,4 @@
+import api.{Result, produce as get}, array as a, io;
+items : a.Array[Result] = a.Array[Result]{};
+items.append(get());
+IO.print(items.size());

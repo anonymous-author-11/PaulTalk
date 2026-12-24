@@ -1,0 +1,121 @@
+import classes.scope;
+
+def satisfies(imports : Imports, typ : ValueType, bound : ValueType) -> Bool {
+    if bound is AnyType { return not typ.is_void(); }
+    if typ == bound { return true; }
+    if typ is TupleType and bound is TupleType {
+        if typ.elements().size() != bound.elements().size() { return false; }
+        for (i, item) in typ.elements().enumerate() {
+            if not satisfies(imports, item, bound.elements().[i]) { return false; }
+        }
+        return true;
+    }
+    if typ is TypeParameter {
+        pending = typ.bounds().copy();
+        visited = [typ] of ValueType;
+        while not pending.is_empty() {
+            upper = pending.pop();
+            if upper is Nil or visited.contains(upper) { continue; }
+            if upper == bound { return true; }
+            visited.append(upper);
+            if upper is TypeParameter { pending.extend(upper.bounds()); }
+            else { if satisfies(imports, upper, bound) { return true; } }
+        }
+        return false;
+    }
+    if typ is UnionType {
+        return satisfies(imports, typ.left(), bound) and satisfies(imports, typ.right(), bound);
+    }
+    if bound is UnionType {
+        return satisfies(imports, typ, bound.left()) or satisfies(imports, typ, bound.right());
+    }
+    if bound is not NamedType { return false; }
+    if typ is NamedType { return conforms(imports, typ, bound); }
+    if typ.width() == 0 { return false; }
+    module = imported(imports, "lib.builtins");
+    cls = module.class_node(typ.name());
+    if cls is Nil { return false; }
+    for item in parent_types(module, cls) {
+        parent = module.value_type(item);
+        if parent is NamedType and conforms(imports, parent, bound) { return true; }
+    }
+    return false;
+}
+
+def conforms(imports : Imports, typ : NamedType, target : NamedType) -> Bool {
+    if typ == target { return true; }
+    if target is ReceiverType { return false; }
+    if typ is ReceiverType { return conforms(imports, typ.bound(), target); }
+    if typ.symbol() == target.symbol() {
+        if typ is not AppliedType or target is not AppliedType { return false; }
+        return conforms_arguments(imports, typ, target);
+    }
+    if target is not AppliedType { return class_source(imports, typ).derives(typ, target); }
+    module = class_source(imports, typ);
+    cls = module.class_node(typ.name());
+    if cls is Nil { err.raise("Missing class '${typ.symbol()}'."); }
+    view = ClassScope{module, cls, typ};
+    for item in parent_types(module, cls) {
+        parent = nominal(view, item, view.value_type(item));
+        if parent == target { return true; }
+        if conforms(imports, parent, target) { return true; }
+    }
+    return false;
+}
+
+def conforms_arguments(imports : Imports, typ : AppliedType, target : AppliedType) -> Bool {
+    module = class_source(imports, typ);
+    cls = module.class_node(typ.name());
+    if cls is Nil { err.raise("Missing class '${typ.name()}'."); }
+    node = module.tree(cls.children().[2], "type_parameters").children().[1];
+    pos = typ.arguments().size();
+    if pos != target.arguments().size() { return false; }
+    while node is Tree {
+        pos = pos - 1;
+        parts = node.children();
+        a = typ.arguments().[pos];
+        b = target.arguments().[pos];
+        if not matches_variance(imports, parts.[-2], a, b) { return false; }
+        if node.label() == "type_parameter" { return pos == 0; }
+        node = module.tree(node, "more_type_parameters").children().[0];
+    }
+    return false;
+}
+
+def matches_variance(imports : Imports, sign : Syntax, a : ValueType, b : ValueType) -> Bool {
+    if a == b { return true; }
+    if sign is not Tree { return false; }
+    if sign.label() == "contravariant" { return satisfies(imports, b, a); }
+    if sign.label() == "covariant" { return satisfies(imports, a, b); }
+    return false;
+}
+
+def accepts_value(imports : Imports, actual : ValueType, formal : ValueType) -> Bool {
+    if formal is AnyType { return not actual.is_void(); }
+    if actual == formal { return true; }
+    if actual is TypeParameter and satisfies(imports, actual, formal) { return true; }
+    if actual is NullableType {
+        if formal is not NullableType { return false; }
+        return accepts_value(imports, actual.element(), formal.element());
+    }
+    if actual is UnionType {
+        return accepts_value(imports, actual.left(), formal)
+            and accepts_value(imports, actual.right(), formal);
+    }
+    if formal is NullableType {
+        if actual is NilType { return true; }
+        return accepts_value(imports, actual, formal.element());
+    }
+    if formal is UnionType {
+        return accepts_value(imports, actual, formal.left())
+            or accepts_value(imports, actual, formal.right());
+    }
+    return satisfies(imports, actual, formal);
+}
+
+def parent_classes(module : Declarations, cls : Tree) -> Array[NamedType] {
+    parents = parent_types(module, cls);
+    result = Array[NamedType]{parents.size()};
+    for item in parents { result.append(module.class_type(item, parent_name(module, item))); }
+    return result;
+}

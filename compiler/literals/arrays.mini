@@ -1,0 +1,36 @@
+import calls.arguments, literals.numbers, ir.buffer;
+
+class ArrayBuffer extends Expr {
+    @typ : BufferType
+    @items : Array[Expr]
+    @storage : Destination
+    @layout : BufferLayout
+    getters @typ, @storage, @items
+
+    def init(@items : Array[Expr], @storage : Destination, @layout : BufferLayout) {
+        @typ = BufferType{@layout.element()};
+    }
+
+    def width() -> i32 { return 0; }
+    def place(storage : Destination) { @storage = storage; } ~> { @storage == storage }
+
+    def trace(inputs : ValueSources) {
+        inputs.allocate();
+        for item in @items { inputs.include(item); }
+    }
+
+    def emit(code : Emitter) -> i32 {
+        out = code.out();
+        size = code.next_value();
+        region = @storage.region(code);
+        out << "%v${size} = arith.constant ${@items.size() + 1} : i64\n";
+        buffer = allocate_buffer(code, @layout, size, region);
+        for (i, item) in @items.enumerate() {
+            raw = item.emit(code);
+            pos = code.next_value();
+            out << "%v${pos} = arith.constant ${i} : i64\n";
+            store_element(code, buffer, pos, raw, @layout);
+        }
+        return code.load(buffer, @typ.ir_type());
+    }
+}

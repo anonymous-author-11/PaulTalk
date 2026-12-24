@@ -1,0 +1,14 @@
+import array;
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+item = Item{42};
+values = [] of Item;
+values.append(item);
+print(values.[0].value());
+print(item.value());

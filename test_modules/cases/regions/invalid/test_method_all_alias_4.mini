@@ -1,0 +1,12 @@
+class Item {}
+class Base {
+    @item : Item
+
+    def inspect() -> i32 { return 1; } ~> no_alias
+
+}
+class Child extends Base {
+
+    def inspect() -> i32 { return 1; } ~> { self == @item }
+
+}

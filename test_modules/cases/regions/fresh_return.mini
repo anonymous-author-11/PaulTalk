@@ -1,0 +1,32 @@
+import file_system, io;
+
+class Reader extends File {
+    def required() -> String {
+        text = self.read_text(0, self.size());
+        if text is String { return text; }
+        err.raise("Incomplete read." into FSErr);
+    } ~> no_alias
+}
+
+def read(path : String) -> String {
+    taking file = Reader{path, "rb"} { return file.required(); }
+} ~> no_alias
+
+def maybe(found : bool) -> String? {
+    if found { return "found"; }
+    return nil;
+} ~> no_alias
+
+def label(found : bool) -> String {
+    result = maybe(found);
+    if result is Nil { result = "missing"; }
+    if result is String { return result; }
+    err.raise("Expected a label.");
+} ~> no_alias
+
+FileSystem.write("source.txt", "λ".repeat(512));
+text = read("source.txt");
+FileSystem.remove("source.txt");
+IO.print(text == "λ".repeat(512));
+IO.print(label(true));
+IO.print(label(false));

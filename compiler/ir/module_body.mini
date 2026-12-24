@@ -1,0 +1,27 @@
+import classes.definition, declarations.ranges;
+
+// A declaration can serve many compilation units. Only the routines in
+// this unit belong to its output, including any callbacks they create.
+class ModuleBody {
+    @classes : Array[ClassBody]
+    @functions : Array[Routine]
+    @part : RoutineRange
+    getters @classes, @functions, @part
+
+    def init(@classes : Array[ClassBody], @functions : Array[Routine], @part : RoutineRange)
+
+}
+
+class ClassBody {
+    @owner : ClassDef
+    @methods : Array[Routine]
+    getter @owner
+
+    def init(@owner : ClassDef, @methods : Array[Routine]) {}
+
+    def emit(out : IRWriter) {
+        if @methods.is_empty() { return; }
+        layout = @owner.method_layout();
+        for method in @methods { method.emit(out, layout); }
+    }
+}

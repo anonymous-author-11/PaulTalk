@@ -1,0 +1,6 @@
+import io;
+
+integer = 77 as String;
+fraction = 77.77 as String;
+IO.print(integer);
+IO.print(fraction);

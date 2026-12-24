@@ -1,0 +1,101 @@
+import io;
+
+extern def check_regions(stage : i32) ~> no_alias
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+
+class Packet {
+    @data : Buffer[i32]
+
+    def init(value : i32) {
+        @data = Buffer{262144};
+        @data.[0] = value;
+    }
+
+    def value() -> i32 { return checked_read(@data); }
+
+}
+
+class Record {
+    @left : Packet
+    @right : Packet
+    getters @left, @right
+
+    def init(@left : Packet, @right : Packet) {}
+
+}
+
+class Envelope {
+    @record : Record
+    getter @record
+
+    def init(@record : Record) {}
+
+}
+
+def overlap() -> i32 {
+    left = Packet{41};
+    right = Packet{1};
+    part = left.value();
+    check_regions(1);
+    total = part + right.value();
+    check_regions(2);
+    return total;
+}
+
+def conditional() -> i32 {
+    sum = 0;
+    for i in 0..4 {
+        item = Packet{i};
+        if item.value() % 2 == 0 {
+            sum = sum + item.value();
+            check_regions(3);
+        }
+        else { check_regions(4); }
+    }
+    check_regions(5);
+    return sum;
+}
+
+def select() -> i32 {
+    record = Record{Packet{43}, Packet{7}};
+    right = record.right().value();
+    saved = record.left();
+    check_regions(6);
+    result = saved.value();
+    check_regions(7);
+    return result + right;
+}
+
+def nested() -> i32 {
+    envelope = Envelope{Record{Packet{1}, Packet{44}}};
+    left = envelope.record().left().value();
+    saved = envelope.record().right();
+    check_regions(8);
+    return saved.value() + left;
+}
+
+def replace() -> i32 {
+    sum = 0;
+    for i in 0..4 {
+        item = Packet{i};
+        if item.value() % 2 == 0 { item = Packet{7}; }
+        value = item.value();
+        sum = sum + value;
+        check_regions(9);
+    }
+    return sum;
+}
+
+IO.print(overlap());
+IO.print(conditional());
+IO.print(select());
+IO.print(nested());
+IO.print(replace());
+
+left = Packet{20};
+right = Packet{25};
+part = left.value();
+check_regions(10);
+total = part + right.value();
+check_regions(11);
+IO.print(total);

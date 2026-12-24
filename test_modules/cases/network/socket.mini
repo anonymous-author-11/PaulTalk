@@ -1,0 +1,86 @@
+import net, std;
+
+extern def atoi(text : Buffer[u8]) -> i32 ~> no_alias
+
+class Observer extends Scheduler {
+    @waits : i32
+    getter @waits
+    def init() { @waits = 0; }
+    def yield(next : Coro) { next.call(); } ~> no_alias
+    def wait(condition : Waitable, next : Coro) {
+        @waits = @waits + 1;
+        condition.wait();
+        next.call();
+    }
+}
+
+def exchange(host : String, port : i32) {
+    socket = TcpSocket{Address{host, port}};
+    taking active = socket {
+        events = Selector{3};
+        events.set(0, active, true);
+        if not active.connected() {
+            events.await();
+            active.finish_connect();
+        }
+        active.nodelay(true);
+        active.blocking(true);
+        active.blocking(false);
+        buffer = Buffer[u8]{16};
+        events.set(0, active, false);
+        IO.print(events.wait(0));
+        IO.print(events.ready(1));
+        IO.print(events.ready(2));
+        IO.print(active.read(buffer, 16) is Nil);
+        events.set(0, active, true);
+        // Exercise the installed handler even if connection/readiness happened immediately.
+        sched.wait(events);
+        buffer.[0] = 42;
+        sent = active.write(buffer, 1);
+        while sent is Nil {
+            events.await();
+            sent = active.write(buffer, 1);
+        }
+        IO.print(sent);
+        events.set(0, active, false);
+        received = active.read(buffer, 16);
+        while received is Nil {
+            events.await();
+            received = active.read(buffer, 16);
+        }
+        IO.print(received);
+        IO.print(buffer.[0] as i32);
+        ended = active.read(buffer, 16);
+        while ended is Nil {
+            events.await();
+            ended = active.read(buffer, 16);
+        }
+        IO.print(ended);
+    }
+    begin {
+        socket.native_handle();
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is IOError); };
+    socket.close();
+}
+
+args = ProgramArgs{};
+port = atoi(args.[0].c_string());
+if args.size() == 2 { exchange(args.[1], port); }
+else {
+    if args.[2] == "catch" {
+        begin {
+            exchange(args.[1], port);
+            IO.print("unexpected success");
+        } with err (e : Exception) => {
+            IO.print(e is IOError);
+            IO.print(e.message());
+        };
+        IO.print("caught");
+    }
+    else {
+        observer = Observer{};
+        begin exchange(args.[1], port) with sched observer;
+        IO.print(observer.waits() > 0);
+    }
+}

@@ -1,0 +1,763 @@
+import ir.blocks;
+import declarations.signature;
+import types.conformance;
+import routines.contracts.retention;
+import routines.storage.captures;
+import calls.method.MethodCall;
+import calls.construction.Construction;
+import ir.type_test.ObjectView;
+import types.bounds;
+
+class RoutineInputs {
+    @block : Syntax
+    @changed : Set[String]?
+    @defaults : Permissions?
+    @implicit : Bool
+    @region : BlockStorage?
+    @handlers : Map[String, Destination]?
+    @buffers : Map[String, BufferContents]?
+    @independent : Set[i32]?
+    @captures : CapturedLocals?
+    getters @block, @captures
+
+    def init(@block : Syntax) { @implicit = false; }
+    def use_default() { @implicit = true; }
+
+    def independent(site : Syntax) {
+        sites = @independent;
+        if sites is Nil { sites = SwissSet[i32]{}; }
+        sites.insert(site.end());
+        @independent = sites;
+    }
+    def capture(parent : String, inputs : Set[String], local : String) {
+        group = @captures;
+        if group is Nil {
+            sites = @independent;
+            if sites is Nil { sites = SwissSet[i32]{}; }
+            @independent = sites;
+            group = CapturedLocals{sites, inputs, parent};
+            @captures = group;
+        }
+        if group.parent() != parent { err.raise("A local cannot have two capture owners."); }
+        group.add(local);
+    }
+    def first_use(r : SyntaxReader, name : String, site : Syntax) -> Bool {
+        return not self.earlier_use(r, @block, name, site.start());
+    }
+    def first_call(r : SyntaxReader, name : String, args : Syntax) -> Bool {
+        call = containing_call(@block, args);
+        if call is Nil { return false; }
+        return self.first_use(r, name, call);
+    }
+    def calls_only(r : SyntaxReader, node : Syntax, name : String, rhs : Syntax) -> Bool {
+        if node is Token { return node.text() != name; }
+        if node is not Tree { return true; }
+        parts = node.children();
+        if node.label() == "assignment" and parts.[2].start() == rhs.start() {
+            if parts.[2].end() == rhs.end() { return true; }
+        }
+        if node.label() == "call" {
+            member = r.inner(parts.[0]);
+            if self.calls_local(r, member, name) { return not mentions(parts.[2], name); }
+        }
+        if node.label() == "function_literal" { return not mentions(node, name); }
+        for part in parts { if not self.calls_only(r, part, name, rhs) { return false; } }
+        return true;
+    }
+    def calls_local(r : SyntaxReader, member : Syntax, name : String) -> Bool {
+        if member is not Tree or member.label() != "member" { return false; }
+        recv = r.inner(member.children().[0]);
+        return recv is Token and recv.text() == name and r.name(member.children().[2]) == "call";
+    }
+    def earlier_use(r : SyntaxReader, node : Syntax, name : String, start : i32) -> Bool {
+        if node.start() >= start { return false; }
+        if node is Token {
+            return r.grammar().symbols().[node.symbol()] == "ID" and node.text() == name;
+        }
+        if node is not Tree { return false; }
+        if node.label() == "assignment" {
+            target = r.inner(node.children().[0]);
+            ignore = target is Token and target.text() == name;
+            if ignore { return self.earlier_use(r, node.children().[2], name, start); }
+        }
+        if node.label() == "member" {
+            return self.earlier_use(r, node.children().[0], name, start);
+        }
+        for child in node.children() {
+            if self.earlier_use(r, child, name, start) { return true; }
+        }
+        return false;
+    }
+
+    def region() -> BlockStorage {
+        region = @region;
+        if region is BlockStorage { return region; }
+        fresh = BlockStorage{@block.start()};
+        @region = fresh;
+        return fresh;
+    }
+    def install(path : String, storage : Destination) {
+        handlers = @handlers;
+        if handlers is Nil { handlers = SwissMap[String, Destination]{}; }
+        handlers.[path] = storage;
+        @handlers = handlers;
+    }
+    def handler(path : String) -> Destination? {
+        handlers = @handlers;
+        if handlers is Nil { return nil; }
+        return handlers.get(path);
+    }
+
+    def changes(reader : SyntaxReader) -> Set[String] {
+        saved = @changed;
+        if saved is Set[String] { return saved; }
+        names = SwissSet[String]{};
+        assigned_names(reader, @block, names);
+        @changed = names;
+        return names;
+    }
+    def aliases(reader : SyntaxReader, fn : Signature) -> Permissions? {
+        if not @implicit { return nil; }
+        if @defaults is Nil { @defaults = Permissions{default_aliases(fn), self.changes(reader)}; }
+        return @defaults;
+    }
+
+    def scratch(reader : SyntaxReader, name : String, allocation : Syntax) -> Bool {
+        if not indexed_only(reader, @block, name, allocation) { return false; }
+        buffers = @buffers;
+        if buffers is Nil { buffers = SwissMap[String, BufferContents]{}; }
+        buffers.[name] = BufferContents{};
+        @buffers = buffers;
+        return true;
+    }
+    def elements(name : String) -> BufferContents? {
+        buffers = @buffers;
+        if buffers is Nil { return nil; }
+        return buffers.get(name);
+    }
+
+    def uses_scratch() -> Bool {
+        region = @region;
+        return region is BlockStorage and region.used();
+    }
+
+}
+
+def containing_call(node : Syntax, args : Syntax) -> Tree? {
+    if node is not Tree or args.start() < node.start() or args.end() > node.end() { return nil; }
+    if node.label() == "call" {
+        list = node.children().[2];
+        if list.start() == args.start() and list.end() == args.end() { return node; }
+    }
+    for child in node.children() {
+        found = containing_call(child, args);
+        if found is Tree { return found; }
+    }
+    return nil;
+}
+
+// A read of a private buffer can reuse an external origin only if every store agrees.
+class BufferContents {
+    @owner : String?
+    @mixed : Bool
+
+    def init() { @mixed = false; }
+
+    def add(path : String?) {
+        owner = @owner;
+        if path is Nil { @mixed = true; }
+        if path is String and owner is String and path != owner { @mixed = true; }
+        @owner = path;
+    }
+    def owner() -> String? {
+        if @mixed { return nil; }
+        return @owner;
+    }
+    def backing(fallback : String) -> String {
+        owner = self.owner();
+        if owner is String { return owner; }
+        return fallback;
+    }
+}
+
+// The buffer can be released on return if the only uses of its address are subscripts.
+def indexed_only(r : SyntaxReader, node : Syntax, name : String, allocation : Syntax) -> Bool {
+    if node is Token { return node.text() != name; }
+    if node is not Tree { return true; }
+    parts = node.children();
+    if node.label() == "function_literal" { return not mentions(node, name); }
+    if node.label() == "assignment" {
+        if parts.[2].start() == allocation.start() and parts.[2].end() == allocation.end() {
+            return not mentions(allocation, name);
+        }
+    }
+    if node.label() == "index" {
+        source = r.inner(parts.[0]);
+        if source is Token and source.text() == name {
+            return indexed_only(r, parts.[3], name, allocation);
+        }
+    }
+    for child in parts { if not indexed_only(r, child, name, allocation) { return false; } }
+    return true;
+}
+
+class LocalBindings {
+    @groups : RegionRules?
+    @variables : Locals
+    @handlers : Handlers?
+    @facts : TypeBounds?
+    @permissions : Permissions?
+    @calls : ResolvedCalls?
+    @storage : Map[String, String]?
+    @block_start : i32
+    @inputs : RoutineInputs?
+    getters @variables, @handlers, @facts, @permissions, @block_start, @calls, @inputs
+    setters @block_start, @groups
+
+    def init() {
+        @variables = [];
+        @block_start = 0;
+    }
+    def checks_field(name : String) -> Bool {
+        groups = @groups;
+        if groups is Nil { return false; }
+        for rule in groups {
+            if rule is SharedStorage and rule.covers(name) { return true; }
+        }
+        return false;
+    }
+
+    def construction(site : Syntax, typ : NamedType) {
+        calls = @calls;
+        if calls is ResolvedCalls { calls.construction(site, typ); }
+    }
+    def constructor_at(site : Syntax) -> NamedType? {
+        calls = @calls;
+        if calls is ResolvedCalls { return calls.constructor_at(site); }
+        return nil;
+    }
+
+    def track_calls() { @calls = ResolvedCalls{}; }
+
+    def record(site : Syntax, name : String, call : ResolvedCall) {
+        calls = @calls;
+        if calls is ResolvedCalls { calls.record(site, name, call); }
+    }
+    def resolved(site : Syntax, name : String) -> ResolvedCall? {
+        calls = @calls;
+        if calls is ResolvedCalls { return calls.get(site, name); }
+        return nil;
+    }
+
+    def rebind(variables : Locals) { @variables = variables; }
+    def use_handlers(handlers : Handlers?) { @handlers = handlers; }
+    def allow(rules : Permissions?) { @permissions = rules; }
+    def enter(inputs : RoutineInputs) { @inputs = inputs; }
+
+    def install(path : String, storage : Destination) {
+        inputs = @inputs;
+        if inputs is RoutineInputs { inputs.install(path, storage); }
+    }
+    def handler(path : String) -> Destination? {
+        inputs = @inputs;
+        if inputs is Nil { return nil; }
+        return inputs.handler(path);
+    }
+    def routine_region() -> ExpressionRegion {
+        inputs = @inputs;
+        if inputs is RoutineInputs { return inputs.region(); }
+        return ExpressionRegion{};
+    }
+
+    def default_contract() {
+        inputs = @inputs;
+        if inputs is RoutineInputs { inputs.use_default(); }
+    }
+    def first_use(r : SyntaxReader, name : String, site : Syntax) -> Bool {
+        inputs = @inputs;
+        return inputs is RoutineInputs and inputs.first_use(r, name, site);
+    }
+    def stable(reader : SyntaxReader, name : String) -> Bool {
+        inputs = @inputs;
+        return inputs is RoutineInputs and not inputs.changes(reader).contains(name);
+    }
+
+    def aliases(reader : SyntaxReader, fn : Signature) -> Permissions? {
+        if @permissions is Permissions { return @permissions; }
+        inputs = @inputs;
+        if inputs is Nil { return nil; }
+        return inputs.aliases(reader, fn);
+    }
+
+    def start(handlers : Handlers?) {
+        @variables.clear();
+        @block_start = 0;
+        @handlers = handlers;
+        @facts = nil;
+        @permissions = nil;
+        @inputs = nil;
+        @storage = nil;
+    } ~> { @handlers == handlers }
+
+    def bind_storage(name : String, region : String) {
+        paths = @storage;
+        if paths is Nil { paths = SwissMap[String, String]{}; }
+        paths.[name] = region;
+        @storage = paths;
+    }
+    def storage(path : String) -> String {
+        paths = @storage;
+        if paths is Nil { return path; }
+        return paths.get_or(path, path);
+    }
+
+    def assigned(r : SyntaxReader, block : Syntax) -> Locals {
+        names = SwissSet[String]{};
+        assigned_names(r, block, names);
+        result = Array[Variable]{names.size()};
+        for var in @variables { if names.contains(var.name()) { result.append(var); } }
+        return result;
+    }
+
+
+    def assume(r : DeclarationReader, clause : Syntax) {
+        if clause is Tree and clause.label() == "no_bounds" { return; }
+        facts = @facts;
+        if facts is Nil { facts = TypeBounds{}; }
+        facts.read(r, clause);
+        @facts = facts;
+    }
+
+    def find(name : String) -> Variable? {
+        for var in @variables { if var.name() == name { return var; } }
+        return nil;
+    }
+    def replace(var : Variable) {
+        for (i, old) in @variables.enumerate() {
+            if var.slot() != old.slot() { continue; }
+            @variables.[i] = var;
+            return;
+        }
+    }
+    def shadow(name : String, binding : Variable?) {
+        active = Array[Variable]{@variables.size() + 1};
+        found = false;
+        for var in @variables {
+            if var.name() != name { active.append(var); }
+            if var.name() != name { continue; }
+            if binding is Variable { active.append(binding); }
+            found = true;
+        }
+        if not found and binding is Variable { active.append(binding); }
+        @variables = active;
+    }
+}
+
+// A read can use additional facts established by the last assignment. A join
+// preserves a fact only when both incoming bindings agree.
+class KnownLocal extends Variable {
+
+    abstract def agrees(other : Variable) -> Bool
+
+}
+
+class MethodLocal extends KnownLocal {
+    @call : MethodCall
+    @origin : Variable
+    @site : Syntax?
+    getters @call, @origin, @site
+
+    def init(local : Variable, @call : MethodCall, @site : Syntax?) {
+        (@name, @slot, @typ) = (local.name(), local.slot(), local.typ());
+        @origin = local;
+    } ~> { @name == local.name, @typ == local.typ, @origin == local }
+
+    def init(local : Variable, other : MethodLocal) {
+        (@name, @slot, @typ) = (local.name(), local.slot(), local.typ());
+        (@call, @origin, @site) = (other.call(), other.origin(), other.site());
+    } ~> { @name == local.name, @typ == local.typ, @call == other.call,
+           @origin == other.origin, @site == other.site }
+
+    def agrees(other : Variable) -> Bool { return false; }
+
+    def region_path() -> String? {
+        path = @call.region_path();
+        if path is String { return path; }
+        return @name;
+    }
+
+}
+
+class ConstructedLocal extends KnownLocal {
+    @construction : PlacedResult
+    getter @construction
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @construction : PlacedResult) {}
+
+    def has_reference_inputs() -> Bool {
+        record = @construction.value();
+        return record is Construction and record.slot().signature().reference_inputs() > 0;
+    }
+
+    def agrees(other : Variable) -> Bool {
+        if other is not ConstructedLocal { return false; }
+        return @construction.shares_root(other.construction().destination());
+    }
+    def region_path() -> String? {
+        placed = @construction.destination();
+        if placed is CallerResult { return "ret"; }
+        if placed is LocalPlacement and placed.owner() is String { return placed.owner(); }
+        return @name;
+    }
+}
+
+// A conditional can select either an existing reference or a fresh allocation.
+// The two values have different origins even when their types agree.
+class JoinedLocal extends Variable {
+    @existing : Variable
+    @fresh : ConstructedLocal
+    getters @existing, @fresh
+
+    def init(local : Variable, @existing : Variable, @fresh : ConstructedLocal) {
+        (@name, @slot, @typ) = (local.name(), local.slot(), local.typ());
+    } ~> { @name == local.name, @typ == local.typ }
+}
+
+// While the local still denotes this allocation, a store of a fresh object
+// can allocate it directly in the same region as the buffer.
+class AllocatedLocal extends KnownLocal {
+    @storage : Destination
+    getter @storage
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @storage : Destination) {}
+
+    def lifetime() -> Destination {
+        dest = @storage;
+        if dest is LocalPlacement { return dest.chosen(); }
+        return dest;
+    }
+    def agrees(other : Variable) -> Bool {
+        return other is AllocatedLocal and @storage.same_root(other.storage());
+    }
+}
+
+// A fresh local may have its first use as an argument retained by a caller-owned
+// container. Resolve its destination before emitting either statement.
+class LocalPlacement extends Destination {
+    @chosen : Destination
+    @owner : String?
+    getters @owner, @chosen
+
+    def init(@chosen : Destination) {}
+
+    def use(name : String, target : Destination) -> Bool {
+        owner = @owner;
+        if owner is String { return name == owner or target.same_root(@chosen); }
+        (@owner, @chosen) = (name, target);
+        return true;
+    }
+    def retain(name : String, target : Destination, proof : CallRelations) -> Bool {
+        owner = @owner;
+        if owner is Nil { return self.use(name, target); }
+        if proof.permits(name, owner, false) { return true; }
+        if not proof.permits(owner, name, false) { return false; }
+        (@owner, @chosen) = (name, target);
+        return true;
+    }
+
+    def same_root(other : Destination) -> Bool { return self.chosen().same_root(other); }
+    def outlives_loop() -> Bool { return self.chosen().outlives_loop(); }
+    def within(outer : Destination) -> Bool { return self.chosen().within(outer); }
+
+    def region(code : Emitter) -> i32 { return self.chosen().region(code); }
+    def region_at(code : Emitter, i : i32) -> i32 { return self.chosen().region_at(code, i); }
+    def group(code : Emitter) -> i32? { return self.chosen().group(code); }
+    def backing(code : Emitter, object : i32) -> i32 { return self.chosen().backing(code, object); }
+
+}
+
+class BufferLocal extends AllocatedLocal {
+    def agrees(other : Variable) -> Bool {
+        return other is BufferLocal and @storage.same_root(other.storage());
+    }
+}
+
+// The allocation owns its contents and can be placed with its eventual consumer.
+class OwnedLocal extends AllocatedLocal {}
+
+// The array header and its elements can have different lifetimes.
+class ArrayElements extends LocalPlacement {
+    @literal : Syntax
+    @calls : ResolvedCalls
+
+    def init(@chosen : Destination, @literal : Syntax, @calls : ResolvedCalls) {}
+
+    def publish(owner : String, dest : Destination) -> Bool {
+        if not self.use(owner, dest) { return false; }
+        @calls.retain(@literal, RetainedStorage{owner, "ret.$elems"});
+        return true;
+    }
+}
+
+// Every reaching assignment constructs a fresh value in this same destination.
+class RebuiltLocal extends OwnedLocal {
+    def rebuild(value : Expr) -> Bool {
+        fresh = value.underlying();
+        if fresh is not PlacedResult or fresh.typ() != @typ { return false; }
+        ctor = fresh.value();
+        if ctor is not Construction or not ctor.args().is_empty() { return false; }
+        fresh.place(@storage);
+        return true;
+    }
+}
+
+// The object and its backing storage were both created in this region.
+class UniformLocal extends OwnedLocal {
+    def agrees(other : Variable) -> Bool {
+        return other is UniformLocal and @storage.same_root(other.storage());
+    }
+    def place_in(field : SharedField, perms : Permissions?) -> Bool {
+        storage = @storage;
+        if storage is not LocalPlacement or perms is Nil { return false; }
+        (owner, path) = (storage.owner(), field.path());
+        proof = CallRelations{"self", perms.rules()};
+        if owner is String { return proof.permits(owner, path, true); }
+        return storage.use(path, field);
+    }
+}
+
+// Each branch produced an independently allocated value. A later store must
+// use a destination that works for every assignment reaching that store.
+class LocalAlternatives extends Variable {
+    @allocations : Array[LocalPlacement]
+    getter @allocations
+
+    def init(local : Variable) {
+        (@name, @slot, @typ) = (local.name(), local.slot(), local.typ());
+        @allocations = [];
+    } ~> { @name == local.name, @typ == local.typ }
+
+    def include(local : Variable) -> Bool {
+        if local is LocalAlternatives {
+            @allocations.extend(local.allocations());
+            return true;
+        }
+        if local is not OwnedLocal { return false; }
+        place = local.storage();
+        if place is not LocalPlacement { return false; }
+        @allocations.append(place);
+        return true;
+    }
+    def Self.join(left : Variable, right : Variable) -> LocalAlternatives? {
+        alternatives = LocalAlternatives{left};
+        if alternatives.include(left) and alternatives.include(right) { return alternatives; }
+        return nil;
+    }
+    def place(name : String, target : Destination) -> Bool {
+        for place in @allocations {
+            owner = place.owner();
+            if owner is String and owner != name { return false; }
+        }
+        for place in @allocations { place.use(name, target); }
+        return true;
+    }
+}
+
+def survives(value : Expr, region : Destination) -> Bool {
+    value = value.underlying();
+    if value is MethodLocal { value = value.call(); }
+    if value is MethodCall {
+        target = value.root_destination();
+        if target is Destination { return region.within(target); }
+    }
+    if value is AllocatedLocal { return region.within(value.lifetime()); }
+    if value is ConstructedLocal { return region.within(value.construction().destination()); }
+    if value is PlacedResult { return region.within(value.destination()); }
+    return false;
+}
+
+class FunctionLocal extends KnownLocal {
+    @function : Signature
+    @construction : PlacedResult?
+    getter @function
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @function : Signature) {}
+
+    def capture(value : PlacedResult) { @construction = value; }
+
+    def adapter_region() -> Destination {
+        value = @construction;
+        if value is PlacedResult { return CaptureRegion{value}; }
+        err.raise("Missing storage for a captured function.");
+    }
+    def at(local : Variable) -> FunctionLocal {
+        other = FunctionLocal{local.name(), local.slot(), local.typ(), @function};
+        value = @construction;
+        if value is PlacedResult { other.capture(value); }
+        return other;
+    }
+
+    def store_in(dest : Destination) {
+        value = @construction;
+        if value is PlacedResult { value.place(dest); }
+    }
+
+    def agrees(other : Variable) -> Bool {
+        return other is FunctionLocal and @function.symbol() == other.function().symbol();
+    }
+}
+
+// A calling-convention adapter escapes wherever the captured function escapes.
+// The local's destination can still change while reading subsequent statements.
+class CaptureRegion extends Destination {
+    @capture : PlacedResult
+
+    def init(@capture : PlacedResult) {}
+    def region(code : Emitter) -> i32 { return @capture.destination().region(code); }
+
+}
+
+class RegionLocal extends KnownLocal {
+    @path : String
+    getter @path
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @path : String) {}
+
+
+    def region_path() -> String? { return @path; }
+    def agrees(other : Variable) -> Bool { return other is RegionLocal and @path == other.path(); }
+
+}
+
+// A yielded reference may already belong to the source collection. The loop
+// knows which storage can retain it, even when the two handles differ.
+class RetainedLocal extends KnownLocal {
+    @holder : String
+    getter @holder
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @holder : String) {}
+
+
+    def retained_path() -> String? { return @holder; }
+
+    def agrees(other : Variable) -> Bool {
+        return other is RetainedLocal and @holder == other.holder();
+    }
+
+}
+
+// Every write must preserve a returned local's lifetime, including writes on a loop backedge.
+class LocalSlot extends Variable {
+    @sources : Array[i32]
+    @unproven : Bool
+    @returned : Syntax?
+    @movable : Bool?
+    getters @sources, @unproven, @returned
+
+    def init(@name : String, @slot : i32, @typ : ValueType) {
+        @sources = [];
+        @unproven = false;
+    }
+
+    def borrows(source : Variable) { @sources.append(source.slot()); } ~> no_alias
+    def unknown() { @unproven = true; }
+    def escapes(site : Syntax) { @returned = site; } ~> { @returned == site }
+
+    def prepare_return() { if @movable is Nil { @movable = true; } }
+    def fixed() { @movable = false; }
+
+    def movable() -> Bool {
+        ready = @movable;
+        if ready is Bool { return ready; }
+        return false;
+    }
+
+}
+
+// An array literal and its backing buffer must follow the same placement
+// decision, even when the return that establishes it appears inside a loop.
+class LocalDestination extends Destination {
+    @local : Destination
+    @slot : LocalSlot
+
+    def init(@local : Destination, @slot : LocalSlot) {}
+
+    def chosen() -> Destination {
+        if @slot.returned() is not Nil { return CallerResult{}; }
+        return @local;
+    }
+
+    def region(code : Emitter) -> i32 { return self.chosen().region(code); }
+    def region_at(code : Emitter, i : i32) -> i32 { return self.chosen().region_at(code, i); }
+    def group(code : Emitter) -> i32? { return self.chosen().group(code); }
+
+}
+
+// Branches can return the same local at several exits. Choose its allocation
+// destination after every assignment and return has been checked.
+class LocalResult extends Expr {
+    @slot : LocalSlot
+    @local : Expr
+    @outgoing : Expr
+
+    def init(@slot : LocalSlot, @local : Expr, @outgoing : Expr) { @slot.prepare_return(); }
+    def typ() -> ValueType { return @local.typ(); }
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        if @slot.returned() is Nil { return @local.emit(code); }
+        return @outgoing.emit(code);
+    }
+}
+
+// An unannotated local first assigned nil gets its storage type from a later
+// assignment. Earlier expressions keep their own flow types.
+class NilLocal extends LocalSlot {
+    @loop : Bool
+
+    def init(@name : String, @slot : i32) {
+        @typ = NilType{};
+        @sources = [];
+        @unproven = false;
+        @loop = false;
+    }
+
+    def backedge(rhs : Syntax, bindings : LocalBindings, slots : Locals) {
+        // The next iteration may read the value before writing it again.
+        // Use the source's storage type even if its current value was narrowed.
+        if rhs is not Token {
+            @loop = true;
+            return;
+        }
+        source = bindings.find(rhs.text().to_string());
+        if source is not Variable {
+            @loop = true;
+            return;
+        }
+        typ = slots.[source.slot()].typ();
+        if typ is NilType {
+            @loop = true;
+            return;
+        }
+        self.promote(typ);
+    }
+
+    def promote(typ : ValueType) {
+        if @typ is not NilType { return; }
+        if @loop { err.raise("A loop-carried nil local needs a declared nullable type."); }
+        if typ is NullableType { @typ = typ; }
+        else { @typ = NullableType{typ}; }
+    }
+}
+
+class SetNil extends Statement {
+    @local : NilLocal
+
+    def init(@local : NilLocal) {}
+
+    def emit(code : Emitter) -> Bool {
+        typ = @local.typ();
+        if typ is not NullableType { return false; }
+        return Assignment{@local.slot(), NullableValue{typ, nil}}.emit(code);
+    }
+}

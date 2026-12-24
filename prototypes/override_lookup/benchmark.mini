@@ -1,0 +1,64 @@
+import lookup;
+import frontend;
+import scalar_tables;
+import program_args;
+import time;
+
+class TableTrial extends Frontend {
+    @queries : i64
+    @saved : i64
+    @linear : i64
+    @built : i64
+    @matches : i64
+
+    def init(@parser : FileParser) {
+        @args = [];
+        (@queries, @saved, @linear, @built, @matches) = (0, 0, 0, 0, 0);
+    }
+    def check(table : MethodTable, methods : Methods) {
+        t = Clock.nanoseconds();
+        index = SelectorIndex{};
+        index.include(table.methods());
+        built = Clock.nanoseconds();
+        @built = @built + built - t;
+        previous = Buffer[Bool].new(methods.size());
+        start = Clock.nanoseconds();
+        for (i, fn) in methods.enumerate() { previous.[i] = table.contains(fn); }
+        baseline = Clock.nanoseconds();
+        for (i, fn) in methods.enumerate() {
+            found = index.contains(fn);
+            if found != previous.[i] { err.raise("Different inherited selector."); }
+            if found { @matches = @matches + 1; }
+        }
+        @saved = @saved + Clock.nanoseconds() - baseline;
+        @linear = @linear + baseline - start;
+        @queries = @queries + methods.size() as i64;
+    }
+    def module(id : String, path : String) {
+        project = @project;
+        if project is Nil { err.raise("Expected an open project."); }
+        source = self.source(path);
+        reader = ModuleReader{source, @parser.grammar(), id, ModuleTypes{project}};
+        reader.declare(@parser.parse(source));
+        for cls in reader.classes() {
+            for table in cls.bases() { self.check(table, cls.methods()); }
+        }
+    }
+    def run(words : Array[String]) {
+        i = 0;
+        while i < words.size() {
+            self.module(words.[i], words.[i + 1]);
+            i = i + 4;
+        }
+        IO.print("${@queries} ${@matches} ${@linear} ${@built} ${@saved}");
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+parser = make_parser();
+reader = FileParser{parser, DeclarationCache{Path{args.[1]}, sources.[0]}};
+trial = TableTrial{reader};
+trial.open_project(packet((stage / "imports").to_string()));
+trial.run(packet(args.[2]));

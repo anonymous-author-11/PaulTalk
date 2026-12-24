@@ -1,0 +1,5 @@
+import resource;
+
+def resource_return(handle : Resource) -> i32 {
+    taking scoped = handle { return 17; }
+}

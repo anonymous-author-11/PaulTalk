@@ -1,0 +1,42 @@
+import io;
+
+def resume(continuation : Coro) {
+    continuation.call();
+    IO.print(998);
+} ~> no_alias
+
+class Stepper {
+    @total : i32
+    getter @total
+
+    def init() { @total = 0; }
+    def step(value : i32) { @total = @total + value; }
+
+    def step(value : i32, continuation : Coro) {
+        @total = @total + value;
+        resume(continuation);
+        IO.print(999);
+    } ~> no_alias
+}
+
+def helper(value : i32) uses also (step : Stepper) {
+    ordinary = step;
+    step.step(value);
+    IO.print(ordinary.total());
+} ~> no_alias
+
+def work(kept : Buffer[i32]) uses also (step : Stepper) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = kept.[0] - 25;
+    helper(7);
+    IO.print(buffer.[0]);
+    helper(11);
+} ~> no_alias
+
+kept = Buffer[i32]{1};
+kept.[0] = 42;
+stepper = Stepper{};
+stepper.step(3);
+begin work(kept) with step stepper;
+IO.print(stepper.total());
+IO.print(kept.[0]);

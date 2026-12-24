@@ -1,0 +1,22 @@
+import std;
+
+class Holder {
+    $value : Region
+    @value : String
+
+    regions { $value == @value }
+
+    def init(@value : String) {}
+
+    def get() -> String {
+        return @value;
+    } ~> { ret == $value }
+}
+
+def touch(value : Holder) {
+} ~> all_alias
+
+def read(keep : Holder, touched : Holder) -> String {
+    touch(touched);
+    return keep.get();
+} ~> { ret == keep$value }

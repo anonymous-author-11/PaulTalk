@@ -1,0 +1,20 @@
+def byte(x : i8) -> i32 { return x as i32; }
+def high(x : u64) -> i32 { return (x >> 32) as i32; }
+def minimum() -> i64 { return -9_223_372_036_854_775_808; }
+def mask() -> u128 { return 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff; }
+
+a : i64 = 4_294_967_296;
+b : u64 = 0x1_0000_0000;
+print(byte((0x7f)));
+print((0b1111_1111 as i8) as i32);
+print(high((0b1_00000000_00000000_00000000_00000000)));
+print(high(b + 0x1_0000_0000));
+print(high(0x1_0000_0000 + b));
+print((a >> 32) as i32);
+print((minimum() >> 63) as i32);
+print((mask() >> 127) as i32);
+bits = (0xffff_ffff_ffff_ffff) as u128;
+print((bits >> 64) as i32);
+wide = 0x1_0000_0000_0000_0000 as u128;
+print((wide >> 64) as i32);
+print((wide as u8) as i32);

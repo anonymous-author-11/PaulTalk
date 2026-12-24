@@ -1,0 +1,185 @@
+import reader;
+
+// ret holds an input, and one region of ret is supplied by that input.
+class Projection {
+    @input : String
+    @source : String
+    @result : String
+    getters @input, @source, @result
+
+    def init(@input : String, @source : String, @result : String) {}
+
+}
+
+class ResultRelations {
+    @reader : SyntaxReader
+    @items : Nodes
+
+    def init(@reader : SyntaxReader, @items : Nodes) {}
+
+    // Sharing the whole result with self supplies every result slot, even
+    // when the contract also describes effects on unrelated arguments.
+    def shares_receiver() -> bool {
+        for item in @items {
+            if item is not Tree or item.label() != "alias_group" { continue; }
+            paths = region_side(@reader, item.children().[1]);
+            if paths.contains("self") and paths.contains("ret") { return true; }
+        }
+        return false;
+    }
+    def source() -> String? {
+        if @items.size() != 1 { return nil; }
+        eq = @items.[0];
+        if eq is not Tree or eq.label() != "equality" { return nil; }
+        paths = equal_paths(@reader, eq);
+        if paths.size() != 2 { return nil; }
+        a = binding_path(@reader, paths.[0]);
+        b = binding_path(@reader, paths.[1]);
+        if b == "ret" { b = a; }
+        else { if a != "ret" { return nil; } }
+        if b == "self" { return ""; }
+        if b.starts_with("@") { return b.remove_prefix("@").to_string(); }
+        if b.starts_with("$") { return b; }
+        return nil;
+    }
+    // Retaining an argument adds a lifetime constraint without changing
+    // which field supplies the result's storage.
+    def returned_field() -> String? {
+        field : String? = nil;
+        for item in @items {
+            if item is not Tree or not mentions(item, "ret") { continue; }
+            if item.label() == "holds" or item.label() == "many_hold" { continue; }
+            if field is String or item.label() != "equality" { return nil; }
+            field = self.field_equality(item);
+            if field is Nil { return nil; }
+        }
+        return field;
+    }
+    def field_equality(eq : Tree) -> String? {
+        tail = eq.children().[1];
+        if tail is not Tree or tail.label() != "equal_path" { return nil; }
+        left = @reader.inner(eq.children().[0]);
+        right = @reader.inner(tail.children().[1]);
+        if left is Token and left.text() == "ret" { return field_binding(@reader, right); }
+        if right is Token and right.text() == "ret" { return field_binding(@reader, left); }
+        return nil;
+    }
+    def receiver_field() -> String? {
+        if @items.size() != 1 { return nil; }
+        eq = @items.[0];
+        if eq is not Tree or eq.label() != "equality" { return nil; }
+        tail = eq.children().[1];
+        if tail is not Tree or tail.label() != "equal_path" { return nil; }
+        left = @reader.inner(eq.children().[0]);
+        right = @reader.inner(tail.children().[1]);
+        if left is Token and left.text() == "self" { return result_path(@reader, right); }
+        if right is Token and right.text() == "self" { return result_path(@reader, left); }
+        return nil;
+    }
+    def retained_region() -> String? {
+        if @items.size() != 1 { return nil; }
+        rel = @items.[0];
+        if rel is not Tree or rel.label() != "holds" { return nil; }
+        left = @reader.inner(rel.children().[0]);
+        if left is not Token or left.text() != "ret" { return nil; }
+        source = @reader.inner(rel.children().[2]);
+        if source is not Token { return nil; }
+        if not @reader.words().is_region(source) { return nil; }
+        return source.text().to_string();
+    }
+    def returns_self() -> bool {
+        receiver = false;
+        for rel in @items {
+            if not mentions(rel, "ret") { continue; }
+            if rel is Tree and (rel.label() == "holds" or rel.label() == "many_hold") { continue; }
+            if rel is not Tree or rel.label() != "equality" { return false; }
+            eq = @reader.tree(rel, "equality").children();
+            tail = eq.[1];
+            if tail is not Tree or tail.label() != "equal_path" { return false; }
+            left = @reader.inner(eq.[0]);
+            right = @reader.inner(tail.children().[1]);
+            if left is not Token or right is not Token { return false; }
+            (a, b) = (left.text(), right.text());
+            valid = (a == "ret" and b == "self") or (a == "self" and b == "ret");
+            if not valid { return false; }
+            receiver = true;
+        }
+        return receiver;
+    } ~> all_alias
+}
+
+// A path in a constructor or method contract starts at a parameter, a field, or ret.
+def binding_path(reader : SyntaxReader, node : Syntax) -> String {
+    root = reader.inner(node);
+    if root is Token { return root.text().to_string(); }
+    if root is Tree {
+        part = root.children();
+        child = reader.spelling(part.[-1]).remove_prefix("@");
+        return "${binding_path(reader, part.[0])}.${child}";
+    }
+    err.raise(reader.error(node, "Expected a region path."));
+}
+
+def region_side(r : SyntaxReader, node : Syntax) -> Array[String] {
+    root = r.inner(node);
+    if root is Tree and root.label() == "region_group" {
+        parts = r.comma_list(root.children().[1], "region_path_list", "more_region_paths");
+        names = Array[String]{parts.size()};
+        for part in parts { names.append(binding_path(r, part)); }
+        return names;
+    }
+    return [binding_path(r, root)];
+}
+
+def equal_paths(reader : SyntaxReader, item : Syntax) -> Array[Syntax] {
+    parts = reader.tree(item, "equality").children();
+    tail = parts.[1];
+    paths = [] of Syntax;
+    while tail is Tree and tail.label() == "more_equal_paths" {
+        paths.append(tail.children().[2]);
+        tail = tail.children().[0];
+    }
+    paths.append(reader.tree(tail, "equal_path").children().[1]);
+    paths.append(parts.[0]);
+    return paths.reverse();
+}
+
+
+def field_binding(reader : SyntaxReader, path : Syntax) -> String? {
+    root = path;
+    while root is Tree and root.label() == "region_field" {
+        root = reader.inner(root.children().[0]);
+    }
+    if root is Token and root.text().starts_with("@") { return binding_path(reader, path); }
+    return nil;
+}
+
+
+def result_path(reader : SyntaxReader, node : Syntax) -> String? {
+    if node is not Tree or node.label() != "region_field" { return nil; }
+    path = binding_path(reader, node);
+    if path.starts_with("ret.") { return path.remove_prefix("ret").to_string(); }
+    return nil;
+}
+
+def project_receiver(path : String, source : String) -> Projection? {
+    if not path.starts_with("ret.") { return nil; }
+    result = path.remove_prefix("ret.").to_string();
+    if source == "self" { return Projection{"self", "", result}; }
+    if source.starts_with("self.") or source.starts_with("@") {
+        field = source.remove_prefix("self.").remove_prefix("@").to_string();
+        return Projection{"self", field, result};
+    }
+    if source.starts_with("$") { return Projection{"self", source, result}; }
+    return nil;
+}
+
+
+// Substitution can turn source.$nxt into the current receiver's $nxt.
+def projected_path(root : String, suffix : String) -> String {
+    if suffix.is_empty() { return root; }
+    if root != "self" { return "${root}${suffix}"; }
+    field = suffix.slice_bytes_from(1).to_string();
+    if field.starts_with("$") { return field; }
+    return "@${field}";
+}

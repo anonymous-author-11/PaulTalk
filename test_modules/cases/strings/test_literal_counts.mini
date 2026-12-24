@@ -1,0 +1,8 @@
+alias Vector = Tuple[0b10 x i32];
+
+def second(v : Tuple[0x2 x i32]) -> i32 { return v.[0b1]; }
+
+x : Vector = 0b10 of 42;
+print(second(x));
+pair = (4, 5);
+print(pair.[0x1]);

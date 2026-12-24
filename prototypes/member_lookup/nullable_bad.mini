@@ -1,0 +1,9 @@
+import array;
+
+class Item {
+
+    def init() {}
+
+}
+
+def first(items : Array[Item?]) -> Item? { return items.[0]; } ~> no_alias

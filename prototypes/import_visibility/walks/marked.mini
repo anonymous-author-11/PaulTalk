@@ -1,0 +1,52 @@
+import reexports;
+import marks;
+
+class ExportWalk {
+    @graph : Reexports
+    @seen : Marks
+    @stack : Buffer[i32]
+    @hits : Array[i32]
+    getter @hits
+
+    def init(@graph : Reexports, size : i32) {
+        @seen = Marks{size};
+        @hits = Array{size};
+        @stack = Buffer.new(2 * (size + 1));
+    }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        (seen, stack) = (@seen, @stack);
+        seen.clear();
+        (first, ready, links) = (@graph.first(), @graph.ready(), @graph.links());
+        (flags, hits) = (@graph.bindings().flags(), @hits);
+        hits.clear();
+        start = first.[file];
+        stack.[0] = start + 2;
+        stack.[1] = first.[file + 1];
+        if exported { stack.[0] = start; }
+        if exported { stack.[1] = start + 2; }
+        top = 2;
+        while top > 0 {
+            while top > 0 and stack.[top - 2] == stack.[top - 1] { top = top - 2; }
+            if top == 0 { break; }
+            pos = stack.[top - 2];
+            stack.[top - 2] = pos + 2;
+            filter = links.[pos + 1];
+            if filter >= 0 and filter != key { continue; }
+            id = links.[pos];
+            if id < 0 and top > 2 { continue; }
+            if id < 0 { id = -1 - id; }
+            if not seen.mark(id) { continue; }
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 4) != 0 { continue; }
+            local = (mask bit_and 1) != 0;
+            if (mask bit_and 8) != 0 { @graph.check(id, name, local); }
+            if local { hits.append(id); }
+            if local or first.[id] + 2 == first.[id + 1] { continue; }
+            stack.[top] = first.[id] + 2;
+            stack.[top + 1] = first.[id + 1];
+            top = top + 2;
+        }
+        return hits.size();
+    }
+}

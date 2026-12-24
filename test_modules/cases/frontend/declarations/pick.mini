@@ -1,0 +1,8 @@
+class Item {}
+
+class Picker {
+
+    def pick[T](n : T, x : Item) -> Item { return x; } ~> { ret == x }
+    def copy(n : i32, x : Item, y : Item) -> Item { return self.pick(n + 1, x); } ~> { ret == x }
+
+}

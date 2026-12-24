@@ -1,0 +1,4 @@
+class Box { @x : i32 def init(@x : i32) {} def value() -> i32 { return @x; } }
+
+def make() -> Box { return Box{7}; }
+def same(x : Box) -> Box { return x; }

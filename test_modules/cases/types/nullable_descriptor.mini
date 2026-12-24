@@ -1,0 +1,15 @@
+import array, io;
+
+class Rows[T] {
+    @rows : Pair[Array[T]?, Array[T]?]
+    getter @rows
+
+    def init() { @rows = Pair{nil, nil}; }
+
+}
+
+rows = Rows[i32]{}.rows();
+rows.second() = [41];
+IO.print(rows.first() is Nil);
+row = rows.second();
+if row is Array[i32] { IO.print(row.[0]); }

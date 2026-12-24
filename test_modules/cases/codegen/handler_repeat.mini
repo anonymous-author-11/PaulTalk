@@ -1,0 +1,32 @@
+extern def argc() -> i32
+
+class Step {
+    @total : i32
+    getter @total
+
+    def init() uses () { @total = 0; }
+
+    def pause(next : Coro) uses () {
+        next.call();
+        @total = @total + 1;
+    } ~> no_alias
+
+}
+
+def work() uses (step : Step) {
+    value = Buffer[i32]{1};
+    value.[0] = 42;
+    step.pause();
+    if value.[0] != 42 { print(0); }
+
+}
+
+rounds = argc() * 10000;
+stepper = Step{};
+i = 0;
+while i < rounds {
+    begin work() with step stepper;
+    i = i + 1;
+}
+
+print(stepper.total());

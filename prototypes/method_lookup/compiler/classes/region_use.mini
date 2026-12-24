@@ -1,0 +1,91 @@
+import declarations.module;
+
+// A Region[T] keeps its storage slot for any T. Retaining its elements only
+// creates a lifetime dependency when T can carry a reference.
+class RegionUse {
+    @scope : ModuleReader
+    @owner : NamedType
+    @params : Locals
+    @result : ValueType
+
+    def init(@scope : ModuleReader, @owner : NamedType, @params : Locals, @result : ValueType) {}
+
+    def references(typ : ValueType) -> Bool { return not typ.is_value(); }
+
+    def carries(path : String) -> Bool {
+        if path.starts_with("@") or path.starts_with("$") { return self.member(@owner, path); }
+        dot = path.index_of(".");
+        root = path;
+        if dot is i32 { root = path.slice_bytes(0, dot).to_string(); }
+        typ = self.operand(root);
+        if typ is Nil { return true; }
+        if not self.references(typ) { return false; }
+        if dot is Nil { return true; }
+        return self.member(typ, path.slice_bytes_from(dot + 1).to_string());
+    }
+    def operand(root : String) -> ValueType? {
+        if root == "self" { return @owner; }
+        if root == "ret" { return @result; }
+        for p in @params { if p.name() == root { return p.typ(); } }
+        return nil;
+    }
+    def member(type : ValueType, path : String) -> Bool {
+        if type is NullableType { type = type.element(); }
+        if type is not NamedType { return true; }
+        name = path;
+        tail = "";
+        dot = path.index_of(".");
+        if dot is i32 {
+            name = path.slice_bytes(0, dot).to_string();
+            tail = path.slice_bytes_from(dot + 1).to_string();
+        }
+        if not name.starts_with("@") and not name.starts_with("$") { name = "@${name}"; }
+        found = false;
+        for view in @scope.specialization(type).views().values() {
+            active = self.declared(view, name, tail);
+            if active is Nil { continue; }
+            if active { return true; }
+            found = true;
+        }
+        return not found;
+    }
+    def declared(view : ClassScope, name : String, tail : String) -> Bool? {
+        node = view.node().children().[6];
+        while node is Tree and node.label() != "no_fields" {
+            item = node;
+            node = item.children().[0];
+            if view.spelling(item.children().[1]) == name { return self.field(view, item, tail); }
+        }
+        return nil;
+    }
+    def field(view : ClassScope, node : Tree, tail : String) -> Bool {
+        term = view.inner(node.children().[3]);
+        if node.label() == "region" {
+            if term is not Tree or term.label() != "generic_type" { return true; }
+            term = type_arguments(view, term).[0];
+            // Descendants of a virtual region describe its stored result.
+            if not tail.is_empty() { return true; }
+        }
+        typ = view.value_type(term);
+        if not self.references(typ) { return false; }
+        if tail.is_empty() { return true; }
+        return self.member(typ, tail);
+    }
+    def active(edge : RegionRelation) -> Bool {
+        if edge is Equality {
+            left = self.operand(edge.left());
+            right = self.operand(edge.right());
+            if left is ValueType and not self.references(left) { return false; }
+            if right is ValueType and not self.references(right) { return false; }
+        }
+        if edge is not Retention { return true; }
+        if edge.right().starts_with("${edge.left()}.") { return true; }
+        return self.carries(edge.left()) and self.carries(edge.right());
+    }
+
+    def filter(rules : RegionRules) -> RegionRules {
+        result = RegionRules{rules.size()};
+        for rule in rules { if self.active(rule) { result.append(rule); } }
+        return result;
+    }
+}

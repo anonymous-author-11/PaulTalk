@@ -1,0 +1,68 @@
+import classes.layout.inherited_fields;
+
+// The target occupies an ordinary field in the wrapper.
+class ForwardTarget extends Field {
+    @site : Tree
+    @owner : String
+    @parents : Array[NamedType]
+    getters @site, @owner, @parents
+
+    def init(field : Field, @site : Tree, @owner : String, @parents : Array[NamedType]) {
+        (@name, @typ, @slot) = (field.name(), field.typ(), field.slot());
+    } ~> { @name == field.name, @typ == field.typ }
+
+    def inherited() -> ForwardTarget { return ForwardTarget{self, @site, @owner, @parents}; }
+
+}
+
+// A parent view needs its usual field slots to recover the regions of
+// stored values. Only the wrapped object contains those values.
+class IndirectField extends Field {
+    @target : String
+    @original : Field
+    @parent : String
+    getter @target
+
+    def init(@original : Field, @target : String, @parent : String) {
+        (@name, @typ) = (@original.name(), @original.typ());
+        @slot = 0;
+    } ~> { @name == @original.name, @typ == @original.typ }
+
+    def inherited() -> IndirectField { return IndirectField{@original, @target, @parent}; }
+
+    def accessors(out : IRWriter, owner : String, types : String, offset : i32) -> String {
+        name = field_spelling(@name);
+        load = "${owner}.getter_${name}";
+        store = "${owner}.setter_${name}";
+        pair = "${owner}.field_${name}";
+        get = "${owner}.getter_${field_spelling(@target)}";
+        typ = @typ.ir_type();
+        field = @original;
+        native = typ;
+        if field is InheritedField { native = field.view().ir_type(); }
+        bytes = 8 * (field.slot() + 1);
+        attrs = "{offset = ${field.slot()} : i64, vtable_bytes = ${bytes} : i32";
+        out << "func.func @\"${load}\"(%self: !ptr) -> ${typ} {\n";
+        self.receiver(out, get);
+        out << "%v0 = \"layout.field_value\"(%object) ${attrs}} : (!ptr) -> ${native}\n";
+        code = Emitter{out, bytes, 1};
+        result = unpack_value(code, @typ, 0, native);
+        out << "func.return %v${result} : ${typ}\n}\n";
+        out << "func.func @\"${store}\"(%self: !ptr, %v0: ${typ}) {\n";
+        self.receiver(out, get);
+        code = Emitter{out, bytes, 1};
+        value = pack_value(code, @typ, 0, native);
+        ptr = code.spill(value, native);
+        out << "\"mid.set_field\"(%object, %v${ptr}) ${attrs}, original_type = ${native}}";
+        out << " : (!ptr, !ptr) -> ()\nfunc.return\n}\n";
+        out << "\"mid.accessor_def\"() {meth_name = \"${pair}\", ";
+        out << "getter_name = \"${load}\", setter_name = \"${store}\"} : () -> ()\n";
+        return "@\"${pair}\"";
+    }
+    def receiver(out : IRWriter, getter : String) {
+        out << "%target = func.call @\"${getter}\"(%self) : (!ptr) -> !object\n";
+        out << "%object = \"mid.wrap\"(%target) : (!object) -> !ptr\n";
+        // The slot belongs to the parent, which can be a secondary view of the target.
+        out.set_offset("%object", @parent);
+    }
+}

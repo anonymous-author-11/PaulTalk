@@ -1,0 +1,72 @@
+import routines.storage.locals, frames.cells, slots.Slots;
+
+// Several regions can be live at once. Each statement boundary can release
+// older regions and then start the ones needed by the next statement.
+class RegionSchedule {
+    @points : Buffer[i32]
+    @events : Slots[Array[Statement]]?
+    @size : i32
+    getter @points
+
+    def init(@size : i32) { @points = Buffer{@size + 1}; }
+
+    def add(index : i32, action : Statement) {
+        events = @events;
+        if events is Nil {
+            events = Slots[Array[Statement]]{@size + 1};
+            @events = events;
+        }
+        actions = events.get(index);
+        if actions is Array[Statement] { actions.append(action); }
+        else { events.[index] = Array[Statement]{1}.append(action); }
+    }
+    def append_to(body : Array[Statement], index : i32) {
+        events = @events;
+        if events is Nil { return; }
+        actions = events.get(index);
+        if actions is Array[Statement] { body.extend(actions); }
+    }
+
+    def first() -> i32 { return @points.[0]; }
+    def past() -> i32 { return @points.[@size]; }
+
+}
+
+class OpenRegion extends Statement {
+    @storage : BlockStorage
+    @allocate : bool
+
+    def init(@storage : BlockStorage, @allocate : bool) {}
+
+    def emit(code : Emitter) -> bool {
+        @storage.enter(code, @allocate);
+        return false;
+    }
+}
+
+class CloseRegion extends Statement {
+    @storage : BlockStorage
+
+    def init(@storage : BlockStorage) {}
+
+    def emit(code : Emitter) -> bool {
+        @storage.release(code);
+        return false;
+    }
+}
+
+// Evaluate the return expression before releasing the storage it reads.
+class LastRead extends Expr {
+    @value : Expr
+    @cleanup : Array[BlockStorage]
+
+    def init(@value : Expr, @cleanup : Array[BlockStorage]) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        result = @value.emit(code);
+        for storage in @cleanup { storage.release(code); }
+        return result;
+    }
+}

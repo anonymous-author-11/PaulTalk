@@ -1,0 +1,24 @@
+class Item { def init() {} }
+class Maker {
+
+    def init() {}
+    def read() -> Object { return Item{}; } ~> no_alias
+
+}
+class Store {
+    @maker : Maker
+    @items : Buffer[Object]
+    regions { @items == self }
+
+    def init(@maker : Maker) { @items = Buffer{1}; }
+
+    def read(flag : bool) -> Object {
+        value = @maker.read();
+        @items.[0] = value;
+        if flag {
+            other = value;
+            return other;
+        }
+        return Item{};
+    } ~> no_alias
+}

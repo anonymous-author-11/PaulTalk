@@ -1,0 +1,456 @@
+import fields;
+import classes.layout.inherited_fields;
+import classes.slots;
+import digest.sha256;
+import bytes;
+import classes.descriptor;
+import frames.results.frame;
+import classes.dispatch.overloads;
+import classes.layout.method_frames;
+import classes.dispatch.adapters;
+import classes.family.family_entry;
+import classes.family.MethodFamilies;
+import classes.family.MethodFamily;
+import ir.primitive;
+import classes.dispatch.ancestors;
+import classes.layout.initialization;
+
+class Vtable {
+    @table : MethodTable
+    @bases : Array[MethodTable]
+    @views : MethodFrames?
+    @field_views : Map[String, String]
+    @integer : IntegerLayout?
+    getters @table, @views
+
+    def init(@table : MethodTable, @bases : Array[MethodTable], @views : MethodFrames?) {
+        @table.finish_layout();
+        for base in @bases { base.finish_layout(); }
+        name = @table.symbol();
+        @field_views = SwissMap{};
+        if name.ends_with("_typ") {
+            typ = integer_type(name.slice_bytes(0, name.byte_length() - 4).to_string());
+            if typ is ValueType { @integer = IntegerLayout{typ}; }
+        }
+    }
+
+    def size() -> i32 { return @table.size(@bases); }
+
+    def emit(out : IRWriter, shape : RegionShape, order : Array[String]?, imports : Imports) {
+        @field_views.clear();
+        name = escape_symbol(@table.symbol());
+        slots = Array[String]{self.size()};
+        fields = @table.fields();
+        widths = Array[String]{fields.size()};
+        offsets = Array[i32].filled(fields.size(), 0);
+        parameters = 0;
+        for field in fields {
+            if field is not TypeSlot or field is FixedSlot { continue; }
+            offsets.[field.slot()] = widths.size();
+            widths.append("!ptr");
+            parameters = parameters + 1;
+        }
+        for field in fields {
+            if field is not RegionField or not field.hidden() { continue; }
+            offsets.[field.slot()] = widths.size();
+            widths.append("!ptr");
+        }
+        for field in fields {
+            if field is TypeSlot or field is RegionField { continue; }
+            offsets.[field.slot()] = widths.size();
+            widths.append(field.typ().ir_type());
+        }
+        types = ", ".join(widths);
+        for field in fields {
+            if field is TypeSlot { continue; }
+            typ = field.typ();
+            if typ is not ClassParameter { continue; }
+            slot = offsets.[field.slot()];
+            widths.[slot] = "${stored_type_slot(fields, typ)} : i64";
+        }
+        layout = types;
+        if parameters > 0 { layout = ", ".join(widths); }
+        prefix = self.prefix();
+        for field in fields {
+            slots.append(field.accessors(out, prefix, layout, offsets.[field.slot()]));
+        }
+        constructible = false;
+        incomplete = false;
+        header = 10;
+        overloads = OverloadSelectors{self, out, slots, imports};
+        for (index, fn) in @table.methods().enumerate() {
+            if fn is not MethodSignature { err.raise("Expected a method."); }
+            if fn.has_receiver() and fn.name() == "init" { constructible = true; }
+            incomplete = incomplete or fn.is_abstract();
+            if overloads.emit(@table, index) { continue; }
+            slots.append(self.entry(out, fn, @table, index));
+        }
+        constructible = constructible and not incomplete;
+        for fn in @table.methods() {
+            slots.append(self.implementation(fn));
+        }
+        Self.add_self_hooks(slots, name, constructible);
+        // Offsets include the native header: three integers and seven pointers.
+        views = Array[Ancestor]{3 + @bases.size()};
+        views.append(Ancestor{@table.symbol(), header, @table});
+        root = -1;
+        for parent in @bases {
+            if parent is SecondaryView and root < 0 { root = header + slots.size(); }
+            if parent is SecondaryView { Self.add_self_hooks(slots, name, constructible); }
+            self.parent_view(overloads, views, parent);
+            Self.add_self_hooks(slots, name, constructible);
+        }
+        if root < 0 { root = header + slots.size(); }
+        if order is Array[String] { views = ordered_views(views, order); }
+        if @table.symbol() != "Object" {
+            views.append(Ancestor{"Object", root, nil});
+            Self.add_self_hooks(slots, name, constructible);
+        }
+        views.append(Ancestor{"any_typ", header, nil});
+        ancestors = Ancestors{views};
+        out << "\"mid.typedef\"() {class_name = \"${name}\", methods = [";
+        out.separated(slots, ", ", emit_spelling);
+        out << "], ";
+        ancestors.emit(out);
+        integer = @integer;
+        if integer is IntegerLayout {
+            integer.header(out, "_type_match_${name}");
+            integer.helpers(out);
+            integer.methods(out);
+            ancestors.emit_match(out);
+            return;
+        }
+        out << "base_typ = !llvm.struct<(${types})>, data_size_fn = \"_data_size_${name}\", ";
+        out << "box_fn = \"_box_Default\", unbox_fn = \"_unbox_Default\", ";
+        out << "size_fn = \"_size_Default\", match_fn = \"_type_match_${name}\", ";
+        projection = "0 : i64";
+        known = shape.projectable();
+        if parameters == 0 and (shape.paths().size() == 1 or known is Bool and known) {
+            projection = "@ProjectLeaf";
+            if shape.paths().size() > 1 { projection = "@\"_project_${name}\""; }
+        }
+        out << "project_fn = [" << projection << "]} : () -> ()\n";
+        out << "\"mid.data_size_def\"() {meth_name = \"_data_size_${name}\", ";
+        out << "types = [${layout}]} : () -> ()\n";
+        if constructible { self.emit_self(out, shape, parameters); }
+        ancestors.emit_match(out);
+    }
+    def parent_view(overloads : OverloadSelectors, views : Views, parent : MethodTable) {
+        slots = overloads.slots();
+        header = views.[0].offset();
+        for view in views {
+            if view.name() != parent.symbol() { continue; }
+            first = view.offset() - header;
+            for i in first..(first + parent.size() - 4) { slots.append(slots.[i]); }
+            return;
+        }
+        views.append(Ancestor{parent.symbol(), header + slots.size(), parent});
+        self.parent_slots(overloads, parent);
+    }
+    def parent_slots(overloads : OverloadSelectors, parent : MethodTable) {
+        (slots, out) = (overloads.slots(), overloads.out());
+        for field in parent.fields() {
+            if field is InheritedField { slots.append(self.field_view(out, field)); }
+            else { slots.append(slots.[self.field_slot(field)]); }
+        }
+        for (index, method) in parent.methods().enumerate() {
+            if method is not MethodSignature { err.raise("Expected a method."); }
+            if overloads.emit(parent, index) { continue; }
+            slots.append(self.entry(out, method, parent, index));
+        }
+        for method in parent.methods() {
+            slots.append(self.implementation(method));
+        }
+    }
+    def prefix() -> String {
+        integer = @integer;
+        if integer is IntegerLayout { return integer.prefix(); }
+        return escape_symbol(@table.symbol());
+    }
+    def implemented(fn : MethodSignature) -> MethodSignature {
+        integer = @integer;
+        if integer is Nil or not fn.is_abstract() or fn.owner_symbol() != "Integer$lib.builtins" {
+            return fn;
+        }
+        return fn.implemented_by(integer.prefix());
+    }
+    def implementation(fn : Signature) -> String {
+        if not fn.is_abstract() { return fn.symbol(); }
+        if fn is MethodSignature { fn = self.implemented(fn); }
+        if not fn.is_abstract() { return fn.symbol(); }
+        return "0 : i64";
+    }
+
+    def entry(out : IRWriter, fn : MethodSignature, table : MethodTable, index : i32) -> String {
+        intrinsic = @integer is IntegerLayout and fn.is_abstract() and not fn.has_receiver();
+        fn = self.implemented(fn);
+        view = table.symbol();
+        base = table.declarations().[index];
+        direct = fn.has_receiver() and fn.params().is_empty();
+        if direct and fn.is_abstract() { return "0 : i64"; }
+        frames = @views;
+        adapted = frames is MethodFrames and frames.adapts(view, fn);
+        name = fn.selector(self.prefix());
+        if not intrinsic and not direct and frames is MethodFrames and adapted {
+            name = frames.selector(out, fn, view, base);
+        }
+        // Another parent view can use the ordinary selector even when this view
+        // needs to adapt the result frame.
+        if not direct and view == @table.symbol() {
+            fn.emit_selector(out, self.prefix(), 10 + table.implementation(index));
+        }
+        if intrinsic { return name; }
+        if frames is MethodFrames {
+            adjust = frames.inputs(view, fn) is ReceiverInputs or frames.clears(view, fn);
+            adjust = adjust and not frames.maps_result(view, fn);
+            if adjust { return frames.input_view(out, fn, view); }
+        }
+        if not direct { return name; }
+        if view != @table.symbol() and fn is GetterOverride { return fn.symbol(); }
+        if frames is MethodFrames and adapted { return frames.arm(out, fn, view, base); }
+        return fn.symbol();
+    }
+
+    def field_slot(base : Field) -> i32 {
+        for field in @table.fields() {
+            same = base is TypeSlot and field is TypeSlot and base.typ() == field.typ();
+            if same { return field.slot(); }
+            if base is not TypeSlot and field.name() == base.name() { return field.slot(); }
+        }
+        err.raise("Missing parent field '${base.name()}'.");
+    }
+    def field_view(out : IRWriter, field : InheritedField) -> String {
+        key = "${field.name()}:${field.view().ir_type()}";
+        known = @field_views.get(key);
+        if known is String { return known; }
+        symbol = field.access(out, escape_symbol(@table.symbol()));
+        @field_views.[key] = symbol;
+        return symbol;
+    }
+    def Self.add_self_hooks(slots : Array[String], name : String, constructible : Bool) {
+        if constructible {
+            slots.append("@\"_allocate_self_${name}\"");
+            slots.append("@\"_describe_self_${name}\"");
+            return;
+        }
+        slots.append("0 : i64");
+        slots.append("0 : i64");
+    }
+    def emit_self(out : IRWriter, shape : RegionShape, n : i32) {
+        name = escape_symbol(@table.symbol());
+        fat = receiver_type();
+        out << "func.func @\"_allocate_self_${name}\"(%descriptor: !ptr) -> ${fat} {\n";
+        out << "%frame = \"mid.region_output\"() : () -> !ptr\n";
+        out << "%cell = \"mid.region_load\"(%frame) : (!ptr) -> !ptr\n";
+        out << "%root = \"mid.materialize_region\"(%cell) : (!ptr) -> !ptr\n";
+        args = Array[String]{n};
+        if n > 0 {
+            out << "%params, %end = \"mid.class_parameters\"(%descriptor)";
+            out << " : (!ptr) -> (!ptr, !ptr)\n";
+        }
+        fields = @table.fields();
+        formals = formal_fields(fields);
+        code = DescriptorEmitter{out, 0};
+        arguments = Array[i32]{formals.size()};
+        types_of_args = Array[ValueType]{formals.size()};
+        for field in formals { types_of_args.append(field.typ()); }
+        for i in 0..formals.size() { arguments.append(code.parameter(i)); }
+        offsets = FrameOffsets{code, types_of_args, shape, arguments};
+        for field in fields {
+            if field is not TypeSlot or field is FixedSlot { continue; }
+            (info, typ) = (field.info(), field.typ());
+            if typ is ClassParameter { args.append("%v${arguments.[typ.index()]}"); }
+            else { args.append("%v${info.emit(code)}"); }
+        }
+        hidden = [] of String;
+        for field in fields {
+            if field is not RegionField or not field.hidden() { continue; }
+            hidden.append(hidden_region(out, offsets, field));
+        }
+        new_object(out, "%raw", name, "%root", args);
+        out << "%object = \"mid.wrap\"(%raw) : (${fat}) -> !ptr\n";
+        out << "%storage = llvm.extractvalue %raw[1] : ${fat}\n";
+        args.extend(hidden);
+        for (i, field) in args.enumerate() {
+            out << "%initial${i} = llvm.getelementptr %storage[${i}] ";
+            out << ": (!ptr) -> !ptr, !ptr\n";
+            out << "llvm.store ${field}, %initial${i} : !ptr, !ptr\n";
+            if i < n { continue; }
+            out << "%fixed${i} = \"mid.invariant\"(%initial${i}) {num_bytes = 8 : i64} ";
+            out << ": (!ptr) -> !ptr\n";
+        }
+        bytes = self.size() * 8;
+        for field in fields { init_nullable(out, field, offsets, bytes); }
+        out << "func.return %raw : ${fat}\n}\n";
+        out << "func.func @\"_describe_self_${name}\"(%receiver: ${fat}) -> !ptr {\n";
+        if n > 0 {
+            out << "%self = \"mid.wrap\"(%receiver) : (${fat}) -> !ptr\n";
+            out << "\"mid.set_offset\"(%self) {to_typ = \"${name}\"} : (!ptr) -> ()\n";
+            receiver = Emitter{out, bytes};
+            params = Array[i32]{formals.size()};
+            for field in formals { params.append(receiver.parameter(field.slot())); }
+            layout = shape.width(types_of_args, nil);
+            id = layout.descriptor(receiver, name, params);
+            out << "func.return %v${id} : !ptr\n}\n";
+            return;
+        }
+        constant = StaticType{name, name, shape.paths().size()};
+        out.constants().declare(constant);
+        constant.address(out, "%descriptor");
+        out << "func.return %descriptor : !ptr\n}\n";
+    }
+}
+
+class OverloadSelectors {
+    @out : IRWriter
+    @slots : Array[String]
+    @owner : Vtable
+    @bytes : i32
+    @emitted : Set[String]
+    @imports : Imports
+    @families : MethodFamilies
+    getters @out, @slots
+
+    def init(@owner : Vtable, @out : IRWriter, @slots : Array[String], @imports : Imports) {
+        @bytes = @owner.size() * 8;
+        @emitted = SwissSet{};
+        @families = MethodFamilies{@owner.table().methods()};
+    }
+
+    def emit(view : MethodTable, index : i32) -> Bool {
+        table = @owner.table();
+        method = view.methods().[index];
+        if index > 0 and shares_selector(view.methods().[index - 1], method) { return true; }
+        if method is MethodSignature and self.overload(view, method, index) { return true; }
+        if method is ScalarOverload {
+            @slots.append(scalar_arm(@out, method, table.symbol()));
+            return true;
+        }
+        return false;
+    }
+    def overload(view : MethodTable, method : MethodSignature, index : i32) -> Bool {
+        family = @families.find(method);
+        required = grouped_method(method);
+        if family is Nil and required { err.raise("Missing overload implementations."); }
+        if family is Nil { return false; }
+        if not required and not family.grouped() { return false; }
+        self.family(view, family.members(), index);
+        return true;
+    }
+    def family(view : MethodTable, group : Methods, index : i32) {
+        table = @owner.table();
+        if group.size() < 2 { err.raise("Missing overload implementations."); }
+        first = group.[0];
+        if first is not MethodSignature { err.raise("Expected a method."); }
+        name = first.selector(table.symbol());
+        for i in 1..group.size() {
+            fn = group.[i];
+            if fn is not MethodSignature { err.raise("Expected a method."); }
+            name = extend_symbol(name, "__${fn.mangled_name()}");
+        }
+        code = Emitter{@out, @bytes};
+        if not first.has_receiver() { code = ClassEmitter{@out, @bytes}; }
+        dispatch = OverloadDispatch{code, table, group, @imports};
+        adapted = self.adapt(dispatch, group, view, index);
+        views = @owner.views();
+        if adapted and views is MethodFrames {
+            name = extend_symbol(name, "_as_${views.spelling(view.symbol())}");
+        }
+        @slots.append(name);
+        if @emitted.insert(name) { dispatch.emit(name); }
+    }
+    def adapt(call : OverloadDispatch, group : Methods, view : MethodTable, index : i32) -> Bool {
+        arms = Array[String]{group.size()};
+        adapted = false;
+        views = @owner.views();
+        alternatives = self.output_arms(view, index);
+        for fn in group {
+            declared = self.declaration(view, fn, index);
+            i : i32? = nil;
+            if declared is Signature { i = alternatives.index_of(declared.symbol()); }
+            if i is i32 and views is MethodFrames { views.result(view.symbol(), fn, ArmOutput{i}); }
+            arm = self.adapter(fn, view, index);
+            arms.append(arm);
+            adapted = adapted or not arm.is_empty();
+        }
+        if adapted { call.adapters(arms); }
+        return adapted;
+    }
+    def output_arms(view : MethodTable, first : i32) -> Array[String] {
+        generic = false;
+        concrete = false;
+        names = [] of String;
+        for i in first..view.methods().size() {
+            if not view.methods().[first].same_family(view.methods().[i]) { break; }
+            fn = view.declarations().[i];
+            generic = generic or fn.result() is TypeParameter;
+            concrete = concrete or fn.result() is NamedType;
+            names.append(fn.symbol());
+        }
+        if generic and concrete { return names; }
+        return [] of String;
+    }
+    def declaration(view : MethodTable, fn : Signature, first : i32) -> Signature? {
+        declarations = view.declarations();
+        overlap : Signature? = nil;
+        for i in first..view.methods().size() {
+            member = view.methods().[i];
+            if not member.same_family(fn) { break; }
+            base = declarations.[i];
+            if member.symbol() == fn.symbol() { return base; }
+            if overlap is Signature { continue; }
+            if separate_domains(@imports, fn.params(), base.params()) { continue; }
+            overlap = base;
+        }
+        return overlap;
+    }
+    def adapter(method : Signature, table : MethodTable, index : i32) -> String {
+        views = @owner.views();
+        if views is not MethodFrames or method is not MethodSignature { return ""; }
+        if method.is_abstract() { return ""; }
+        fn = method;
+        view = table.symbol();
+        declared = self.declaration(table, fn, index);
+        if declared is Nil { return ""; }
+        entry = family_entry(@imports, table, index, declared);
+        bridge = OverloadAdapter{fn, declared, entry};
+        convert = bridge.needed();
+        if not convert and views.adapts(view, fn) { return views.arm(@out, fn, view, declared); }
+        clear = views.clears(view, fn);
+        if not convert and not clear { return ""; }
+        callee = fn.symbol();
+        source = views.spelling(view);
+        name = extend_symbol(callee, "_from_${source}_in_${@owner.table().symbol()}");
+        if fn.returns_self() {
+            callee = extend_symbol(name, "_result");
+            adapt_self(@out, fn, callee, fn.symbol(), views.frame(view, fn, declared));
+        }
+        bridge.emit(@out, name, callee, clear);
+        return name;
+    }
+}
+
+def scalar_arm(out : TextWriter, fn : ScalarOverload, owner : String) -> String {
+    other = fn.other();
+    name = fn.family(owner);
+    out << "func.func ${name}(%args: !ptr) -> !ptr ";
+    out << "attributes {passthrough = [\"alwaysinline\"]} {\n";
+    for (i, p) in fn.params().enumerate() {
+        if p.typ() == other.params().[i].typ() { continue; }
+        out << "%p = llvm.getelementptr %args[${i}] : (!ptr) -> !ptr, !ptr\n";
+        out << "%tag = llvm.load %p : !ptr -> !ptr\n";
+        symbol = p.typ().symbol();
+        out << "%t = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+        out << "%eq = llvm.icmp \"eq\" %tag, %t : !ptr\n";
+        break;
+    }
+    out << "%a = llvm.mlir.addressof ${fn.symbol()} : !ptr\n";
+    out << "%b = llvm.mlir.addressof ${other.symbol()} : !ptr\n";
+    out << "%v = arith.select %eq, %a, %b : !ptr\nfunc.return %v : !ptr\n}\n";
+    return name;
+}
+
+def abstract_table(table : MethodTable) -> Bool {
+    for fn in table.methods() { if fn.is_abstract() { return true; } }
+    return false;
+}

@@ -1,0 +1,335 @@
+import classes.slots, types.conformance, frames.results.frame, types.bounds;
+import classes.dispatch.patterns;
+
+class OverloadDispatch {
+    @code : Emitter
+    @table : MethodTable
+    @axes : Array[DispatchAxis]
+    @arity : i32
+    @instance : bool
+    @arms : Array[String]?
+    @group : Methods
+    @scopes : ClassScopes
+    @imports : Imports
+
+    def init(@code : Emitter, @table : MethodTable, @group : Methods, @scopes : ClassScopes) {
+        @axes = [];
+        @imports = @scopes.imports();
+        method = @group.[0];
+        @arity = method.params().size();
+        @instance = method.has_receiver();
+    } ~> { @imports == @scopes.imports }
+
+    def adapters(arms : Array[String]) { @arms = arms; }
+
+    def load(name : String, position : i32, base : String) {
+        out = @code.out();
+        out << "%p_${name} = llvm.getelementptr %${base}[${position}] : ";
+        out << "(!ptr) -> !ptr, !ptr\n%${name} = llvm.load %p_${name} : ";
+        out << "!ptr -> !ptr\n";
+    }
+    def emit(name : String, result : ValueType) {
+        @axes = dispatch_axes(@group, @scopes);
+        out = @code.out();
+        fat = receiver_type();
+        direct = @instance and @arity == 0;
+        out << "func.func " << name << "(";
+        if @instance { out << "%receiver: ${fat}, "; }
+        if direct { self.direct_header(result); }
+        else { out << "%args: !ptr) -> !ptr"; }
+        out << " attributes {passthrough = [\"alwaysinline\"]} {\n";
+        if @instance {
+            out << "%self = \"mid.wrap\"(%receiver) : (${fat}) -> !ptr\n";
+            owner = @table.symbol();
+            out.set_offset("%self", owner);
+            @code.parameters(parameter_slots(@table.fields()));
+            out << "%vt = llvm.extractvalue %receiver[0] : ${fat}\n";
+        }
+        if not direct { self.load("context", @arity * 2, "args"); }
+        context = "context";
+        if not @instance {
+            out << "%actuals = \"mid.context_part\"(%context) {index = 0 : i32} : ";
+            out << "(!ptr) -> !ptr\n";
+            context = "actuals";
+        }
+        for (i, axis) in @axes.enumerate() { self.prepare(axis, context, i); }
+        out << "%zero = arith.constant 0 : i32\n%false = arith.constant false\n";
+        out << "%true = arith.constant true\n";
+        for (i, method) in @group.enumerate() { self.candidate(i, method); }
+        best = "%best${@group.size() - 1}";
+        if direct { self.invoke(best, result); }
+        else { out << "func.return ${best} : !ptr\n}\n"; }
+    }
+    // Nullary instance slots have the method ABI. Select and call in this
+    // entry so even a caller compiled against an unconditional parent works.
+    def direct_header(result : ValueType) {
+        out = @code.out();
+        out << "%other: " << receiver_type() << ", %context: !ptr)";
+        if not result.is_void() { out << " -> " << result.ir_type(); }
+    }
+    def invoke(best : String, result : ValueType) {
+        out = @code.out();
+        fat = receiver_type();
+        if not result.is_void() { out << "%result = "; }
+        out << "llvm.call ${best}(%receiver, %other, %context) : !ptr, ";
+        out << "(${fat}, ${fat}, !ptr) -> " << result.ir_type() << "\nfunc.return";
+        if not result.is_void() { out << " %result : " << result.ir_type(); }
+        out << "\n}\n";
+    }
+    def prepare(axis : DispatchAxis, context : String, index : i32) {
+        if axis is ReceiverAxis {
+            axis.prepare(@code, index);
+            return;
+        }
+        if axis is not ArgumentAxis { err.raise("Missing dispatch argument."); }
+        position = axis.position();
+        self.load("declared${index}", position, context);
+        self.load("tag${index}", position, "args");
+        self.load("value${index}", @arity + position, "args");
+    }
+    def candidate(i : i32, method : Signature) {
+        self.address(i, method);
+        out = @code.out();
+        prior = "%true";
+        if method is MethodSignature {
+            view = @scopes.[method.owner_symbol()];
+            if not available(view, nil) { prior = BoundMatcher{@code}.conditions(view.paths()); }
+        }
+        targets = Array[i32]{@axes.size()};
+        for (j, axis) in @axes.enumerate() {
+            typ = axis.formal(i);
+            target = match_type(@code, typ);
+            targets.append(target);
+            key = "${i}_${j}";
+            ArgumentRank{@code, j}.emit(typ, target, "%rank${key}");
+            out << "%ok${key} = arith.cmpi sge, %rank${key}, %zero : i32\n";
+            out << "%applicable${key} = arith.andi ${prior}, %ok${key} : i1\n";
+            prior = "%applicable${key}";
+            if i > 0 { self.compare(i, j, target); }
+        }
+        take = "%true";
+        previous = "%method0";
+        if i > 0 {
+            self.choose(i, prior);
+            take = "%take${i}";
+            previous = "%best${i - 1}";
+        }
+        else { out << "%present0 = arith.ori %false, ${prior} : i1\n"; }
+        out << "%best${i} = arith.select ${take}, %method${i}, ${previous} : !ptr\n";
+        for (j, target) in targets.enumerate() { self.select_scores(i, j, take, target); }
+    }
+    def address(i : i32, method : Signature) {
+        out = @code.out();
+        arms = @arms;
+        symbol = method.symbol();
+        adapted = arms is Array[String] and arms.[i] != "";
+        if arms is Array[String] and adapted { symbol = arms.[i]; }
+        if @instance and not adapted { self.load("method${i}", self.slot(method), "vt"); }
+        if not @instance and method.is_abstract() {
+            out << "%method${i} = llvm.mlir.zero : !ptr\n";
+        }
+        if adapted or (not @instance and not method.is_abstract()) {
+            out << "%method${i} = llvm.mlir.addressof " << symbol << " : !ptr\n";
+        }
+    }
+    def compare(i : i32, j : i32, target : i32) {
+        key = "${i}_${j}";
+        old = "${i - 1}_${j}";
+        out = @code.out();
+        sub = self.subtype(i, j, false);
+        sup = self.subtype(i, j, true);
+        self.relation("%sub${key}", "%v${target}", "%pattern${old}", sub);
+        self.relation("%sup${key}", "%pattern${old}", "%v${target}", sup);
+        out << "%lt${key} = arith.cmpi ult, %rank${key}, %score${old} : i32\n";
+        out << "%eq${key} = arith.cmpi eq, %rank${key}, %score${old} : i32\n";
+        before = "${i}_${j - 1}";
+        narrow = "%true";
+        broad = "%true";
+        equal = "%true";
+        earlier = "%false";
+        if j > 0 { narrow = "%narrow${before}"; }
+        if j > 0 { broad = "%broad${before}"; }
+        if j > 0 { equal = "%equal${before}"; }
+        if j > 0 { earlier = "%earlier${before}"; }
+        out << "%narrow${key} = arith.andi ${narrow}, %sub${key} : i1\n";
+        out << "%broad${key} = arith.andi ${broad}, %sup${key} : i1\n";
+        out << "%first${key} = arith.andi ${equal}, %lt${key} : i1\n";
+        out << "%earlier${key} = arith.ori ${earlier}, %first${key} : i1\n";
+        out << "%equal${key} = arith.andi ${equal}, %eq${key} : i1\n";
+    }
+    def relation(name : String, left : String, right : String, known : bool?) {
+        out = @code.out();
+        if known is bool {
+            out.flag(name, known);
+            return;
+        }
+        out << "${name} = \"mid.type_match\"(${left}, ${right}, %false) : ";
+        out << "(!ptr, !ptr, i1) -> i1\n";
+    } ~> no_alias
+    def subtype(index : i32, position : i32, reverse : bool) -> bool? {
+        axis = @axes.[position];
+        current = axis.formal(index);
+        if not closed_pattern(current) { return nil; }
+        answer : bool? = nil;
+        for i in 0..index {
+            prior = axis.formal(i);
+            if not closed_pattern(prior) { return nil; }
+            match = false;
+            if reverse { match = satisfies(@imports, prior, current); }
+            else { match = satisfies(@imports, current, prior); }
+            if answer is bool and answer != match { return nil; }
+            answer = match;
+        }
+        return answer;
+    }
+    def choose(i : i32, eligible : String) {
+        out = @code.out();
+        key = "${i}_${@axes.size() - 1}";
+        if @axes.is_empty() { out << "%wins${i} = arith.constant false\n"; }
+        else { self.specificity(i, key); }
+        out << "%absent${i} = arith.xori %present${i - 1}, %true : i1\n";
+        out << "%prefer${i} = arith.ori %absent${i}, %wins${i} : i1\n";
+        out << "%take${i} = arith.andi ${eligible}, %prefer${i} : i1\n";
+        out << "%present${i} = arith.ori %present${i - 1}, ${eligible} : i1\n";
+    }
+    def specificity(i : i32, key : String) {
+        out = @code.out();
+        out << "%specific${i} = arith.xori %broad${key}, %true : i1\n";
+        out << "%order${i} = arith.ori %narrow${key}, %earlier${key} : i1\n";
+        out << "%wins${i} = arith.andi %specific${i}, %order${i} : i1\n";
+    }
+    def select_scores(i : i32, j : i32, take : String, target : i32) {
+        key = "${i}_${j}";
+        pattern = "%v${target}";
+        rank = "%rank${key}";
+        if i > 0 { pattern = "%pattern${i - 1}_${j}"; }
+        if i > 0 { rank = "%score${i - 1}_${j}"; }
+        out = @code.out();
+        out << "%pattern${key} = arith.select ${take}, %v${target}, ${pattern} : !ptr\n";
+        out << "%score${key} = arith.select ${take}, %rank${key}, ${rank} : i32\n";
+    }
+    def slot(method : Signature) -> i32 {
+        for (i, candidate) in @table.methods().enumerate() {
+            if method.symbol() == candidate.symbol() { return @table.implementation_slot(i); }
+        }
+        err.raise("Missing overload implementation.");
+    }
+}
+
+class DispatchAxis {
+
+    abstract def formal(index : i32) -> ValueType
+
+}
+
+class ArgumentAxis extends DispatchAxis {
+    @group : Methods
+    @position : i32
+    getter @position
+
+    def init(@group : Methods, @position : i32)
+    def formal(index : i32) -> ValueType { return @group.[index].params().[@position].typ(); }
+
+}
+
+// A receiver type argument is another dispatch input. It already supplies
+// a descriptor, so the rank operation needs no corresponding object.
+class ReceiverAxis extends DispatchAxis {
+    @actual : ValueType
+    @bounds : Array[ValueType]
+
+    def init(@actual : ValueType, size : i32) {
+        @bounds = Array[ValueType].filled(size, AnyType{});
+    }
+    def add(index : i32, bound : ParentBound) -> bool {
+        if @actual != bound.actual() or @bounds.[index] is not AnyType { return false; }
+        @bounds.[index] = bound.upper();
+        return true;
+    }
+    def prepare(code : Emitter, i : i32) {
+        actual = match_type(code, @actual);
+        out = code.out();
+        out << "%declared${i} = llvm.getelementptr %v${actual}[0] : (!ptr) -> !ptr, !ptr\n";
+        out << "%tag${i} = llvm.load %declared${i} : !ptr -> !ptr\n";
+        out << "%value${i} = llvm.mlir.zero : !ptr\n";
+    }
+
+    def formal(index : i32) -> ValueType { return @bounds.[index]; }
+
+}
+
+def dispatch_axes(group : Methods, scopes : ClassScopes) -> Array[DispatchAxis] {
+    axes = Array[DispatchAxis]{group.[0].params().size()};
+    for (i, p) in group.[0].params().enumerate() {
+        for fn in group {
+            if fn.params().[i].typ() == p.typ() { continue; }
+            axes.append(ArgumentAxis{group, i});
+            break;
+        }
+    }
+    for (i, fn) in group.enumerate() {
+        if fn is not MethodSignature { continue; }
+        clause = fn.bounds();
+        if clause is not Tree { continue; }
+        view = scopes.[fn.owner_symbol()];
+        bound = view.constraints(clause.children().[1], nil);
+        while bound is ParentBound {
+            add_axis(axes, group.size(), i, bound);
+            bound = bound.prior();
+        }
+    }
+    return axes;
+}
+
+def add_axis(axes : Array[DispatchAxis], count : i32, index : i32, bound : ParentBound) {
+    for axis in axes {
+        if axis is ReceiverAxis and axis.add(index, bound) { return; }
+    }
+    axis = ReceiverAxis{bound.actual(), count};
+    axis.add(index, bound);
+    axes.append(axis);
+}
+
+// The dispatch record holds runtime tags, argument values, then the call context.
+// Rank is the argument's inheritance position. A strictly narrower formal wins first.
+
+class ArgumentRank {
+    @code : Emitter
+    @pos : i32
+
+    def init(@code : Emitter, @pos : i32) {}
+
+    def emit(typ : ValueType, pattern : i32, name : String) {
+        if typ is NullableType {
+            self.either(typ.element(), NilType{}, name);
+            return;
+        }
+        if typ is UnionType {
+            self.either(typ.left(), typ.right(), name);
+            return;
+        }
+        out = @code.out();
+        out << "${name} = \"mid.type_rank\"(%tag${@pos}, %value${@pos}, ";
+        out << "%declared${@pos}, %v${pattern}) : (!ptr, !ptr";
+        out << ", !ptr, !ptr) -> i32\n";
+    }
+    def either(left : ValueType, right : ValueType, name : String) {
+        a = self.branch(left);
+        b = self.branch(right);
+        @code.out() << "${name} = arith.minui %v${a}, %v${b} : i32\n";
+    }
+    def branch(typ : ValueType) -> i32 {
+        value = @code.next_value();
+        self.emit(typ, match_type(@code, typ), "%v${value}");
+        return value;
+    }
+}
+
+def closed_pattern(typ : ValueType) -> bool {
+    if typ is TypeParameter or typ is ReceiverType { return false; }
+    if typ is AppliedType {
+        for arg in typ.arguments() { if not closed_pattern(arg) { return false; } }
+        return true;
+    }
+    return typ is NamedType or typ.width() > 0;
+}

@@ -1,0 +1,119 @@
+import frontend.types;
+
+class ProjectTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        debug = @catalog.debug();
+        @catalog.check("test_default_types", "lib/iteration/collection.mini", true, Typecheck{});
+        cycle = "test_modules/projects/imports/import_cycle/main.mini";
+        if @catalog.host() {
+            rejected = Rejection{"creates a cycle in the dependency graph."};
+            @catalog.check("test_import_cycle", cycle, debug, rejected);
+        }
+        else { @catalog.check("test_import_cycle", cycle, debug, CycleLookup{}); }
+        hidden = "test_modules/projects/types/imported_type/main.mini";
+        @catalog.check("test_imported_type", hidden, debug, HiddenTypes{});
+        into = "test_modules/cases/types/test_into_operator.mini";
+        @catalog.check("test_into_operator", into, debug, Conversions{});
+        powers = "test_modules/projects/types/power_modules/main.mini";
+        @catalog.matrix("test_power_modules", powers, ModulePowers{});
+        path = "test_modules/cases/storage/test_shared_receiver.mini";
+        @catalog.matrix("test_shared_receiver", path, SharedFields{});
+    } ~> all_alias
+}
+
+class CycleLookup extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "42\n42");
+        self.break_cycle_lookup(project);
+        project.rejected_edit().expect("Unknown function 'missing'");
+    }
+    def break_cycle_lookup(project : Project) {
+        project.write("main.mini", "import foo;\nmissing();\n");
+    } ~> all_alias
+}
+
+class HiddenTypes extends Typecheck {
+    def check(test : Test, project : Project) {
+        self.warm(project);
+        project.compile();
+        self.direct(project);
+        test.equal(project.transcript(), "42");
+        self.alias_view(project);
+        self.verify(project);
+        self.public_result(project);
+        self.verify(project);
+        self.local_argument(project);
+        self.verify(project);
+    }
+    def warm(project : Project) {
+        project.stage();
+        project.source() = project.sources() / "warm.mini";
+    } ~> all_alias
+    def direct(project : Project) {
+        project.source() = project.sources() / "main.mini";
+    } ~> all_alias
+    def alias_view(project : Project) {
+        main = "import hidden;\nimport aliases;\nprint(make().value().answer());\n";
+        project.write("main.mini", main);
+    } ~> all_alias
+    def verify(project : Project) {
+        project.invoke(self.command(project)).success("Type checking");
+    } ~> { all_alias(self, project), cont holds (project, err) }
+    def public_result(project : Project) {
+        base = "class Public { abstract def answer() -> i32 }\n";
+        base.extend("class Hidden extends Public { def init() {}\n");
+        base.extend("    def answer() -> i32 { return 42; } }\n");
+        project.write("types.mini", base);
+        hidden = "import types;\nno_export Hidden;\ndef make() -> Public { return Hidden{}; }";
+        project.write("hidden.mini", hidden);
+        project.write("main.mini", "import hidden;\nprint(make().answer());");
+    } ~> all_alias
+    def local_argument(project : Project) {
+        text = "import base;\nclass Local { def init() {} }\nclass Child extends Base[Local] {}\n";
+        project.write("main.mini", text.extend("value = Child{Local{}}.get();\n"));
+    } ~> all_alias
+}
+
+class ModulePowers extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.options().append("--jobs").append("1");
+        project.expect(test, "8\n81");
+    }
+}
+
+class Conversions extends Typecheck {
+    def check(test : Test, project : Project) {
+        project.invoke(self.command(project)).success("Type checking");
+        project.expect(test, "abcd\n2");
+    }
+}
+
+class SharedFields extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.expect(test, "42");
+        self.separate(project);
+        project.rejected_edit().expect("Missing retention contract");
+    }
+    def separate(project : Project) {
+        code = FileSystem.read_text(project.source());
+        separate = "all_alias(@left), all_alias(@right)";
+        source = replace_once(code, "all_alias(@left, @right)", separate);
+        project.source() = project.directory() / "separate.mini";
+        FileSystem.write(project.source(), source);
+    } ~> all_alias
+}

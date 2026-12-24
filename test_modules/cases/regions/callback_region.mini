@@ -1,0 +1,24 @@
+import io;
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+def keep(item : Item) -> Item { return item; }
+def apply(read : (Item) -> Item, item : Item) -> Item { return read.call(item); }
+def make(read : (Item) -> Item, value : i32) -> Item { return apply(read, Item{value}); }
+
+def local(read : (Item) -> Item, early : bool) -> i32 {
+    copy = read;
+    if early { return apply(copy, Item{41}).value(); }
+    return apply(copy, Item{42}).value();
+}
+
+saved = make(keep, 43);
+IO.print(local(keep, true));
+IO.print(local(keep, false));
+IO.print(saved.value());

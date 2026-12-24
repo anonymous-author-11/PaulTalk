@@ -1,0 +1,12 @@
+import io;
+
+class Failed extends Waitable {
+    def init() uses () {}
+    def wait() { err.raise("stop"); }
+}
+
+begin {
+    Failed{}.await();
+    print(999);
+} with err (e : Exception) => { IO.print(17); };
+print(23);

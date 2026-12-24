@@ -1,0 +1,6 @@
+import base as boxes, io;
+class Child[T] extends boxes.Box[T] {}
+
+def get(box : boxes.Box[i32]) -> i32 { return box.item(); }
+
+IO.print(get(Child[i32]{9}));

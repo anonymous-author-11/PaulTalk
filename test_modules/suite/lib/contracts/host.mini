@@ -1,0 +1,113 @@
+import contracts.lint;
+
+// Run the compiler whose command line accepts third-party frontend modules.
+// Use the fixture's own prelude so unrelated library code is never rebuilt.
+class PythonBuild extends Scenario {
+
+    def build(project : Project) -> Command {
+        command = python().arg("-W").arg("always").arg("ptalk_compile.py");
+        command.arg(project.source()).arg("--debug").arg("--no-timings");
+        return command.arg("--build-dir").arg(project.directory() / "build");
+    }
+    def object(project : Project) -> Command {
+        return self.build(project).arg("-o").arg(project.directory() / "result.obj");
+    }
+}
+
+class RegionWarnings extends PythonBuild {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        build = project.invoke(self.build(project).arg("--check"));
+        build.success("Region diagnostics");
+        source = FileSystem.read_text(project.source());
+        self.verify(test, source, build.diagnostics());
+    }
+    def verify(test : Test, source : String, diagnostics : String) {
+        lines = source.lines() into Array;
+        actual = [] of String;
+        for row in diagnostics.lines() {
+            warning = row.split_once(": RegionWarning: ");
+            if warning is Nil { continue; }
+            where = warning.first().rsplit_once(":");
+            if where is Nil { err.raise("Missing source location in ${row}"); }
+            test.equal(Path{where.first().to_string()}.basename(), "main.mini");
+            n = where.second() into i32;
+            test.require(n > 0 and n <= lines.size(), "Invalid warning line ${n}");
+            test.contains(lines.[n - 1], "~>");
+            words = warning.second().split("`") into Array;
+            test.equal(words.size(), 3);
+            actual.append(words.[1].to_string());
+        }
+        expected = ["all_alias", "left holds right", "no_alias", "no_alias"];
+        expected.extend(["ret == @value", "ret holds owner", "right holds left"]);
+        test.equal("\n".join(actual.sort()), "\n".join(expected));
+    } ~> no_alias
+}
+
+class IgnoredBuild extends PythonBuild {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        ignore = project.directory() / "build" / ".gitignore";
+        test.equal(project.invoke(self.invalid_output(project)).code(), 1);
+        test.equal(FileSystem.read(ignore), "*");
+        FileSystem.write(ignore, "local.rules\n");
+        test.equal(project.invoke(self.invalid_output(project)).code(), 1);
+        test.equal(FileSystem.read(ignore), "local.rules\n");
+    }
+    def invalid_output(project : Project) -> Command {
+        return self.build(project).arg("-o").arg(project.directory() / "no_extension");
+    }
+}
+
+class ModuleFrontends extends PythonBuild {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        child = project.invoke(self.command(project));
+        child.success("Compiling two modules with an alternate frontend");
+        object = project.directory() / "result.obj";
+        test.require(FileSystem.info(object).byte_length() > 0, "No object for the client");
+        for name in ["left", "right"] {
+            path = project.directory() / "external.${name}";
+            test.equal(FileSystem.read(path), "${name}.mini");
+        }
+    }
+    def command(project : Project) -> Command {
+        command = self.object(project).arg("--verify-frontend");
+        command.env("TEST_FRONTEND", project.directory().to_string());
+        for name in ["left", "right"] {
+            source = project.source().dirname() / "${name}.mini";
+            command.arg("--module-frontend").arg(source).arg(Process.current_executable());
+        }
+        return command;
+    }
+}
+
+class FrontendABI extends PythonBuild {
+    @definition : String
+
+    def init(@definition : String)
+
+    def check(test : Test, project : Project) {
+        result = project.invoke(self.command(project));
+        if @definition == "recursive" {
+            result.success("Recursive public definition");
+            return;
+        }
+        test.equal(result.code(), 1);
+        test.contains(result.diagnostics(), "Invalid frontend output for");
+        test.contains(result.diagnostics(), "left.mini");
+    }
+    def command(project : Project) -> Command {
+        command = self.object(project).arg("--verify-frontend");
+        command.env("TEST_FRONTEND", project.directory().to_string());
+        command.env("TEST_DEFINITION", @definition);
+        source = project.source().dirname() / "left.mini";
+        return command.arg("--module-frontend").arg(source).arg(Process.current_executable());
+    }
+}

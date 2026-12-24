@@ -1,0 +1,233 @@
+import process, file_system, checksums.keys, backend.tool_digest, swiss.swiss_map;
+import program_args, environment, resources, backend.query;
+
+class Toolchain {
+    @home : Path
+    @runtime : Path
+    @tools : Path
+    @suffix : String
+    @directory : Path?
+    @digests : Map[Path, String]
+    getters @home, @runtime
+
+    def init(@home : Path, @runtime : Path, @tools : Path, @suffix : String) {
+        @digests = SwissMap{};
+    }
+
+    def Self.new(home : Path, runtime : Path) -> Self {
+        tools = home.join("executables");
+        suffix = "";
+        if FileSystem.exists(tools.join("clang.exe")) { suffix = ".exe"; }
+        return Self{home, runtime, tools, suffix};
+    }
+
+    def path(name : String) -> Path { return @tools.join("${name}${@suffix}"); }
+
+    def cache(directory : Path) {
+        root = directory / "tools";
+        FileSystem.create_dirs(root);
+        @directory = root;
+    }
+    def digest(path : Path) -> String {
+        cached = @digests.get(path);
+        if cached is String { return cached; }
+        root = @directory;
+        if root is Nil { return KeyWriter.file(path); }
+        value = tool_digest(path, root);
+        @digests.[path] = value;
+        return value;
+    }
+
+    def identity() -> String { return self.digest(Process.current_executable()); }
+    def mlir_digest() -> String { return self.digest(@tools / self.mlir_library()); }
+
+    def mlir_library() -> String {
+        if @suffix == ".exe" { return "ptalk_mlir.dll"; }
+        if FileSystem.exists(@tools.join("libptalk_mlir.dylib")) { return "libptalk_mlir.dylib"; }
+        return "libptalk_mlir.so";
+    }
+    def command(name : String) -> Command {
+        return Command{self.path(name).to_string()};
+    }
+    def query(name : String, args : Array[String]) -> ToolQuery {
+        return ToolQuery{name, self.command(name).args(args)};
+    }
+    def output(name : String, args : Array[String]) -> String {
+        query = self.query(name, args);
+        taking loop = EventLoop{} {
+            query.start(loop);
+            loop.run();
+        }
+        return query.text();
+    }
+    def run(name : String, args : Array[String]) {
+        status = self.command(name).args(args).status();
+        if not status.success() { err.raise("${name} exited with status ${status.code()}."); }
+    }
+    def hoist(input : Path, output : Path) {
+        flags = ["--bugpoint-enable-legacy-pm", "--alloca-hoisting"];
+        self.run("opt", flags.extend([input.to_string(), "-o", output.to_string()]));
+    }
+    def platform(triple : String) -> Platform {
+        if triple.is_empty() {
+            triple = self.output("clang", ["-dumpmachine"]).trim().to_string();
+        }
+        arch = triple.split("-").first();
+        if arch is Nil { err.raise("Missing target architecture."); }
+        architecture = arch.to_string().replace("amd64", "x86_64").replace("arm64", "aarch64");
+        system = "";
+        if triple.contains("windows") and triple.contains("msvc") { system = "windows"; }
+        if triple.contains("linux") { system = "linux"; }
+        if triple.contains("darwin") or triple.contains("macos") { system = "darwin"; }
+        if system.is_empty() { err.raise("Unsupported target: ${triple}"); }
+        allowed = ["x86_64", "x86_64h", "aarch64", "aarch64_be", "aarch64e", "loongarch64",
+            "mips64", "mips64el", "powerpc64", "powerpc64le", "ppc64", "ppc64le",
+            "riscv64", "s390x", "sparcv9", "systemz", "ve"];
+        if not allowed.contains(architecture) {
+            err.raise("Unsupported architecture: ${arch}");
+        }
+        return Platform{triple, system, architecture};
+    }
+    // For a native build Clang can describe the layout of its default target
+    // while a second invocation reports that target's canonical name.
+    def target(triple : String) -> Target {
+        flags = ["-S", "-emit-llvm", "-x", "c", "-", "-o", "-"];
+        if not triple.is_empty() { flags.append("--target=${triple}"); }
+        layout = self.query("clang", flags);
+        taking loop = EventLoop{} {
+            layout.start(loop);
+            platform = self.platform(triple);
+            loop.run();
+            return platform.target(layout.text());
+        }
+    }
+}
+
+class Platform {
+    @triple : String
+    @system : String
+    @architecture : String
+    getters @triple, @system, @architecture
+
+    def init(@triple : String, @system : String, @architecture : String) {}
+
+    def target(ir : String) -> Target {
+        for line in ir.lines() {
+            if not line.starts_with("target datalayout") { continue; }
+            parts = line.split("\"") into Array;
+            return Target{@triple, @system, @architecture, target_layout(parts.[1])};
+        }
+        err.raise("Clang did not report a data layout for ${@triple}.");
+    }
+}
+
+class Target extends Platform {
+    @layout : String
+    getter @layout
+
+    def init(@triple : String, @system : String, @architecture : String, @layout : String) {}
+
+    def ir_flags() -> Array[String] {
+        return ["--mtriple=${@triple}", "--data-layout=${self.layout()}"];
+    }
+    def codegen_flags(debug : bool) -> Array[String] {
+        flags = ["--no-stack-slot-sharing", "--no-stack-coloring", "--join-liveintervals=false"];
+        if @system == "windows" { flags.append("-exception-model=wineh"); }
+        if not debug { return flags; }
+        // At O0 keep SelectionDAG on x86-64. The program uses Fast allocation,
+        // while the separately compiled runtime and dispatch routines use O1.
+        if @architecture == "x86_64" { flags.append("--fast-isel=false"); }
+        else { flags.extend(["--optimize-regalloc", "--enable-misched=false"]); }
+        return flags;
+    } ~> no_alias
+    def runtime_header() -> String {
+        home = 0;
+        if @system == "windows" and @architecture == "x86_64" { home = 32; }
+        return "@coroutine_home = hidden constant i64 ${home}\n";
+    }
+    def runtime(backend : String) -> Array[String] {
+        files = ["utils", "coro_runtime", "region_frames", "type_cache"];
+        if backend == "gc" { files.append("gc_allocator"); }
+        else { files.append("bump_allocator"); }
+        if backend == "region" {
+            files.append("region_runtime").append("borrow_runtime").append("compaction");
+        }
+        else { files.append("no_region_runtime"); }
+        if @system == "windows" { return files.append("win_utils").append("wrappers"); }
+        files.append("posix_utils").append("${@system}_utils");
+        if @system == "darwin" {
+            if @architecture.starts_with("x86_64") { files.append("darwin_intel"); }
+            else { files.append("darwin_apple"); }
+        }
+        return files.append("wrappers");
+    }
+    def linker(tools : Toolchain, input : String, output : Path, backend : String) -> Command {
+        if @system == "windows" {
+            if input.ends_with(".a") { input = "/wholearchive:${input}"; }
+            args = ["-flavor", "link", input, "/out:${output}", "/ignore:longsections", "/debug"];
+            libs = ["msvcrt.lib", "legacy_stdio_definitions.lib", "Dbghelp.lib", "Ws2_32.lib"];
+            libs.append("bcrypt.lib");
+            args.extend(libs);
+            args.append((tools.home() / "gc.lib").to_string());
+            runtime = tools.home() / "executables" / "clang_rt.builtins-${@architecture}.lib";
+            args.append(runtime.to_string());
+            return tools.command("lld").args(args);
+        }
+        args = ["--target=${@triple}", "-fuse-ld=${tools.path("lld")}"];
+        if not input.ends_with(".a") { args.append(input); }
+        else { self.link_archive(args, input); }
+        args.extend(["-o", output.to_string(), "-lm"]);
+        if backend == "gc" { args.append("-lgc"); }
+        return tools.command("clang").args(args);
+    }
+    def link_archive(args : Array[String], path : String) {
+        if @system == "darwin" { args.extend(["-Xlinker", "-force_load", "-Xlinker", path]); }
+        else { args.extend(["-Wl,--whole-archive", path, "-Wl,--no-whole-archive"]); }
+    }
+}
+
+def target_layout(layout : Text) -> String {
+    fields = [] of Text;
+    replaced = ["p270:", "p271:", "p272:", "p273:", "i160:", "i192:"];
+    for field in layout.split("-") {
+        keep = true;
+        for prefix in replaced { if field.starts_with(prefix) { keep = false; } }
+        if keep { fields.append(field); }
+    }
+    return "${"-".join(fields)}-p270:32:32-p271:32:32-p272:64:64-p273:32:32-i160:64-i192:64";
+}
+
+def run_commands(commands : Array[Command]) {
+    taking owners = Resources{} {
+        jobs = Processes{commands, owners};
+        if not jobs.wait().is_empty() { err.raise("A compiler worker failed."); }
+    }
+}
+
+class Processes {
+    @children : Array[Process]
+    getter @children
+
+    def init(commands : Array[Command], owners : Resources) {
+        @children = Array{commands.size()};
+        for command in commands {
+            child = command.spawn();
+            owners.add(child);
+            @children.append(child);
+        }
+    } ~> all_alias
+    // Return the indices of the workers whose diagnostics need collecting.
+    def wait() -> Array[i32] {
+        failures = [] of i32;
+        for (i, child) in @children.enumerate() {
+            if not child.wait().success() { failures.append(i); }
+        }
+        return failures;
+    }
+}
+
+def write_arguments(file : Path, args : Array[String]) {
+    lines = Array[String]{args.size()};
+    for arg in args { lines.append("\"${arg.replace("\\", "/").replace("\"", "\\\"")}\""); }
+    FileSystem.write(file, "\n".join(lines));
+}

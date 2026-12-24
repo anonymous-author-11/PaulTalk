@@ -1,0 +1,32 @@
+def plus(a : Tuple[4 x f32], b : Tuple[4 x f32]) -> Tuple[4 x f32] { return a + b; }
+def widen(a : Tuple[4 x i8], b : Tuple[4 x i32]) -> Tuple[4 x i32] { return a + b; }
+def mixed(a : Tuple[4 x u16], b : Tuple[4 x f32]) -> Tuple[4 x f32] { return a + b; }
+def narrow(x : Tuple[4 x f64]) -> Tuple[4 x f32] { return x as Tuple[4 x f32]; }
+def signed(x : Tuple[4 x i32]) -> Tuple[4 x f64] { return x as Tuple[4 x f64]; }
+def pick(x : Tuple[4 x u8]) -> Tuple[3 x u8] { return x.[(3, 1, 1)]; }
+
+def clamp(x : Tuple[4 x i32], y : Tuple[4 x i32]) -> Tuple[4 x i32] {
+    keep = (x > y) bit_and (x < (4 of 10));
+    return keep.select(x, y);
+}
+
+def total(x : Tuple[4 x i32]) -> i32 { return x.sum(); }
+def lowest(x : Tuple[4 x u8]) -> u8 { return x.min(); }
+def dot(x : Tuple[4 x f32], y : Tuple[4 x f32]) -> f32 { return (x * y).sum(); }
+def matches(x : Tuple[8 x u8], y : Tuple[8 x u8]) -> i32 { return (x == y).count(); }
+
+def load(b : Buffer[i32], i : i32, mask : Tuple[4 x bool]) -> Tuple[4 x i32] {
+    return b.[4 from i, mask];
+}
+
+def store(b : Buffer[i32], i : i32, mask : Tuple[4 x bool], x : Tuple[4 x i32]) {
+    b.[4 from i, mask] = x;
+}
+
+def gather(b : Buffer[i32], ids : Tuple[4 x u8], mask : Tuple[4 x bool]) -> Tuple[4 x i32] {
+    return b.[ids, mask, -1];
+}
+
+def scatter(b : Buffer[i32], ids : Tuple[4 x u8], mask : Tuple[4 x bool], x : Tuple[4 x i32]) {
+    b.[ids, mask] = x;
+}

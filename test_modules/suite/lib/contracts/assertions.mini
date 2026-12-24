@@ -1,0 +1,39 @@
+import runner.cases;
+
+class StreamBytes extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run();
+        child.success("Writing both streams");
+        test.equal(child.text(), " \tX\r\nY ");
+        test.equal(child.diagnostics(), " Y\n");
+        test.equal(child.text().replace("\r\n", "\n").trim(), "X\nY");
+        self.instrument();
+    }
+    def instrument() {
+        problem = ErrorCapture{};
+        begin {
+            replace_once("changed fixture", "missing", "replacement");
+        } with err problem;
+        caught = problem.error();
+        if caught is Nil { err.raise("Accepted an invalid instrumentation site."); }
+        if not caught.message().contains("Missing 'missing'") { err.raise(caught); }
+    } ~> all_alias
+}
+
+class NegativeEvidence extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        problem_text = "error: Wrong type.\n  | // Missing argument.\nnote: Missing argument.";
+        errors = Diagnostics{problem_text};
+        errors.expect("Wrong type.");
+        problem = ErrorCapture{};
+        begin errors.expect("Missing argument.") with err problem;
+        test.require(problem.error() is Exception, "A comment was counted as a diagnostic.");
+    }
+}

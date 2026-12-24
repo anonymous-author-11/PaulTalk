@@ -1,0 +1,53 @@
+import std, graph;
+
+def local_view() -> TextView { return Path{"src/../parser.mini"}.to_view(); }
+
+class Access {
+
+    def Self.editable(parts : Collection[TextView]) -> bool { return false; }
+    def Self.editable(parts : Array[TextView]) -> bool { return true; }
+
+}
+
+IO.print("values");
+first = Path{"./src//a.mini"};
+same = Path{"src/a.mini"};
+IO.print(first == same and first.hash() == same.hash() and first.compare(same) == 0);
+IO.print(Path{""} == Path{"."} and Path{"/"} == Path{"/./"});
+IO.print(Path{"a"} != Path{"A"} and Path{"a"} != Path{"/a"});
+IO.print(Path{"../a"} != Path{"a"} and Path{"a"} < Path{"aa"});
+IO.print(first <= same and first >= same and Path{"b"} > Path{"a"});
+
+IO.print("storage");
+source = "src/a.mini".copy();
+stable = Path{source};
+view = stable.to_view();
+hash = stable.hash();
+source.extend(".changed");
+copy = stable.to_string();
+copy.extend(".changed");
+IO.print(stable == same and stable.hash() == hash and view == "src/a.mini");
+IO.print(local_view() == "parser.mini");
+parts = stable.components();
+IO.print(parts is not Array[TextView] and not Access.editable(parts));
+IO.print(parts.chain(parts).size() == 4 and "/".join(parts) == "src/a.mini");
+
+IO.print("keys");
+values = {first: 1, Path{"other"}: 2};
+values.[same] = 3;
+IO.print(values.size() == 2 and values.[first] == 3);
+IO.print(values.remove_or(Path{"src/./a.mini"}, -1) == 3 and values.size() == 1);
+unique = [first, same, Path{"other"}] into SwissSet;
+IO.print(unique.size() == 2 and unique.contains(Path{"src/./a.mini"}));
+
+IO.print("ordered");
+ordered = Array[Path].sorted([Path{"z"}, Path{"a/./b"}, Path{"a"}, Path{"A"}]);
+for path in ordered { IO.print(path.to_view()); }
+
+IO.print("graph");
+graph = Digraph[Path]{};
+graph.add_edge(Path{"build/app"}, first);
+graph.add_edge(same, Path{"src/base"});
+graph.add_node(Path{"./src/a.mini"});
+IO.print(graph.size() == 3 and graph.edge_count() == 2);
+for group in graph.dependency_order() { IO.print(group.[0].to_view()); }

@@ -1,0 +1,40 @@
+class Position {
+    @x : i32
+    getter @x
+
+    def init(@x : i32)
+
+}
+
+class Colored {
+
+    abstract def color() -> i32
+
+}
+
+class Blue extends Colored {
+
+    def init()
+    def color() -> i32 { return 9; }
+
+}
+
+class Pixel extends Position, Colored {
+    @position : Position
+    @ink : Colored
+    forwards @position, @ink
+
+    def init(@position : Position, @ink : Colored)
+
+    def total() -> i32 {
+        return self.x() + self.color();
+    }
+}
+
+def color(pixel : Colored) -> i32 { return pixel.color(); }
+def x(point : Position) -> i32 { return point.x(); }
+
+pixel = Pixel{Position{2}, Blue{}};
+print(pixel.total());
+print(color(pixel));
+print(x(pixel));

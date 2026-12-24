@@ -1,0 +1,41 @@
+import syntax.parser;
+
+// The LR parser owns the node and child arrays. Expose the existing Syntax
+// interface at the point where a compiler reader asks for a particular node.
+class SyntaxDocument {
+    @source : Source
+    @table : Tables
+    @tree : SyntaxBuffer
+
+    def init(@source : Source, @table : Tables, @tree : SyntaxBuffer) {}
+    def root() -> Syntax { return self.node(@tree.count() - 1); }
+
+    def node(id : i32) -> Syntax {
+        data = @tree.nodes();
+        pos = id * 4;
+        (kind, start, end) = (data.[pos], data.[pos + 1], data.[pos + 2]);
+        if kind < 0 { return Token{-1 - kind, @source.text().slice_bytes(start, end), start, end}; }
+        rule = @table.parser().grammar().rules().[kind];
+        children = SyntaxChildren{self, data.[pos + 3], @table.lengths().[kind]};
+        return ParsedTree{kind, rule.label(), children, start, end};
+    } ~> { ret holds self }
+    def child(edge : i32) -> Syntax {
+        return self.node(@tree.children().[edge]);
+    } ~> { ret holds self }
+}
+
+class SyntaxChildren extends Indexed[Syntax] {
+    @document : SyntaxDocument
+    @first : i32
+    @size : i32
+    regions { $elems == @document }
+    getter @size
+
+    def init(@document : SyntaxDocument, @first : i32, @size : i32) {}
+    def get_unchecked(index : i32) -> Syntax { return @document.child(@first + index); }
+
+    def canonicalize(index : i32) -> i32 {
+        if index < 0 { return @size + index; }
+        return index;
+    }
+}

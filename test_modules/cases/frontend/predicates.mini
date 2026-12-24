@@ -1,0 +1,20 @@
+import ascii, io;
+
+class NoDigits extends ASCII {
+
+    def Self.is_digit(byte : u8) -> bool { return false; }
+
+}
+
+for value in 0..256 {
+    byte = value as u8;
+    mask = 0;
+    if ASCII.is_whitespace(byte) { mask = mask + 1; }
+    if ASCII.is_alpha(byte) { mask = mask + 2; }
+    if ASCII.is_digit(byte) { mask = mask + 4; }
+    if ASCII.is_alnum(byte) { mask = mask + 8; }
+    if ASCII.is_hex(byte) { mask = mask + 16; }
+    IO.print(mask);
+}
+IO.print(NoDigits.is_digit(49));
+IO.print(NoDigits.is_alnum(49));

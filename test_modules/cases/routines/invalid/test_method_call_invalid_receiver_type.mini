@@ -1,0 +1,4 @@
+def test() {
+    x : i32 = 5;
+    x.method(); // Invalid receiver type
+}

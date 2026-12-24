@@ -1,0 +1,55 @@
+import io;
+
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Observer {
+    @buffer : Buffer[i32]
+    def init(@buffer : Buffer[i32]) uses () {}
+    def value() -> i32 uses () { return checked_read(@buffer); }
+}
+
+class Stop {
+    def init() uses () {}
+    def stop() uses () {}
+}
+
+class Scheduler {
+    abstract def pause(job : Coro) uses (observer : Observer, halt : Stop) ~> { self holds job }
+}
+
+class Queue extends Scheduler {
+    @pending : Coro?
+    @seen : i32
+    def init() uses () {
+        @pending = nil;
+        @seen = 0;
+    }
+    def pause(job : Coro) uses (observer : Observer, halt : Stop) {
+        @pending = job;
+        begin job.call() with local Stop{};
+        reader = observer;
+        check_regions(2);
+        @seen = reader.value();
+        halt.stop();
+    } ~> { @pending == job }
+    def seen() -> i32 uses () { return @seen; }
+}
+
+def work(value : i32) uses (worker : Scheduler, halt : Stop) {
+    buffer = Buffer[i32]{262144};
+    buffer.[0] = value;
+    reader = Observer{buffer};
+    begin worker.pause() with observer reader;
+    check_regions(1);
+}
+
+queue = Queue{};
+begin {
+    begin {
+        work(42);
+        if 1 != 0 { work(43); }
+    } with worker queue;
+} with halt Stop{};
+check_regions(3);
+IO.print(queue.seen());

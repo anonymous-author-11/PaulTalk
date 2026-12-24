@@ -1,0 +1,27 @@
+import error, file_flags;
+
+no_export file_flags;
+no_export open, close, lseek, ptalk_errno;
+
+extern def open(name : Buffer[u8], flags : i32, mode : i32) -> i32
+extern def close(handle : i32) -> i32
+extern def lseek(handle : i32, offset : i64, whence : i32) -> i64
+extern def ptalk_errno() -> i32
+
+def file_handle_open(name : String, mode : i32) -> i64 {
+    flags = file_open_bits(mode);
+    handle = open(name.c_string(), flags, 438);
+    if handle < 0 { err.raise(FSErr{"open", name, ptalk_errno()}); }
+    return handle as i64;
+}
+
+def file_handle_close(handle : i64) -> i32 {
+    if close(handle as i32) == 0 { return 0; }
+    return ptalk_errno();
+}
+
+def file_handle_length(handle : i64) -> i64 {
+    length = lseek(handle as i32, 0, 2);
+    if length < 0 { err.raise(FSErr{"measure file", ptalk_errno()}); }
+    return length;
+}

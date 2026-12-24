@@ -1,0 +1,75 @@
+import adapters;
+import array;
+import files;
+import range;
+import io;
+
+// IndexedIterator -> Array's buffer view -> ListWriter -> Array.extend(buffer, start, count).
+def array_example() {
+    values = Array[i32]{6};
+    values.writer() << (10..16).iterator();
+    result = Array[i32]{6};
+    result.writer() << values;
+    for value in result { IO.print(value); } // 10, 11, 12, 13, 14, 15.
+
+    result.writer(1).write(99); // IndexedWriter overwrites; result still has six elements.
+
+    // The same transfer survives both a limiting iterator and a counting writer.
+    selected = Array[i32]{3};
+    counted = CountingWriter{selected.writer()};
+    counted << Limiter{values.iterator(), 3};
+    IO.print(counted.count()); // 3; selected contains 10, 11, 12.
+}
+
+// All these objects operate on i32, including the contiguous copy and buffering.
+def buffer_example() {
+    values = BufferWriter[i32]{6};
+    values << (10..16).iterator();
+    result = BufferWriter[i32]{3};
+    counter = CountingWriter{result};
+    taking output = BufferedWriter{counter, 2} {
+        output << Limiter{values.iterator(), 3};
+    }
+    IO.print(counter.count()); // 3; result contains 10, 11, 12.
+}
+
+def transformed_example() {
+    source = Chainer{(0..3).iterator(), (3..10).iterator()};
+    mapped = Mapper{source, (value : i32) => { return value * 2; }};
+    result = BufferWriter[i32]{5};
+    result << Limiter{mapped, 5};
+    for value in result.iterator() { IO.print(value); } // 0, 2, 4, 6, 8.
+}
+
+// Input must contain at least 1001 bytes. Output is a distinct file.
+def file_example(input_path : String, output_path : String) {
+    taking input = File{input_path, "r"} {
+        taking output = File{output_path, "w"} {
+            copy_example(FileReader{input, 89}, FileWriter{output});
+        }
+    }
+}
+
+def copy_example(source : FileReader, target : FileWriter) {
+    source.next(); // Reads 89 bytes, consumes one, leaves 88 in the input cache.
+    prefix = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    taking output = BufferedWriter{target, 256} {
+        output << prefix.bytes().iterator();
+        counter = CountingWriter{output};
+        counter << Limiter{source, 1000};
+        IO.print(counter.count()); // 1000, excluding the 64 bytes already buffered.
+    }
+    // First flush writes 64 + 88 bytes. Native copy then transfers the remaining 912.
+    IO.print(source.cursor()); // 1001
+    IO.print(target.cursor()); // 1064
+}
+
+// Same endpoints, but mapping must prevent native file-to-file bypass.
+def mapped_file_example(source : FileReader, target : FileWriter) {
+    mapped = Mapper{source, (byte : i8) => { return byte bit_xor 32 as i8; }};
+    taking output = BufferedWriter{target, 8192} { output << Limiter{mapped, 1000}; }
+}
+
+array_example();
+buffer_example();
+transformed_example();

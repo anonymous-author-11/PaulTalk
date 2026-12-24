@@ -1,15 +1,42 @@
-import error;
-import native;
+import error, native, timestamp.Timestamp, io.notifier.Notifier;
 
 no_export monotonic_nanos, sleep_millis;
 
 class Clock {
+
     def Self.nanoseconds() -> i64 { return monotonic_nanos(); }
 
     def Self.milliseconds() -> i64 { return monotonic_nanos() / 1_000_000; }
 
     def Self.sleep(milliseconds : i64) {
-        if milliseconds <= 0 as i64 { return; }
-        sleep_millis(milliseconds);
+        if milliseconds <= 0 { return; }
+        Timer{milliseconds}.await();
+    }
+}
+
+class Timer extends Notifier {
+    @milliseconds : i64
+    @started : i64
+
+    def init(@milliseconds : i64) { @started = monotonic_nanos(); }
+    def reset() { @started = monotonic_nanos(); }
+
+    def poll_timeout() -> i32 {
+        elapsed = (monotonic_nanos() - @started) / 1_000_000;
+        if elapsed >= @milliseconds { return 0; }
+        remaining = @milliseconds - elapsed;
+        if remaining > i32.max() { return i32.max(); }
+        return remaining as i32;
+    }
+
+    def ready() -> bool { return self.poll_timeout() == 0; }
+    def attach(port : i64) -> bool { return self.ready(); }
+
+    def wait() {
+        while true {
+            delay = self.poll_timeout();
+            if delay == 0 { return; }
+            sleep_millis(delay as i64);
+        }
     }
 }

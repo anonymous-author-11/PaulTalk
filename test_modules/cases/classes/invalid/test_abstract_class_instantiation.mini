@@ -1,0 +1,9 @@
+class Animal {
+
+    def init() {}
+    abstract def speak() {}
+
+}
+def test() {
+    x = Animal.new(); // Abstract class instantiation
+}

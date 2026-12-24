@@ -1,0 +1,67 @@
+import syntax.cursor;
+import scalar_tables;
+import time;
+import program_args;
+import file_system;
+
+class CheckedCursor extends Cursor {
+
+    def check(data : Buffer[i32], used : i32) {
+        i = 0;
+        while i < used {
+            symbol = self.next(data.[i]);
+            if symbol != data.[i + 1] { err.raise("Token mismatch."); }
+            if @start != data.[i + 2] { err.raise("Token start mismatch."); }
+            if @position != data.[i + 3] { err.raise("Token end mismatch."); }
+            i = i + 4;
+        }
+    }
+}
+
+class TokenCheck {
+    @source : Source
+    @language : Language
+    @data : Buffer[i32]
+    @used : i32
+
+    def init(@source : Source, @language : Language) {
+        @data = Buffer.new((@source.text().byte_length() + 1) * 4);
+        @used = 0;
+    }
+    def record() {
+        parser = @language.tables().parser();
+        lexer = PaulTalkLexer{@source, @language.vocabulary()};
+        machine = Machine{parser};
+        token = lexer.next(machine);
+        while token is Token {
+            @data.[@used] = machine.state();
+            @data.[@used + 1] = token.symbol();
+            @data.[@used + 2] = token.start();
+            @data.[@used + 3] = token.end();
+            @used = @used + 4;
+            if not machine.feed(token.symbol()) { parser.fail(machine.state(), token, @source); }
+            token = lexer.next(machine);
+        }
+        if not machine.accepted() { err.raise("Incomplete reference parse."); }
+    }
+    def check() {
+        bytes = @source.text().c_string();
+        cursor = CheckedCursor{@source, bytes, @language};
+        cursor.check(@data, @used);
+    }
+}
+
+args = ProgramArgs{} into Array;
+language = Language{make_parser()};
+paths = FileSystem.read(args.[0]).lines() into Array;
+checks = Buffer[TokenCheck].new(paths.size());
+for (i, path) in paths.enumerate() {
+    name = path.to_string();
+    check = TokenCheck{Source{name, FileSystem.read(name)}, language};
+    check.record();
+    checks.[i] = check;
+}
+start = Clock.nanoseconds();
+for i in 0..paths.size() { checks.[i].check(); }
+elapsed = Clock.nanoseconds() - start;
+IO.print("lexed ${elapsed}");

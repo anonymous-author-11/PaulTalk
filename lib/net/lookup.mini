@@ -1,0 +1,79 @@
+import address.Address, array, io.notifier, io.timed, time;
+import io.event_native.{event_watch_start, event_watch_close};
+import io.event_state.native_words, resolve_native;
+
+no_export resolve_native;
+
+class HostLookup extends Notifier {
+    @state : i64
+    @watch : i64
+
+    def init(host : String, port : i32) {
+        if port < 0 or port > 65535 { err.raise("Invalid lookup port." into IOError); }
+        @state = resolution_open(host, port);
+        @watch = 0;
+    }
+
+    def ensure_open() {
+        if @state == 0 { err.raise("Host lookup is closed." into IOError); }
+    }
+
+    def ready() -> bool {
+        self.ensure_open();
+        return resolution_ready(@state);
+    }
+
+    def attach(port : i64) -> bool {
+        if self.ready() { return true; }
+        if @watch == 0 { @watch = event_watch_start(port, native_words(@state).[0], false); }
+        return self.ready();
+    }
+
+    def poll_timeout() -> i32 {
+        self.ensure_open();
+        return resolution_timeout(@state);
+    }
+
+    def wait() {
+        self.ensure_open();
+        resolution_wait(@state);
+    }
+
+    def detach() {
+        watch = @watch;
+        @watch = 0;
+        if watch != 0 { event_watch_close(watch); }
+    }
+
+    def addresses() -> Array[Address] {
+        return self.addresses(nil);
+    } ~> { cont holds self }
+
+    def addresses(deadline : Timer?) -> Array[Address] {
+        if deadline is Nil { self.await(); }
+        else { taking watcher = TimedWatcher{self, deadline} { watcher.await(); } }
+        if deadline is Timer and deadline.ready() {
+            err.raise("Host lookup deadline expired." into Timeout);
+        }
+        self.ensure_open();
+        state = native_words(@state);
+        code = state.[2] as i32;
+        if code != 0 { err.raise(IOError{"resolve host", code}); }
+        addresses = [] of Address;
+        entry = state.[1];
+        while entry != 0 {
+            data = Buffer[u16]{64};
+            if resolution_copy(entry, data) { addresses.append(Address{data}); }
+            entry = resolution_next(entry);
+        }
+        return addresses;
+    } ~> { cont holds (self, deadline) }
+
+    def close() {
+        if @state == 0 { return; }
+        self.detach();
+        state = @state;
+        @state = 0;
+        resolution_close(state);
+    }
+}

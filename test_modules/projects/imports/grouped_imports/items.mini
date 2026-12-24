@@ -1,0 +1,1 @@
+class Item { def init() {} } def make() -> Item { return Item{}; }

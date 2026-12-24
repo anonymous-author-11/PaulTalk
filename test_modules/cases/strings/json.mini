@@ -1,0 +1,53 @@
+import io, array, text.json, queue_scheduler;
+
+def decode(text : String) -> String {
+    reader = text.codepoints().iterator() into JSONReader;
+    result = reader.string();
+    reader.finish();
+    return result;
+} ~> no_alias
+
+value = "a\n\u0001\"\\";
+text = String{};
+writer = text.codepoints().writer() into JSONWriter;
+writer.write(value);
+IO.print(text == "\"a\\n\\u0001\\\"\\\\\"");
+IO.print(decode(text) == value);
+IO.print(decode(" \t\"\\uD834\\uDD1E\\/\\b\\f\" \r\n") == "\U0001d11e/\b\f");
+IO.print(decode("\"\"") == "");
+view_text = String{};
+view_writer = view_text.codepoints().writer() into JSONWriter;
+view_writer.write(value.to_view());
+IO.print(view_text == text);
+self_text = "self\n";
+self_writer = self_text.codepoints().writer() into JSONWriter;
+self_writer.write(self_text);
+IO.print(self_text == "self\n\"self\\n\"");
+
+for invalid in ["\"", "\"\n\"", "\"\\x\"", "\"\\u12xz\"", "\"\\uDC00\"",
+    "\"\\uD800x\"", "\"\\uD800\\u0041\"", "\"ok\"x", "\v\"no\""] {
+    begin {
+        decode(invalid);
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is JSONErr); };
+}
+
+class Pausing extends Iterator[i32] {
+    @source : Iterator[i32]
+    @count : i32
+    def init(@source : Iterator[i32]) { @count = 0; }
+    def next() -> i32? {
+        @count = @count + 1;
+        if @count == 8 { sched.yield(); }
+        return @source.next();
+    }
+}
+
+taking queue = QueueScheduler{} {
+    source = "\"\\uD834\\uDD1E\"x".codepoints().iterator() into Pausing;
+    reader = source into JSONReader;
+    begin IO.print(reader.string() == "\U0001d11e") with sched queue;
+    queue.run();
+    tail = source.next();
+    IO.print(tail is i32 and tail == ('x' as i32));
+}

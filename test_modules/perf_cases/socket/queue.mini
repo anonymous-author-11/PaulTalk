@@ -1,0 +1,40 @@
+import session;
+
+def exchange(stream : Session) {
+    readable = SingleWatcher{stream.socket(), false};
+    writable = SingleWatcher{stream.socket(), true};
+    for round in 0..stream.rounds() {
+        start = Clock.nanoseconds();
+        sent = 0;
+        while sent < stream.size() {
+            count = stream.write(stream.size() - sent);
+            if count is Nil { sched.wait(writable); }
+            else { sent = sent + count; }
+        }
+        received = 0;
+        while received < stream.size() {
+            count = stream.read(stream.size() - received);
+            if count is Nil { sched.wait(readable); }
+            else { received = received + count; }
+        }
+        stream.stats().finish_round(start);
+    }
+}
+
+def start_sessions(clients : Clients) uses (err : ErrHandler, sched : EventLoop) {
+    queue = sched;
+    for stream in clients.sessions() {
+        queue.add(Coro{exchange, stream});
+    }
+} ~> { sched.ready holds (sched, err, clients.sessions$elems) }
+
+def run_coroutines(clients : Clients) -> i64 {
+    queue = EventLoop{};
+    begin {
+        start_sessions(clients);
+        queue.run();
+    } with sched queue;
+    polls = queue.polls();
+    queue.close();
+    return polls;
+} ~> { cont holds (err, clients) }

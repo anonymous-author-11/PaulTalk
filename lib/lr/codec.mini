@@ -1,0 +1,8 @@
+import text.codec;
+
+class TableDecoder extends Decoder {
+
+    def format() -> String { return "parser"; } ~> no_alias
+    def overflow() -> String { return "Parser integer overflow."; } ~> no_alias
+
+}

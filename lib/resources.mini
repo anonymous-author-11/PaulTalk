@@ -1,0 +1,23 @@
+import resource, array;
+
+class Resources extends Resource {
+    @items : Stack[Resource]
+
+    def init() { @items = []; }
+
+    def add(item : Resource) { @items.push(item); } ~> { @items$elems holds item }
+
+    def clear() { @items.clear(); }
+
+    def release() {
+        if @items.is_empty() { return; }
+        taking r = self { r.drain(); }
+    }
+
+    def drain() {
+        while not @items.is_empty() {
+            item = @items.pop();
+            if item is Resource { item.release(); }
+        }
+    }
+}

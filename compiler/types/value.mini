@@ -1,0 +1,373 @@
+import string, array, types.spelling;
+
+no_export native_address;
+extern def native_address(owner : Buffer[u8]) -> i64 ~> no_alias
+
+alias TypeArgs = Array[ValueType];
+
+def receiver_type() -> String { return "!object"; }
+
+class ValueType extends Equatable[ValueType] {
+    @width : i32
+    getter @width
+
+    def init(@width : i32) {}
+    def is_value() -> bool { return @width > 0; }
+    def fixed_shape() -> bool { return @width > 0; }
+    def region_type() -> ValueType { return self; }
+    def is_bool() -> bool { return @width == 1; }
+
+    // Write the entire type into a single string. A length pass over a
+    // lazy list of formatted arguments would format each child twice.
+    def display() -> String {
+        text = String{};
+        self.display(text);
+        return text;
+    }
+
+    def display(out : String) { out.extend(self.name()); } ~> { all_alias(self) }
+
+    def name() -> String {
+        if @width == 1 { return "bool"; }
+        return self.ir_type();
+    }
+    def ir_type() -> String {
+        if @width == 0 { return "()"; }
+        return "i${@width}";
+    }
+
+    def symbol() -> String {
+        if @width == 1 { return "bool_typ"; }
+        return "${self.ir_type()}_typ";
+    }
+
+    def ==(other : ValueType) -> bool {
+        if @width != other.width() { return false; }
+        if @width == 0 { return self.symbol() == other.symbol(); }
+        // bool, i1 and u1 have the same width and different identities.
+        if self.is_bool() != other.is_bool() { return false; }
+        if (self is FloatType) != (other is FloatType) { return false; }
+        return (self is UnsignedInteger) == (other is UnsignedInteger);
+    }
+
+    def is_void() -> bool { return @width == 0; }
+    def descriptor_base() -> String { return self.name(); }
+    def child_count() -> i32 { return 0; }
+    def payload_width() -> i32 { return @width; }
+    def dispatch_payload() -> String? { return nil; }
+
+    def visit_children(visitor : TypeVisitor) {}
+
+}
+
+class SignedInteger extends ValueType {
+
+    def name() -> String { return self.ir_type(); }
+    def symbol() -> String { return "${self.name()}_typ"; }
+    def is_bool() -> bool { return false; }
+
+}
+
+class AnyType extends ValueType {
+
+    def fixed_shape() -> bool { return true; }
+    def init() { @width = 0; }
+    def name() -> String { return "Any"; }
+    def ==(other : ValueType) -> bool { return other is AnyType; }
+    def symbol() -> String { return "any_typ"; }
+    def ir_type() -> String { return receiver_type(); }
+    def payload_width() -> i32 { return 192; }
+    def is_void() -> bool { return false; }
+
+}
+
+class UnsignedInteger extends ValueType {
+
+    def name() -> String { return "u${@width}"; }
+    def symbol() -> String { return "${self.name()}_typ"; }
+    def is_bool() -> bool { return false; }
+
+}
+
+def primitive_type(name : String) -> ValueType? {
+    if name == "bool" { return ValueType{1}; }
+    if name == "f16" { return FloatType{16}; }
+    if name == "f32" { return FloatType{32}; }
+    if name == "f64" { return FloatType{64}; }
+    return integer_type(name);
+} ~> no_alias
+
+def integer_type(name : String) -> ValueType? {
+    n = name.byte_length();
+    if n < 2 or n > 4 { return nil; }
+    prefix = name.byte_at(0);
+    if prefix != 'i' as u8 and prefix != 'u' as u8 { return nil; }
+    width = 0;
+    for i in 1..n {
+        digit = name.byte_at(i);
+        if digit < '0' as u8 or digit > '9' as u8 { return nil; }
+        width = width * 10 + (digit as i32) - 48;
+    }
+    if name.byte_at(1) == '0' as u8 { return nil; }
+    if width != 1 and width != 8 and width != 16 and width != 32 and width != 64 and width != 128 {
+        return nil;
+    }
+    if prefix == 'u' as u8 { return UnsignedInteger{width}; }
+    if width == 1 { return SignedInteger{1}; }
+    return ValueType{width};
+} ~> no_alias
+
+def primitive_prefix(typ : ValueType) -> String {
+    if typ.is_bool() or typ is FloatType { return typ.name(); }
+    if typ is UnsignedInteger { return "ui${typ.width()}"; }
+    return "si${typ.width()}";
+}
+
+class FloatType extends ValueType {
+
+    def ir_type() -> String { return "f${@width}"; }
+
+}
+
+def widens(from : ValueType, to : ValueType) -> bool {
+    if from is FloatType and to is FloatType { return from.width() < to.width(); }
+    if from is FloatType or to is FloatType { return false; }
+    if from.width() == 0 or from.is_bool() or from.width() >= to.width() { return false; }
+    return (from is UnsignedInteger) == (to is UnsignedInteger);
+} ~> no_alias
+
+def extension(from : ValueType) -> String {
+    if from is FloatType { return "arith.extf"; }
+    if from is UnsignedInteger { return "arith.extui"; }
+    return "arith.extsi";
+}
+
+class CoroType extends ValueType {
+
+    def init() { @width = 0; }
+    def name() -> String { return "Coro"; }
+    def symbol() -> String { return "coro_typ"; }
+    def payload_width() -> i32 { return 192; }
+    def ir_type() -> String { return receiver_type(); }
+    def is_void() -> bool { return false; }
+    def input_type() -> ValueType? { return nil; }
+
+    def ==(other : ValueType) -> bool {
+        if other is not CoroType { return false; }
+        left = self.input_type();
+        right = other.input_type();
+        if left is Nil { return right is Nil; }
+        if right is Nil { return false; }
+        return left == right;
+    }
+}
+
+class InputCoro extends CoroType {
+    @input : ValueType
+
+    def init(@input : ValueType) { @width = 0; }
+    def input_type() -> ValueType? { return @input; }
+    def name() -> String { return "Coro[${@input.name()}]"; }
+    def child_count() -> i32 { return 1; }
+    def visit_children(visitor : TypeVisitor) { visitor.visit(@input); }
+
+}
+
+// The stackful Coroutine ABI carries pointers to its state and active stack.
+class CoroutineType extends ValueType {
+    @arguments : TypeArgs
+    @exchange : ValueType
+    @result : ValueType
+    getters @arguments, @exchange, @result
+
+    def init(@arguments : TypeArgs, @exchange : ValueType, @result : ValueType) { @width = 0; }
+
+    def name() -> String { return "Coroutine"; }
+    def symbol() -> String { return "coroutine_typ"; }
+    def ir_type() -> String { return "!llvm.struct<(ptr, ptr)>"; }
+    def payload_width() -> i32 { return 128; }
+    def is_void() -> bool { return false; }
+
+    def ==(other : ValueType) -> bool {
+        if other is not CoroutineType or @arguments != other.arguments() {
+            return false;
+        }
+        return @exchange == other.exchange() and @result == other.result();
+    }
+}
+
+// An ordinal belongs to the import graph that bound the declaration.
+class ClassOrdinal {
+    @space : Buffer[u8]
+    @index : i32
+    getters @space, @index
+
+    def init(@space : Buffer[u8], @index : i32) {}
+
+    def number_in(space : Buffer[u8]) -> i32 {
+        if native_address(@space) == native_address(space) { return @index; }
+        return -1;
+    } ~> no_alias
+}
+
+class ClassName extends Equatable[ClassName] {
+    @name : String
+    @identity : Spelling
+    @module : String?
+    @ordinal : ClassOrdinal?
+    getters @name, @identity, @module
+
+    def init(@name : String, symbol : String | Spelling) { @identity = spelling(symbol); }
+    ~> { all_alias(@identity, symbol) }
+    def init(@name : String, @identity : Spelling, @module : String, @ordinal : ClassOrdinal) {}
+    def symbol() -> String { return @identity.text(); } ~> { ret == @identity.text }
+    def fixed() -> bool { return @identity.fixed(); }
+
+    def hint() -> i32 {
+        ordinal = @ordinal;
+        if ordinal is ClassOrdinal { return ordinal.index(); }
+        return @name.byte_length();
+    }
+    def number_in(space : Buffer[u8]) -> i32 {
+        ordinal = @ordinal;
+        if ordinal is ClassOrdinal { return ordinal.number_in(space); }
+        return -1;
+    } ~> no_alias
+    def ==(other : ClassName) -> bool {
+        ordinal = @ordinal;
+        if ordinal is ClassOrdinal {
+            index = other.number_in(ordinal.space());
+            if index >= 0 { return ordinal.index() == index; }
+        }
+        return @identity == other.identity();
+    }
+}
+
+class NamedType extends ValueType {
+    @qualified : ClassName
+    @lookup_slot : i32
+    @lookup_key : Buffer[u8]?
+    getters @qualified, @lookup_slot
+
+    def init(@qualified : ClassName) {
+        @width = 0;
+        @lookup_slot = -1;
+    }
+
+    def recognizes(key : Buffer[u8]) -> bool {
+        stored = @lookup_key;
+        return stored is Buffer[u8] and native_address(stored) == native_address(key);
+    } ~> no_alias
+
+    def lookup_key() -> Buffer[u8] {
+        key = @lookup_key;
+        if key is Nil {
+            key = Buffer[u8]{1};
+            @lookup_key = key;
+        }
+        return key;
+    }
+    def cache_lookup(key : Buffer[u8], slot : i32) {
+        @lookup_key = key;
+        @lookup_slot = slot;
+    } ~> { @lookup_key == key }
+
+    def name() -> String { return @qualified.name(); }
+    def symbol() -> String { return @qualified.symbol(); } ~> { ret == @qualified.identity.text }
+    def payload_width() -> i32 { return 192; }
+    def ir_type() -> String { return receiver_type(); }
+    def is_void() -> bool { return false; }
+    def descriptor_base() -> String { return @qualified.symbol(); }
+    def dispatch_payload() -> String? { return "!ptr"; }
+    def is_class_name() -> bool { return true; }
+    def closed() -> bool { return self.is_class_name(); }
+    def fixed_shape() -> bool { return self.is_class_name() and @qualified.fixed(); }
+    def argument_hint() -> i32 { return 0; }
+
+    def ==(other : ValueType) -> bool {
+        return other is NamedType and @qualified == other.qualified() and self.same_shape(other);
+    }
+    def same_shape(other : ValueType) -> bool {
+        return other is NamedType and other.is_class_name();
+    } ~> no_alias
+
+}
+
+def external_class(name : String, module : String) -> NamedType {
+    return NamedType{ClassName{name, BoundSpelling{class_symbol(name, module)}}};
+}
+
+def class_symbol(name : String, module : String) -> String {
+    if module == "lib.builtins" {
+        if name == "Object" { return "Object"; }
+        if primitive_type(name) is ValueType { return "${name}_typ"; }
+    }
+    return "${module}.${name}";
+}
+
+class TypeVisitor {
+
+    abstract def visit(typ : ValueType)
+
+}
+
+def class_name(symbol : String) -> String {
+    end = symbol.last_index_of(".");
+    if end is Nil { err.raise("Expected a qualified class symbol."); }
+    return symbol.slice_bytes_from(end + 1).to_string();
+}
+ 
+class BufferType extends ValueType {
+    @element : ValueType
+    getter @element
+
+    def init(@element : ValueType) { @width = 0; }
+    def fixed_shape() -> bool { return @element.fixed_shape(); }
+    def name() -> String { return "Buffer"; }
+    def descriptor_base() -> String { return self.symbol(); }
+    def child_count() -> i32 { return 1; }
+    def payload_width() -> i32 { return 64; }
+    def visit_children(visitor : TypeVisitor) { visitor.visit(@element); }
+
+    def display(out : String) {
+        out.extend("Buffer[");
+        @element.display(out);
+        out.append(']');
+    }
+
+    def ==(other : ValueType) -> bool {
+        return other is BufferType and @element == other.element();
+    }
+
+    def symbol() -> String { return "buffer_typ"; }
+    def ir_type() -> String { return "!llvm.struct<(ptr)>"; }
+    def is_void() -> bool { return false; }
+
+}
+
+def display_types(types : Iterable[ValueType], out : String) {
+    first = true;
+    for typ in types {
+        if not first { out.extend(", "); }
+        typ.display(out);
+        first = false;
+    }
+} ~> no_alias
+
+class TypeNameBuilder extends TypeVisitor {
+    @name : String
+    getter @name
+
+    def init(@name : String) {}
+    def append(name : String) { @name = "${@name}_${name}"; }
+    def visit(typ : ValueType) { self.append(descriptor_name(typ)); }
+
+}
+
+def descriptor_name(typ : ValueType) -> String {
+    name = typ.descriptor_base();
+    if typ.child_count() == 0 { return name; }
+    builder = TypeNameBuilder{name};
+    typ.visit_children(builder);
+    return builder.name();
+}

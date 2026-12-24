@@ -1,0 +1,57 @@
+import resource.Resource, notifier.Notifier, error.IOError, event_native;
+import event_state.{event_completed, event_pending};
+
+no_export event_native;
+
+class Port extends Resource {
+    @handle : i64
+    @open : bool
+    @polls : i64
+    @loops : i64
+    getter @polls
+
+    def init() {
+        @handle = 0;
+        @open = true;
+        @polls = 0;
+        @loops = 0;
+    }
+
+    def register() -> i64 {
+        @loops = @loops + 1;
+        return @loops;
+    }
+
+    def completed(loop : i64) -> i32 { return event_completed(self.handle(), loop); }
+    def pending() -> bool { return @open and @handle != 0 and event_pending(@handle); }
+
+    // A selection using its caller's scheduler needs no native port of its own.
+    def handle() -> i64 {
+        self.ensure_open();
+        if @handle == 0 { @handle = event_port_open(); }
+        return @handle;
+    }
+
+    def ensure_open() {
+        if not @open { err.raise("Event loop is closed." into IOError); }
+    }
+
+    def watch(condition : Notifier) -> bool {
+        return condition.attach(self.handle());
+    } ~> no_alias
+
+    def poll(timeout : i32) {
+        handle = self.handle();
+        @polls = @polls + 1;
+        event_port_poll(handle, timeout);
+    }
+
+    def close() {
+        if not @open { return; }
+        @open = false;
+        if @handle != 0 { event_port_close(@handle); }
+    }
+
+    def release() { self.close(); }
+
+}

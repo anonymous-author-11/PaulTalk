@@ -1,0 +1,3 @@
+import text.output;
+
+def bad(out : TextWriter) { out << 1; }

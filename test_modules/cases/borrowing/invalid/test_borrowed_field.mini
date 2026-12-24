@@ -1,0 +1,17 @@
+class Source {
+    @text : String
+    getter @text
+
+    def init(@text : String) {}
+
+}
+class Title {
+    @word : String
+    @size : i32
+
+    def init(source : Source) {
+        (word, size) = (source.text(), 5);
+        @word = word;
+        @size = size;
+    } ~> no_alias
+}

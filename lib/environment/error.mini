@@ -2,8 +2,8 @@ import exception;
 
 no_export exception;
 
-class EnvironmentError extends Exception {
-    def Self.native(operation : String, name : String, code : i32) -> Self {
+class EnvErr extends Exception {
+    def Self.new(operation : String, name : String, code : i32) -> Self {
         message = "Could not ${operation} '${name}' (native error ${code}).";
         return Self{message};
     } ~> no_alias

@@ -1,0 +1,17 @@
+import subtype;
+
+class Listing {
+    @person : Named
+    forwards @person
+
+    def init(@person : Named)
+
+}
+
+class StaffRecord {
+    @person : Employee
+    forwards @person
+
+    def init(@person : Employee)
+
+}

@@ -1,0 +1,13 @@
+extern def newlocale(mask : i32, name : Buffer[u8], base : Buffer[u8]) -> Buffer[u8]
+    ~> { ret == base }
+extern def freelocale(locale : Buffer[u8])
+extern def strtod_l(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f64
+extern def strtof_l(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f32
+
+def number_locale_mask(mask : i32) -> Buffer[u8] {
+    name = Buffer[u8]{2};
+    name.[0] = 67;
+    name.[1] = 0;
+    return newlocale(mask, name, nil);
+} ~> no_alias
+

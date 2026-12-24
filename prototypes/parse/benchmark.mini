@@ -1,0 +1,44 @@
+import syntax.parser;
+import inspection;
+import scalar_tables;
+import program_args;
+import file_system;
+import time;
+
+args = ProgramArgs{} into Array;
+language = Language{make_parser()};
+paths = FileSystem.read(args.[0]).lines() into Array;
+count = paths.size();
+sources = Buffer[Source].new(count);
+for (i, path) in paths.enumerate() {
+    name = path.to_string();
+    text = FileSystem.read(name);
+    source = Source{name, text};
+    sources.[i] = source;
+}
+mode = args.[1];
+(tokens, nodes, edges) = (0, 0, 0);
+start = Clock.nanoseconds();
+elapsed = 0 as i64;
+if mode == "recognize" {
+    empty = SyntaxBuffer{0, 0};
+    for i in 0..count { tokens = tokens + parse_source(sources.[i], language, empty, false); }
+    elapsed = Clock.nanoseconds() - start;
+}
+else {
+    trees = Buffer[ParseFile].new(count);
+    for i in 0..count {
+        file = ParseFile{sources.[i], language};
+        file.read();
+        trees.[i] = file;
+    }
+    elapsed = Clock.nanoseconds() - start;
+    for i in 0..count {
+        file = trees.[i];
+        tokens = tokens + file.tokens();
+        tree = file.tree();
+        (nodes, edges) = (nodes + tree.count(), edges + tree.edges());
+        if mode == "check" { IO.print(TreeInspection{tree}.checksum(language.tables()) as i64); }
+    }
+}
+IO.print("parsed ${count} ${tokens} ${nodes} ${edges} ${elapsed}");

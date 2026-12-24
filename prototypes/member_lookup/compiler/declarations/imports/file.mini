@@ -1,0 +1,55 @@
+import syntax.imports;
+
+class ImportFile {
+    @name : String
+    @path : String
+    @index : i32
+    @header : Header?
+    @edges : Array[ImportEdge]
+    getters @name, @index, @edges
+
+    def init(@name : String, @path : String, @index : i32) { @edges = []; }
+
+    def reset(path : String) {
+        @path = path;
+        @header = nil;
+        @edges.clear();
+    }
+    def header(reader : HeaderReader) -> Header {
+        saved = @header;
+        if saved is Header { return saved; }
+        result = reader.header(@path);
+        @header = result;
+        return result;
+    }
+    def add(spelling : String, target : ImportFile, entity : String?) -> Bool {
+        for edge in @edges {
+            if edge.target().index() != target.index() { continue; }
+            if edge.spelling() == spelling { return false; }
+        }
+        @edges.append(ImportEdge{spelling, target, entity});
+        return true;
+    }
+    def has_import(reader : HeaderReader, path : String, name : String) -> Bool {
+        for edge in @edges {
+            target = edge.target();
+            if target.index() == @index or path != "${edge.spelling()}.${name}" { continue; }
+            if target.header(reader).locals().contains(name) { return true; }
+        }
+        return false;
+    }
+}
+
+class ImportEdge {
+    @spelling : String
+    @target : ImportFile
+    @entity : String?
+    getters @spelling, @target, @entity
+
+    def init(@spelling : String, @target : ImportFile, @entity : String?) {}
+
+    def accepts(name : String) -> Bool {
+        entity = @entity;
+        return entity is Nil or entity == name;
+    }
+}

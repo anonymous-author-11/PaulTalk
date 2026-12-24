@@ -1,0 +1,12 @@
+class Parent {
+
+    def view() -> Parent { return self; } ~> { ret == self }
+
+}
+class Wrapper extends Parent {
+    @target : Parent
+    forwards @target
+
+    def init(@target : Parent)
+
+}

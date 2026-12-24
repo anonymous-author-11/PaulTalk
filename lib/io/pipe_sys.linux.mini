@@ -1,0 +1,11 @@
+no_export poll;
+
+extern def poll(data : Buffer[i64], count : i64, timeout : i32) -> i32
+
+def pipe_nonblock_flag() -> i32 { return 0x800; }
+def pipe_would_block(code : i32) -> bool { return code == 11; }
+def pipe_cancel_code() -> i32 { return 125; }
+
+def event_poll_native(data : Buffer[i64], count : i32, timeout : i32) -> i32 {
+    return poll(data, count as i64, timeout);
+}

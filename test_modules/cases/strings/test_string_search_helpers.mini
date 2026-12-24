@@ -1,0 +1,9 @@
+import core;
+import io;
+
+text = "hello world";
+IO.print(text.starts_with("hell"));
+IO.print(text.ends_with("world"));
+IO.print(text.contains("lo wo"));
+IO.print(text.contains("xyz"));
+IO.print("".contains(""));

@@ -1,0 +1,1 @@
+def hidden() -> i32 { return 2; }

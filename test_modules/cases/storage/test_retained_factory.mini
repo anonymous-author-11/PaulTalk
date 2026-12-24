@@ -1,0 +1,39 @@
+import io;
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+def make_item() -> Item { return Item{42}; }
+
+class Entry {
+    @item : Item
+    getter @item
+
+    def init(@item : Item) {}
+
+}
+
+class Catalog {
+    @entry : Entry
+    getter @entry
+
+    def init(item : Item) { @entry = Entry{item}; }
+
+}
+
+class Library {
+    @catalog : Catalog
+    getter @catalog
+
+    def init() {
+        item = make_item();
+        @catalog = Catalog{item};
+    }
+}
+
+IO.print(Library{}.catalog().entry().item().value());

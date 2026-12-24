@@ -2,7 +2,7 @@ import std;
 
 extern def clock() -> i64
 extern def getchar() -> i32
-extern def system(string : Buffer[i8]) -> i32
+extern def system(string : Buffer[u8]) -> i32
 
 alias number = i32 | f64;
 

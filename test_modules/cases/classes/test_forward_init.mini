@@ -1,0 +1,29 @@
+class Point {
+    @x : i32
+    getter @x
+
+    def init(@x : i32)
+
+}
+class Origin extends Point {
+    @point : Point
+    forwards @point
+
+    def init() { @point = Point{0}; }
+
+}
+class Position extends Point {
+
+    def Self.at(x : i32) -> Self { return Self{x}; }
+
+}
+class Offset extends Position {
+    @position : Position
+    forwards @position
+
+    def init(x : i32) { @position = Position{x + 1}; }
+
+}
+print(Point{4}.x());
+print(Origin{}.x());
+print(Offset.at(6).x());

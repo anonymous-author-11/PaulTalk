@@ -1,0 +1,3 @@
+class Box { def init() {} }
+
+def link(a : Box, b : Box) {} ~> { a holds b }

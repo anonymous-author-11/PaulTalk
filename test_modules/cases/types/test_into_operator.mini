@@ -1,0 +1,14 @@
+import core;
+import array;
+import io;
+import unicode.utf16;
+
+def encode(output : Array[u8]) {
+    encoder = output.writer() into UTF16EncoderLE;
+    encoder.write(65);
+}
+
+IO.print(['a', 'b', 'c', 'd'] into String);
+bytes = [] of u8;
+encode(bytes);
+IO.print(bytes.size());

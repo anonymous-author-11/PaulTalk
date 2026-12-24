@@ -1,0 +1,74 @@
+import file_system.file, array, unicode.wide;
+
+no_export SHAProvider, FileHash;
+no_export BCryptOpenAlgorithmProvider, BCryptCloseAlgorithmProvider, BCryptCreateHash;
+no_export BCryptDestroyHash, BCryptHashData, BCryptFinishHash;
+
+extern def BCryptOpenAlgorithmProvider(
+    provider : Buffer[i64], name : Buffer[u8], implementation : i64, flags : u32
+) -> i32
+extern def BCryptCloseAlgorithmProvider(provider : i64, flags : u32) -> i32
+extern def BCryptCreateHash(
+    provider : i64, hash : Buffer[i64], object : i64, size : u32, secret : i64,
+    secret_size : u32, flags : u32
+) -> i32
+extern def BCryptDestroyHash(hash : i64) -> i32
+extern def BCryptHashData(hash : i64, data : Buffer[u8], length : u32, flags : u32) -> i32
+extern def BCryptFinishHash(hash : i64, digest : Buffer[u8], length : u32, flags : u32) -> i32
+
+class SHAProvider extends Resource {
+    @handle : i64
+    getter @handle
+
+    def init() {
+        provider = Buffer[i64]{1};
+        code = BCryptOpenAlgorithmProvider(provider, wide_c_string("SHA256"), 0, 0);
+        if code != 0 { err.raise("BCryptOpenAlgorithmProvider failed (${code})."); }
+        @handle = provider.[0];
+    }
+
+    def release() { BCryptCloseAlgorithmProvider(@handle, 0); }
+
+}
+
+class FileHash extends Resource {
+    @handle : i64
+
+    def init(provider : SHAProvider) {
+        hash = Buffer[i64]{1};
+        code = BCryptCreateHash(provider.handle(), hash, 0, 0, 0, 0, 0);
+        if code != 0 { err.raise("BCryptCreateHash failed (${code})."); }
+        @handle = hash.[0];
+    }
+    def read(file : File) {
+        capacity = 1048576;
+        length = file.byte_length();
+        if length < capacity as i64 { capacity = length as i32; }
+        if capacity == 0 { return; }
+        bytes = Buffer[u8]{capacity};
+        offset = 0 as i64;
+        while true {
+            count = file.read(offset, bytes, capacity);
+            if count == 0 { return; }
+            code = BCryptHashData(@handle, bytes, count as u32, 0);
+            if code != 0 { err.raise("BCryptHashData failed (${code})."); }
+            offset = offset + (count as i64);
+        }
+    } ~> no_alias
+    def digest() -> Array[u8] {
+        bytes = Buffer[u8]{32};
+        code = BCryptFinishHash(@handle, bytes, 32, 0);
+        if code != 0 { err.raise("BCryptFinishHash failed (${code})."); }
+        return Array[u8]{bytes, 32, 32};
+    } ~> no_alias
+
+    def release() { BCryptDestroyHash(@handle); }
+
+}
+
+def file_digest(file : File) -> Array[u8] {
+    taking provider = SHAProvider{}, hash = FileHash{provider} {
+        hash.read(file);
+        return hash.digest();
+    }
+} ~> no_alias

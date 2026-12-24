@@ -7,20 +7,15 @@ def i32_hasher(x: i32) -> i32 {
     return i32_hasher_lowbias(x);
 }
 
-def i32_eq(a : i32, b : i32) -> Bool {
+def i32_eq(a : i32, b : i32) -> bool {
     return a == b;
 }
 
 def string_hasher(s : String) -> i32 {
-    hash : i32 = 0;
-    seed : i32 = 31;
-    for c in s {
-        hash = (hash * seed + c.codepoint()) bit_and 0x7FFFFFFF;
-    }
-    return hash;
+    return s.hash();
 }
 
-def string_eq(a : String, b : String) -> Bool {
+def string_eq(a : String, b : String) -> bool {
     return a == b;
 }
 
@@ -46,13 +41,7 @@ def i32_hasher_murmur(x: i32) -> i32 {
 }
 
 def i32_hasher_lowbias(x: i32) -> i32 {
-    x = x as u32;
-    x = x bit_xor (x >> 16);
-    x = x * 0x7feb352d;
-    x = x bit_xor (x >> 15);
-    x = x * 0x846ca68b;
-    x = x bit_xor (x >> 16);
-    return x as i32;
+    return x.hash();
 }
 
 def i32_hasher_weak(i: i32) -> i32 {

@@ -1,0 +1,33 @@
+import runner.cases, digest.sha256;
+
+// Rebuild each example from the same source path. Paths are part of the IR.
+class Reproduction extends Scenario {
+    @reference : String
+    @system : String
+
+    def init(@reference : String, @system : String)
+
+    def check(test : Test, project : Project) {
+        before = project.invoke(self.command(project, @reference, "before"));
+        before.success("First-generation frontend");
+        current = project.invoke(self.current(project));
+        current.success("Second-generation frontend");
+        self.compare(project);
+    }
+    def current(project : Project) -> Command {
+        return self.command(project, project.compiler().executable(), "after");
+    }
+    def command(project : Project, compiler : String, file : String) -> Command {
+        output = project.directory() / "${file}.mlir";
+        cmd = Command{compiler}.arg("--emit-mlir").arg(project.source()).arg(output);
+        return cmd.arg(@system).arg("lib").arg("compiler");
+    }
+    def compare(project : Project) {
+        first = project.directory() / "before.mlir";
+        second = project.directory() / "after.mlir";
+        if FileSystem.info(first).byte_length() == 0 { err.raise("Missing frontend output."); }
+        if SHA256.digest(first) != SHA256.digest(second) {
+            err.raise("Different IR for ${project.source()}.");
+        }
+    } ~> all_alias
+}

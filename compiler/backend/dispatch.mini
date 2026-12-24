@@ -1,0 +1,105 @@
+import project.link_inputs, calls.definitions, backend.emission;
+
+// Each signature always lands in the same part, regardless of the worker
+// count. An edit that adds one call shape rebuilds only its part.
+class DispatchLibrary {
+    @shapes : String
+    getter @shapes
+
+    def init(@shapes : String)
+
+    def Self.parts(inputs : LinkInputs) -> Array[DispatchLibrary] {
+        seen = Spellings{};
+        for unit in inputs.units() {
+            calls = unit.calls();
+            if calls.is_empty() { continue; }
+            input = Decoder{calls.to_string()};
+            while not input.done() { seen.insert(input.text()); }
+        }
+        count = 16;
+        groups = Array[Array[String]]{count};
+        for i in 0..count { groups.append([] of String); }
+        for i in 0..seen.size() {
+            key = seen.name(i);
+            part = key.hash() bit_and (count - 1);
+            groups.[part].append(key);
+        }
+        parts = Array[DispatchLibrary]{count};
+        for keys in groups {
+            if keys.is_empty() { continue; }
+            encoded = Encoder{};
+            for key in keys.sort() { encoded.text(key); }
+            parts.append(DispatchLibrary{encoded.data()});
+        }
+        return parts;
+    }
+
+    def key() -> String { return KeyWriter.text(@shapes); }
+
+    def text() -> String {
+        text = ModuleText{32 * @shapes.byte_length()};
+        out = IRWriter{text, StaticTypes{}, nil};
+        out.aliases();
+        out.module_header();
+        out.runtime();
+        input = Decoder{@shapes};
+        while not input.done() { CallDefinition{input.text().to_string()}.emit(out); }
+        declared = Spellings{};
+        for symbol in out.constants().externals() { out.declare_type(symbol, declared); }
+        out << "}\n";
+        return String.from_bytes(Span{text.buffer(), text.size()});
+    }
+}
+
+// The link order is deterministic. The job count affects only which
+// worker produces a missing part. A single worker shares one MLIR context.
+class DispatchBatch {
+    @directory : Path
+    @parts : Array[DispatchLibrary]
+    @extension : String
+
+    def init(@directory : Path, @extension : String, count : i32) {
+        @parts = Array{count};
+    }
+    def Self.pending(inputs : LinkInputs, extension : String) -> Self {
+        parts = DispatchLibrary.parts(inputs);
+        batch = Self{inputs.entry().dirname(), extension, parts.size()};
+        inputs.collect(parts.size() + 1);
+        for part in parts {
+            path = batch.path(part);
+            inputs.include(path);
+            if not FileSystem.exists(path) { batch.add(part); }
+        }
+        return batch;
+    }
+
+    def size() -> i32 { return @parts.size(); }
+    def add(part : DispatchLibrary) { @parts.append(part); }
+
+    def path(part : DispatchLibrary) -> Path {
+        return @directory / "${part.key()}.dispatch${@extension}";
+    }
+    def save(path : Path, first : i32, jobs : i32) {
+        data = Encoder{};
+        data.text(@directory.to_string());
+        indices = (first..self.size()).step(jobs);
+        data.number(indices.size());
+        for i in indices { data.text(@parts.[i].shapes()); }
+        FileSystem.write(path, data.data());
+    }
+    def Self.read(path : Path, extension : String) -> Self {
+        data = Decoder{FileSystem.read_text(path)};
+        directory = Path{data.text().to_string()};
+        count = data.count();
+        batch = Self{directory, extension, count};
+        for i in 0..count { batch.add(DispatchLibrary{data.text().to_string()}); }
+        return batch;
+    }
+    def compile(backend : Backend, work : Path) {
+        staged = work / "dispatch${@extension}";
+        for part in @parts {
+            backend.write(part.text(), staged);
+            FileSystem.publish_if_absent(staged, self.path(part));
+        }
+    }
+}

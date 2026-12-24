@@ -1,0 +1,37 @@
+import io;
+
+class Waiter {
+    @pending : Coro?
+    def init() { @pending = nil; }
+    def pause(continuation : Coro) { @pending = continuation; } ~> { @pending == continuation }
+    def take() -> Coro? {
+        value = @pending;
+        @pending = nil;
+        return value;
+    } ~> { ret == @pending }
+}
+
+class Work[A, B] {
+    def Self.start[V](waiter : Waiter) {
+        begin {
+            wait.pause();
+            print(sizeof(A) * 10000 + sizeof(B) * 100 + sizeof(V));
+        } with wait waiter;
+    } ~> { waiter == waiter.pending, waiter holds (err, sched) }
+}
+
+class Swapped[X, Y] extends Work[Y, X] {}
+
+def launch(waiter : Waiter) {
+    Swapped[i8, i64].start[u16](waiter);
+} ~> { waiter == waiter.pending, waiter holds (err, sched) }
+
+extern def memset(bytes : Buffer[i8], value : i32, count : i64)
+def churn() { memset(Buffer[i8]{64}, 127, 64); }
+
+waiter = Waiter{};
+launch(waiter);
+for i in 0..16 { churn(); }
+pending = waiter.take();
+if pending is Coro { pending.call(); }
+print(17);

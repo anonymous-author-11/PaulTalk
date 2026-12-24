@@ -1,0 +1,93 @@
+import exception;
+
+class Source[T] {
+    $items : Region[T]
+
+    abstract def next() -> T? ~> { ret == $items }
+
+}
+
+class Label {
+    $contents : Region
+    @text : String
+    regions { $contents == @text }
+
+    def init(@text : String) {}
+    def text() -> String { return @text; } ~> { ret == $contents }
+
+}
+
+class RedactedLabel extends Label {
+
+    def text() -> String { return "***"; }
+
+}
+
+def length(label : Label) -> i32 { return label.text().size(); }
+
+class Count {
+
+    def text() -> String { return "0"; }
+
+}
+
+class ParsedCount extends Count {
+    @text : String
+    @count : i32
+    getters @text, @count
+
+    def init(label : Label) {
+        @text = label.text();
+        @count = @text into i32;
+    } ~> { @text == label$contents }
+}
+
+def spelling(count : ParsedCount) -> String { return count.text(); } ~> { ret == count.text }
+
+class MessageLog extends ErrHandler {
+    @message : String?
+    regions { all_alias(@message) }
+    getter @message
+
+    def raise(e : Exception) { @message = e.message().copy(); }
+
+}
+
+class Node {
+    @id : i32
+    @next : Node?
+    getters @id, @next
+
+    def init(@id : i32) {}
+    def extend() { @next = Node{73}; }
+
+}
+
+class Countdown extends Source[i32] {
+    @left : i32
+
+    def init(@left : i32) {}
+
+    def next() -> i32? {
+        if @left == 0 { return nil; }
+        @left = @left - 1;
+        return @left;
+    }
+}
+
+class Choice[T] {
+    @data : Buffer[u8]
+    $bytes : Region[T]
+    regions { $bytes == @data }
+
+    def init(@data : Buffer[u8]) {}
+    def byte() -> u8 { return @data.[0]; }
+    def keep(value : T) -> T? { return value; }
+    def empty() -> T? { return nil; }
+    def present(value : T?) -> bool { return value is T; }
+
+    def get(value : T?, fallback : T) -> T {
+        if value is Nil { return fallback; }
+        return value;
+    }
+}

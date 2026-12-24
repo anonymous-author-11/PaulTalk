@@ -1,0 +1,117 @@
+import backend.llvm;
+import backend.tools;
+import graph.Digraph;
+
+extern def ptalkSplitModule(module : i64, count : i32, parts : Buffer[i64])
+extern def LLVMIsAFunction(value : i64) -> i64
+
+// LLVM requires localrecover and the function owning the recovered stack slot
+// to be defined in the same module. Its splitter already keeps COMDATs together.
+// Use that constraint during partitioning, then restore the original definitions.
+class FrameGroups {
+    @members : Array[String]
+
+    def init() { @members = []; }
+
+    def prepare(module : LLVMModule) -> Bool {
+        if module.has_assembly() { return false; } // Assembly can define a symbol local to its object.
+        recover = module.function("llvm.localrecover");
+        if recover == 0 { return true; }
+        edges = Digraph[i64]{};
+        use = LLVMGetFirstUse(recover);
+        while use != 0 {
+            call = LLVMIsACallInst(LLVMGetUser(use));
+            if call == 0 or not self.connect(edges, call) { return false; }
+            use = LLVMGetNextUse(use);
+        }
+        for group in edges.dependency_order() { self.bind(module, group); }
+        return true;
+    }
+    def connect(edges : Digraph[i64], call : i64) -> Bool {
+        owner = LLVMIsAFunction(LLVMGetOperand(call, 0));
+        if owner == 0 { return false; }
+        user = LLVMGetBasicBlockParent(LLVMGetInstructionParent(call));
+        if user == owner { return true; }
+        (a, b) = (LLVMGetComdat(owner), LLVMGetComdat(user));
+        if a != 0 or b != 0 { return a == b; }
+        edges.add_edge(owner, user);
+        edges.add_edge(user, owner);
+        return true;
+    }
+    def bind(module : LLVMModule, group : Array[i64]) {
+        length = Buffer[i64].new(1);
+        key = LLVMGetValueName2(group.[0], length);
+        tag = LLVMGetOrInsertComdat(module.handle(), key);
+        for member in group {
+            @members.append(module.name(member));
+            LLVMSetComdat(member, tag);
+        }
+    }
+    def restore(module : LLVMModule) {
+        for name in @members {
+            fn = module.function(name);
+            if fn != 0 and LLVMIsDeclaration(fn) == 0 { LLVMSetComdat(fn, 0); }
+        }
+    }
+}
+
+class Partitions extends Resource {
+    @count : i32
+    @parts : Buffer[i64]
+
+    def init(module : LLVMModule, @count : i32) {
+        @parts = Buffer.new(@count);
+        ptalkSplitModule(module.handle(), @count, @parts);
+    }
+    def write(work : Path, frames : FrameGroups) {
+        for i in 0..@count {
+            module = LLVMModule{@parts.[i]};
+            frames.restore(module);
+            module.save(work / "${i}.bc");
+        }
+    }
+    def release() {
+        for i in 0..@count { LLVMDisposeModule(@parts.[i]); }
+    }
+}
+
+class ParallelCodegen {
+    @tools : Toolchain
+    @flags : Array[String]
+    @jobs : i32
+    @bytes : i64
+
+    def init(@tools : Toolchain, @flags : Array[String], @jobs : i32, @bytes : i64) {}
+
+    def split(module : LLVMModule, work : Path) -> i32 {
+        // Keep archive contents deterministic when the requested worker count changes.
+        chunks = @bytes / 16777216;
+        if chunks < 2 { return 0; }
+        count = 2;
+        if chunks >= 4 { count = 4; }
+        if chunks >= 8 { count = 8; }
+        frames = FrameGroups{};
+        if not frames.prepare(module) { return 0; }
+        taking parts = Partitions{module, count} { parts.write(work, frames); }
+        return count;
+    }
+    def archive(work : Path, count : i32, destination : Path) {
+        self.objects(work, count);
+        file = work / "program.a";
+        args = ["rcsD", file.to_string()];
+        for i in 0..count { args.append((work / "${i}.o").to_string()); }
+        @tools.run("llvm-ar", args);
+        FileSystem.publish_if_absent(file, destination);
+    }
+    def objects(work : Path, count : i32) {
+        pending = Array[Command]{Math.min(count, @jobs)};
+        for i in 0..count {
+            args = @flags.copy().append((work / "${i}.bc").to_string());
+            args.append("-o").append((work / "${i}.o").to_string());
+            pending.append(@tools.command("llc").args(args));
+            if pending.size() < @jobs and i + 1 < count { continue; }
+            run_commands(pending);
+            pending.clear();
+        }
+    }
+}

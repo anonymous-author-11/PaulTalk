@@ -1,0 +1,12 @@
+class Item { def init() {} }
+class Cursor {
+    @item : Item?
+
+    def init(@item : Item?) {}
+    def next() -> Item? { return @item; } ~> { ret == @item }
+
+}
+def first(cursor : Cursor) -> Item? {
+    for item in cursor { return item; }
+    return nil;
+} ~> no_alias

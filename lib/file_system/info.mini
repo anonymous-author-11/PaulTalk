@@ -1,19 +1,44 @@
-import path;
+import path, time.timestamp.Timestamp;
 
 no_export path;
 
-class PathInfo {
+// The directory supplied these facts with the name. Links, special files
+// and entries of unknown type have neither flag set.
+class DirItem {
+    @name : String
+    @is_file : bool
+    @is_directory : bool
+    getters @name, @is_file, @is_directory
+
+    def init(@name : String, @is_file : bool, @is_directory : bool) {}
+
+}
+
+class Entry {
     @path : Path
 
     getter @path
 
     def init(@path : Path) {}
+
 }
 
-class FileInfo extends PathInfo {}
+class FileEntry extends Entry {}
 
-class DirectoryInfo extends PathInfo {}
+class DirEntry extends Entry {}
 
-class LinkInfo extends PathInfo {}
+class LinkEntry extends Entry {}
 
-class OtherInfo extends PathInfo {}
+class OtherEntry extends Entry {}
+
+// A snapshot. Subsequent filesystem changes do not update these values.
+class PathInfo {
+    @entry : Entry
+    @byte_length : i64
+    @modified : Timestamp
+
+    getters @entry, @byte_length, @modified
+
+    def init(@entry : Entry, @byte_length : i64, @modified : Timestamp) {}
+
+}

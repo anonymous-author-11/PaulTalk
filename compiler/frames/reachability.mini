@@ -1,0 +1,115 @@
+import array, math;
+
+// An edge from a to b means keeping a alive also keeps b alive.
+// Propagate 64 starting points together. A cycle shares lifetime requirements
+// without making the participating regions interchangeable for allocation.
+class Reachability {
+    @heads : Buffer[i32]
+    @edges : Array[Tuple[i32, i32]]
+    @sources : Buffer[u64]
+    @queued : Buffer[bool]
+    @work : Buffer[i32]
+    @pending : i32
+    @size : i32
+    @page : i32
+
+    def init(@size : i32, capacity : i32) {
+        @heads = Buffer{@size};
+        @edges = Array{capacity};
+        @sources = Buffer{@size};
+        @queued = Buffer{@size};
+        @work = Buffer{@size};
+        (@pending, @page) = (0, -1);
+    }
+    def add(owner : i32, held : i32) {
+        if owner == held { return; }
+        @edges.append((held, @heads.[owner]));
+        @heads.[owner] = @edges.size();
+        if @page >= 0 { @page = -2; }
+    }
+    def reaches(owner : i32, held : i32) -> bool {
+        if owner == held { return true; }
+        if @heads.[owner] == 0 { return false; }
+        page = owner / 64;
+        if @page != page { self.compute(page); }
+        bit = 1 << ((owner % 64) as u64);
+        return (@sources.[held] bit_and bit) != 0;
+    }
+    // Later uses of an owner keep all its dependencies alive. Each value's
+    // first visit is its last use, including when the graph contains cycles.
+    def last_uses(ends : Buffer[i32]) {
+        first = Buffer[i32]{@size};
+        next = Buffer[i32]{@size};
+        for i in 0..@size {
+            last = ends.[i];
+            next.[i] = first.[last];
+            first.[last] = i + 1;
+        }
+        limit = @size;
+        while limit > 0 {
+            limit = limit - 1;
+            self.seed(first.[limit], next);
+            self.extend(ends, limit);
+        }
+        for i in 0..@size { @queued.[i] = false; }
+    }
+    def seed(i : i32, next : Buffer[i32]) {
+        while i != 0 {
+            self.visit(i - 1);
+            i = next.[i - 1];
+        }
+    }
+    def visit(i : i32) {
+        if @queued.[i] { return; }
+        @queued.[i] = true;
+        @work.[@pending] = i;
+        @pending = @pending + 1;
+    }
+    def extend(ends : Buffer[i32], limit : i32) {
+        while @pending > 0 {
+            @pending = @pending - 1;
+            owner = @work.[@pending];
+            ends.[owner] = limit;
+            self.visit_edges(@heads.[owner]);
+        }
+    }
+    def visit_edges(edge : i32) {
+        while edge != 0 {
+            (held, previous) = @edges.get_unchecked(edge - 1);
+            self.visit(held);
+            edge = previous;
+        }
+    }
+    def compute(page : i32) {
+        if @page != -1 {
+            for i in 0..@size { @sources.[i] = 0; }
+        }
+        @page = page;
+        first = page * 64;
+        limit = first + Math.min(64, @size - first);
+        for i in first..limit { self.include(i, 1 << ((i - first) as u64)); }
+        while @pending != 0 {
+            @pending = @pending - 1;
+            next = @work.[@pending];
+            @queued.[next] = false;
+            self.propagate(@heads.[next], @sources.[next]);
+        }
+    }
+    def propagate(edge : i32, sources : u64) {
+        while edge != 0 {
+            (held, previous) = @edges.get_unchecked(edge - 1);
+            self.include(held, sources);
+            edge = previous;
+        }
+    }
+    def include(i : i32, sources : u64) {
+        prior = @sources.[i];
+        combined = prior bit_or sources;
+        if combined == prior { return; }
+        @sources.[i] = combined;
+        if @queued.[i] or @heads.[i] == 0 { return; }
+        @queued.[i] = true;
+        @work.[@pending] = i;
+        @pending = @pending + 1;
+    }
+}

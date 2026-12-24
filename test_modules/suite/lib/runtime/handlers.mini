@@ -1,0 +1,231 @@
+import runtime.suspension;
+
+class HandlerTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        self.escaping();
+        self.failures();
+        self.retained();
+        self.resources();
+    } ~> all_alias
+    def escaping() {
+        @catalog.example("test_coro_escape", "coroutines/coro_escape", Escape{});
+        frames = NativeFrames{"11\n83\n34\n12\n84\n35"};
+        @catalog.example("test_coro_frames", "coroutines/coro_frames", frames);
+        if @catalog.host() {
+            ExitLimits{@catalog}.register();
+            return;
+        }
+        jumps = "${Self.exits(1)}\n${Self.exits(6)}\n1";
+        source = "test_modules/cases/handlers/handler_jumps.mini";
+        @catalog.matrix("test_handler_jumps", source, Transcript{jumps});
+    } ~> all_alias
+    def Self.exits(outer : i32) -> String {
+        return "2\n90\n${outer}\n3\n90\n3\n90\n${outer}\n4\n90\n${outer}\n5\n90\n42\n${outer}";
+    }
+    def failures() {
+        path = "test_modules/cases/coroutines/coro_uncaught.mini";
+        @catalog.matrix("test_coro_uncaught", path, Uncaught{});
+        message = "test_modules/cases/handlers/handler_error.mini";
+        @catalog.matrix("test_handler_error", message, HandlerError{});
+        caught = "test_modules/cases/handlers/handler_caught.mini";
+        fatal = "test_modules/cases/handlers/handler_fatal.mini";
+        @catalog.matrix("test_handler_root", caught, Transcript{"caught"});
+        @catalog.matrix("test_handler_root", fatal, Fatal{});
+    } ~> all_alias
+    def retained() {
+        self.audit("handler_retained", "99\n41\n42\n18\n17");
+        self.audit("handler_returned", "20\n21\n91\n41\n1091\n91\n42\n1091\n2\n17");
+        self.audit("handler_drop", "7\n17");
+        self.audit("cont_region", "42\n43\n7\n44\n99\ntrue\nA\ntrue\nA");
+    } ~> all_alias
+    def audit(name : String, expected : String) {
+        path = "test_modules/cases/handlers/${name}.mini";
+        @catalog.matrix("test_${name}", path, Transcript{expected});
+        @catalog.only("test_${name}", path, false, Audit{expected});
+    }
+    def resources() {
+        cancel = "1\n2\n10\n-2\n-1\n11\n12\n3\n4\n20\n-4\n-3\n21\n30";
+        cancel.extend("\n40\n41\n50\n42\n-40\n43\n44\n60\n61\n62\n65\n63\n-60\n64\n66");
+        cancel.extend("\n70\n-70\n80\n81");
+        cancel.extend("\n90\n91\n-90\n92\n100\n-100\n101");
+        self.resource("resource_cancel", cancel);
+        resume = "1\n2\n10\n-1\n20\n-2\n30\n3\n4\n40\n31\n-3\n41\n-4\n50\n60";
+        resume.extend("\n7\n2\n-7\n20\n-2\n70");
+        resume.extend("\n92\n91\n90\n911\n95\n-91\n-92\n96");
+        resume.extend("\n8\n-8\n81\n80\n82\n9\n-9\n70");
+        resume.extend("\n91\n911\n97\n-91\n70\n98");
+        resume.extend("\n10\n-10\n70\n10\n11\n-11\n-10\n70\n100");
+        resume.extend("\n12\n13\n-13\n110\n121\n-12\n12\n13\n-13\n110\n-12\n70\n122");
+        self.resource("resource_resume", resume);
+    } ~> all_alias
+    def resource(name : String, expected : String) {
+        path = "test_modules/cases/handlers/${name}.mini";
+        @catalog.matrix("test_${name}", path, Transcript{expected});
+        @catalog.only("test_${name}", path, false, CheckedResource{expected});
+    }
+}
+
+class Escape extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        for depth in [0, 1, 2, 3, 4, 5, 8, 16, 32, 64] {
+            output = project.run(Self.command(project, depth));
+            output.success("Escaping coroutine");
+            test.equal(project.normalized(output.text()), Self.expected(depth));
+        }
+    }
+    def Self.command(project : Project, depth : i32) -> Command {
+        command = project.command();
+        for i in 0..depth { command.arg("x"); }
+        return command;
+    }
+    def Self.expected(depth : i32) -> String {
+        lines = String{};
+        for n in 1..((depth + 1) % 3 + 2) { lines.extend("${n}\n"); }
+        return lines.extend("8\n${9 + depth * (depth + 1) / 2}");
+    }
+}
+
+// The callback suspends twice with native C frames between PaulTalk frames.
+class NativeFrames extends Transcript {
+
+    def batchable() -> bool { return false; }
+
+    def check(test : Test, project : Project) {
+        compile = project.invoke(self.compile_c(project));
+        compile.success("Compiling C callback");
+        project.expect(test, @expected);
+    }
+    def compile_c(project : Project) -> Command {
+        source = project.source().with_extension("c");
+        object = project.directory() / "frames.o";
+        project.options().append("--").append(object.to_string());
+        clang = Command{tool("clang")};
+        return clang.arg("-O2").arg("-c").arg(source).arg("-o").arg(object);
+    } ~> all_alias
+}
+
+class HandlerError extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        text = project.transcript();
+        test.require(text.starts_with("42\nsuccess\n"), "Missing successful handler output.");
+        location = "Exception thrown from file handler_error.mini at line 42";
+        test.equal(occurrences(text, location), 3);
+        test.equal(occurrences(text, "A value is required."), 3);
+        test.equal(occurrences(text, "after error"), 3);
+        test.equal(occurrences(text, "Stack trace:"), 4);
+        test.contains(text, "Ordinary call.");
+        test.excludes(text, "unreachable");
+        test.require(text.ends_with("ordinary return\n4\nfinished"), "Handler did not finish.");
+    }
+}
+
+class Uncaught extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run();
+        test.equal(child.code(), 1);
+        test.contains(child.diagnostics(), "uncaught exception");
+        test.contains(child.text(), "exception root reached report");
+    }
+}
+
+class Fatal extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run();
+        test.equal(child.code(), 1);
+        test.equal(project.normalized(child.text()), "fatal");
+    }
+}
+
+class CheckedResource extends Parked {
+    def check(test : Test, project : Project) {
+        if project.compiler().backend() != "region" { test.skip("Checks region lifetimes."); }
+        project.compile();
+        readings = self.measure(project, project.command());
+        test.equal(readings.output(), @expected);
+    }
+    // Check that the buffer backing the release action is still live when
+    // the continuation returns, including the forced stack-copy path.
+    def prepare(project : Project) {
+        if project.compiler().backend() != "region" { return; }
+        self.instrument(project);
+        source = FileSystem.read_text(project.source());
+        declaration = "extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias\n";
+        source = replace_once(source, "class Resource {", "${declaration}class Resource {");
+        source = replace_once(source, "@tag : i32\n", "@tag : i32\n    @buffer : Buffer[i32]\n");
+        init = "def init(@tag : i32) uses () {";
+        body = "\n        @buffer = Buffer{262144};\n        @buffer.[0] = @tag;\n    }";
+        source = replace_once(source, "${init}}", "${init}${body}");
+        source = replace_once(source, "print(-@tag)", "print(-checked_read(@buffer))");
+        project.generate("resource.mini", source);
+    }
+}
+
+// The Python host still diagnoses these exits. Keep its tests alongside
+// the execution checks for cleanup and resumption on PaulTalk.
+class ExitLimits {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        self.jump("break", "Break");
+        self.jump("continue", "Continue");
+        self.leave("", "return;");
+        self.leave("-> i32", "return 1;");
+        self.check("def f(value : Step | i32) { begin { return; } with step value; }", "Returning");
+    } ~> all_alias
+    def jump(word : String, action : String) {
+        body = "while true { begin { ${word}; } with inner Step{}; }";
+        self.check(body, action);
+        self.check("begin { ${body} } with outer 1;", action);
+        loop = "while true { begin { ${word}; } with inner value; }";
+        self.check("def f(value : Step | i32) { ${loop} }", action);
+    } ~> all_alias
+    def leave(signature : String, statement : String) {
+        body = "def f() ${signature} { begin {";
+        close = "} with step Step{}; }";
+        self.check("${body} ${statement} ${close}", "Returning");
+        self.check("${body} begin { ${statement} } with inner 1; ${close}", "Returning");
+    } ~> all_alias
+    def check(program : String, action : String) {
+        message = "${action} out of a resumable handler scope is not implemented yet";
+        path = "test_modules/invalid/host/step.mini";
+        @catalog.check("test_handler_jumps", path, true, ExitLimit{program, message});
+    }
+}
+
+class ExitLimit extends Scenario {
+    @program : String
+    @message : String
+
+    def init(@program : String, @message : String)
+
+    def prepare(project : Project) {
+        declaration = FileSystem.read_text(project.source());
+        project.generate("main.mini", "${declaration}\n${@program}");
+    }
+    def check(test : Test, project : Project) {
+        project.reject().expect(@message);
+    }
+}

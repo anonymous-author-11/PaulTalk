@@ -1,0 +1,237 @@
+import declarations.module;
+import frames.results.frame;
+import frames.path;
+
+// A private factory result can acquire a field from an existing input. Give
+// that field the input's handle from construction, including its descendants.
+class BoundField extends Destination {
+    @base : Destination
+    @field : Destination
+    @slots : Array[i32]
+
+    def init(@base : Destination, @field : Destination, @slots : Array[i32]) {}
+
+    def region(code : Emitter) -> i32 { return self.region_at(code, 0); }
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        if @slots.[index] < 0 { return @base.region_at(code, index); }
+        return @field.region(code);
+    }
+    def group(code : Emitter) -> i32? {
+        base = output_group(code, @base);
+        cell = output_cell(code, output_group(code, @field), 0);
+        table = RegionTable{code, @slots.size()};
+        for (i, slot) in @slots.enumerate() {
+            if slot < 0 { table.copy(base, i); }
+            else { table.append(cell); }
+        }
+        return table.finish();
+    }
+}
+
+// Keep the caller's cells when a zero-argument factory produces a subtype.
+// An unexposed buffer belongs to the root only if no other public region owns it.
+class SubclassFrame extends Destination {
+    @source : Destination
+    @slots : Array[i32]
+
+    def init(@source : Destination, @slots : Array[i32]) {}
+    def region(code : Emitter) -> i32 { return @source.region(code); }
+    def in_field() -> Bool { return @source.in_field(); }
+
+    def region_at(code : Emitter, i : i32) -> i32 { return @source.region_at(code, @slots.[i]); }
+
+    def group(code : Emitter) -> i32? {
+        table = output_group(code, @source);
+        cells = RegionTable{code, @slots.size()};
+        for slot in @slots { cells.copy(table, slot); }
+        return cells.finish();
+    }
+}
+
+def field_destination(scope : ModuleReader, owner : ClassDef, field : Field) -> Destination {
+    value = field.typ();
+    if value is NullableType { value = value.element(); }
+    typ = nominal(scope, owner.node(), value);
+    return nested_field(scope, owner.typ(), typ, field.name());
+}
+
+def nested_field(m : ModuleReader, cls : NamedType, typ : NamedType, name : String) -> FieldResult {
+    paths = m.specialization(cls).paths();
+    children = m.specialization(typ).paths();
+    root = ".${field_spelling(name)}";
+    first = paths.index_of(root);
+    if first is Nil { err.raise("Missing constructor region '${root}'."); }
+    backing = 0;
+    for (i, child) in children.enumerate() {
+        if first + i < paths.size() and paths.[first + i] == "${root}${child}" { continue; }
+        if not m.specialization(typ).shape().fixed() {
+            err.raise("Cannot project a noncontiguous generic field '${root}'.");
+        }
+        shape = m.specialization(cls).shape();
+        slots = Array[RegionWidth]{children.size()};
+        for part in children { slots.append(m.types().region_width(shape, "${root}${part}")); }
+        return ProjectedField{slots, backing};
+    }
+    return field_region(m, cls, root, backing);
+}
+
+// Class declarations can name additional descendants between the field's own slots.
+class ProjectedField extends FieldResult {
+    @slots : Array[RegionWidth]
+
+    def init(@slots : Array[RegionWidth], @backing : i32) { @first = 0; }
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        return materialize_slot(code, self.slot(code, self.base_group(code), index));
+    }
+
+    def group(code : Emitter) -> i32? {
+        cells = Array[i32]{@slots.size()};
+        base = self.base_group(code);
+        for i in 0..@slots.size() { cells.append(output_cell(code, self.slot(code, base, i), 0)); }
+        return cell_table(code, cells);
+    }
+    def slot(code : Emitter, base : i32, index : i32) -> i32 {
+        position = @slots.[index].emit(code);
+        slot = code.next_value();
+        code.out() << "%v${slot} = \"mid.region_slice\"(%v${base}, %v${position}) ";
+        code.out() << ": (!ptr, i64) -> !ptr\n";
+        return slot;
+    }
+}
+
+def field_region(m : ModuleReader, cls : NamedType, path : String, slot : i32) -> FieldResult {
+    shape = m.specialization(cls).shape();
+    first = shape.offset(path);
+    params = shape.parameters_before(path);
+    if params.is_empty() { return FieldResult{first, slot}; }
+    arguments = Array[Descriptor]{params.size()};
+    for p in params { arguments.append(m.descriptor(p)); }
+    return SymbolicField{RegionWidth{shape.width(params, path), arguments}, slot};
+}
+
+
+// Preserve the caller's destinations for the returned field; the rest of the record is local.
+class SharedFieldFrame extends Destination {
+    @local : Destination
+    @slots : Array[i32]
+
+    def init(@local : Destination, @slots : Array[i32]) {}
+    def region(code : Emitter) -> i32 { return self.region_at(code, 0); }
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        slot = @slots.[index];
+        if slot < 0 { return @local.region(code); }
+        return caller_region(code, slot);
+    }
+    def group(code : Emitter) -> i32? {
+        local = output_cell(code, output_group(code, @local), 0);
+        caller = caller_group(code, 0);
+        cells = RegionTable{code, @slots.size()};
+        for slot in @slots {
+            if slot < 0 { cells.append(local); }
+            else { cells.copy(caller, slot); }
+        }
+        return cells.finish();
+    }
+}
+
+class ReturnedFieldFrame extends Destination {
+    @local : Destination
+    @type : Descriptor
+    @field : Descriptor
+    @at : RegionWidth
+
+    def Self.new(m : ModuleReader, record : NamedType, name : String, local : Destination) -> Self {
+        field = m.types().field(record, "@${name}").payload();
+        shape = m.specialization(record).shape();
+        at = m.types().region_width(shape, ".${name}");
+        return Self{local, m.descriptor(record), m.descriptor(field), at};
+    }
+
+    def init(@local : Destination, @type : Descriptor, @field : Descriptor, @at : RegionWidth) {}
+    def region(code : Emitter) -> i32 { return @local.region(code); }
+
+    def group(code : Emitter) -> i32? {
+        total = self.width(code, @type);
+        length = self.width(code, @field);
+        start = @at.emit(code);
+        zero = code.next_value();
+        code.out() << "%v${zero} = arith.constant 0 : i64\n";
+        table = region_table(code, total);
+        copy_cells(code, table, zero, output_group(code, @local), total);
+        copy_cells(code, table, start, caller_group(code, 0), length);
+        return table;
+    }
+    def width(code : Emitter, desc : Descriptor) -> i32 {
+        value = desc.emit(code);
+        size = code.next_value();
+        code.out() << "%v${size} = \"mid.region_size\"(%v${value}) ";
+        code.out() << "{base = 0 : i64, minimum = 0 : i64} : (!ptr) -> i64\n";
+        return size;
+    }
+}
+
+class SymbolicField extends FieldResult {
+    @offset : RegionWidth
+
+    def init(@offset : RegionWidth, @backing : i32) { @first = 0; }
+
+    def start(code : Emitter) -> i32 {
+        pos = @offset.emit(code);
+        base = self.base_group(code);
+        first = code.next_value();
+        code.out() << "%v${first} = \"mid.region_slice\"(%v${base}, %v${pos}) ";
+        code.out() << ": (!ptr, i64) -> !ptr\n";
+        return first;
+    }
+
+    def group(code : Emitter) -> i32? { return self.start(code); }
+    def region(code : Emitter) -> i32 { return materialize_slot(code, self.start(code)); }
+
+    def region_at(code : Emitter, index : i32) -> i32 {
+        first = self.start(code);
+        if index == 0 { return materialize_slot(code, first); }
+        pos = code.next_value();
+        slot = code.next_value();
+        code.out() << "%v${pos} = arith.constant ${index} : i64\n";
+        code.out() << "%v${slot} = \"mid.region_slice\"(%v${first}, %v${pos}) ";
+        code.out() << ": (!ptr, i64) -> !ptr\n";
+        return materialize_slot(code, slot);
+    }
+}
+
+def result_class(module : ModuleReader, typ : NamedType) -> Tree {
+    local = module.local_class(typ.name());
+    if local is ClassDef and local.typ().symbol() == typ.symbol() { return local.node(); }
+    declarations = module.class_source(typ);
+    if typ.symbol() != "${typ.name()}$${declarations.module()}" {
+        err.raise("Wrong declaration scope for '${typ.symbol()}'.");
+    }
+    cls = declarations.exported_class(typ.name());
+    if cls is Tree {
+        visible = module.value_type(cls.children().[1]);
+        if visible.symbol() != typ.symbol() { module.fail(cls, "Ambiguous result class."); }
+        return cls;
+    }
+    err.raise("Missing declaration for '${typ.symbol()}'.");
+}
+def result_field(members : Array[Syntax], fields : Fields, name : String) -> Field? {
+    spelling = "@${name}";
+    for member in members {
+        if member is not Token or member.text() != spelling { continue; }
+        for field in fields { if field.name() == spelling { return field; } }
+    }
+    return nil;
+}
+def getter_field(module : ModuleReader, owner : NamedType, name : String) -> Field? {
+    local = module.local_class(owner.name());
+    if local is ClassDef and local.typ().symbol() == owner.symbol() {
+        return result_field(local.members(), local.fields(), name);
+    }
+    declarations = module.class_source(owner);
+    fields = [] of Field;
+    members = declarations.members(result_class(module, owner), fields);
+    return result_field(members, fields, name);
+}

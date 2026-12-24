@@ -1,0 +1,5 @@
+import bar;
+no_export bar;
+class Foo { def init() {} }
+
+def call_bar() -> i32 { return bar.answer(); }

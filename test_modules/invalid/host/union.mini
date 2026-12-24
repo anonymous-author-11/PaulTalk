@@ -1,0 +1,4 @@
+def test() {
+    x : i32 | f64 = 5;
+    if x is i32 | f64 {}
+}

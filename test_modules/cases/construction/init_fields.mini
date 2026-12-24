@@ -1,0 +1,65 @@
+import io, init_base;
+class Parent[T] {
+    @value : T
+    @pending : T?
+    getters @value, @pending
+
+    def init(@value : T) {}
+    def Self.make(value : T) -> Self { return Self{value}; }
+
+}
+class Child extends Parent[i32] {
+    @text : String?
+    @number : i32?
+    regions { all_alias(@text) }
+    getters @text, @number
+
+    def init(@value : i32, @text : String) {}
+    def fill() { @text = "${@value}"; }
+
+}
+class Local extends Parent[i32] {
+    @text : String?
+    regions { all_alias(@text) }
+    getter @text
+
+    def init(@value : i32) { if @text is Nil { @text = "ready"; } }
+
+}
+class Factory extends InitBase {
+    @text : String
+    getter @text
+
+    def init(@text : String) {}
+    def Self.new() -> Self { return Self{"factory"}; }
+
+}
+class Holder {
+    @given : String
+    @item : String
+    getter @item
+
+    def init(@given : String) { @item = "from parent"; }
+
+}
+class Wrapped extends Holder {
+    @extra : String?
+}
+direct = Child{42};
+IO.print(direct.text() is Nil and direct.number() is Nil);
+direct.fill();
+text = direct.text();
+if text is String { IO.print(text); }
+made = Child.make(17);
+made.fill();
+text = made.text();
+if text is String { IO.print(text); }
+text = Child{0, "kept"}.text();
+if text is String { IO.print(text); }
+text = Local{0}.text();
+if text is String { IO.print(text); }
+IO.print(Parent[i32]{99}.value());
+IO.print(Parent[i32].make(0).pending() is Nil);
+IO.print(Parent[String].make("x").pending() is Nil);
+IO.print(Factory{}.text());
+IO.print(Wrapped{"given"}.item());

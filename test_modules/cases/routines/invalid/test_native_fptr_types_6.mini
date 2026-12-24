@@ -1,0 +1,2 @@
+f = (x : i32) uses () => { x; };
+g = f as () -> i32 uses ();

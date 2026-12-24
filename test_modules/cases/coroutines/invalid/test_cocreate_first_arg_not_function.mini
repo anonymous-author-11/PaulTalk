@@ -1,0 +1,3 @@
+def test() {
+    x = Coroutine.new(5); // 5 is not a function
+}

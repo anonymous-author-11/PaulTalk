@@ -1,0 +1,3 @@
+import io.nested, time;
+
+def f(loop : NestedLoop) { loop.join(nil); }

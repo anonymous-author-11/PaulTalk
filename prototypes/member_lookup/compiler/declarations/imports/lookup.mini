@@ -1,0 +1,125 @@
+import edges;
+
+// Consecutive stack entries are a next edge and an end. A depth-first walk
+// retains declaration order for diagnostics and visits each defining file once.
+class ExportWalk {
+    @graph : ImportEdges
+    @seen : Buffer[i32]
+    @stack : Buffer[i32]
+    @hits : Array[i32]
+    @stamp : i32
+    @size : i32
+    getter @hits
+
+    def init(@graph : ImportEdges, @size : i32) {
+        @seen = Buffer.new(@size);
+        @hits = Array{@size};
+        @stack = Buffer.new(2 * (@size + 1));
+        @stamp = 0;
+    }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        if @stamp == i32.max() {
+            @seen = Buffer.new(@size);
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+        (stamp, seen, stack) = (@stamp, @seen, @stack);
+        (first, ready, links) = (@graph.first(), @graph.ready(), @graph.links());
+        (flags, hits) = (@graph.bindings().flags(), @hits);
+        hits.clear();
+        start = first.[file];
+        stack.[0] = start + 2;
+        stack.[1] = first.[file + 1];
+        if exported { stack.[0] = start; }
+        if exported { stack.[1] = start + 2; }
+        top = 2;
+        while top > 0 {
+            while top > 0 and stack.[top - 2] == stack.[top - 1] { top = top - 2; }
+            if top == 0 { break; }
+            pos = stack.[top - 2];
+            stack.[top - 2] = pos + 2;
+            filter = links.[pos + 1];
+            if filter >= 0 and filter != key { continue; }
+            id = links.[pos];
+            if id < 0 and top > 2 { continue; }
+            if id < 0 { id = -1 - id; }
+            if seen.[id] == stamp { continue; }
+            seen.[id] = stamp;
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 4) != 0 { continue; }
+            local = (mask bit_and 1) != 0;
+            if (mask bit_and 8) != 0 { @graph.check(id, name, local); }
+            if local { hits.append(id); }
+            if local or first.[id] + 2 == first.[id + 1] { continue; }
+            stack.[top] = first.[id] + 2;
+            stack.[top + 1] = first.[id + 1];
+            top = top + 2;
+        }
+        return hits.size();
+    }
+}
+
+class NameLookup {
+    @files : Array[ImportFile]
+    @graph : ImportEdges
+    @walk : ExportWalk
+    @types : SwissMap[u64, i32]
+    @origins : SwissMap[u64, Set[String]]
+
+    def init(@files : Array[ImportFile], reader : HeaderReader) {
+        @graph = ImportEdges{@files, reader};
+        @walk = ExportWalk{@graph, @files.size()};
+        @types = SwissMap{};
+        @origins = SwissMap{};
+    }
+    def origins(file : i32, name : String) -> Set[String] {
+        key = @graph.bindings().number(name);
+        slot = (file as u64 << 32) bit_or (key as u64);
+        prior = @origins.get(slot);
+        if prior is Set[String] { return prior; }
+        @graph.bindings().select(key);
+        found = SwissSet[String]{};
+        count = @walk.search(file, name, key, false);
+        hits = @walk.hits();
+        for i in 0..count { found.insert(@files.get_unchecked(hits.[i]).name()); }
+        @origins.[slot] = found;
+        return found;
+    }
+    def type_origin(file : i32, name : String, exported : Bool) -> String? {
+        key = @graph.bindings().number(name);
+        slot = (file as u64 << 32) bit_or (key as u64);
+        if exported { slot = slot bit_or (1 as u64 << 63); }
+        id = @types.get(slot);
+        if id is Nil {
+            id = self.resolve(file, name, key, exported);
+            @types.insert(slot, id);
+        }
+        if id < 0 { return nil; }
+        return @files.get_unchecked(id).name();
+    }
+    def resolve(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        @graph.bindings().select(key);
+        flags = @graph.bindings().flags();
+        if not exported {
+            if not @graph.ready().[file] { @graph.prepare(file); }
+            if (flags.[file] bit_and 2) != 0 { return file; }
+            if (flags.[file] bit_and 1) != 0 { return -1; }
+        }
+        count = @walk.search(file, name, key, exported);
+        hits = @walk.hits();
+        found = -1;
+        for i in 0..count {
+            id = hits.[i];
+            if (flags.[id] bit_and 2) == 0 { continue; }
+            if found >= 0 { self.ambiguous(file, name, exported); }
+            found = id;
+        }
+        return found;
+    }
+    def ambiguous(file : i32, name : String, exported : Bool) {
+        module = @files.get_unchecked(file).name();
+        if exported { err.raise("Ambiguous exported type '${module}.${name}'."); }
+        err.raise("Ambiguous imported type '${name}' in '${module}'.");
+    }
+}

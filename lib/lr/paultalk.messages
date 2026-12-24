@@ -1,0 +1,158 @@
+%context IMPORT SEMI
+Expected a module name after 'import'.
+
+%context ID ASSIGN SEMI
+Expected an expression after '='.
+
+DEF ID LPAREN ID RPAREN
+Expected ':' and a parameter type.
+
+%context CLASS TYPE LBRACE FIELD RBRACE
+Expected ':' and a field type.
+
+%context DEF ID LPAREN ID COLON RPAREN
+Expected a parameter type after ':'.
+
+%context CLASS TYPE LBRACE FIELD COLON RBRACE
+Expected a field type after ':'.
+
+%context ID COLON SEMI
+Expected a type after ':'.
+
+%context ALIAS TYPE ASSIGN SEMI
+Expected a type after '=' in the alias.
+
+%context IF SEMI
+Expected a condition after 'if'.
+
+%context WHILE SEMI
+Expected a condition after 'while'.
+
+FOR ID LBRACE
+Expected 'in' after the loop binding.
+
+%context FOR ID IN SEMI
+Expected an iterator or iterable after 'in'.
+
+%context RETURN TIMES
+Expected a return value or ';'.
+
+%context BEGIN LBRACE RBRACE WITH SEMI
+Expected a handler name after 'with'.
+
+BEGIN LBRACE RBRACE WITH ID SEMI
+Expected a handler value after its name.
+
+%context TAKING ID ASSIGN SEMI
+Expected a resource expression after '='.
+
+%context TAKING ID ASSIGN ID COMMA SEMI
+Expected another resource binding after ','.
+
+%context ID ASSIGN LBRACE ID COLON RBRACE
+Expected a dictionary value after ':'.
+
+%context ID ASSIGN LBRACKET INT COMMA RBRACKET
+Expected an expression after ','.
+
+%context ID ASSIGN INT PLUS SEMI
+Expected an operand after '+'.
+
+%context ID ASSIGN INT POWER SEMI
+Expected an exponent after '^'.
+
+%context ID ASSIGN ID LPAREN EOF
+Expected an argument or ')'.
+
+%context ID ASSIGN LBRACKET EOF
+Expected an array element or ']'.
+
+%context CLASS TYPE LBRACE EOF
+Expected a class member or '}'.
+
+%context DEF ID LPAREN RPAREN LBRACE EOF
+Expected a statement or '}'.
+
+%context CLASS TYPE WHERE ID BOUND LBRACE
+Expected a bound type after '<:'.
+
+%context CLASS TYPE LBRACKET RBRACE
+Expected a type parameter name.
+
+%context CLASS TYPE LBRACKET ID COMMA RBRACKET
+Expected another type parameter after ','.
+
+%context CLASS TYPE LBRACE DEF ID LBRACKET RBRACKET
+Expected a method type parameter name.
+
+%context DEF ID LPAREN ID COLON TYPE COMMA RPAREN
+Expected another parameter after ','.
+
+%context DEF ID LPAREN RPAREN RESULT LBRACE
+Expected a return type after '->'.
+
+%context DEF ID LPAREN RPAREN USES ID
+Expected '(' or 'also' after 'uses'.
+
+%context CLASS TYPE LBRACE DEF ID LPAREN FIELD COLON RPAREN
+Expected a field parameter type after ':'.
+
+%context ID ASSIGN ID DOT SEMI
+Expected a member name or '[' after '.'.
+
+%context ID ASSIGN SIZEOF LPAREN RPAREN
+Expected a type inside 'sizeof(...)'.
+
+%context ID ASSIGN INT AS SEMI
+Expected a type after 'as'.
+
+%context ID ASSIGN INT INTO SEMI
+Expected a type after 'into'.
+
+%context ID ASSIGN LBRACKET RBRACKET OF SEMI
+Expected an array element type after 'of'.
+
+%context IF TRUE LBRACE RBRACE ELSE SEMI
+Expected a block after 'else'.
+
+%context TAKING ID COLON ASSIGN
+Expected a resource type after ':'.
+
+%context BEGIN LBRACE RBRACE WITH ID ID COMMA SEMI
+Expected another handler name after ','.
+
+%context CLASS TYPE LBRACE REGIONS LBRACE ID HOLDS RBRACE
+Expected a region or region group after 'holds'.
+
+%context CLASS TYPE LBRACE REGIONS LBRACE ID EQ RBRACE
+Expected a region after '=='.
+
+%context CLASS TYPE LBRACE REGIONS LBRACE ID EQ ID COMMA RBRACE
+Expected another region relationship after ','.
+
+%context DEF ID LPAREN RPAREN LBRACE RBRACE CONTRACT SEMI
+Expected a region contract after '~>'.
+
+%context DEF ID LPAREN RPAREN LBRACE RBRACE CONTRACT LBRACE RBRACE
+Empty region contract; write '~> no_alias' instead.
+
+%context CLASS TYPE LBRACE DEF ID LPAREN RPAREN YIELDS LBRACE
+Expected a type after 'yields'.
+
+%context ID ASSIGN QUOTE INTERP RBRACE
+Expected an expression inside the interpolation.
+
+%context ID ASSIGN ID DOT ID LBRACKET TYPE RBRACKET SEMI
+Expected '(' after the method's type arguments.
+
+%context CLASS TYPE LBRACE GETTER RBRACE
+Expected a field name after 'getter'.
+
+%context CLASS TYPE LBRACE GETTERS RBRACE
+Expected a field name after 'getters'.
+
+%context CLASS TYPE LBRACE SETTER RBRACE
+Expected a field name after 'setter'.
+
+%context CLASS TYPE LBRACE SETTERS RBRACE
+Expected a field name after 'setters'.

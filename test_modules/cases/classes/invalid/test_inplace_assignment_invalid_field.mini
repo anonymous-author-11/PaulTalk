@@ -1,0 +1,5 @@
+class Test {
+    def test() {
+        @y = 5; // Field y does not exist
+    }
+}

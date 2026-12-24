@@ -1,0 +1,34 @@
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+class Cursor {
+    @item : Item
+    @done : bool
+
+    def init(@item : Item) { @done = false; }
+
+    def next() -> Item? {
+        if @done { return nil; }
+        @done = true;
+        return @item;
+    }
+}
+class Batch {
+    @item : Item
+    @next : Batch?
+    getter @next
+
+    def init(@item : Item) {}
+    def iterator() -> Cursor { return Cursor{@item}; }
+
+}
+source = Batch{Item{17}};
+for item in source { print(item.value()); }
+for item in source { print(item.value()); }
+cursor = Cursor{Item{42}};
+for item in cursor { print(item.value()); }
+for item in cursor { print(0); }

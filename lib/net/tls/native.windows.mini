@@ -1,0 +1,26 @@
+import string;
+
+no_export SSL_ctrl, SSL_CTX_load_verify_store, OpenSSL_version_num;
+no_export SSL_get_verify_result, X509_verify_cert_error_string;
+
+extern def SSL_ctrl(ssl : i64, operation : i32, arg : i32, name : Buffer[u8]) -> i32
+extern def SSL_CTX_load_verify_store(ctx : i64, store : Buffer[u8]) -> i32
+extern def OpenSSL_version_num() -> u32
+extern def SSL_get_verify_result(ssl : i64) -> i32
+extern def X509_verify_cert_error_string(code : i32) -> Buffer[u8] ~> no_alias
+
+def peer_error(ssl : i64) -> String? {
+    code = SSL_get_verify_result(ssl);
+    if code == 0 { return nil; }
+    return String.from_c_string(X509_verify_cert_error_string(code));
+} ~> no_alias
+
+// SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name.
+def server_name(ssl : i64, name : Buffer[u8]) -> bool {
+    return SSL_ctrl(ssl, 55, 0, name) == 1;
+}
+
+def system_roots(ctx : i64) -> bool {
+    if OpenSSL_version_num() < 0x30200000 { return false; }
+    return SSL_CTX_load_verify_store(ctx, "org.openssl.winstore:".c_string()) == 1;
+}

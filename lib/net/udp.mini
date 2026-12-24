@@ -1,0 +1,61 @@
+import address.Address, socket.Socket, watcher.await_socket, native, array;
+import span, io.error;
+
+class Datagram {
+    @data : Span[u8]
+    @peer : Address
+
+    getters @data, @peer
+
+    def init(@data : Span[u8], @peer : Address) {}
+
+}
+
+class UdpSocket extends Socket {
+    def Self.new(host : String, port : i32) -> Self {
+        return Self{Address{host, port}};
+    } ~> no_alias
+
+    def init(source : Address) {
+        @handle = socket_open(source.native_family(), 2);
+        source.bind(@handle);
+        @open = true;
+        @control = 0;
+    }
+
+    def await(writing : bool) { await_socket(self, writing); }
+
+    def send(source : Collection[u8], peer : Address) -> i32 {
+        self.native_handle();
+        count = source.size();
+        if count > 65535 { err.raise("Datagram is too large." into IOError); }
+        buffer = Buffer[u8]{count + 1};
+        bytes = Array[u8]{buffer, 0, count + 1};
+        filled = bytes.writer().write_from(source, count);
+        if filled != count { err.raise("Datagram source ended early." into IOError); }
+        while true {
+            sent = peer.send(self.native_handle(), buffer, count);
+            if sent is Nil { self.await(true); }
+            if sent is Nil { continue; }
+            if sent != count { err.raise("Incomplete datagram send." into IOError); }
+            return sent;
+        }
+    } ~> no_alias
+
+    def receive() -> Datagram { return self.receive(65535); } ~> no_alias
+
+    def receive(limit : i32) -> Datagram {
+        if limit < 0 or limit > 65535 { err.raise("Invalid datagram size limit." into IOError); }
+        self.native_handle();
+        // The spare byte detects truncation even on recvfrom implementations that return copied size.
+        buffer = Buffer[u8]{limit + 1};
+        peer = Buffer[u16]{64};
+        while true {
+            count = socket_receive(self.native_handle(), buffer, limit + 1, peer);
+            if count is Nil { self.await(false); }
+            if count is Nil { continue; }
+            if count > limit { err.raise("Datagram exceeds receive limit." into IOError); }
+            return Datagram{Span{buffer, count}, Address{peer}};
+        }
+    } ~> no_alias
+}

@@ -1,0 +1,80 @@
+import std, net, net.native;
+
+extern def atoi(text : Buffer[u8]) -> i32
+
+// Force short transfers even when the host socket would accept the entire buffer.
+class ShortTcp extends TcpSocket {
+    def write(buffer : Buffer[u8], count : i32) -> i32? {
+        return socket_write(self.native_handle(), buffer, Math.min(count, 17));
+    }
+}
+
+class Bytes extends Iterator[u8] {
+    @stream : Stream
+    @index : i32
+
+    def init(@stream : Stream) { @index = 0; }
+
+    def next() -> u8? {
+        if @index == 1 {
+            @stream.write(127);
+            sched.yield();
+        }
+        value = (@index % 127 + 1) as u8;
+        @index = @index + 1;
+        return value;
+    }
+}
+
+class Client {
+    @stream : Stream
+    @done : bool
+    getter @done
+    def init(port : i32) {
+        @stream = ShortTcp{"127.0.0.1", port} into Stream;
+        @done = false;
+    }
+    def run() {
+        taking stream = @stream { self.transfer(); }
+        @done = true;
+    }
+
+    def transfer() {
+        source = Bytes{@stream};
+        sent = @stream.write_from(source, 8193);
+        if sent != 8193 { err.raise("Wrong write count." into IOError); }
+        next = source.next();
+        if next is not u8 { err.raise("Source ended." into IOError); }
+        if next != (8193 % 127 + 1) as u8 {
+            err.raise("Writer consumed an extra byte." into IOError);
+        }
+        marker = @stream.next();
+        if marker is not u8 { err.raise("Missing nested write." into IOError); }
+        if marker != 127 { err.raise("Wrong nested write." into IOError); }
+        for i in 0..8193 {
+            next = @stream.next();
+            if next is not u8 { err.raise("Early EOF." into IOError); }
+            if next != (i % 127 + 1) as u8 { err.raise("Wrong byte." into IOError); }
+        }
+        if @stream.next() is not Nil { err.raise("Expected EOF." into IOError); }
+        @stream.write(42);
+    }
+}
+
+def exchange(client : Client) { client.run(); }
+
+args = ProgramArgs{};
+port = atoi(args.[0].c_string());
+clients = [] of Client;
+queue = EventLoop{};
+begin {
+    for i in 0..3 {
+        client = Client{port};
+        clients.append(client);
+        queue.add(Coro{exchange, client});
+    }
+} with sched queue;
+queue.run();
+for client in clients { IO.print(client.done()); }
+IO.print(queue.polls() > 0);
+queue.close();

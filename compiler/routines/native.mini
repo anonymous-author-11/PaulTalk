@@ -1,0 +1,39 @@
+import routines.context;
+
+def native_signature(r : DeclarationReader, node : Tree) -> FunctionType {
+    parts = node.children();
+    (yields, handlers) = (parts.[4], parts.[5]);
+    if yields is Tree and yields.label() != "no_yields" {
+        r.fail(yields, "A native function cannot yield.");
+    }
+    if handlers is Tree and handlers.label() != "uses" {
+        r.fail(node, "A native function type must specify 'uses ()'.");
+    }
+    uses = r.tree(handlers, "uses").children();
+    extra = uses.[1];
+    parameters = uses.[3];
+    valid = extra is Tree and extra.label() == "no_addition";
+    if not valid or parameters is not Tree or parameters.label() != "no_parameters" {
+        r.fail(handlers, "A native function cannot take PaulTalk handlers. Use 'uses ()'.");
+    }
+    contract = parts.[6];
+    if contract is not Tree or contract.label() != "no_contract" {
+        r.fail(contract, "A native function type cannot declare a region contract here.");
+    }
+    // After validation a native pointer has the ordinary handler-free ABI.
+    fn = r.function_type(node, [] of String);
+    for param in fn.inputs() {
+        typ = param.typ();
+        if typ.width() == 0 and typ is not BufferType {
+            r.fail(node, "Expected a native scalar or buffer, got ${typ.display()}.");
+        }
+    }
+    result = fn.result();
+    if result is BufferType {
+        r.fail(parts.[3], "Native function results must be integers, floats, or void.");
+    }
+    if not result.is_void() and result.width() == 0 {
+        r.fail(parts.[3], "Expected a native scalar or buffer, got ${result.display()}.");
+    }
+    return fn;
+}

@@ -1,0 +1,26 @@
+import checksums.keys, file_system, file_system.error.FSErr;
+
+def publish_record(path : Path, record : FileContents) {
+    begin FileSystem.publish(path, record) with err CacheWriteErrors{path, record};
+}
+
+// A reader can keep a Windows file open while two builds publish the same
+// cache record. If replacement fails, verify that the other writer won.
+class CacheWriteErrors extends ErrHandler {
+    @path : Path
+    @record : FileContents
+
+    def init(@path : Path, @record : FileContents) {
+        @catch_fn = (e : Exception) => { err.raise(e); };
+    }
+    def raise(e : Exception) {
+        if e is FSErr and self.matches() { return; }
+        @catch_fn.call(e);
+    }
+    def matches() -> bool {
+        if FileSystem.get_entry(@path) is not FileEntry { return false; }
+        expected = KeyWriter{};
+        @record.write_to(expected);
+        return expected.hex() == KeyWriter.file(@path);
+    }
+}

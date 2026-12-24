@@ -1,0 +1,25 @@
+import array;
+
+class Shelf {
+    @items : Array[String]
+    getter @items
+
+    def init(@items : Array[String])
+
+}
+
+class Store {
+    @shelf : Shelf
+    forwards @shelf
+
+    def init(@shelf : Shelf)
+
+    def last() -> String? {
+        result : String? = nil;
+        for item in self.items() { result = item; }
+        return result;
+    }
+}
+
+last = Store{Shelf{["x", "last"]}}.last();
+if last is String { print(last.byte_length()); }

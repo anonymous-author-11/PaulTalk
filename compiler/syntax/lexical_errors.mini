@@ -1,0 +1,60 @@
+import diagnostics.issue;
+
+// A valid file never needs a list of errors. The lexer can recover from
+// a bad literal by consuming it as one token and preserving its boundaries.
+class LexicalErrors {
+    @source : Source
+    @batch : Diagnostics?
+    @limit : i32
+    getter @source
+
+    def init(@source : Source, @limit : i32) {}
+    def failed() -> bool { return @batch is Diagnostics; }
+
+    def restart() -> Diagnostics {
+        errors = Diagnostics{};
+        errors.limit() = @limit;
+        @batch = errors;
+        return errors;
+    } ~> { ret == @batch }
+
+    def batch() -> Diagnostics {
+        errors = @batch;
+        if errors is Diagnostics { return errors; }
+        return self.restart();
+    } ~> { ret == @batch }
+
+    def finish() {
+        errors = @batch;
+        if errors is Diagnostics { errors.finish(); }
+    }
+    def report(start : i32, end : i32, title : String) {
+        errors = self.batch();
+        if not errors.full() { errors.add(@source.error(start, end, title)); }
+    } ~> no_alias
+    def explain(start : i32, end : i32, title : String, help : String) {
+        errors = self.batch();
+        if errors.full() { return; }
+        at = @source.location(start, end);
+        errors.add(Diagnostic{at, title, Advice{help}});
+    } ~> no_alias
+
+    def string(start : i32, end : i32) {
+        if start > 0 and @source.text().byte_at(start - 1) == '\"' as u8 { start = start - 1; }
+        title = "Unterminated string literal.";
+        tip = "Close the string with a double quote. Use \\n for a line break.";
+        self.explain(start, end, title, tip);
+    } ~> no_alias
+    def unexpected(start : i32, end : i32) {
+        text = @source.text().slice_bytes(start, end);
+        if text == "!" {
+            self.explain(start, end, "Unexpected '!'.", "Use 'not' to negate a condition.");
+            return;
+        }
+        if text == "“" or text == "”" {
+            self.explain(start, end, "Unexpected curly quote.", "Use a straight double quote.");
+            return;
+        }
+        self.report(start, end, "Unexpected character '${text}'.");
+    } ~> no_alias
+}

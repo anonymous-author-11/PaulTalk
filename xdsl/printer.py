@@ -443,6 +443,36 @@ class Printer:
                     self.print(chr(byte))
         self.print('"')
 
+    def print_dense_element(self, value: Attribute) -> None:
+        if isinstance(value, IntegerAttr):
+            self.print(value.value.data)
+        elif isinstance(value, FloatAttr):
+            self.print(f"{value.value.data:.17e}")
+        else:
+            raise ValueError(f"Unexpected dense element type: {type(value)}")
+
+    def print_dense_list(self, array: Sequence[AnyIntegerAttr | AnyFloatAttr], shape: Sequence[int]) -> None:
+        self.print("[")
+        if len(shape) > 1:
+            width = len(array) // shape[0]
+            slices = (array[i:i + width] for i in range(0, len(array), width))
+            self.print_list(slices, lambda part: self.print_dense_list(part, shape[1:]))
+        else:
+            self.print_list(array, self.print_dense_element)
+        self.print("]")
+
+    def print_dense(self, attribute: DenseIntOrFPElementsAttr) -> None:
+        self.print("dense<")
+        data = attribute.data.data
+        if data and data.count(data[0]) == len(data):
+            self.print_dense_element(data[0])
+        elif data:
+            shape = attribute.get_shape() if attribute.shape_is_complete else (len(data),)
+            assert shape is not None
+            self.print_dense_list(data, shape)
+        self.print("> : ")
+        self.print(attribute.type)
+
     def print_attribute(self, attribute: Attribute) -> None:
         if isinstance(attribute, UnitAttr):
             self.print("unit")
@@ -524,7 +554,7 @@ class Printer:
             attr_type = cast(
                 FloatAttr[Float16Type | Float32Type | Float64Type], attribute
             ).type
-            self.print(f"{value.data:.6e}")
+            self.print(f"{value.data:.17e}")
             self.print(" : ")
             self.print_attribute(attr_type)
             return
@@ -577,48 +607,7 @@ class Printer:
             return
 
         if isinstance(attribute, DenseIntOrFPElementsAttr):
-
-            def print_one_elem(val: Attribute):
-                if isinstance(val, IntegerAttr):
-                    self.print(val.value.data)
-                elif isinstance(val, FloatAttr):
-                    self.print(f"{val.value.data:.6e}")
-                else:
-                    raise Exception(
-                        "unexpected attribute type "
-                        "in DenseIntOrFPElementsAttr: "
-                        f"{type(val)}"
-                    )
-
-            def print_dense_list(
-                array: Sequence[AnyIntegerAttr] | Sequence[AnyFloatAttr],
-                shape: Sequence[int],
-            ):
-                self.print("[")
-                if len(shape) > 1:
-                    k = len(array) // shape[0]
-                    self.print_list(
-                        (array[i : i + k] for i in range(0, len(array), k)),
-                        lambda subarray: print_dense_list(subarray, shape[1:]),
-                    )
-                else:
-                    self.print_list(array, print_one_elem)
-                self.print("]")
-
-            self.print("dense<")
-            data = attribute.data.data
-            shape = (
-                attribute.get_shape() if attribute.shape_is_complete else (len(data),)
-            )
-            assert shape is not None, "If shape is complete, then it cannot be None"
-            if len(data) == 0:
-                pass
-            elif data.count(data[0]) == len(data):
-                print_one_elem(data[0])
-            else:
-                print_dense_list(data, shape)
-            self.print("> : ")
-            self.print(attribute.type)
+            self.print_dense(attribute)
             return
 
         if isinstance(attribute, DenseResourceAttr):

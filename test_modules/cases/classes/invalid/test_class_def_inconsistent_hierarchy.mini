@@ -1,0 +1,5 @@
+class A {}
+class B {}
+class C extends A, B {}
+class D extends B, A {}
+class E extends C, D {} // Inconsistent order

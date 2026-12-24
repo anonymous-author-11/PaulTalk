@@ -1,0 +1,4 @@
+// Darwin's spawn types are opaque pointers; sigset_t is a 32-bit mask.
+def spawn_actions() -> Buffer[u8] { return Buffer[u8]{8}; }
+def spawn_attributes() -> Buffer[u8] { return Buffer[u8]{8}; }
+def spawn_signals() -> Buffer[u8] { return Buffer[u8]{4}; }

@@ -1,0 +1,33 @@
+import array, io;
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+    def Self.from_int(n : i32) -> Self { return Self{n + 10}; }
+
+}
+
+class Child extends Item {
+
+    def init(@value : i32) {}
+    def to_item() -> Item { return Item{99}; }
+
+}
+
+class Source {
+    @n : i32
+
+    def init(@n : i32) {}
+    def to_item() -> Item { return Item{@n}; }
+
+    def to_int() -> i32 {
+        IO.print(@n);
+        return @n + 1;
+    }
+}
+
+items = [1, Child{2}, Source{3}, Item{4}] of Item;
+for item in items { IO.print(item.value()); }
+for n in [Source{4}, 6, Source{7}] of i32 { IO.print(n); }

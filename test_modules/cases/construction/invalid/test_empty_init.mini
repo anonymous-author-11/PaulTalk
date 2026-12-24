@@ -1,0 +1,1 @@
+class Test { @x : i32 def init() }

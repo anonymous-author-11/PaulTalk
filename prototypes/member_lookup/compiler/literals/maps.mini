@@ -1,0 +1,18 @@
+import calls.method;
+
+// Construction and each insert occur in source order. The SSA receiver is
+// shared by the insertions, including when the keys have side effects.
+class MapLiteral extends Expr {
+    @map : SavedOperand
+    @inserts : Array[Expr]
+
+    def init(@map : SavedOperand, @inserts : Array[Expr]) {}
+    def width() -> i32 { return 0; }
+    def typ() -> ValueType { return @map.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        @map.evaluate(code);
+        for call in @inserts { call.emit(code); }
+        return @map.emit(code);
+    }
+}

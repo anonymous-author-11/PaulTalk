@@ -1,0 +1,101 @@
+import runner.cases;
+
+class LinuxObject extends Scenario {
+    @symbol : String
+    @result : String
+
+    def init(@symbol : String, @result : String)
+
+    def check(test : Test, project : Project) {
+        compiled = project.invoke(self.command(project));
+        compiled.success("Compiling for Linux");
+        self.elf(project);
+        definition = project.invoke(self.extract(project));
+        definition.success("Reading ${@symbol}");
+        prefix = "${@result} @${@symbol}(";
+        for line in definition.text().lines() {
+            if line.starts_with("define ") and line.contains(prefix) { return; }
+        }
+        err.raise("Missing definition of ${prefix} in the Linux object.");
+    }
+    def command(project : Project) -> Command {
+        result = project.directory() / "linux.o";
+        cmd = project.compiler().compile(project.source(), result, true);
+        cmd.arg("--target").arg("x86_64-unknown-linux-gnu");
+        return cmd.arg("--save-temps").arg(project.directory() / "ir");
+    }
+    def elf(project : Project) {
+        taking file = File{project.directory() / "linux.o", "rb"} {
+            if not file.starts_with("\x7fELF") { err.raise("Expected a Linux object."); }
+        }
+    } ~> all_alias
+    def extract(project : Project) -> Command {
+        // These library modules have no top-level calls. Check their exported
+        // definitions before reachability pruning drops unused functions.
+        bitcode = project.directory() / "ir/program.bc";
+        cmd = Command{tool("llvm-extract")}.arg(bitcode).arg("-S");
+        return cmd.arg("--func=${@symbol}").arg("-o").arg("-");
+    }
+}
+
+class FileFlags extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.setup(project);
+        actual = project.transcript();
+        expected = String{};
+        for mode in 0..64 { expected.extend("${self.flags(mode)}\n"); }
+        test.equal(actual, expected.trim());
+        failure = project.invoke(self.invalid(project));
+        test.equal(failure.code(), 1);
+        test.require(failure.output().is_empty(), "Invalid frontend wrote an IR module.");
+        test.contains(failure.diagnostics(), "Unknown local 'undefined'");
+    }
+    def flags(mode : i32) -> i32 {
+        bits = 0x80000 bit_or (mode bit_and 3);
+        bits = bits bit_or ((mode bit_and 4) * 16);
+        bits = bits bit_or ((mode bit_and 24) * 64);
+        return bits bit_or ((mode bit_and 32) * 4);
+    }
+    def setup(project : Project) {
+        FileSystem.create_dirs(project.sources());
+        project.write("flags.mini", FileSystem.read_text(project.source()));
+        code = "import flags, io;\nfor mode in 0..64 { IO.print(file_open_bits(mode)); }\n";
+        project.write("caller.mini", code);
+        project.source() = project.sources() / "caller.mini";
+    } ~> all_alias
+    def invalid(project : Project) -> Command {
+        project.write("flags.mini", "def f(x : i32) -> i32 { return undefined; }");
+        return project.compiler().command().arg("flags").arg(project.sources() / "flags.mini");
+    } ~> all_alias
+}
+
+class ClockCalls extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.setup(project);
+        test.equal(project.transcript(), "9223372036854775806\n9223372036854775804");
+        failed = project.invoke(self.invalid(project));
+        test.equal(failed.code(), 1);
+        test.require(failed.output().is_empty(), "Invalid frontend wrote an IR module.");
+        test.contains(failed.diagnostics(), "Expected i32, got i64");
+    }
+    def setup(project : Project) {
+        FileSystem.create_dirs(project.sources());
+        examples = project.source().dirname();
+        project.write("caller.mini", FileSystem.read_text(project.source()));
+        project.write("native.mini", FileSystem.read_text("lib/time/native.linux.mini"));
+        project.write("posix.mini", FileSystem.read_text(examples / "posix.mini"));
+        project.source() = project.sources() / "caller.mini";
+    } ~> all_alias
+    def invalid(project : Project) -> Command {
+        code = "def wrong(ms : i64) -> i64 { return posix_monotonic_nanos(ms); }";
+        project.write("invalid.mini", "import posix; ${code}");
+        cmd = project.compiler().command().arg("wrong").arg(project.sources() / "invalid.mini");
+        return cmd.arg("posix").arg("time.posix").arg("lib/time/posix.mini");
+    } ~> all_alias
+}

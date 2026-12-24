@@ -1,0 +1,27 @@
+import io.notifier, io.event_native, io.event_state, wait_native;
+
+class ProcWatcher extends Notifier {
+    @handle : i64
+    @state : i64
+
+    def init(@handle : i64) { @state = 0; }
+
+    def attach(port : i64) -> bool {
+        if self.ready() { return true; }
+        if @state == 0 { @state = process_watch(@handle, port); }
+        return self.ready();
+    }
+
+    def ready() -> bool {
+        if @state != 0 { return event_request_ready(@state); }
+        return process_ready(@handle);
+    }
+
+    def wait() { process_wait(@handle); }
+
+    def detach() {
+        if @state == 0 { return; }
+        event_watch_close(@state);
+        @state = 0;
+    }
+}

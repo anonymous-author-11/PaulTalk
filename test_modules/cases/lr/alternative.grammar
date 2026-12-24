@@ -1,0 +1,8 @@
+%start goal
+%token L R ID INT COLON SEMI
+%shift name COLON
+block : goal -> L ID COLON ID SEMI R
+dict : goal -> L pair R
+pair : pair -> expr COLON expr
+name : expr -> ID
+number : expr -> INT

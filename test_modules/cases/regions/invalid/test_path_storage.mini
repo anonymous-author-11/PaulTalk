@@ -1,0 +1,3 @@
+import path;
+bytes = Path{"dir/file"}.to_view().bytes();
+if bytes is StringBytes { bytes.source().extend(".txt"); }

@@ -1,0 +1,23 @@
+import io;
+
+class Record {
+    @label : String
+    getter @label
+    setter @label
+
+    def init(@label : String) {}
+
+}
+
+def change(words : Array[String], record : Record) {
+    first = "red";
+    words.[0] = "(${first})";
+    second = "blue";
+    record.label() = "[${second}]";
+}
+
+words = ["start"];
+record = Record{"old"};
+change(words, record);
+IO.print(words.[0]);
+IO.print(record.label());

@@ -1,0 +1,26 @@
+import io;
+
+class Item {
+    @id : i32
+    getter @id
+
+    def init(@id : i32) {}
+    def child() -> Item { return Item{42}; } ~> { ret == self }
+
+}
+
+class Box {
+    @item : Item?
+    getter @item
+
+    def init(@item : Item?) {}
+
+}
+
+def read(item : Item) {
+    box = Box{item};
+    stored = box.item();
+    if stored is Item { IO.print(stored.child().id()); }
+}
+
+read(Item{1});

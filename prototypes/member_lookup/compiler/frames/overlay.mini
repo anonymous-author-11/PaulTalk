@@ -1,0 +1,115 @@
+import frames.groups.RegionGroups;
+import frames.transfer;
+
+class OutputGroups {
+    @code : Emitter
+    @object : i32
+    @base : i32
+    @replacement : i32
+    getters @code, @object, @base, @replacement
+
+    def init(@code : Emitter, @object : i32, @base : i32, @replacement : i32) {}
+
+    def copy(cells : RegionTable, index : i32, replacement : i32) {
+        if replacement < 0 { cells.copy(@base, index); }
+        else { cells.copy(@replacement, replacement); }
+    }
+}
+
+// Read the original and replacement tables once per call. A missing base
+// denotes the normal uniform frame backed by the receiver.
+class Overlay extends ResultFrame {
+    @base : Destination?
+    @value : Destination?
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        object = wrapped_value(code, receiver);
+        source = @base;
+        base = 0;
+        if source is Destination { base = output_group(code, source); }
+        else { base = uniform_group(code, object_region(code, object)); }
+        replacement = base;
+        value = @value;
+        if value is Destination { replacement = output_group(code, value); }
+        return self.emit(OutputGroups{code, object, base, replacement});
+    }
+
+    abstract def emit(groups : OutputGroups) -> i32
+
+}
+
+class FixedOverlay extends Overlay {
+    @slots : Array[i32]
+    @fields : Map[i32, i32]
+    @sources : Array[StoredRegion]
+
+    def init(@base : Destination?, @value : Destination?, @slots : Array[i32]) {
+        @fields = SwissMap{};
+        @sources = [];
+    }
+    def borrow(groups : RegionGroups, index : i32, field : StoredRegion) {
+        group = groups.root(index);
+        slot = @sources.size();
+        @sources.append(field);
+        for i in 0..@slots.size() {
+            if groups.root(i) == group { @fields.[i] = slot; }
+        }
+    }
+    def emit(groups : OutputGroups) -> i32 {
+        borrowed = Array[i32]{@sources.size()};
+        for field in @sources { borrowed.append(field.emit(groups.code(), groups.object())); }
+        cells = RegionTable{groups.code(), @slots.size()};
+        for (i, slot) in @slots.enumerate() {
+            field = @fields.get(i);
+            if field is i32 { cells.append(borrowed.[field]); }
+            else { groups.copy(cells, i, slot); }
+        }
+        return cells.install();
+    }
+}
+
+class RegionSpan {
+    @offset : RegionWidth
+    @size : RegionWidth
+
+    def init(@offset : RegionWidth, @size : RegionWidth) {}
+
+    def copy(cells : FrameCells, from : RegionWidth) {
+        code = cells.code();
+        index = from.emit(code);
+        ptr = code.next_value();
+        code.out() << "%v${ptr} = \"mid.region_slice\"(%v${cells.group()}, %v${index}) ";
+        code.out() << ": (!ptr, i64) -> !ptr\n";
+        copy_cells(code, cells.table(), @offset.emit(code), ptr, @size.emit(code));
+    }
+    def fill(cells : FrameCells, cell : i32) {
+        cells.fill(@offset.emit(cells.code()), cell, @size.emit(cells.code()));
+    }
+}
+
+class ExpandedOverlay extends Overlay {
+    @width : RegionWidth
+    @copies : Array[Pair[RegionSpan, RegionWidth]]
+    @fills : Array[Pair[RegionSpan, StoredRegion]]
+
+    def init(@base : Destination?, @value : Destination?, @width : RegionWidth) {
+        @copies = [];
+        @fills = [];
+    }
+
+    def copy(span : RegionSpan, from : RegionWidth) { @copies.append(Pair{span, from}); }
+    def borrow(span : RegionSpan, field : StoredRegion) { @fills.append(Pair{span, field}); }
+
+    def emit(groups : OutputGroups) -> i32 {
+        code = groups.code();
+        size = @width.emit(code);
+        table = region_table(code, size);
+        first = code.next_value();
+        code.out() << "%v${first} = arith.constant 0 : i64\n";
+        copy_cells(code, table, first, groups.base(), size);
+        cells = FrameCells{code, table, groups.object(), groups.replacement(), null_binding(code)};
+        for (span, from) in @copies { span.copy(cells, from); }
+        for (span, field) in @fills { span.fill(cells, field.emit(code, groups.object())); }
+        return install_output(code, table);
+    }
+}

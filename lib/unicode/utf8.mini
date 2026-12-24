@@ -1,44 +1,76 @@
-import builtins;
-import writer;
-import peek;
-import exception;
-import range;
-import string;
-import unicode;
+import builtins, iteration, peek, exception, indexed.Range;
+import string, unicode;
 
 no_export exception;
 no_export string;
 
 class UTF8 {
 
-    // returns (codepoint_seed, bytes_needed)
-    def Self.classify_lead(b1 : i8) -> Tuple[i32, i32] {
-        b1 = b1 as i32;
-
-        // these bit patterns are mutually exclusive
-        // LLVM will see that the conditions are disjoint
-        if (b1 bit_and 0x80) == 0 { return (b1, 1); } // 0xxxxxxx
-        if (b1 bit_and 0xE0) == 0xC0 { return (b1 bit_and 0x1F, 2); } // 110xxxxx
-        if (b1 bit_and 0xF0) == 0xE0 { return (b1 bit_and 0x0F, 3); } // 1110xxxx
-        if (b1 bit_and 0xF8) == 0xF0 { return (b1 bit_and 0x07, 4); } // 11110xxx
+    // The prefix determines the width. The remaining bits start the codepoint.
+    def Self.classify_lead(b1 : u8) -> Tuple[i32, i32] {
+        lead = b1 as i32;
+        if (lead bit_and 0b1_0000000) == 0 { return (lead, 1); }
+        if (lead bit_and 0b111_00000) == 0b110_00000 { return (lead bit_and 0b000_11111, 2); }
+        if (lead bit_and 0b1111_0000) == 0b1110_0000 { return (lead bit_and 0b0000_1111, 3); }
+        if (lead bit_and 0b11111_000) == 0b11110_000 { return (lead bit_and 0b00000_111, 4); }
         return (0, 0);
     }
 
-    def Self.is_continuation(b : i8) -> Bool {
-        return ((b as i32) bit_and 0xC0) == 0x80;
+    def Self.is_continuation(b : u8) -> bool {
+        return (b bit_and 0b11_000000) == 0b10_000000;
     }
 
-    def Self.accumulate(codepoint : i32, b_next : i8) -> i32 {
-        return (codepoint << 6) bit_or ((b_next as i32) bit_and 0x3F);
+    def Self.accumulate(codepoint : i32, b_next : u8) -> i32 {
+        return (codepoint << 6) bit_or (b_next bit_and 0b00_111111);
     }
 
     // Check for overlong encodings and other invalid sequences
-    def Self.is_valid_codepoint(codepoint : i32, bytes_needed : i32) -> Bool {
+    def Self.is_valid_codepoint(codepoint : i32, bytes_needed : i32) -> bool {
         return (bytes_needed != 2 or codepoint >= 0x80) and
            (bytes_needed != 3 or codepoint >= 0x800) and
            (bytes_needed != 4 or codepoint >= 0x10000) and
            (codepoint < 0xD800 or codepoint > 0xDFFF) and
            (codepoint <= 0x10FFFF);
+    }
+
+    // Already validated text has one non-continuation byte per scalar.
+    def Self.count_valid(bytes : Buffer[u8], size : i32) -> i32 {
+        return Self.count_valid(bytes, 0, size);
+    }
+    def Self.count_valid(bytes : Buffer[u8], start : i32, end : i32) -> i32 {
+        count = 0;
+        for i in start..end {
+            if not Self.is_continuation(bytes.[i]) { count = count + 1; }
+        }
+        return count;
+    }
+
+    // Count scalars in a complete UTF-8 buffer. Invalid input has no count.
+    def Self.count(bytes : Buffer[u8], size : i32) -> i32? {
+        if size < 0 { return nil; }
+        (i, count) = (0, 0);
+        while i < size {
+            start = i;
+            while i < size and bytes.[i] < 128 { i = i + 1; }
+            count = count + (i - start);
+            if i == size { return count; }
+            width = Self.width(bytes, i, size - i);
+            if width == 0 { return nil; }
+            i = i + width;
+            count = count + 1;
+        }
+        return count;
+    }
+    def Self.width(bytes : Buffer[u8], start : i32, available : i32) -> i32 {
+        (codepoint, width) = Self.classify_lead(bytes.[start]);
+        if width == 0 or width > available { return 0; }
+        for i in 1..width {
+            byte = bytes.[start + i];
+            if not Self.is_continuation(byte) { return 0; }
+            codepoint = Self.accumulate(codepoint, byte);
+        }
+        if Self.is_valid_codepoint(codepoint, width) { return width; }
+        return 0;
     }
 
     // Returns 0 for invalid codepoints.
@@ -52,26 +84,26 @@ class UTF8 {
         return 0;
     }
 
-    def Self.write_replacement(writer : Writer[i8]) {
-        writer.write(0xEF as i8);
-        writer.write(0xBF as i8);
-        writer.write(0xBD as i8);
+    def Self.write_replacement(writer : Writer[u8]) {
+        writer.write(0xEF);
+        writer.write(0xBF);
+        writer.write(0xBD);
     }
 }
 
 class UTF8Encoder extends UnicodeEncoder {
 
-    def Self.lossy(writer : Writer[i8]) -> UTF8Encoder {
-        replacer = (writer : Writer[i8]) => { UTF8.write_replacement(writer); };
+    def Self.lossy(writer : Writer[u8]) -> UTF8Encoder {
+        replacer = (writer : Writer[u8]) => { UTF8.write_replacement(writer); };
         return UTF8Encoder{writer, replacer};
     } ~> { ret.writer == writer }
 
-    // Default is lossless, yield Exception on invalid codepoint
-    def init(@writer : Writer[i8]) {
-        @replacer = (writer : Writer[i8]) => { yield(InvalidUnicodeError{}); return; };
+    // Default is lossless, raise InvalidUnicodeError on an invalid codepoint
+    def init(@writer : Writer[u8]) {
+        @replacer = (writer : Writer[u8]) => { err.raise(InvalidUnicodeError{}); };
     }
 
-    def init(@writer : Writer[i8], @replacer : (Writer[i8])) {}
+    def init(@writer : Writer[u8], @replacer : (Writer[u8])) {}
 
     def encoded_width(codepoint : i32) -> i32 {
         return UTF8.encoded_width(codepoint);
@@ -81,69 +113,75 @@ class UTF8Encoder extends UnicodeEncoder {
         width = self.encoded_width(value);
         // LLVM will see obvious disjointness
         valid_width = width > 0 and width < 5;
-        if width == 1 { @writer.write(value as i8); }
+        if width == 1 { @writer.write(value as u8); }
         if width > 1 and valid_width { self.write_multiple(value, width); }
         if not valid_width { @replacer.call(@writer); }
     }
 
     def write_multiple(cp : i32, width : i32) {
         lead_prefix = (0xFF << (8 - width)) bit_and 0xFF;
-        @writer.write((lead_prefix bit_or (cp >> ((width - 1) * 6))) as i8);
-        for i in 1..width {
-            shift = (width - 1 - i) * 6;
-            @writer.write((0x80 bit_or ((cp >> shift) bit_and 0x3F)) as i8);
+        @writer.write((lead_prefix bit_or (cp >> ((width - 1) * 6))) as u8);
+        while width > 1 {
+            width = width - 1;
+            shift = (width - 1) * 6;
+            @writer.write((0b10_000000 bit_or ((cp >> shift) bit_and 0b00_111111)) as u8);
         }
-    } ~> no_alias
+    }
 
     // optimization: decoder + encoder = byte validator
-    def write_from(source : UTF8Decoder, max_elems : i32) -> i32 {
+    def receive(source : UTF8Decoder, limit : i32) -> i32 {
         validator = UTF8BytesValidator{@writer, @replacer};
-        return validator.write_codepoints_from(source.peeker(), max_elems);
-    } ~> no_alias
+        input = source.peeker();
+        for count in 0..limit {
+            lead = input.next();
+            if lead is Nil { return count; }
+            if validator.try_write(lead, input) { continue; }
+            replacement = source.bad_result(lead);
+            if replacement is Nil { return count; }
+            self.write(replacement);
+        }
+        return limit;
+    }
 }
 
-// seems like a BulkWriter[i8], except the i32 returned is the # of *codepoints* written
+// seems like a BulkWriter[u8], except the i32 returned is the # of *codepoints* written
 class UTF8BytesValidator {
-    @writer : Writer[i8]
-    @replacer : (Writer[i8])
+    @writer : Writer[u8]
+    @replacer : (Writer[u8])
 
     getter @replacer
     setter @replacer
 
-    def Self.lossy(writer : Writer[i8]) -> UTF8BytesValidator {
-        replacer = (writer : Writer[i8]) => { UTF8.write_replacement(writer); };
+    def Self.lossy(writer : Writer[u8]) -> UTF8BytesValidator {
+        replacer = (writer : Writer[u8]) => { UTF8.write_replacement(writer); };
         return UTF8BytesValidator{writer, replacer};
     } ~> { ret.writer == writer }
 
-    def init(@writer : Writer[i8]) {
-        @replacer = (writer : Writer[i8]) => { yield(InvalidUnicodeError{}); return; };
+    def init(@writer : Writer[u8]) {
+        @replacer = (writer : Writer[u8]) => { err.raise(InvalidUnicodeError{}); };
     }
 
-    def init(@writer : Writer[i8], @replacer : (Writer[i8])) {}
+    def init(@writer : Writer[u8], @replacer : (Writer[u8])) {}
 
     // Re-encode bytes for one codepoint from the byte source into @writer
-    def write_codepoints_from(source : Iterator[i8], max_elems : i32) -> i32 {
+    def write_codepoints_from(source : Iterator[u8], max_elems : i32) -> i32 {
         peeker = source into Peeker;
         for n_written in 0..max_elems {
             byte = peeker.next();
             if byte is Nil { return n_written; }
-            self.handle_byte(byte, peeker);
+            if not self.try_write(byte, peeker) { @replacer.call(@writer); }
         }
         return max_elems;
     } ~> no_alias
 
-    def handle_byte(byte : i8, peeker : Peeker[i8]) {
+    def try_write(byte : u8, peeker : Peeker[u8]) -> bool {
         (cp, bytes_needed) = UTF8.classify_lead(byte);
-        if bytes_needed == 0 {
-            @replacer.call(@writer);
-            return;
-        }
+        if bytes_needed == 0 { return false; }
         if bytes_needed == 1 {
             @writer.write(byte);
-            return;
+            return true;
         }
-        if self.try_write_multibyte(peeker, byte, cp, bytes_needed) { return; }
-        @replacer.call(@writer);
+        return self.try_write_multibyte(peeker, byte, cp, bytes_needed);
     } ~> no_alias
 
     // Returns true if the sequence was valid and written, false otherwise.
@@ -154,9 +192,9 @@ class UTF8BytesValidator {
     // - If the sequence is structurally complete but semantically invalid 
     //   (e.g., overlong encoding or surrogate), all bytes in the sequence 
     //   HAVE been consumed.
-    def try_write_multibyte(peeker : Peeker[i8], lead : i8, cp : i32, bytes_needed : i32) -> Bool {
+    def try_write_multibyte(peeker : Peeker[u8], lead : u8, cp : i32, bytes_needed : i32) -> bool {
         // Don't worry this is stack allocated
-        temp_buf = Buffer[i8].new(4);
+        temp_buf = Buffer[u8]{4};
         temp_buf.[0] = lead;
 
         for i in 1..bytes_needed {
@@ -173,28 +211,28 @@ class UTF8BytesValidator {
         return true;
     } ~> no_alias
 
-    def write_codepoints_from(source : Iterator[i8]) -> i32 {
+    def write_codepoints_from(source : Iterator[u8]) -> i32 {
         return self.write_codepoints_from(source, i32.max());
     } ~> no_alias
 
-    def write_codepoints_from(source : Iterable[i8], max_elems : i32) -> i32 {
+    def write_codepoints_from(source : Iterable[u8], max_elems : i32) -> i32 {
         return self.write_codepoints_from(source.iterator(), max_elems);
     } ~> no_alias
 
-    def write_codepoints_from(source : Iterable[i8]) -> i32 {
+    def write_codepoints_from(source : Iterable[u8]) -> i32 {
         return self.write_codepoints_from(source.iterator(), i32.max());
     } ~> no_alias
 }
 
 // Decodes bytes that are valid UTF8 into codepoints
 class ValidUTF8Decoder extends Iterator[i32] {
-    @peeker : Peeker[i8]
+    @peeker : Peeker[u8]
 
     regions { $elems == @peeker$elems }
 
     getters @peeker
 
-    def init(iterator : Iterator[i8]) {
+    def init(iterator : Iterator[u8]) {
         @peeker = iterator into Peeker;
     } ~> { @peeker == iterator }
 
@@ -216,43 +254,44 @@ class ValidUTF8Decoder extends Iterator[i32] {
         return codepoint;
     }
 
-    def bad_result(b1 : i8) -> i32? { return nil; } ~> no_alias
+    def bad_result(b1 : u8) -> i32? { return nil; }
 
-    def invalid_continuation(b_next : i8) -> Bool { return false; } ~> no_alias
+    def invalid_continuation(b_next : u8) -> bool { return false; }
     
-    def invalid_codepoint(codepoint : i32, bytes_needed : i32) -> Bool { return false; } ~> no_alias
+    def invalid_codepoint(codepoint : i32, bytes_needed : i32) -> bool { return false; }
+
 }
 
 // Decodes UTF8 bytes that may or may not be valid
 class UTF8Decoder extends ValidUTF8Decoder {
-    @replacer : (i8) -> i32
+    @replacer : (u8) -> i32
 
     getter @replacer
     setter @replacer
 
-    def Self.lossy(iterator : Iterator[i8]) -> UTF8Decoder {
-        replacer = (byte : i8) => { Unicode.replacement_codepoint(); };
+    def Self.lossy(iterator : Iterator[u8]) -> UTF8Decoder {
+        replacer = (byte : u8) => { Unicode.replacement_codepoint(); };
         return UTF8Decoder{iterator, replacer};
     } ~> { ret.peeker == iterator }
 
-    def init(iterator : Iterator[i8]) {
+    def init(iterator : Iterator[u8]) {
         @peeker = iterator into Peeker;
-        @replacer = (byte : i8) => { yield(InvalidUnicodeError{}); return -1; };
+        @replacer = (byte : u8) => { err.raise(InvalidUnicodeError{}); return -1; };
     }
 
-    def init(iterator : Iterator[i8], @replacer : (i8) -> i32) {
+    def init(iterator : Iterator[u8], @replacer : (u8) -> i32) {
         @peeker = iterator into Peeker;
-    } ~> { @peeker == iterator == @peeker.iterator }
+    } ~> { iterator == @peeker.iterator }
 
-    def bad_result(b1 : i8) -> i32? {
+    def bad_result(b1 : u8) -> i32? {
         return @replacer.call(b1); 
     }
 
-    def invalid_continuation(b_next : i8) -> Bool {
+    def invalid_continuation(b_next : u8) -> bool {
         return not UTF8.is_continuation(b_next);
     }
 
-    def invalid_codepoint(codepoint : i32, bytes_needed : i32) -> Bool {
+    def invalid_codepoint(codepoint : i32, bytes_needed : i32) -> bool {
         return not UTF8.is_valid_codepoint(codepoint, bytes_needed);
     }
 

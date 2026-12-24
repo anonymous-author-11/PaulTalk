@@ -1,0 +1,2 @@
+class Base[A, B] {}
+class Child[X, Y] extends Base[Y, X] {}

@@ -1,0 +1,15 @@
+import module_text;
+
+out = ModuleText{0};
+if out.size() != 0 or out.terminated().[0] != 0 { err.raise("Empty module."); }
+source = Buffer[u8].new(5);
+source.[1] = 65;
+source.[3] = 66;
+if out.transfer(source, 3, 0) != 0 { err.raise("Empty transfer."); }
+out.transfer(source, 1, 3);
+data = out.terminated();
+if out.size() != 3 or data.[0] != 65 or data.[1] != 0 { err.raise("Source offset."); }
+if data.[2] != 66 or data.[3] != 0 { err.raise("Missing terminator."); }
+out.write(67);
+data = out.terminated();
+if data.[3] != 67 or data.[4] != 0 { err.raise("Write after inspecting module."); }

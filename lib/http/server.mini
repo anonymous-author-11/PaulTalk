@@ -1,0 +1,103 @@
+import headers, time, io.loop, io, io.buffered_writer;
+
+// Bound waits while receiving a request and while sending to a slow client.
+// A streaming handler controls its own read deadlines after the handshake.
+class Connection extends Resource {
+    @stream : Stream
+    @writer : BufferedWriter[u8]
+    @timeout : Timer
+    regions { @writer.output == @stream }
+    getter @stream
+
+    def init(socket : TcpSocket) {
+        @timeout = Timer{10000};
+        @stream = Stream{socket};
+        @writer = BufferedWriter[u8]{@stream, 512};
+    } ~> { @stream.transport == socket }
+
+    def release() { @stream.close(); }
+
+    // One time budget per outbound message, including all short writes.
+    def message() -> BufferedWriter[u8] {
+        @timeout.reset();
+        return @writer;
+    } ~> { ret == @writer }
+    def request() -> Request {
+        @stream.deadline(@timeout);
+        message = Request{@stream};
+        @stream.read_deadline() = nil;
+        return message;
+    }
+    def send(status : String, media : String, body : Text) {
+        self.head(status, media, "Content-Length: ${body.byte_length()}\r\n");
+        body.write_to(@stream);
+    }
+    def head(status : String, media : String, extra : String) {
+        @timeout.reset();
+        line = "HTTP/1.1 ${status}\r\nContent-Type: ${media}\r\n";
+        end = "Connection: close\r\nCache-Control: no-store\r\n\r\n";
+        @stream.write_from("${line}${extra}${end}".bytes());
+    }
+}
+
+class Request {
+    @target : String
+    @headers : Headers
+    regions { all_alias(@headers) }
+    getters @target, @headers
+
+    def init(input : Reader[u8]) {
+        line = http_line(input);
+        if not line.starts_with("GET /") or not line.ends_with(" HTTP/1.1") {
+            err.raise("Expected an HTTP/1.1 GET request." into IOError);
+        }
+        @target = line.remove_prefix("GET ").remove_suffix(" HTTP/1.1").to_string();
+        @headers = Headers{input};
+        if @target.contains(" ") or @headers.get("host").is_empty() {
+            err.raise("Missing request target or host." into IOError);
+        }
+        length = @headers.find("content-length");
+        if (length is String and length != "0") or @headers.find("transfer-encoding") is String {
+            err.raise("Expected a bodyless request." into IOError);
+        }
+    } ~> no_alias
+}
+
+// A fixed number of workers bounds the number of open connections.
+// Each worker takes the next client immediately after finishing its own.
+class Site {
+
+    abstract def get(request : Request, output : Connection)
+    def background() {}
+
+    def serve(listener : TcpListener, concurrency : i32) {
+        if concurrency <= 0 { err.raise("Expected at least one HTTP worker."); }
+        taking loop = EventLoop{} {
+            begin self.background() with sched loop;
+            for i in 0..concurrency { begin self.worker(listener) with sched loop; }
+            loop.run();
+        }
+    }
+    def worker(listener : TcpListener) {
+        while true {
+            socket = listener.accept();
+            self.client(socket);
+        }
+    }
+    def client(socket : TcpSocket) {
+        begin self.handle(socket) with err (e : Exception) => {
+            if e is Disconnected { return; }
+            IO.stderr().write_from("HTTP: ${e.message()}\n".bytes());
+            return;
+        };
+    }
+    def handle(socket : TcpSocket) {
+        taking client = Connection{socket} {
+            message : Request? = nil;
+            begin { message = client.request(); }
+            with err (e : Exception) => { return; };
+            if message is Request { self.get(message, client); }
+            else { client.send("400 Bad Request", "text/plain", "Bad request."); }
+        }
+    }
+}

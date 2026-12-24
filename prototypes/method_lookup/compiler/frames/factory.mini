@@ -1,0 +1,97 @@
+import frames.constructor;
+import syntax.relations;
+
+class FactoryArgument extends PlacedResult {}
+
+// A view factory can put its new object in the caller's region while some
+// of its result slots already belong to an argument.
+class FactoryRegions {
+    @scope : ModuleReader
+    @result : NamedType
+    @fields : FieldRegions
+    @sources : Map[i32, FrameCell]
+    @origins : Map[i32, Pair[i32, String]]
+
+    def init(@scope : ModuleReader, @result : NamedType) {
+        if not @scope.specialization(@result).shape().fixed() {
+            err.raise("The factory requires a variable-width result frame.");
+        }
+        @fields = FieldRegions{@scope, @result};
+        @sources = SwissMap{};
+        @origins = SwissMap{};
+    }
+    def bind(field : String, path : String, slot : MethodSlot, values : Array[Expr]) -> Bool {
+        for (i, p) in slot.signature().params().enumerate() {
+            if path != p.name() and not path.starts_with("${p.name()}.") { continue; }
+            typ = values.[i].typ();
+            if typ is not NamedType { return false; }
+            storage = ViewRegions{@scope, @result, typ};
+            prefix = path.remove_prefix(p.name()).to_string();
+            suffix = field.remove_prefix("ret").to_string();
+            return self.bind_path(suffix, prefix, storage, i, slot.argument_ir(i));
+        }
+        return false;
+    }
+    def bind(rules : RegionRules, slot : MethodSlot, values : Array[Expr]) -> Bool {
+        for edge in rules {
+            if edge is not Equality { continue; }
+            (left, right) = (edge.left(), edge.right());
+            bound = false;
+            if left.starts_with("ret.") { bound = self.bind(left, right, slot, values); }
+            else { bound = self.bind(right, left, slot, values); }
+            if not bound { return false; }
+        }
+        return true;
+    }
+    def bind_path(dst : String, src : String, view : ViewRegions, i : i32, ir : String) -> Bool {
+        for (j, name) in @fields.paths().enumerate() {
+            if name != dst and not name.starts_with("${dst}.") { continue; }
+            source = "${src}${name.remove_prefix(dst)}";
+            if not self.bind_cell(@fields.root(j), source, view, i, ir) { return false; }
+        }
+        return true;
+    }
+    def bind_cell(key : i32, source : String, view : ViewRegions, i : i32, ir : String) -> Bool {
+        prior = @origins.get(key);
+        if prior is Pair[i32, String] {
+            if prior.first() != i { return false; }
+            view.check_sources(prior.second(), source);
+            return true;
+        }
+        @origins.[key] = Pair{i, source};
+        @sources.[key] = ArgumentCell{i, view.source_slot(source), ir};
+        return true;
+    }
+    def cells() -> ArgumentCells {
+        slots = Array[i32]{@fields.paths().size()};
+        args = SwissMap[i32, FrameCell]{};
+        for (i, path) in @fields.paths().enumerate() {
+            src = @sources.get(@fields.root(i));
+            if src is FrameCell { args.[i] = src; }
+            slots.append(i);
+        }
+        return ArgumentCells{slots, args};
+    }
+}
+
+// Only the result retains inputs. Equating an argument to the root of the
+// result could also make that argument retain another, so it is excluded.
+def view_contract(edges : RegionRules, params : Locals) -> Bool {
+    for edge in edges {
+        result = edge.left();
+        input = edge.right();
+        if edge is Equality and not result.starts_with("ret.") {
+            result = edge.right();
+            input = edge.left();
+        }
+        if edge is SharedStorage { return false; }
+        if edge is Equality and not result.starts_with("ret.") { return false; }
+        if edge is Retention and result != "ret" { return false; }
+        found = false;
+        for p in params {
+            found = found or input == p.name() or input.starts_with("${p.name()}.");
+        }
+        if not found { return false; }
+    }
+    return not edges.is_empty();
+}

@@ -1,0 +1,14 @@
+import error;
+
+no_export mkdtemp, ptalk_errno;
+
+extern def mkdtemp(template : Buffer[u8]) -> Buffer[u8] ~> { ret == template }
+extern def ptalk_errno() -> i32
+
+def temp_dir(parent : String) -> String {
+    template = "${parent}/.ptalk-XXXXXX".c_string();
+    if mkdtemp(template) is Nil {
+        err.raise(FSErr{"create temporary directory in", parent, ptalk_errno()});
+    }
+    return String.from_c_string(template);
+} ~> no_alias

@@ -1,0 +1,1 @@
+class Box[T] { @x : T def init(@x : T) {} def only_a() -> i32 { return 1; } }

@@ -1,0 +1,83 @@
+import file_system;
+import declarations.interface;
+import environment;
+import digest.sha256;
+import utf8_file.read_utf8;
+import process;
+
+// Multiple frontend workers can discover the same interface concurrently.
+// Publish immutable entries addressed by the text from which they were parsed.
+class DeclarationCache {
+    @directory : Path
+    @version : String
+    regions { all_alias(@directory) }
+    getters @directory, @version
+
+    def init(@directory : Path, @version : String) {}
+
+    def entry(checksum : String) -> Path {
+        // One filename identifies both the reader and the source it parsed.
+        hash = SHA256{};
+        TextWriter{hash} << @version << checksum;
+        return @directory.join("${hash.hex()}.interface");
+    }
+    def store(path : Path, file : ModuleInterface, outline : String) {
+        if FileSystem.exists(path) { return; }
+        taking stage = TempDir{@directory} {
+            entry = stage.path() / "interface";
+            data = DeclarationEntry{file, outline};
+            taking out = File{entry, "wb"} { data.write_to(out.writer()); }
+            FileSystem.publish_if_absent(entry, path);
+        }
+    }
+    def lookup(path : Path, source : Source, table : Tables) -> ModuleInterface? {
+        if not FileSystem.exists(path) { return nil; }
+        data = InterfaceDecoder{read_utf8(path), table, source};
+        fingerprint = data.text().to_string();
+        tokens = data.count();
+        spelling = data.text();
+        module : String? = nil;
+        if not spelling.is_empty() { module = spelling.to_string(); }
+        header = Header{module};
+        for name in data.texts() { header.locals().insert(name.to_string()); }
+        for name in data.texts() { header.types().insert(name.to_string()); }
+        for name in data.texts() { header.hide(name.to_string()); }
+        for name in data.texts() { header.imports().append(name.to_string()); }
+        return ModuleInterface{header, data, fingerprint, tokens};
+    }
+}
+
+class DeclarationEntry extends FileContents {
+    @module : ModuleInterface
+    @outline : String
+
+    def init(@module : ModuleInterface, @outline : String) {}
+
+    def write_to(out : Writer[u8]) {
+        data = Encoder{};
+        data.text(@module.fingerprint());
+        data.number(@module.tokens());
+        header = @module.header();
+        module = header.module();
+        if module is String { data.text(module); }
+        else { data.text(""); }
+        self.names(data, header.locals());
+        self.names(data, header.types());
+        self.names(data, header.hidden());
+        data.number(header.imports().size());
+        for name in header.imports() { data.text(name); }
+        out << data.data().bytes();
+        out << @outline.bytes();
+    }
+    def names(data : Encoder, names : Set[String]) {
+        data.number(names.size());
+        for name in names { data.text(name); }
+    }
+}
+
+def declaration_cache() -> DeclarationCache? {
+    directory = Environment.get("PTALK_DECL_CACHE");
+    if directory is Nil { return nil; }
+    image = SHA256.digest(Process.current_executable());
+    return DeclarationCache{Path{directory}, SHA256{image}.hex()};
+}

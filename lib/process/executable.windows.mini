@@ -1,0 +1,17 @@
+import unicode.wide.from_wide, types.ProcErr;
+
+no_export GetModuleFileNameW, GetLastError;
+
+extern def GetModuleFileNameW(module_handle : i64, buffer : Buffer[u8], count : i32) -> i32
+extern def GetLastError() -> i32
+
+def executable_path() -> String {
+    capacity = 256;
+    while true {
+        buffer = Buffer[u8]{capacity * 2};
+        count = GetModuleFileNameW(0, buffer, capacity);
+        if count == 0 { err.raise("GetModuleFileNameW failed (${GetLastError()})." into ProcErr); }
+        if count < capacity { return from_wide(buffer, 0, count * 2); }
+        capacity = capacity * 2;
+    }
+} ~> no_alias

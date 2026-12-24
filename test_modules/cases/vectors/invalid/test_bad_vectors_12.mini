@@ -1,0 +1,2 @@
+import array;
+a = [1, 2].any();

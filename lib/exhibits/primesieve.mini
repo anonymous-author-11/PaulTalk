@@ -18,11 +18,11 @@ class PrimeSieve {
 }
 
 class SimplePrimeSieve extends PrimeSieve {
-    @sieve : Buffer[Bool]
+    @sieve : Buffer[bool]
     @size : i32
 
     def init(@size : i32) {
-        @sieve = Buffer[Bool].new(@size + 1);
+        @sieve = Buffer{@size + 1};
         for i in 0..@size { @sieve.[i] = true; }
         @sieve.[0] = false;
         @sieve.[1] = false;
@@ -58,7 +58,7 @@ class SimplePrimeSieve extends PrimeSieve {
 }
 
 class CacheOptimizedSieve extends PrimeSieve {
-    @sieve : Buffer[Bool]
+    @sieve : Buffer[bool]
     @size : i32
 
     def Self.cache_size() -> i32 {
@@ -66,7 +66,7 @@ class CacheOptimizedSieve extends PrimeSieve {
     }
 
     def init(@size : i32) {
-        @sieve = Buffer[Bool].new(@size + 1);
+        @sieve = Buffer{@size + 1};
         for i in 0..@size { @sieve.[i] = true; }
         @sieve.[0] = false;
         @sieve.[1] = false;
@@ -112,7 +112,7 @@ class CacheOptimizedSieve extends PrimeSieve {
 }
 
 class CacheOptimizedBitpackedSieve extends PrimeSieve {
-    @sieve_bits : Buffer[i8] // Using i8 for bit-packing
+    @sieve_bits : Buffer[u8] // Using u8 for bit-packing
     @size : i32
 
     def Self.cache_size_bytes() -> i32 { // Cache size in bytes, e.g., 4KB
@@ -126,10 +126,10 @@ class CacheOptimizedBitpackedSieve extends PrimeSieve {
 
     // Helper to get the bit for a number n
     // Returns true if the bit is SET (i.e., n is marked composite)
-    def is_marked_composite(n : i32) -> Bool {
+    def is_marked_composite(n : i32) -> bool {
         if n < 2 { return true; } // 0 and 1 are not prime
         byte_index = n / 8;
-        bit_offset = (n % 8) as i8;
+        bit_offset = (n % 8) as u8;
         return (@sieve_bits.[byte_index] bit_and (1 << bit_offset)) != 0;
     }
 
@@ -137,13 +137,13 @@ class CacheOptimizedBitpackedSieve extends PrimeSieve {
     def mark_composite(n : i32) {
         if n < 2 { return; }
         byte_index = n / 8;
-        bit_offset = (n % 8) as i8;
+        bit_offset = (n % 8) as u8;
         @sieve_bits.[byte_index] = @sieve_bits.[byte_index] bit_or (1 << bit_offset);
     }
 
     def init(@size : i32) {
         num_bytes = (@size / 8) + 1;
-        @sieve_bits = Buffer[i8].new(num_bytes);
+        @sieve_bits = Buffer{num_bytes};
     }
 
     def generate_primes() {
@@ -220,13 +220,13 @@ class CacheOptimizedBitpackedSieve extends PrimeSieve {
 }
 
 class NaiveSieveWithCollection extends PrimeSieve {
-    @sieve_flags : Buffer[Bool]
+    @sieve_flags : Buffer[bool]
     @size : i32
     @primes_list : Array[i32] // To store the collected primes
 
     def init(@size : i32) {
-        @sieve_flags = Buffer[Bool].new(@size + 1);
-        @primes_list = [] of i32;
+        @sieve_flags = Buffer{@size + 1};
+        @primes_list = [];
         for i in 0..@size { @sieve_flags.[i] = true; }
         if @size >= 0 { @sieve_flags.[0] = false; }
         if @size >= 1 { @sieve_flags.[1] = false; }

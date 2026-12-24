@@ -1,0 +1,27 @@
+import array;
+
+class Entry {
+    @name : String?
+    getter @name
+    setter @name
+
+    def init() {}
+
+}
+
+class Selection {
+
+    def init() {}
+
+    def last(items : Array[Entry]) -> Entry {
+        copy = Entry{};
+        for (i, item) in items.enumerate() { copy.name() = item.name(); }
+        return copy;
+    }
+}
+
+item = Entry{};
+item.name() = "saved";
+copy = Selection{}.last([item]);
+name = copy.name();
+if name is String { print(name); }

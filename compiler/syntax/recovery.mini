@@ -1,0 +1,333 @@
+import cursor, diagnostics.issue;
+
+// The fast parser stops at the first error. On invalid input only, replay
+// with the same lexer and grammar, keeping the states but building no tree.
+// Even a successful repair can never make the original program compile.
+def report_syntax(input : Cursor, state : i32, symbol : i32) {
+    bad = input.token(symbol);
+    input.restart();
+    SyntaxErrors{input}.report();
+    input.table().parser().fail(state, bad, input.errors().source());
+} ~> all_alias
+
+class ParseStack extends Machine {
+
+    def init(@parser : Parser, @state : i32, @states : Array[i32]) { @accepted = false; }
+
+    def inserting(symbol : i32) -> ParseStack? {
+        if not self.allows(symbol) { return nil; }
+        trial = ParseStack{@parser, @state, @states.copy()};
+        if trial.feed(symbol) { return trial; }
+        return nil;
+    }
+    def accepts(symbol : i32) -> bool {
+        trial = self.inserting(symbol);
+        return trial is ParseStack;
+    } ~> all_alias
+}
+
+// A bracket can begin type arguments and a brace can begin a dictionary.
+// Keep one alternative interpretation until its delimiter closes. Use it
+// only if it accepts a token that the ordinary parse rejects.
+class Insertion {
+    @stack : ParseStack
+    @depth : i32
+    @offset : i32
+    @message : String
+    getters @stack, @depth, @offset, @message
+
+    def init(@stack : ParseStack, @depth : i32, @offset : i32, @message : String) {}
+
+}
+
+class SyntaxErrors {
+    @input : Cursor
+    @source : Source
+    @parser : Parser
+    @words : Vocabulary
+    @stack : ParseStack
+    @errors : Diagnostics
+    @open : Array[Token]
+    @end : i32
+    @invalid : bool
+    @alternative : Insertion?
+
+    def init(@input : Cursor) {
+        (@source, @words) = (@input.errors().source(), @input.lexicon());
+        @parser = @input.table().parser();
+        @stack = ParseStack{@parser, 0, []};
+        @errors = @input.errors().restart();
+        @open = [];
+        @end = 0;
+        @invalid = false;
+    } ~> { @source == @input.errors.source, @words == @input.lexicon,
+        @errors == @input.errors.batch, @stack.parser == @parser == @input.table.parser }
+
+    def report() {
+        begin self.scan() with err @errors;
+        @errors.finish();
+    } ~> all_alias
+    def scan() {
+        skipping = false;
+        previous : Token? = nil;
+        while not @stack.accepted() and not @errors.full() {
+            count = @errors.issues().size();
+            symbol = @input.next(@stack.state());
+            token = @input.token(symbol);
+            invalid = @errors.issues().size() > count;
+            if self.feed(previous, token) { self.record(token); }
+            else { if not skipping and not invalid { self.recover(previous, token); } }
+            if symbol == 0 { return; }
+            previous = token;
+            @invalid = invalid;
+            skipping = token.end() != @end;
+        }
+    } ~> all_alias
+    def feed(previous : Token?, token : Token) -> bool {
+        trial = @alternative;
+        if trial is Insertion and @open.size() <= trial.depth() { trial = nil; }
+        if trial is Nil and previous is Token { trial = self.alternative(previous, token); }
+        @alternative = nil;
+        ordinary = @stack.feed(token.symbol());
+        if trial is Nil or not trial.stack().feed(token.symbol()) { return ordinary; }
+        if ordinary {
+            @alternative = trial;
+            return true;
+        }
+        @errors.add(@source.error(trial.offset(), trial.message()));
+        @stack = trial.stack();
+        return true;
+    }
+    def alternative(before : Token, token : Token) -> Insertion? {
+        word = token.text();
+        if word == "[" {
+            id = before.symbol();
+            names = @words.names();
+            if id != names.identifier() and id != names.field() { return nil; }
+            stack = @stack.inserting(@words.symbol("."));
+            if stack is Nil { return nil; }
+            hint = "Use '.[...]' for indexing.";
+            spaced = before.end() < token.start() and @stack.allows(@words.symbol("="));
+            if spaced { hint = "Use '=' to assign an array or '.[...]' to index a value."; }
+            return Insertion{stack, @open.size(), token.start(), hint};
+        }
+        if word != "{" { return nil; }
+        head = before.text();
+        if head != "if" and head != "while" { return nil; }
+        stack = @stack.inserting(@words.symbol("true"));
+        if stack is Nil { return nil; }
+        message = "Expected a condition after '${head}'.";
+        return Insertion{stack, @open.size(), token.start(), message};
+    }
+    def record(token : Token) {
+        @end = token.end();
+        if token.symbol() == @words.text() { return; }
+        word = token.text();
+        if word == "(" or word == "[" or word == "{" or token.symbol() == @words.interpolation() {
+            @open.append(token);
+        }
+        if is_closing(word) and not @open.is_empty() { @open.pop(); }
+    }
+    def recover(previous : Token?, token : Token) {
+        if token.symbol() == 0 {
+            self.finish(token);
+            return;
+        }
+        word = token.text();
+        if is_closing(word) and self.extra_closer(token) {
+            message = "Unmatched '${word}'.";
+            @errors.add(@source.error(token.start(), token.end(), message));
+            return;
+        }
+        if is_closing(word) and self.close(token) { return; }
+        if word == "=" and self.replace(token, "==", "Use '==' to compare values.") { return; }
+        arrow = word == ":" or word == "-";
+        if arrow and self.replace(token, "->", "Use '->' before the return type.") { return; }
+        if word == ":" and self.parameter(token) { return; }
+        if self.missing_operator(token) { return; }
+        if self.following(token) == ";" and self.insert(token, ",") { return; }
+        if previous is Token and self.assignment(previous, token) { return; }
+        if self.insert(token, ";") { return; }
+        if not is_closing(word) and self.insert(token, "{") { return; }
+        if token.symbol() == @words.names().field() and self.insert(token, "(") { return; }
+        if self.close(token) { return; }
+        if self.insert(token, ":") or self.insert(token, ",") { return; }
+        if self.insert(token, "in") { return; }
+        message = self.expected(token);
+        if not @invalid { @errors.add(@source.error(token.start(), token.end(), message)); }
+        // A missing expression or type before a separator. Continue only
+        // if the placeholder lets the grammar consume the separator.
+        if word != ";" and word != "," and not is_closing(word) { return; }
+        names = @words.names();
+        if self.placeholder(token, names.identifier()) { return; }
+        self.placeholder(token, names.type_name());
+    }
+    // On one line, the second expression may be the right-hand side of an
+    // assignment. Report both choices only when the parser can shift either.
+    def assignment(before : Token, token : Token) -> bool {
+        id = before.symbol();
+        names = @words.names();
+        if id != names.identifier() and id != names.field() { return false; }
+        if @source.line_number(@end) != @source.line_number(token.start()) { return false; }
+        assign = @stack.inserting(@words.symbol("="));
+        if assign is Nil or not assign.accepts(token.symbol()) { return false; }
+        end = @stack.inserting(@words.symbol(";"));
+        if end is Nil or not end.accepts(token.symbol()) { return false; }
+        @errors.add(@source.error(@end, "Expected '=' or ';' after '${before.text()}'."));
+        @stack = assign;
+        self.consume(token, token.symbol());
+        return true;
+    }
+    def following(token : Token) -> Text {
+        text = @source.text();
+        i = token.end();
+        while i < text.byte_length() and ASCII.is_whitespace(text.byte_at(i)) { i = i + 1; }
+        if i == text.byte_length() or text.byte_at(i) >= 128 { return ""; }
+        return text.slice_bytes(i, i + 1);
+    }
+    // Prefer dropping a stray delimiter when the next one already fits.
+    // Otherwise replacing it can cause another error at the correct closer.
+    def extra_closer(token : Token) -> bool {
+        opening = @open.last();
+        if opening is Nil { return true; }
+        next = self.following(token);
+        pair = closing(opening.text());
+        if next != pair and not (token.text() == pair and next == ";") { return false; }
+        return @stack.accepts(@words.symbol(next));
+    }
+    // Two adjacent operands before a block can be a broken condition.
+    // Check the operand and the brace together before suggesting an operator.
+    def missing_operator(token : Token) -> bool {
+        if self.following(token) != "{" { return false; }
+        brace = @words.symbol("{");
+        if not @stack.accepts(brace) { return false; }
+        trial = @stack.inserting(@words.symbol("=="));
+        if trial is Nil or not trial.feed(token.symbol()) { return false; }
+        if not trial.accepts(brace) { return false; }
+        @errors.add(@source.error(@end, "Expected an operator between these expressions."));
+        @stack = trial;
+        self.record(token);
+        return true;
+    }
+    def parameter(token : Token) -> bool {
+        open = @words.symbol("(");
+        trial = @stack.inserting(open);
+        if trial is Nil or not trial.feed(@words.names().identifier()) { return false; }
+        if not trial.accepts(token.symbol()) { return false; }
+        at = token.start();
+        @errors.add(@source.error(at, "Expected '(' and a parameter name before ':'."));
+        @open.append(Token{open, "(", at, at});
+        @stack = trial;
+        self.consume(token, token.symbol());
+        return true;
+    }
+    def replace(token : Token, word : String, tip : String) -> bool {
+        trial = @stack.inserting(@words.symbol(word));
+        if trial is Nil { return false; }
+        at = @source.location(token.start(), token.end());
+        title = "Unexpected '${token.text()}'.";
+        @errors.add(Diagnostic{at, title, Advice{tip}});
+        @stack = trial;
+        @end = token.end();
+        return true;
+    }
+    def insert(token : Token, word : String) -> bool {
+        id = @words.symbol(word);
+        trial = @stack.inserting(id);
+        if trial is Nil { return false; }
+        symbol = self.contextual(trial, token);
+        if not trial.accepts(symbol) { return false; }
+        if not @invalid { @errors.add(@source.error(@end, "Missing '${word}'.")); }
+        if word == "{" or word == "(" { @open.append(Token{id, word, @end, @end}); }
+        @stack = trial;
+        self.consume(token, symbol);
+        return true;
+    }
+    def contextual(trial : ParseStack, token : Token) -> i32 {
+        symbol = token.symbol();
+        if symbol != @words.names().identifier() { return symbol; }
+        keyword = @words.find(token.text());
+        if keyword is i32 and trial.allows(keyword) { return keyword; }
+        return symbol;
+    }
+    def placeholder(token : Token, symbol : i32) -> bool {
+        trial = @stack.inserting(symbol);
+        if trial is Nil or not trial.accepts(token.symbol()) { return false; }
+        @stack = trial;
+        self.consume(token, token.symbol());
+        return true;
+    }
+    def consume(token : Token, symbol : i32) {
+        if @stack.feed(symbol) { self.record(token); }
+    }
+    def close(token : Token) -> bool {
+        opening = @open.last();
+        if opening is Nil { return false; }
+        word = closing(opening.text());
+        if token.text() == word { return false; }
+        trial = @stack.inserting(@words.symbol(word));
+        if trial is Nil { return false; }
+        end = token.symbol() == 0;
+        insert = trial.accepts(token.symbol());
+        if not insert and not end and not is_closing(token.text()) { return false; }
+        at = @source.location(@end);
+        title = "Missing '${word}'.";
+        if not insert and not end {
+            at = @source.location(token.start(), token.end());
+            title = "Expected '${word}', found '${token.text()}'.";
+        }
+        from = @source.location(opening.start(), opening.end());
+        note = Advice{"'${opening.text()}' opened here.", from};
+        @errors.add(Diagnostic{at, title, note});
+        @open.pop();
+        @stack = trial;
+        if opening.symbol() == @words.interpolation() and token.symbol() == @words.quote() {
+            @input.close_interpolation();
+        }
+        if insert { self.consume(token, token.symbol()); }
+        else { if not end { @end = token.end(); } }
+        return true;
+    }
+    def finish(token : Token) {
+        if @invalid { return; }
+        before = @errors.issues().size();
+        semicolon = @words.symbol(";");
+        while not @stack.accepted() and not @errors.full() {
+            if self.close(token) { continue; }
+            trial = @stack.inserting(semicolon);
+            if trial is Nil { break; }
+            @errors.add(@source.error(@end, "Missing ';'."));
+            @stack = trial;
+            if @stack.feed(0) { break; }
+            if not self.close(token) { break; }
+        }
+        if before == @errors.issues().size() {
+            @errors.add(@source.error(token.start(), self.expected(token)));
+        }
+    }
+    def expected(token : Token) -> String {
+        state = @stack.state();
+        message = @parser.messages().[state];
+        if not message.is_empty() { return message.to_string(); }
+        found = "'${token.text()}'";
+        if token.symbol() == 0 { found = "the end of the file"; }
+        if @stack.accepts(@words.integer()) and @stack.accepts(@words.names().identifier()) {
+            return "Expected an expression, found ${found}.";
+        }
+        expected = @parser.expected(state);
+        if expected.is_empty() or expected.size() > 5 { return "Unexpected ${found}."; }
+        choices = Array[String]{expected.size()};
+        for id in expected { choices.append(@words.description(id)); }
+        return "Expected ${" or ".join(choices)}, found ${found}.";
+    }
+}
+
+def closing(word : Text) -> String {
+    if word == "(" { return ")"; }
+    if word == "[" { return "]"; }
+    return "}";
+}
+
+def is_closing(word : Text) -> bool {
+    return word == ")" or word == "]" or word == "}";
+}

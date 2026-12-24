@@ -1,0 +1,39 @@
+import core;
+import collection;
+
+// Transfer-related parts of the existing List. Growth policy belongs to concrete lists.
+class List[T] extends Collection[T] {
+    abstract def append(value : T) -> Self
+
+    def writer() -> ListWriter[T] { return ListWriter{self}; }
+
+    def extend(source : Iterator[T]) -> Self {
+        self.writer() << source;
+        return self;
+    }
+
+    def extend(source : Iterable[T]) -> Self { return self.extend(source.iterator()); }
+
+    def extend(source : Collection[T]) -> Self {
+        // Capture the extent before writing, including when extending a list with itself.
+        self.writer().write_from(source.iterator(), source.size());
+        return self;
+    }
+
+    def extend(source : Buffer[T], start : i32, count : i32) -> Self {
+        for i in 0..count { self.append(source.[start + i]); }
+        return self;
+    }
+}
+
+class ListWriter[T] extends Writer[T] {
+    @list : List[T]
+
+    def init(@list : List[T]) {}
+    def write(value : T) { @list.append(value); }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        @list.extend(source, start, count);
+        return count;
+    }
+}

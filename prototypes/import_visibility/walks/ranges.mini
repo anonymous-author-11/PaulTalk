@@ -1,0 +1,77 @@
+import reexports;
+
+alias EdgeRange = Tuple[i32, i32];
+
+class SuspendedRanges {
+    @ranges : Buffer[EdgeRange]
+    @size : i32
+
+    def init(capacity : i32) {
+        @ranges = Buffer.new(capacity);
+        @size = 0;
+    }
+
+    def is_empty() -> Bool { return @size == 0; }
+    def clear() { @size = 0; }
+
+    def push(pos : i32, end : i32) {
+        @ranges.[@size] = (pos, end);
+        @size = @size + 1;
+    }
+    def pop() -> EdgeRange {
+        @size = @size - 1;
+        return @ranges.[@size];
+    }
+}
+
+class ExportWalk {
+    @graph : Reexports
+    @seen : Buffer[i32]
+    @parents : SuspendedRanges
+    @hits : Array[i32]
+    @stamp : i32
+    @size : i32
+    getter @hits
+
+    def init(@graph : Reexports, @size : i32) {
+        @seen = Buffer.new(@size);
+        @hits = Array{@size};
+        @parents = SuspendedRanges{@size + 1};
+        @stamp = 0;
+    }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        if @stamp == i32.max() {
+            @seen = Buffer.new(@size);
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+        @hits.clear();
+        @parents.clear();
+        (first, links, ready) = (@graph.first(), @graph.links(), @graph.ready());
+        flags = @graph.bindings().flags();
+        (pos, end) = (first.[file] + 2, first.[file + 1]);
+        if exported { (pos, end) = (first.[file], first.[file] + 2); }
+        while true {
+            if pos == end and @parents.is_empty() { break; }
+            if pos == end { (pos, end) = @parents.pop(); }
+            if pos == end { continue; }
+            (id, filter) = (links.[pos], links.[pos + 1]);
+            pos = pos + 2;
+            if filter >= 0 and filter != key { continue; }
+            if id < 0 and not @parents.is_empty() { continue; }
+            if id < 0 { id = -1 - id; }
+            if @seen.[id] == @stamp { continue; }
+            @seen.[id] = @stamp;
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 4) != 0 { continue; }
+            local = (mask bit_and 1) != 0;
+            if (mask bit_and 8) != 0 { @graph.check(id, name, local); }
+            if local { @hits.append(id); }
+            if local or first.[id] + 2 == first.[id + 1] { continue; }
+            @parents.push(pos, end);
+            (pos, end) = (first.[id] + 2, first.[id + 1]);
+        }
+        return @hits.size();
+    }
+}

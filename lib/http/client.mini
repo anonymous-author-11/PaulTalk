@@ -1,0 +1,80 @@
+import response, url, events, time, resources;
+
+// A client holds configuration. Each successful GET hands its transport
+// to a separate response, so earlier bodies can still be consumed.
+class Client {
+    @encryption : Encryption?
+
+    def init() {}
+    def init(@encryption : Encryption) {}
+
+    def get(url : URL, accept : String) -> Response {
+        return self.get(url, accept, Timer{5000});
+    }
+    def get(url : URL, accept : String, deadline : Timer?) -> Response {
+        if accept.index_of_any("\r\n") is i32 { err.raise("Invalid media type." into IOError); }
+        taking pending = Resources{} {
+            stream = Stream{self.connect(url, deadline, pending)};
+            stream.deadline(deadline);
+            response = self.request(stream, url, accept);
+            pending.clear();
+            return response;
+        }
+    }
+    def connect(url : URL, deadline : Timer?, pending : Resources) -> Transport {
+        tls = @encryption;
+        if url.secure() and tls is Nil { err.raise("HTTPS requires TLS." into IOError); }
+        socket = TcpSocket{url.host(), url.port(), deadline};
+        pending.add(socket);
+        if not url.secure() or tls is Nil { return socket; }
+        channel = tls.wrap(socket, url.host());
+        pending.clear();
+        pending.add(channel);
+        return channel;
+    }
+    def request(stream : Stream, url : URL, accept : String) -> Response {
+        request = "GET ${url.target()} HTTP/1.1\r\nHost: ${url.authority()}\r\n";
+        request.extend("Accept: ${accept}\r\nConnection: close\r\n\r\n");
+        stream.write_from(request.bytes());
+        response = Response{stream};
+        stream.deadline(nil);
+        return response;
+    }
+}
+
+class EventSource extends Resource {
+    @url : URL
+    @client : Client
+    @response : Response?
+    @reader : EventReader?
+
+    def init(@url : URL) { @client = Client{}; }
+    def init(@url : URL, @client : Client) {}
+
+    def events() -> EventReader {
+        current = @reader;
+        if current is EventReader { return current; }
+        return self.events(Timer{5000});
+    }
+    def events(deadline : Timer?) -> EventReader {
+        current = @reader;
+        if current is EventReader { return current; }
+        taking pending = Resources{} {
+            response = @client.get(@url, "text/event-stream", deadline);
+            pending.add(response);
+            response.expect("text/event-stream");
+            reader = EventReader{response.body()};
+            (@response, @reader) = (response, reader);
+            pending.clear();
+            return reader;
+        }
+    }
+    def close() {
+        response = @response;
+        (@response, @reader) = (nil, nil);
+        if response is Response { response.close(); }
+    }
+
+    def release() { self.close(); }
+
+}

@@ -1,0 +1,75 @@
+import handlers.arguments, routines.expressions, handlers.coro;
+
+def coro_function(r : ExpressionReader, m : ModuleReader, at : Syntax) -> Expr {
+    root = r.inner(at);
+    if root is Token and r.local(root.text().to_string()) is Nil {
+        fn = r.resolve(root);
+        if not fn.result().is_void() { r.fail(at, "Coro requires a void function."); }
+        return FunctionAddress{callback_type(fn), fn.symbol(), fn};
+    }
+    if root is Tree and root.label() == "function_literal" {
+        arg = r.literal_argument(root);
+        args = arg.types(m).parameters(root.children().[1], false);
+        typ = FunctionType{args, ValueType{0}, Array[bool].filled(args.size(), false), false};
+        typ.require(m.handlers(root.children().[4]));
+        fn = bind_callback(m, arg, typ);
+        // The Coro supplies storage for the literal's captured type arguments.
+        if fn is PlacedResult { return fn.value(); }
+        return fn;
+    }
+    return r.expression(at);
+}
+
+def entry_type(r : SyntaxReader, site : Syntax, fn : Expr) -> FunctionType {
+    typ = fn.typ();
+    if typ is FunctionType and typ.result().is_void() { return typ; }
+    err.raise(r.error(site, "Coro requires a void function."));
+}
+
+def read_coro(r : ExpressionReader, m : ModuleReader, owner : Signature, site : Syntax) -> NewCoro {
+    nodes = r.argument_nodes(site);
+    if nodes.is_empty() { r.fail(site, "Coro requires a function."); }
+    function = coro_function(r, m, nodes.[0]);
+    typ = entry_type(r, nodes.[0], function);
+    handlers = effective_handlers(typ.handlers());
+    captures = HandlerCaptures{r};
+    if nodes.size() != typ.inputs().size() + 1 { r.fail(site, "Wrong number of bound arguments."); }
+    values = Array[Expr]{typ.inputs().size()};
+    saved = CapturedInputs{};
+    for (i, formal) in typ.inputs().enumerate() {
+        arg = nodes.[i + 1];
+        expected = formal.typ();
+        value = r.convert(arg, r.expression(arg), expected);
+        for channel in handlers { captures.check(arg, channel, value); }
+        nominal = result_object(expected);
+        if nominal is NamedType and m.specialization(nominal).shape().receiver_inputs() {
+            table = r.argument_table(value, expected);
+            shape = m.specialization(nominal).shape();
+            keys = shape.parts();
+            end = 0;
+            for (j, key) in keys.enumerate() { if key.contains(".$") { end = j + 1; } }
+            width = m.types().region_width(shape, keys.get(end));
+            if table is InputCells { saved.append(CapturedInput{i + 1, table, width}); }
+            else { r.fail(arg, "Missing input regions for a bound argument."); }
+        }
+        if expected is TypeParameter {
+            table = r.argument_table(value, expected);
+            width = RegionWidth{m.descriptor(expected)};
+            if table is InputCells { saved.append(CapturedInput{i + 1, table, width}); }
+            else { r.fail(arg, "Missing input regions for the bound type parameter."); }
+        }
+        if expected is NamedType { value = ObjectView{value, expected}; }
+        values.append(value);
+    }
+    symbol = owner.symbol();
+    name = "${symbol.slice_bytes(2, symbol.byte_length() - 1)}_${site.start()}";
+    entry = CoroEntry{name, typ, saved, captures.scoped(handlers)};
+    existing = false;
+    for prior in m.coro_entries() { existing = existing or prior.name() == name; }
+    if not existing { m.coro_entries().append(entry); }
+    m.require_vtable("coro_typ");
+    for api in abort_api() { m.declare_external(api); }
+    ptr = PointerType{0};
+    m.declare_external(runtime_function("EffectOwner", [ptr] of ValueType, ptr));
+    return NewCoro{entry, function, values};
+}

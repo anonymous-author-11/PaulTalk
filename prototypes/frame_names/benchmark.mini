@@ -1,0 +1,81 @@
+import frontend;
+import scalar_tables;
+import program_args;
+import time;
+
+class ShapeReport {
+    @out : TextWriter
+    @count : i32
+    @slots : i64
+    @time : i64
+    getters @count, @slots, @time
+
+    def init(@out : TextWriter) {
+        (@count, @slots, @time) = (0, 0, 0);
+    }
+
+    def record(typ : NamedType, shape : RegionShape, elapsed : i64) {
+        @count = @count + 1;
+        @time = @time + elapsed;
+        @slots = @slots + shape.paths().size() as i64;
+        @out << typ.symbol() << "\n";
+        for path in shape.paths() { @out << path << "\0"; }
+        @out << "\n";
+        if shape.ambiguous() { @out << "ambiguous "; }
+        if shape.typed_inputs() { @out << "typed"; }
+        @out << "\n";
+        inputs = shape.input_paths();
+        if inputs is Array[String] { for path in inputs { @out << path << "\0"; } }
+        @out << "\n";
+        params = shape.parameters();
+        if params is RegionParameters { self.parameters(params); }
+        @out << "\n";
+    }
+    def parameters(params : RegionParameters) {
+        keys = params.keys() into Array;
+        for key in keys.sort() {
+            param = params.[key];
+            @out << key << "\0" << param.owner() << "\0" << "${param.index()}\n";
+        }
+    }
+}
+
+class TimedTypes extends ModuleEnvironment {
+    def measure(report : ShapeReport) {
+        layout = FieldLayout{self.imports()};
+        for instances in @classes.values() {
+            for instance in instances { self.measure_one(layout, instance.typ(), report); }
+        }
+    }
+    def measure_one(layout : FieldLayout, typ : NamedType, report : ShapeReport) {
+        start = Clock.nanoseconds();
+        shape = layout.shape(typ);
+        end = Clock.nanoseconds();
+        report.record(typ, shape, end - start);
+    }
+}
+
+class LayoutWorker extends Frontend {
+    def read(catalog : Array[String], jobs : Array[String], report : ShapeReport) {
+        types = TimedTypes{project_imports(@parser, catalog)};
+        @project = types;
+        i = 0;
+        while i < jobs.size() {
+            bytes = SHA256{};
+            self.compile(self.source(jobs.[i + 1]), jobs.[i], jobs.[i + 2] == "--main", bytes);
+            IO.print("${jobs.[i]} ${bytes.hex()}");
+            i = i + 4;
+        }
+        types.measure(report);
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+reader = FileParser{make_parser(), DeclarationCache{Path{args.[1]}, sources.[0]}};
+hash = SHA256{};
+report = ShapeReport{TextWriter{hash}};
+worker = LayoutWorker{reader};
+worker.read(packet((stage / "imports").to_string()), packet(args.[2]), report);
+IO.print("shapes ${report.count()} ${report.slots()} ${report.time()} ${hash.hex()}");

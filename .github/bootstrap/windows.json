@@ -1,0 +1,7 @@
+{
+  "paultalk.exe": "3844d768c6c313eb7ffab29a04762031c43d74fa8e5bc07378940d3a12717308",
+  "ptalk_mlir.dll": "766accdfb2c905f5548bdc77a1050b40b757230f84e9a1a62c571d4333b3db94",
+  "ptalk_mlir.lib": "464aae026ce2610c215fb68a829ccb0e18dccb11bbd1057f2bfb650d168db000",
+  "ptalk-lto.exe": "b64c295d7084f512aebbdc51afcb6b3c8e0a1d8679a595df9b59ca2687777b7d",
+  "clang_rt.builtins-x86_64.lib": "306fd582e230d5221cacabdaa3f16d5a2d48c0cee20c59feefe6509b641b0bf1"
+}

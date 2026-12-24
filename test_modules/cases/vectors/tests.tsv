@@ -1,0 +1,22 @@
+frontend	test_invalid_ramp	reject	invalid/test_invalid_ramp.mini	"Expected a positive lane count"	"left-hand side of 'from' literal must be an integer literal"
+frontend	test_invalid_splat	reject	invalid/test_invalid_splat.mini	"Expected a positive lane count"	"left-hand side of 'of' literal must be an integer literal"
+regression	test_broadcast	both	broadcast.mini	"2\n10\ntrue\n1\n2\n12\n12\n1\n13\ntrue\n0\n1000\n1000"
+regression	test_ramp	both	test_ramp.mini	"8\n11\n23"
+regression	test_splat	both	test_splat.mini	"5"
+regression	test_tuple_arithmetic	both	test_tuple_arithmetic.mini	"15\n5\n23"
+regression	test_tuple_field	both	test_tuple_field.mini	"23\nhello\n-1"
+regression	test_tuple_loop	both	test_tuple_loop.mini	"1\n2\n4\n8\n16\n32"
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors.mini	"Tuple indices must be integer literals"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_2.mini	"Repeated destination"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_3.mini	"Index 2 is out of bounds for a tuple of 2 elements"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_4.mini	"Tuple lengths differ"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_5.mini	"A numeric tuple cast requires numeric elements"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_6.mini	"Unknown numeric tuple method"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_7.mini	"select expects two vectors with 2 lanes"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_8.mini	"Masked access requires a tuple of indices"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_9.mini	"Expected a mask of 2 booleans"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_10.mini	"A masked load of bool needs a fallback"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_11.mini	"A masked store takes no fallback"	native
+frontend	test_bad_vectors	reject	invalid/test_bad_vectors_12.mini	"requires i32 <: bool"	native
+regression	test_masked	both	masked.mini	"9\n20\n11\n70\n8\n30\n40\n64\nfallback\nb\nskip\na\nd\nc\nd\ninactive\n21\ntrue\nfalse\nfalse"	native
+regression	test_vectors	both	vector_ops.mini	"20\n10\nonce\n7\ntrue\nfalse\ntrue\n3\n1\n3\n90\nfalse\n4\n4\n2\n0\ntrue\nfalse\ntrue\n-4\n121\ntrue\n8\n2\n255\n120\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue"	native

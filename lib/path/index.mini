@@ -1,18 +1,19 @@
-import core;
-import array;
-import syntax;
+import core, array, syntax;
 
 no_export AbsolutePath, RelativePath, PathBuilder, AbsolutePathBuilder, RelativePathBuilder;
-no_export path_text, path_root_length;
+no_export path_text, path_root_length, path_list_separator;
 
-class Path extends Representable {
+// Equality, hashing, and ordering use normalized text, case-sensitively on every OS.
+// These operations neither access the filesystem nor establish file identity.
+class Path extends Representable, Hashable, Equatable[Self], Comparable[Self] {
     @source : String
     @root : String
-    @segments : Array[StringView]
+    @segments : Array[TextView]
 
     abstract def dirname() -> Path
     abstract def slow_join(child : Path) -> Path
-    abstract def fast_join(all_parts : Array[StringView]) -> Path
+
+    def Self.list_separator() -> String { return path_list_separator(); }
 
     def Self.new(text : String) -> Path {
         string = path_text(text);
@@ -20,41 +21,64 @@ class Path extends Representable {
         return RelativePath{string};
     }
 
-    def Self.stem_of(base : StringView) -> StringView {
+    def Self.stem_of(base : TextView) -> TextView {
         if base == ".." { return base; }
-        pair = base.bytes().rsplit_once(".");
+        pair = base.rsplit_once(".");
         if pair is Nil { return base; }
         (before, after) = pair;
         if before.is_empty() { return base; }
-        return before.to_string_view();
+        return before;
     }
     
-    def is_absolute() -> Bool {
+    def is_absolute() -> bool {
         return self is AbsolutePath;
     }
 
-    def components() -> Collection[StringView] {
-        return @segments;
-    }
+    def components() -> Collection[TextView] {
+        return CollectionView{@segments};
+    } ~> { ret holds @segments, ret$elems == @segments$elems }
 
-    def basename() -> StringView {
+    def root() -> TextView { return @root.to_view(); }
+    ~> { ret$bytes == @root$bytes, ret holds @root }
+
+    def relative_to(base : Path) -> Path {
+        if @root != base.root() { err.raise("Relative paths require matching roots."); }
+        common = 0;
+        parents = 0;
+        for part in base.components() {
+            shared = parents == 0 and common < @segments.size() and part == @segments.[common];
+            if shared { common = common + 1; }
+            if shared { continue; }
+            if part == ".." { err.raise("Cannot make a relative path through an unknown parent."); }
+            parents = parents + 1;
+        }
+        text = String{};
+        for i in 0..parents { text.extend("../"); }
+        for i in common..@segments.size() {
+            if i > common { text.append('/'); }
+            text.extend(@segments.[i]);
+        }
+        return Path{text};
+    } ~> { all_alias(ret) }
+
+    def basename() -> TextView {
         last = @segments.last();
-        if last is StringView { return last; }
+        if last is TextView { return last; }
         return @source.to_view(); // "/" for absolute, "." for relative
     }
 
-    def stem() -> StringView {
+    def stem() -> TextView {
         return Path.stem_of(self.basename());
     }
 
-    def extension() -> StringView? {
+    def extension() -> TextView? {
         base = self.basename();
         if base == ".." { return nil; }
-        pair = base.bytes().rsplit_once(".");
+        pair = base.rsplit_once(".");
         if pair is Nil { return nil; }
         (before, after) = pair;
         if before.is_empty() or after.is_empty() { return nil; }
-        return after.to_string_view();
+        return after;
     }
 
     def parent() -> Path {
@@ -62,11 +86,15 @@ class Path extends Representable {
     }
 
     def join(child : Path) -> Path {
-        child_parts = child.components();
-        first = child_parts.first();
-        if first is StringView and first == ".." { return self.slow_join(child); }
-        all_parts = @segments.copy().extend(child_parts);
-        return self.fast_join(all_parts);
+        components = child.components();
+        rest = components.iterator();
+        first = rest.next();
+        if first is TextView and first == ".." { return self.slow_join(child); }
+        parts = Array[TextView]{@segments.size() + components.size()};
+        parts.extend(@segments);
+        if first is TextView { parts.append(first).extend(rest); }
+        if self.is_absolute() { return AbsolutePath.from_views(@root, parts); }
+        return RelativePath.from_views(parts);
     }
 
     def join(child : String) -> Path {
@@ -76,6 +104,10 @@ class Path extends Representable {
     def join(child : AbsolutePath) -> AbsolutePath {
         return child;
     }
+
+    def /(child : Path) -> Path { return self.join(child); }
+    def /(child : String) -> Path { return self.join(child); }
+    def /(child : Text) -> Path { return self.join(String.from_bytes(child.bytes())); }
 
     def with_extension(ext : String) -> Path {
         if @segments.is_empty() { return self; }
@@ -91,6 +123,15 @@ class Path extends Representable {
         return @source.copy();
     } ~> no_alias
 
+    // Borrowed text; use to_string() when the result needs to be edited.
+
+    def to_view() -> TextView { return @source.to_view(); }
+    ~> { ret$bytes == @source$bytes, ret holds @source }
+
+    def hash() -> i32 { return @source.hash(); }
+    def ==(other : Path) -> bool { return self.compare(other) == 0; }
+    def compare(other : Path) -> i32 { return @source.compare(other.to_view()); }
+
     def repr() -> String {
         return self.to_string();
     }
@@ -105,22 +146,21 @@ class AbsolutePath extends Path {
 
     // input array is now "owned" by the returned instance
     // we assume none of the input views are empty
-    def Self.from_views(root : String, views : Array[StringView]) -> AbsolutePath {
-        if views.is_empty() { return AbsolutePath{root, root, [] of StringView}; }
-        str_parts = views.map((v : StringView) => { v.to_string(); });
-        joined = "/".join(str_parts);
+    def Self.from_views(root : String, views : Array[TextView]) -> AbsolutePath {
+        if views.is_empty() { return AbsolutePath{root, root, [] of TextView}; }
+        joined = "/".join(views);
         separator = "/";
         if root.ends_with("/") { separator = ""; }
         return AbsolutePath{"${root}${separator}${joined}", root, views};
     }
 
-    def init(@source : String, @root : String, @segments : Array[StringView]) {}
+    def init(@source : String, @root : String, @segments : Array[TextView]) {}
 
     // we store views into the raw input string and this is totally fine
     def init(raw : String) {
         @source = path_text(raw);
         root_length = path_root_length(@source);
-        @root = @source.bytes().slice(0, root_length).to_string();
+        @root = @source.slice_bytes(0, root_length).to_string();
         built = AbsolutePathBuilder{@source, @root}.build();
         @source = built.str();
         @segments = built.parts();
@@ -128,14 +168,10 @@ class AbsolutePath extends Path {
 
     def dirname() -> Path {
         if @segments.is_empty() { return self; }
-        if @segments.size() == 1 { return AbsolutePath{@root, @root, [] of StringView}; }
+        if @segments.size() == 1 { return AbsolutePath{@root, @root, [] of TextView}; }
         parent_views = @segments.copy();
         parent_views.pop();
         return AbsolutePath.from_views(@root, parent_views);
-    }
-
-    def fast_join(all_parts : Array[StringView]) -> Path {
-        return AbsolutePath.from_views(@root, all_parts);
     }
 
     def slow_join(child : Path) -> Path {
@@ -153,13 +189,12 @@ class RelativePath extends Path {
 
     // input array is now "owned" by the returned instance
     // we assume none of the input views are empty
-    def Self.from_views(views : Array[StringView]) -> RelativePath {
-        if views.is_empty() { return RelativePath{".", "", [] of StringView}; }
-        parts = views.map((v : StringView) => { v.to_string(); });
-        return RelativePath{"/".join(parts), "", views};
+    def Self.from_views(views : Array[TextView]) -> RelativePath {
+        if views.is_empty() { return RelativePath{".", "", [] of TextView}; }
+        return RelativePath{"/".join(views), "", views};
     }
 
-    def init(@source : String, @root : String, @segments : Array[StringView]) {}
+    def init(@source : String, @root : String, @segments : Array[TextView]) {}
 
     // we store views into the raw input string and this is totally fine
     def init(raw : String) {
@@ -171,14 +206,10 @@ class RelativePath extends Path {
 
     def dirname() -> Path {
         if @segments.is_empty() { return self; }
-        if @segments.size() == 1 { return RelativePath{".", "", [] of StringView}; }
+        if @segments.size() == 1 { return RelativePath{".", "", [] of TextView}; }
         parent_views = @segments.copy();
         parent_views.pop();
         return RelativePath.from_views(parent_views);
-    }
-
-    def fast_join(all_parts : Array[StringView]) -> Path {
-        return RelativePath.from_views(all_parts);
     }
 
     def slow_join(child : Path) -> Path {
@@ -190,33 +221,32 @@ class RelativePath extends Path {
 class PathBuilder {
     @str : String
     @root : String
-    @parts : Array[StringView]
+    @parts : Array[TextView]
 
     getters @str, @parts
 
-    abstract def add_double_dot(part : StringView)
+    abstract def add_double_dot(part : TextView)
     abstract def empty_str() -> String
     abstract def joined_str(joined : String) -> String
 
     def init(@str : String, @root : String) {
-        @parts = [] of StringView;
+        @parts = [];
     }
 
     def build() -> Self {
-        rest = @str.bytes().slice(@root.byte_length(), @str.byte_length()).to_string();
+        rest = @str.slice_bytes_from(@root.byte_length());
         for part in rest.split("/") { self.add_part(part); }
 
         if @parts.is_empty() {
             @str = self.empty_str();
             return self;
         }
-        str_parts = @parts.map((v : StringView) => { v.to_string(); });
-        joined = "/".join(str_parts);
+        joined = "/".join(@parts);
         @str = self.joined_str(joined);
         return self;
     }
 
-    def add_part(part : StringView) {
+    def add_part(part : TextView) {
         if part.is_empty() or part == "." { return; }
         if part != ".." {
             @parts.push(part);
@@ -237,7 +267,7 @@ class AbsolutePathBuilder extends PathBuilder {
         return "${@root}/${joined}";
     }
 
-    def add_double_dot(part : StringView) {
+    def add_double_dot(part : TextView) {
         if @parts.is_empty() { return; }
         @parts.pop();
     }
@@ -253,7 +283,7 @@ class RelativePathBuilder extends PathBuilder {
         return joined;
     }
 
-    def add_double_dot(part : StringView) {
+    def add_double_dot(part : TextView) {
         last = @parts.last();
         if last is Nil or last == ".." {
             @parts.push(part);

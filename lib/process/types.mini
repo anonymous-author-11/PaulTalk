@@ -1,8 +1,11 @@
-import exception;
+import exception, array;
 
-no_export exception;
+no_export array;
 
-class ProcessError extends Exception {}
+alias Args = Array[String];
+alias Env = Array[Buffer[u8]];
+
+class ProcErr extends Exception {}
 
 class ExitStatus {
     @code : i32
@@ -11,5 +14,9 @@ class ExitStatus {
 
     def init(@code : i32) {}
 
-    def success() -> Bool { return @code == 0; }
+    def success() -> bool { return @code == 0; }
+
+    def check() {
+        if not self.success() { err.raise("Process exited with status ${@code}." into ProcErr); }
+    }
 }

@@ -1,0 +1,15 @@
+class Item { def init() {} }
+
+class Holder {
+    @item : Item?
+
+    def init() {}
+    def save(item : Item) { @item = item; } ~> { @item == item }
+
+}
+
+def add(out : Holder) {
+    x = Item{};
+    out.save(x);
+    compact x;
+}

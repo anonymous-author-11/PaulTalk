@@ -1,0 +1,53 @@
+import routines.expressions;
+
+def buffer_element(r : ExpressionReader, rec : Expr, t : BufferType, at : Syntax) -> BufferAccess {
+    indices = index_value(r, at);
+    typ = indices.typ();
+    if typ is TupleType and typ.vector() {
+        lane = typ.elements().[0];
+        if lane is FloatType or lane.width() <= 1 { r.fail(at, "Expected integer indices."); }
+        if t.element().width() == 0 { r.fail(at, "Expected numeric buffer elements."); }
+        result = vector_type(t.element(), typ.elements().size());
+        if lane.width() > 64 { r.fail(at, "Expected indices up to 64 bits wide."); }
+        if indices is Ramp {
+            start = integer_index(r, at, indices.value());
+            if t.element().width() >= 8 { return BufferRange{rec, start, result}; }
+            indices = Ramp{start, vector_type(start.typ(), typ.elements().size())};
+        }
+        if indices is Splat {
+            start = integer_index(r, at, indices.value());
+            indices = Splat{start, vector_type(start.typ(), typ.elements().size())};
+        }
+        return BufferGather{rec, indices, result};
+    }
+    return BufferElement{rec, integer_index(r, at, indices), r.buffer_layout(t.element())};
+}
+
+def item_at(r : SyntaxReader, at : Tree, obj : Expr, typ : TupleType, n : i32) -> Expr {
+    if n < 0 or n >= typ.elements().size() { r.fail(at, "Tuple index outside its bounds."); }
+    return TupleElement{obj, typ, n};
+}
+
+def new_buffer(r : ExpressionReader, site : Tree, args : Syntax, typ : BufferType) -> Result {
+    if r.name(site.children().[2]) != "new" { r.fail(site, "Unknown Buffer method."); }
+    count = integer_index(r, args, index_value(r, args));
+    return BufferAllocation{typ, count, r.buffer_layout(typ.element())};
+}
+
+def index_value(reader : ExpressionReader, list : Syntax) -> Expr {
+    args = reader.argument_nodes(list);
+    if args.size() != 1 { reader.fail(list, "Expected one integer."); }
+    return reader.expression(args.[0]);
+}
+
+def integer_index(reader : ExpressionReader, list : Syntax, value : Expr) -> Expr {
+    if value.typ() is FloatType { reader.fail(list, "Expected an integer index."); }
+    if value.width() <= 1 or value.width() > 64 { reader.fail(list, "Expected an integer index."); }
+    return Cast{value, ValueType{64}};
+}
+
+def vector_lanes(reader : ExpressionReader, node : Syntax) -> i32 {
+    lanes = reader.expression(node);
+    if lanes is IntegerLiteral and lanes.value() > 0 { return lanes.value(); }
+    reader.fail(node, "Expected a positive lane count.");
+}

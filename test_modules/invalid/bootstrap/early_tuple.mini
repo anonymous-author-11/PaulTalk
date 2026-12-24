@@ -1,0 +1,7 @@
+class Bad {
+    @a : i32
+    @b : i32
+
+    def init() { (@a, @b) = (1, @a); }
+
+}

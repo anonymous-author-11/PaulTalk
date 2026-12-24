@@ -1,0 +1,15 @@
+class Source {
+    @data : Buffer[u8]
+
+    def init() { @data = Buffer{1}; }
+    def borrow() -> Buffer[u8] { return @data; } ~> { ret == @data }
+
+}
+
+class Record {
+    @origin : Source
+    @result : Buffer[u8]
+
+    def init(@origin : Source) { @result = @origin.borrow(); }
+
+}

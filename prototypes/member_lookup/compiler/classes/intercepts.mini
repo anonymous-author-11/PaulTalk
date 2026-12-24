@@ -1,0 +1,74 @@
+import declarations.module;
+import classes.member_signature;
+
+// A bound controls availability at a call. An override can still inherit
+// the contract of an intercepted parent declaration with a narrower bound.
+def inherited_independence(r : ModuleReader, member : MemberSignature, decl : MethodDecl) -> Bool {
+    owner = member.declaration();
+    if owner is Nil { return false; }
+    key = decl.name(r);
+    if decl.is_static() { key = "Self.${key}"; }
+    key = "${key}/${member.params().size()}";
+    found = false;
+    layout = r.selectors(owner.typ());
+    views = r.specialization(owner.typ()).views();
+    for symbol in layout.order(owner.typ().symbol()) {
+        if symbol == owner.typ().symbol() { continue; }
+        nodes = layout.family(symbol, key);
+        if nodes is Nil { continue; }
+        parent = views.[symbol];
+        for node in nodes {
+            if node.label() != "method" { return false; }
+            method = MethodDecl{node};
+            types = node.children().[4];
+            if types is not Tree or types.label() != "no_method_types" { return false; }
+            params = parent.parameters(method.params(), true);
+            matches = intercepts(r, member.params(), params);
+            if matches is Nil { return false; }
+            if not matches { continue; }
+            clause = parent.tree(method.contract(), "method_contract");
+            if not is_independent(clause.children().[0]) { return false; }
+            found = true;
+        }
+    }
+    return found;
+}
+
+def intercepts(r : ModuleReader, own : Locals, base : Locals) -> Bool? {
+    narrower = false;
+    covers = true;
+    for (i, p) in own.enumerate() {
+        a = p.typ();
+        b = base.[i].typ();
+        if a == b { continue; }
+        if a is TypeParameter or b is TypeParameter { return nil; }
+        if a is NullableType or b is NullableType { return nil; }
+        if a is UnionType or b is UnionType { return nil; }
+        if accepts_value(r.imports(), a, b) {
+            covers = false;
+            continue;
+        }
+        if accepts_value(r.imports(), b, a) {
+            narrower = true;
+            continue;
+        }
+        covers = false;
+        if a is not NamedType or b is not NamedType { return false; }
+        if a is AppliedType or b is AppliedType { return nil; }
+        if not compatible_order(r, a, b) { return false; }
+    }
+    return not (covers and narrower);
+}
+
+// The common ancestors must appear in the same relative order in both C3 lists.
+def compatible_order(r : ModuleReader, a : NamedType, b : NamedType) -> Bool {
+    before = -1;
+    right = r.selectors(b).order(b.symbol());
+    for name in r.selectors(a).order(a.symbol()) {
+        at = right.index_of(name);
+        if at is Nil { continue; }
+        if at < before { return false; }
+        before = at;
+    }
+    return true;
+}

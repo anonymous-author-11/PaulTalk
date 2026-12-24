@@ -1,0 +1,27 @@
+def forever() -> i32 { while true { while true { break; } } }
+def fail() -> i32 { err.raise("stop"); }
+
+def choose(ok : bool) -> i32 {
+    if ok { return 1; }
+    err.raise("bad choice");
+}
+def finish(ok : bool) -> i32 {
+    while true {
+        if ok { return 2; }
+        continue;
+    }
+}
+print(choose(true));
+print(finish(true));
+begin {
+    print(fail());
+} with err (e : Exception) => {
+    print(3);
+    return;
+};
+begin {
+    print(choose(false));
+} with err (e : Exception) => {
+    print(4);
+    return;
+};

@@ -1,0 +1,91 @@
+import reader;
+import swiss.swiss_map;
+
+def type_arguments(reader : SyntaxReader, generic : Tree) -> Array[Syntax] {
+    spec = generic.children().[2];
+    if spec is Tree and spec.label() == "counted_type" {
+        count = reader.spelling(spec.children().[0]).replace("_", "").parse_int[i32](10);
+        if count is i32 and count >= 0 { return Array[Syntax].filled(count, spec.children().[2]); }
+        reader.fail(spec, "Expected a nonnegative type count.");
+    }
+    items = reader.tree(spec, "type_arguments").children().[0];
+    list = reader.tree(items, "types").children().[0];
+    return reader.comma_list(list, "one_type", "more_types");
+}
+
+// Native method names use the parameter's declared spelling, before alias expansion.
+def callback_parameters(r : SyntaxReader, node : Tree) -> Array[Syntax] {
+    list = node.children().[1];
+    if list is Tree and list.label() == "no_types" { return [] of Syntax; }
+    return r.comma_list(r.tree(list, "types").children().[0], "one_type", "more_types");
+}
+
+def callback_spelling(r : SyntaxReader, node : Tree) -> String {
+    parts = node.children();
+    result = parts.[3];
+    name = "function_typ_Nothing";
+    if result is Tree and result.label() == "result" {
+        name = "function_typ_${parameter_spelling(r, result.children().[1])}";
+    }
+    for arg in callback_parameters(r, node) { name = "${name}_${parameter_spelling(r, arg)}"; }
+    uses = parts.[5];
+    defaults = "err_exception_ErrHandler_sched_scheduler_Scheduler";
+    if uses is Tree and uses.label() == "no_uses" { return "${name}_uses_${defaults}"; }
+    clause = r.tree(uses, "uses").children();
+    bindings = SwissMap[String, String]{};
+    addition = clause.[1];
+    if addition is Tree and addition.label() == "addition" {
+        bindings.["err"] = "exception_ErrHandler";
+        bindings.["sched"] = "scheduler_Scheduler";
+    }
+    for item in r.parameter_nodes(clause.[3], false) {
+        param = r.tree(item, "parameter").children();
+        bindings.[r.name(param.[0])] = parameter_spelling(r, param.[2]);
+    }
+    if bindings.is_empty() { return name; }
+    keys = bindings.keys() into Array;
+    name.extend("_uses");
+    for key in keys.sort() { name.extend("_").extend(key).extend("_").extend(bindings.[key]); }
+    return name;
+}
+
+def parameter_spelling(reader : SyntaxReader, node : Syntax) -> String {
+    root = reader.inner(node);
+    if root is Token { return root.text().replace(".", "_"); }
+    if root is Tree and root.label() == "function_type" { return callback_spelling(reader, root); }
+    if root is Tree and root.label() == "union" {
+        parts = root.children();
+        left = parameter_spelling(reader, parts.[0]);
+        return "union_typ_${left}_${parameter_spelling(reader, parts.[2])}";
+    }
+    if root is Tree and root.label() == "nullable" {
+        return "union_typ_${parameter_spelling(reader, root.children().[0])}_Nil";
+    }
+    generic = reader.tree(root, "generic_type");
+    result = reader.name(generic.children().[0]);
+    if result == "Coro" {
+        args = type_arguments(reader, generic);
+        if args.size() != 1 { reader.fail(generic, "Coro takes one input type."); }
+        return "Coro${parameter_spelling(reader, args.[0])}";
+    }
+    if result == "Buffer" { result = "buffer_typ"; }
+    if result == "Tuple" { result = "tuple_typ"; }
+    for arg in type_arguments(reader, generic) {
+        result = "${result}_${parameter_spelling(reader, arg)}";
+    }
+    return result;
+}
+
+def parent_types(module : SyntaxReader, node : Tree) -> Array[Syntax] {
+    parents = node.children().[3];
+    if parents is Tree and parents.label() == "no_parents" { return [] of Syntax; }
+    types = module.tree(parents, "parents").children().[1];
+    list = module.tree(types, "types").children().[0];
+    return module.comma_list(list, "one_type", "more_types");
+}
+
+def parent_name(module : SyntaxReader, item : Syntax) -> String {
+    root = module.inner(item);
+    if root is Tree { root = module.tree(root, "generic_type").children().[0]; }
+    return module.name(root);
+}

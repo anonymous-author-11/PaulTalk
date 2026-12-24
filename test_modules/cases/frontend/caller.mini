@@ -1,0 +1,5 @@
+import io, native;
+
+clock = monotonic_nanos();
+IO.print(clock);
+sleep_millis(clock - (2 as i64));

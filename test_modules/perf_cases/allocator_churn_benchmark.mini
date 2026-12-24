@@ -4,12 +4,12 @@ class Payload {
     @value : i32
     @factor : i32
     @length : i32
-    @bytes : Buffer[i8]
+    @bytes : Buffer[u8]
 
     def init(@value : i32, @factor : i32, @length : i32) {
-        @bytes = Buffer[i8].new(@length);
+        @bytes = Buffer{@length};
         for i in 0..@length {
-            @bytes.[i] = ((@value + i * @factor) % 113) as i8;
+            @bytes.[i] = ((@value + i * @factor) % 113) as u8;
         }
     }
 
@@ -46,7 +46,7 @@ def benchmark_payload_len() -> i32 {
 }
 
 def expected_checksum() -> i64 {
-    return (620351154 as i64) * (1000 as i64) + (652 as i64);
+    return (620351154 as i64) * (1000 as i64) + (652);
 }
 
 def make_payload(i : i32, cycle : i32, payload_len : i32) -> Payload {

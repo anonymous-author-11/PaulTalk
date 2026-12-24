@@ -1,0 +1,43 @@
+import file_system, io;
+
+class Stepper {
+    def init() uses () {}
+    def step(c : Coro) uses () {
+        c.call();
+        print(8);
+    } ~> no_alias
+}
+
+def advance() uses (step : Stepper) {
+    step.step();
+} ~> no_alias
+
+def local_value() -> Buffer[i32] uses () {
+    kept = Buffer[i32]{1};
+    kept.[0] = 17;
+    begin advance() with step Stepper{};
+    return kept;
+} ~> no_alias
+
+def open_missing() {
+    file = File{"ptalk_missing_parent_7F4A19/file.txt", "rb"};
+    file.close();
+    IO.print(999);
+}
+
+begin {
+    begin {
+        open_missing();
+        IO.print(998);
+    } with err (e : Exception) => {
+        kept = local_value();
+        IO.print(kept.[0]);
+        IO.print(e is FSErr);
+        err.raise(e);
+        IO.print(997);
+    };
+    IO.print(996);
+} with err (e : Exception) => {
+    IO.print(e is FSErr);
+};
+IO.print(42);

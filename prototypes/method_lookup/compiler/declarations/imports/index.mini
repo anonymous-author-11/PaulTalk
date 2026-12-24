@@ -1,0 +1,66 @@
+import lookup;
+
+// A file keeps its number when its header is replaced. The derived name
+// index is valid until a file or one of its import edges changes.
+class ImportGraph {
+    @reader : HeaderReader
+    @modules : Spellings
+    @order : Array[ImportFile]
+    @lookup : NameLookup?
+    getter @reader
+
+    def init(@reader : HeaderReader) {
+        @modules = Spellings{};
+        @order = [];
+    }
+
+    def invalidate() { @lookup = nil; }
+
+    def file(module : String, path : String) {
+        self.invalidate();
+        id = @modules.intern(module);
+        if id == @order.size() {
+            @order.append(ImportFile{module, path, id});
+            return;
+        }
+        @order.get_unchecked(id).reset(path);
+    }
+    def [](name : String) -> ImportFile {
+        id = @modules.find(name);
+        if id < 0 { err.raise(KeyNotFound{}); }
+        return @order.get_unchecked(id);
+    }
+    def add(module : String, spelling : String, target : String, entity : String?) {
+        if self.[module].add(spelling, self.[target], entity) { self.invalidate(); }
+    }
+    def lookup() -> NameLookup {
+        known = @lookup;
+        if known is NameLookup { return known; }
+        index = NameLookup{@order, @reader};
+        @lookup = index;
+        return index;
+    }
+    def origin(module : String, name : String) -> String? {
+        file = @modules.find(module);
+        if file < 0 { return nil; }
+        return self.lookup().type_origin(file, name, false);
+    }
+    def origins(module : String, name : String) -> Set[String] {
+        return self.lookup().origins(self.[module].index(), name);
+    }
+    def exported_type(module : String, name : String) -> String? {
+        return self.lookup().type_origin(self.[module].index(), name, true);
+    }
+    def qualified(owner : String, prefix : String, name : String) -> String? {
+        found : String? = nil;
+        for edge in self.[owner].edges() {
+            if edge.spelling() != prefix or not edge.accepts(name) { continue; }
+            source = self.exported_type(edge.target().name(), name);
+            if source is Nil { continue; }
+            conflict = found is String and found != source;
+            if conflict { err.raise("Ambiguous qualified type '${prefix}.${name}'."); }
+            found = source;
+        }
+        return found;
+    }
+}

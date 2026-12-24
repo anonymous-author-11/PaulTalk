@@ -1,0 +1,180 @@
+import io, scheduler;
+
+class Resource {
+    @tag : i32
+    def init(@tag : i32) uses () {}
+    def acquire() uses () { print(@tag); }
+    def release() uses () { print(-@tag); }
+}
+
+class Saved {
+    @next : Coro?
+    getter @next
+    def init() { @next = nil; }
+    def pause(next : Coro) { @next = next; }
+}
+
+class Cancel {
+    def init() {}
+    def pause(next : Coro) {
+        print(10);
+        next.cancel();
+        print(11);
+    }
+}
+
+begin {
+    taking first = Resource{1}, second = Resource{2} {
+        step.pause();
+        print(999);
+    }
+} with step Cancel{};
+print(12);
+
+saved = Saved{};
+begin {
+    taking first = Resource{3}, second = Resource{4} {
+        step.pause();
+        print(999);
+    }
+} with step saved;
+print(20);
+pending = saved.next();
+if pending is Coro { pending.cancel(); }
+print(21);
+
+def unused() { print(999); }
+fresh = Coro{unused};
+fresh.cancel();
+print(30);
+
+class Broken {
+    def init() {}
+    def acquire() { print(41); }
+    def release() {
+        print(42);
+        err.raise("release");
+    }
+}
+
+broken = Saved{};
+begin {
+    taking first = Resource{40}, second = Broken{} {
+        step.pause();
+        print(999);
+    }
+} with step broken, err (e : Exception) => { IO.print(998); };
+print(50);
+begin {
+    pending = broken.next();
+    if pending is Coro { pending.cancel(); }
+    print(999);
+} with err (e : Exception) => { IO.print(43); };
+print(44);
+
+class Pending extends Scheduler {
+    @next : Coro?
+    getter @next
+    def init() { @next = nil; }
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        @next = next;
+    } ~> { @next == next }
+}
+
+class Pausing {
+    def init() {}
+    def acquire() { print(61); }
+    def release() {
+        print(62);
+        sched.yield();
+        print(63);
+    }
+}
+
+paused = Saved{};
+begin {
+    taking first = Resource{60}, second = Pausing{} {
+        step.pause();
+        print(999);
+    }
+} with step paused;
+queue = Pending{};
+begin {
+    pending = paused.next();
+    if pending is Coro { pending.cancel(); }
+    print(64);
+} with sched queue;
+print(65);
+pending = queue.next();
+if pending is Coro { pending.call(); }
+print(66);
+
+class Holder[T] where T <: Resource {
+    @value : T
+    def init(@value : T) {}
+    def pause() uses also (step : Saved) {
+        taking held = @value {
+            step.pause();
+            print(999);
+        }
+    }
+}
+
+holder = Holder{Resource{70}};
+generic = Saved{};
+begin holder.pause() with step generic;
+pending = generic.next();
+if pending is Coro { pending.cancel(); }
+
+class Gives {
+    def init() uses () {}
+    def acquire() uses () {}
+    def release() -> Buffer[i32] uses () {
+        print(80);
+        return Buffer[i32]{64};
+    } ~> no_alias
+}
+
+result = Saved{};
+begin {
+    taking held = Gives{} { step.pause(); }
+} with step result;
+pending = result.next();
+if pending is Coro { pending.cancel(); }
+print(81);
+
+def capture(saved : Saved) {
+    begin {
+        taking held = Resource{90} {
+            step.pause();
+            print(999);
+        }
+    } with step saved;
+} ~> { saved == saved.next, saved holds (err, sched) }
+
+returned = Saved{};
+capture(returned);
+print(91);
+pending = returned.next();
+if pending is Coro { pending.cancel(); }
+print(92);
+
+class Typed {
+    @next : Coro[i32]?
+    getter @next
+    def init() { @next = nil; }
+    def value(next : Coro[i32]) { @next = next; }
+}
+
+typed = Typed{};
+begin {
+    taking held = Resource{100} {
+        step.value();
+        print(999);
+    }
+} with step typed;
+continuation = typed.next();
+if continuation is Coro[i32] { continuation.cancel(); }
+print(101);

@@ -3,6 +3,10 @@
 .vscode
 __pycache__/
 artifacts/
+test_bin/
+temp_bin/
 !.aiderignore
 !.aider.conf.yml
 temp_coroutine_design/
+*.compile.lock
+data_files/grammar.pkl.lock

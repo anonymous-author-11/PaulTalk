@@ -1,0 +1,154 @@
+import types.tuples;
+import ir.expression;
+import classes.descriptor;
+
+class Binary extends Expr {
+    @left : Expr
+    @right : Expr
+    @instruction : String
+
+    def init(@instruction : String, @left : Expr, @right : Expr) {}
+    def needs_handlers() -> Bool { return @left.needs_handlers() or @right.needs_handlers(); }
+    def width() -> i32 { return @left.width(); }
+    def typ() -> ValueType { return @left.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        left = @left.emit(code);
+        right = @right.emit(code);
+        id = code.next_value();
+        typ = @left.typ().ir_type();
+        code.out() << "%v${id} = ${@instruction} %v${left}, %v${right} : ${typ}\n";
+        return id;
+    }
+}
+
+class Comparison extends Binary {
+
+    def width() -> i32 {
+        if @left.typ() is TupleType { return 0; }
+        return 1;
+    }
+    def typ() -> ValueType {
+        lhs = @left.typ();
+        bit = ValueType{1};
+        if lhs is TupleType {
+            return TupleType{Array[ValueType].filled(lhs.elements().size(), bit)};
+        }
+        return bit;
+    }
+
+}
+
+class FloatNegation extends Expr {
+    @value : Expr
+
+    def init(@value : Expr) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        value = @value.emit(code);
+        id = code.next_value();
+        code.out() << "%v${id} = arith.negf %v${value} : ${@value.typ().ir_type()}\n";
+        return id;
+    }
+}
+
+class Truth extends ConstantExpr {
+    @value : Bool
+
+    def init(@value : Bool) {}
+    def width() -> i32 { return 1; }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        text = "false";
+        if @value { text = "true"; }
+        code.out() << "%v${id} = arith.constant ${text}\n";
+        return id;
+    }
+}
+
+def negate_bool(value : Expr) -> Expr { return Binary{"arith.xori", value, Truth{true}}; }
+
+class IntegerConstant extends ConstantExpr {
+    @bits : u64
+    @typ : ValueType
+    getters @bits, @typ
+
+    def init(@bits : u64, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        bits = @bits;
+        width = self.width() as u64;
+        if width < 64 { bits = bits bit_and (((1 as u64) << width) - 1); }
+        id = code.next_value();
+        code.out() << "%v${id} = arith.constant ${bits as i64} : ${@typ.ir_type()}\n";
+        return id;
+    }
+}
+
+class Choice extends Expr {
+    @test : Expr
+    @yes : Expr
+    @no : Expr
+
+    def init(@test : Expr, @yes : Expr, @no : Expr) {}
+    def width() -> i32 { return 1; }
+
+    def emit(code : Emitter) -> i32 {
+        test = @test.emit(code);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = scf.if %v${test} -> (i1) {\n";
+        out << "scf.yield %v${@yes.emit(code)} : i1\n} else {\n";
+        out << "scf.yield %v${@no.emit(code)} : i1\n}\n";
+        return id;
+    }
+}
+
+class TrailingZeros extends Expr {
+    @value : Expr
+    @bits : i32
+
+    def init(@value : Expr, @bits : i32) {}
+    def width() -> i32 { return 32; }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        type = @value.typ().ir_type();
+        ptr = code.next_value();
+        count = code.next_value();
+        value = code.next_value();
+        out = code.out();
+        out << "%v${ptr} = \"mid.wrap\"(%v${raw}) : (${type}) -> !ptr\n";
+        out << "%v${count} = \"mid.cttz\"(%v${ptr}) {tupl_type = ${type}, int_type = i${@bits}} ";
+        out << ": (!ptr) -> !ptr\n";
+        out << "%v${value} = \"mid.unwrap\"(%v${count}) : (!ptr) -> i${@bits}\n";
+        if @bits == 32 { return value; }
+        result = code.next_value();
+        op = "arith.extui";
+        if @bits > 32 { op = "arith.trunci"; }
+        out << "%v${result} = ${op} %v${value} : i${@bits} to i32\n";
+        return result;
+    }
+}
+
+class TypeSize extends Expr {
+    @descriptor : Descriptor
+
+    def init(@descriptor : Descriptor) {}
+    def width() -> i32 { return 64; }
+
+    def emit(code : Emitter) -> i32 {
+        desc = @descriptor.emit(code);
+        layout = code.next_value();
+        size = code.next_value();
+        pair = "!llvm.struct<(i64, i64)>";
+        out = code.out();
+        out << "%v${layout} = \"mid.size\"(%v${desc}) : (!ptr) -> ${pair}\n";
+        out << "%v${size} = llvm.extractvalue %v${layout}[0] : ${pair}\n";
+        return size;
+    }
+}

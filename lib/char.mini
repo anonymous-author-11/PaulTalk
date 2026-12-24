@@ -1,21 +1,52 @@
-import builtins;
-import unicode;
+import builtins, unicode, iteration.buffer_writer, iteration.counting_writer;
 
-no_export unicode;
+no_export unicode, iteration.buffer_writer, iteration.counting_writer;
 
-class Character {
+class Character extends Equatable[Character], Hashable, Comparable[Character] {
     @codepoint : i32
 
     getter @codepoint
 
     def init(@codepoint : i32) {}
 
-    def ==(other : Character) -> Bool {
-        return @codepoint == other.codepoint();
-    }
+    def ==(other : Character) -> bool { return @codepoint == other.codepoint(); }
+    def hash() -> i32 { return @codepoint.hash(); }
+    def compare(other : Character) -> i32 { return @codepoint.compare(other.codepoint()); }
+
     def n_bytes() -> i32 {
         width = UTF8.encoded_width(@codepoint);
-        if width == 0 { return 3; } // Use replacement width for invalid codepoints
+        if width == 0 { return 3; } // Use replacement width for invalid codepoints.
         return width;
+    }
+
+    def write_into(dest : Writer[u8]) -> i32 {
+        counter = CountingWriter{dest};
+        UTF8Encoder{counter}.write(@codepoint);
+        return counter.count();
+    } ~> no_alias
+
+    def write_into(dest : Buffer[u8], start : i32) -> i32 {
+        counter = BufferWriter{dest, start, start + self.n_bytes()} into CountingWriter;
+        UTF8Encoder{counter}.write(@codepoint);
+        return counter.count();
+    } ~> no_alias
+}
+
+class ASCIICharacter extends Character {
+    def init(cp : i32) {
+        check_ascii(cp);
+        @codepoint = cp;
+    }
+
+    def n_bytes() -> i32 { return 1; }
+
+    def write_into(dest : Writer[u8]) -> i32 {
+        dest.write(@codepoint as u8);
+        return 1;
+    }
+
+    def write_into(dest : Buffer[u8], start : i32) -> i32 {
+        BufferWriter{dest, start, start + 1}.write(@codepoint as u8);
+        return 1;
     }
 }

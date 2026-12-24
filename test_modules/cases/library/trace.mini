@@ -1,0 +1,8 @@
+import exception;
+def read_setting() {
+    err.raise("Missing build directory.");
+}
+def configure() {
+    read_setting();
+}
+configure();

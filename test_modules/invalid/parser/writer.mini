@@ -1,0 +1,4 @@
+
+def alpha() -> i32 {
+    return "wrong";
+}

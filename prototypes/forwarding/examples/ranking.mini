@@ -1,0 +1,40 @@
+import pair;
+
+class Tagged {
+
+    def tag() -> i32 { return 9; }
+
+}
+
+class Ranking[T] extends (Tagged where T <: Hashable) {
+
+    def init()
+    def rank() -> i32 where T <: Hashable { return 7; }
+    def rank() -> i32 { return 2; }
+    def both() -> i32 where T <: Hashable, T <: Comparable[T] { return 4; }
+    def score[U](item : U) -> i32 where U <: Hashable { return 5; }
+    def weight[U]() -> i32 where U <: Hashable { return 6; }
+
+}
+
+class Ranked[E] {
+    @source : Ranking[E]
+    forwards @source
+
+    def init(@source : Ranking[E])
+
+}
+
+class Keys[A] {
+    @source : Ranking[Pair[A, i32]]
+    forwards @source
+
+    def init(@source : Ranking[Pair[A, i32]])
+
+}
+
+class Marker {
+
+    def init()
+
+}

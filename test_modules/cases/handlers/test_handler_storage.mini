@@ -1,0 +1,53 @@
+import io;
+import array;
+class Box[T] {
+    @value : T
+    getters @value
+
+    def init(@value : T) {}
+
+}
+class Slot {
+    @direct : Coro
+    @value : Coro?
+    getters @direct, @value
+    setters @value
+
+    def init(@direct : Coro) { @value = nil; }
+
+}
+
+def erase(value : Object) -> Object { return value; } ~> { ret == value }
+
+def resume(value : Object) {
+    if value is Coro { value.call(); }
+    IO.print(999);
+} ~> no_alias
+class Stepper {
+
+    def init() {}
+
+    def step(continuation : Coro) {
+        slot = Slot{continuation};
+        IO.print(slot.value() is Nil);
+        slot.value() = slot.direct();
+        value = slot.value();
+        if value is Coro {
+            box = Box[Coro]{value};
+            values = Buffer[Coro]{2};
+            values.[0] = continuation;
+            values.[1] = box.value();
+            pending = Array[Coro]{};
+            pending.append(values.[1]);
+            resume(erase(pending.[0]));
+        }
+        IO.print(999);
+    } ~> no_alias
+}
+def work() uses also (step : Stepper) {
+    step.step();
+    IO.print(42);
+} ~> no_alias
+stepper = Stepper{};
+begin work() with step stepper;
+IO.print(17);

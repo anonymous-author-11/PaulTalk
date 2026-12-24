@@ -1,0 +1,37 @@
+import core;
+import io;
+import file_system;
+
+file_name = "files_test_index.txt";
+FileSystem.write(file_name, "abcde");
+
+file = File{file_name, "rb+"};
+IO.print(file.size());
+IO.print(file.[1]);
+
+missing = file.read_at(50);
+if missing is Nil { IO.print("nil"); }
+
+first = file.iterator();
+second = file.iterator();
+a = first.next();
+b = second.next();
+IO.print(a is u8 and b is u8 and a == 97 and b == 97);
+file.[1] = 122;
+a = first.next();
+b = second.next();
+IO.print(a is u8 and b is u8 and a == 122 and b == 122);
+file.append_byte(33);
+IO.print(file.read());
+file.mode() = "w+b";
+IO.print(first.next() is Nil and second.next() is Nil);
+file.close();
+begin {
+    file.read();
+    IO.print("unexpected success");
+} with err (e : Exception) => {
+    IO.print(e is FSErr);
+    IO.print(e.message());
+};
+FileSystem.remove(file_name);
+IO.print("caught");

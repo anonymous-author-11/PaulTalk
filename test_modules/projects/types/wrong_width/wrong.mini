@@ -1,0 +1,5 @@
+import result_calls;
+
+class Other {}
+
+def wrong(x : i32) -> Other { return forward_width(x); }

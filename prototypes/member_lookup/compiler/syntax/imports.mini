@@ -1,0 +1,85 @@
+import reader;
+import catalog;
+import swiss.swiss_map;
+import swiss.swiss_set;
+import swiss.multimap;
+
+class Header {
+    @locals : Set[String]
+    @types : Set[String]
+    @hidden : Set[String]
+    @qualified_exclusions : Array[String]
+    @imports : Array[String]
+    @module : String?
+    getters @locals, @types, @hidden, @qualified_exclusions, @imports, @module
+
+    def init(@module : String?) {
+        @locals = SwissSet{};
+        @types = SwissSet{};
+        @hidden = SwissSet{};
+        @qualified_exclusions = [];
+        @imports = [];
+    }
+    def Self.from_tree(syntax : SyntaxReader, tree : Syntax) -> Header {
+        program = syntax.tree(tree, "program");
+        declaration = program.children().[0];
+        name : String? = nil;
+        if declaration is Tree and declaration.label() == "module" {
+            name = qualified_name(syntax, declaration.children().[1]);
+        }
+        header = Header{name};
+        for stmt in syntax.statements(program.children().[1]) {
+            if stmt is Tree { header.statement(syntax, stmt); }
+        }
+        return header;
+    }
+    def statement(syntax : SyntaxReader, stmt : Tree) {
+        parts = stmt.children();
+        if stmt.label() == "import" {
+            @imports.append(qualified_name(syntax, parts.[1]));
+            return;
+        }
+        if stmt.label() == "class_statement" or stmt.label() == "function_statement" {
+            decl = parts.[0];
+            is_class = stmt.label() == "class_statement";
+            if decl is Tree { self.define(syntax.name(decl.children().[1]), is_class); }
+            return;
+        }
+        if stmt.label() == "extern_statement" { @locals.insert(syntax.name(parts.[2])); }
+        if stmt.label() == "alias" { self.define(syntax.spelling(parts.[1]), true); }
+        if stmt.label() == "export" { syntax.fail(stmt, "Explicit export lists are unsupported."); }
+        if stmt.label() != "no_export" { return; }
+        for name in syntax.comma_list(parts.[1], "one_name", "more_names") {
+            self.hide(qualified_name(syntax, name));
+        }
+    }
+    def define(name : String, is_type : Bool) {
+        @locals.insert(name);
+        if is_type { @types.insert(name); }
+    }
+    def hide(name : String) {
+        if @hidden.insert(name) and name.contains(".") { @qualified_exclusions.append(name); }
+    }
+    def exclusions(name : String) -> Array[String]? {
+        suffix = ".${name}";
+        paths = [] of String;
+        for path in @qualified_exclusions { if path.ends_with(suffix) { paths.append(path); } }
+        if paths.is_empty() { return nil; }
+        return paths;
+    }
+}
+
+class HeaderReader {
+
+    abstract def header(path : String) -> Header
+    abstract def source(path : String) -> Source
+    abstract def declarations(path : String) -> Syntax
+
+}
+
+def qualified_name(reader : SyntaxReader, node : Syntax) -> String {
+    part = reader.inner(node);
+    if part is Token { return part.text().to_string(); }
+    pair = reader.tree(part, "qualified_member").children();
+    return "${qualified_name(reader, pair.[0])}.${reader.name(pair.[2])}";
+}

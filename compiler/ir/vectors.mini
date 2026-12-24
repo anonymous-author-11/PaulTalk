@@ -1,0 +1,113 @@
+import literals.vector, math;
+
+// Both inputs have the same shape. The result can have a different lane count.
+class Shuffle extends Expr {
+    @left : Expr
+    @right : Expr
+    @indices : Array[i32]
+    @typ : TupleType
+    getter @typ
+
+    def init(@left : Expr, @right : Expr, @indices : Array[i32], @typ : TupleType) {}
+    def width() -> i32 { return 0; }
+
+    def emit(code : Emitter) -> i32 {
+        a = @left.emit(code);
+        b = @right.emit(code);
+        shape = @left.typ().ir_type();
+        out = code.out();
+        id = code.next_value();
+        out << "%v${id} = \"llvm.shufflevector\"(%v${a}, %v${b}) {mask = array<i32: ";
+        out.separated(@indices, ", ", emit_index);
+        out << ">} : (${shape}, ${shape}) -> ${@typ.ir_type()}\n";
+        return id;
+    }
+}
+
+class Select extends Expr {
+    @mask : Expr
+    @yes : Expr
+    @no : Expr
+
+    def init(@mask : Expr, @yes : Expr, @no : Expr) {}
+    def typ() -> ValueType { return @yes.typ(); }
+    def width() -> i32 { return @yes.width(); }
+
+    def trace(inputs : ValueSources) {
+        inputs.include(@yes);
+        inputs.include(@no);
+    }
+    def emit(code : Emitter) -> i32 {
+        mask = @mask.emit(code);
+        yes = @yes.emit(code);
+        no = @no.emit(code);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = arith.select %v${mask}, %v${yes}, %v${no} : ";
+        if @mask.typ() is TupleType { out << @mask.typ().ir_type() << ", "; }
+        out << self.typ().ir_type() << "\n";
+        return id;
+    }
+}
+
+class Reduction extends Expr {
+    @input : Expr
+    @operation : String
+    @typ : ValueType
+    getter @typ
+
+    def init(@input : Expr, @operation : String, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        value = @input.emit(code);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"llvm.intr.vector.reduce.${@operation}\"(%v${value})";
+        out << " : (${@input.typ().ir_type()}) -> ${@typ.ir_type()}\n";
+        return id;
+    }
+}
+
+// Reduce adjacent pairs in parallel. Carry an odd last lane into the next round
+// unchanged, including its sign bit and any NaN payload.
+class FloatReduction extends Reduction {
+    @lanes : i32
+
+    def init(@input : Expr, @operation : String, @typ : ValueType, @lanes : i32) {}
+
+    def emit(code : Emitter) -> i32 {
+        value = Operand{@input.typ(), @input.emit(code)};
+        n = @lanes;
+        while n > 1 {
+            value = self.pairs(code, value, n);
+            n = (n + 1) / 2;
+        }
+        return tuple_element(code, value.emit(code), vector_type(@typ, 1), 0);
+    }
+    def pairs(code : Emitter, input : Operand, n : i32) -> Operand {
+        count = (n + 1) / 2;
+        shape = vector_type(@typ, count);
+        even = Array[i32]{count};
+        odd = Array[i32]{count};
+        for i in 0..count {
+            even.append(2 * i);
+            odd.append(Math.min(2 * i + 1, n - 1));
+        }
+        a = Operand{shape, Shuffle{input, input, even, shape}.emit(code)};
+        b = Operand{shape, Shuffle{input, input, odd, shape}.emit(code)};
+        result = Operand{shape, self.combine(a, b).emit(code)};
+        if n % 2 == 0 { return result; }
+        take = Array[i32]{count};
+        for i in 0..(count - 1) { take.append(i); }
+        take.append(2 * count - 1);
+        return Operand{shape, Shuffle{result, a, take, shape}.emit(code)};
+    }
+    def combine(left : Expr, right : Expr) -> Expr {
+        if @operation == "sum" { return Binary{"arith.addf", left, right}; }
+        if @operation == "product" { return Binary{"arith.mulf", left, right}; }
+        cmp = "arith.cmpf olt,";
+        if @operation == "max" { cmp = "arith.cmpf ogt,"; }
+        return Select{Comparison{cmp, left, right}, left, right};
+    }
+}

@@ -1,0 +1,37 @@
+import emitter, expression;
+
+class Statement {
+    @position : i32?
+    getter @position
+    setter @position
+
+    def needs_handlers() -> bool { return true; }
+
+    abstract def emit(code : Emitter) -> bool
+
+}
+
+class Evaluation extends Statement {
+    @call : Expr
+    getter @call
+
+    def init(@call : Expr) {}
+    def needs_handlers() -> bool { return @call.needs_handlers(); }
+
+    def emit(code : Emitter) -> bool {
+        @call.emit(code);
+        return false;
+    }
+}
+
+class Store extends Statement {
+    @value : Expr
+    getter @value
+
+    abstract def write(code : Emitter, id : i32)
+
+    def emit(code : Emitter) -> bool {
+        self.write(code, @value.emit(code));
+        return false;
+    }
+}

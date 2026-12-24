@@ -1,0 +1,332 @@
+import calls.arguments;
+import calls.site;
+import frames.results.frame;
+import frames.borrowed;
+import literals.numbers;
+import ir.operators.IntegerConstant;
+import ir.statement;
+import swiss.swiss_map;
+
+class ElementRead extends Expr {
+    @call : MethodCall
+    @source : String
+    getter @call
+
+    def init(@call : MethodCall, @source : String) {}
+    def collection() -> Expr { return @call.receiver(); }
+    def typ() -> ValueType { return @call.typ(); }
+    def width() -> i32 { return @call.width(); }
+    def emit(code : Emitter) -> i32 { return @call.emit(code); }
+    def retained_path() -> String? { return @source; }
+
+}
+
+class CallerCells extends InputCells {
+    @slot : i32
+
+    def init(@slot : i32) {}
+    def emit(code : Emitter, value : i32) -> i32 { return code.input(@slot); }
+
+}
+
+class SavedCells extends InputCells {
+    @table : SavedTable
+
+    def init(@table : SavedTable) {}
+    def emit(code : Emitter, value : i32) -> i32 { return output_group(code, @table); }
+
+}
+
+class DirectCall extends Result {
+    @callee : Signature
+    @arguments : Array[Expr]
+    @view : BorrowedFrame?
+    @inputs : Map[i32, InputCells]?
+    getter @callee
+
+    def init(@callee : Signature, @arguments : Array[Expr]) {}
+    def init(@callee : Signature, @arguments : Array[Expr], @view : BorrowedFrame) {}
+    def width() -> i32 { return @callee.result().width(); }
+    def typ() -> ValueType { return @callee.result(); }
+
+    def argument(name : String) -> Expr? {
+        for (i, p) in @callee.params().enumerate() {
+            if p.name() == name { return @arguments.[i]; }
+        }
+        return nil;
+    }
+
+    def supply(index : i32, table : InputCells) {
+        inputs = @inputs;
+        if inputs is Nil { inputs = SwissMap[i32, InputCells]{}; }
+        inputs.[index] = table;
+        @inputs = inputs;
+    }
+    def input_table(code : Emitter, args : Array[i32]) -> i32? {
+        inputs = @inputs;
+        if inputs is Nil { return nil; }
+        groups = input_groups(code, nil, @arguments.size());
+        for (index, table) in inputs { groups.[index + 1] = table.emit(code, args.[index]); }
+        return cell_table(code, groups);
+    }
+    def invoke(code : Emitter, args : Array[i32], inputs : i32?) -> i32 {
+        if inputs is Nil { return emit_direct(code, @callee, args); }
+        output = code.current_output();
+        frame = install_frame(code, output, inputs);
+        value = emit_direct(code, @callee, args);
+        restore_output(code, frame);
+        return value;
+    }
+
+    // Can this call run after this routine has released its private storage?
+    def outside_scope(locals : Locals) -> Bool {
+        handlers = @callee.handlers();
+        if handlers is Nil or not handlers.is_empty() or @view is BorrowedFrame { return false; }
+        if not @callee.result().is_void() and @callee.result().width() == 0 { return false; }
+        for arg in @arguments {
+            if arg.width() == 0 { return false; }
+            if arg is IntegerLiteral or arg is IntegerConstant { continue; }
+            if arg is ScalarConstant { continue; }
+            // A narrowed scalar may still be loaded indirectly from a boxed local.
+            if arg is not Variable or locals.[arg.slot()].typ().width() == 0 { return false; }
+        }
+        return true;
+    }
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        operands = emit_arguments(code, @arguments);
+        inputs = self.input_table(code, operands);
+        previous = 0;
+        view = @view;
+        installed = view is BorrowedFrame;
+        if view is BorrowedFrame { previous = view.install(code, operands, destination); }
+        else {
+            group = destination.group(code);
+            installed = group is i32;
+            if not installed and reference_result(@callee.result()) { code.read_output(); }
+            if group is i32 { previous = install_output(code, group); }
+        }
+        id = self.invoke(code, operands, inputs);
+        if installed { restore_output(code, previous); }
+        return id;
+    }
+}
+
+class InputCall extends DirectCall {
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        args = emit_arguments(code, @arguments);
+        return self.invoke(code, args, self.input_table(code, args));
+    }
+}
+
+def emit_arguments(code : Emitter, args : Array[Expr]) -> Array[i32] {
+    operands = Array[i32]{args.size()};
+    for arg in args { operands.append(arg.emit(code)); }
+    return operands;
+}
+
+def emit_direct(code : Emitter, callee : Signature, operands : Array[i32]) -> i32 {
+    previous = pass_handlers(code, callee.handlers());
+    id = code.next_value();
+    out = code.out();
+    if not callee.result().is_void() { out << "%v${id} = "; }
+    out << "func.call " << callee.symbol() << "(";
+    if callee.has_context() { out << "%context"; }
+    if callee.has_context() and not operands.is_empty() { out << ", "; }
+    out.separated(operands, ", ", emit_operand);
+    out << ") : (";
+    if callee.has_context() { out << "!ptr"; }
+    if callee.has_context() and not operands.is_empty() { out << ", "; }
+    callee.write_inputs(out);
+    out << ") -> " << callee.result().ir_type() << "\n";
+    restore_handlers(code, previous);
+    return id;
+}
+
+class MethodCall extends Expr {
+    @receiver : Expr
+    @slot : MethodSlot
+    @args : Array[Argument]
+    @frame : ResultFrame?
+    @saved : SavedTable?
+    @relay : Bool
+    @destination : Destination?
+    @path : String?
+    @receiver_cells : InputCells?
+    @holds_receiver : Bool
+    getters @frame, @receiver, @slot, @args
+    setters @receiver_cells, @holds_receiver
+
+    def init(@receiver : Expr, @slot : MethodSlot, @args : Array[Argument], @relay : Bool) {
+        @holds_receiver = false;
+    }
+
+    def init(@receiver : Expr, @slot : MethodSlot, @args : Array[Argument], @frame : ResultFrame) {
+        @relay = false;
+        @holds_receiver = false;
+    }
+
+    def width() -> i32 { return @slot.signature().result().width(); }
+    def typ() -> ValueType { return @slot.signature().result(); }
+    def region_path() -> String? { return @path; }
+    def bind(path : String) { @path = path; } ~> { @path == path }
+
+    def bind(path : String, frame : ResultFrame) {
+        @path = path;
+        self.replace_frame(frame);
+    }
+    def replace_frame(frame : ResultFrame) {
+        @frame = frame;
+        @destination = nil;
+    }
+
+    def uses_receiver_storage() -> Bool {
+        frame = @frame;
+        return frame is ResultFrame and frame.uses_receiver_storage();
+    }
+    def independent_storage() -> Destination? {
+        frame = @frame;
+        if frame is not IndependentFrame { return nil; }
+        dest = @destination;
+        if dest is Destination { return dest; }
+        return frame.destination();
+    }
+    def root_destination() -> Destination? {
+        frame = @frame;
+        if frame is Nil { return nil; }
+        if @destination is Destination and frame.supplies_root() { return @destination; }
+        return frame.root_destination();
+    }
+    def save_table(path : String) -> SavedTable? {
+        frame = @frame;
+        if frame is Nil or not frame.supplies(path) { return nil; }
+        if @saved is Nil { @saved = SavedTable{}; }
+        return @saved;
+    }
+
+    def place(dest : Destination) { @destination = dest; } ~> { @destination == dest }
+    def emit(code : Emitter) -> i32 { return self.emit_at(code, @destination); }
+
+    def context(code : Emitter, operands : Operands) -> i32 {
+        return descriptor_array(code, operands.types());
+    }
+    // A nested call can produce a temporary that this result retains. Its
+    // destination must be chosen before emitting the receiver expression.
+    def emit_receiver(code : Emitter, dest : Destination?) -> i32 {
+        value = @receiver;
+        if not @holds_receiver or value is not MethodCall { return value.emit(code); }
+        frame = @frame;
+        if frame is Nil or not frame.supplies_root() { return value.emit(code); }
+        if dest is Nil { dest = self.root_destination(); }
+        if dest is Nil { return value.emit(code); }
+        return value.emit_at(code, ResultRegion{dest, 0});
+    }
+    def emit_at(code : Emitter, dest : Destination?) -> i32 {
+        operands = Operands{code, @slot, @args};
+        raw = self.emit_receiver(code, dest);
+        cells = @receiver_cells;
+        if cells is InputCells { operands.receiver(code, cells.emit(code, raw), @args.size()); }
+        typ = self.typ();
+        saved = @saved;
+        call = 0;
+        if saved is Nil { call = begin_call(code, typ); }
+        receiver = receiver_view(code, raw, @receiver.typ().symbol());
+        site = CallSite{code, receiver, self.context(code, operands)};
+        frame = @frame;
+        previous = 0;
+        if frame is ResultFrame {
+            if dest is Nil { previous = frame.install(code, receiver); }
+            else { previous = frame.install_at(code, receiver, dest); }
+        }
+        if frame is Nil and not @relay { code.read_output(); }
+        if saved is SavedTable {
+            saved.capture(code);
+            call = begin_call(code, typ);
+        }
+        result = site.call(@slot, operands, frame is Nil and @relay);
+        if saved is SavedTable { end_call(code, typ, result); }
+        if frame is ResultFrame { frame.restore(code, previous); }
+        if saved is Nil { end_call(code, typ, result); }
+        operands.temps().release(code);
+        return call;
+    }
+}
+
+class GetterCall extends MethodCall {
+    @layout : Descriptor?
+
+    def init(@receiver : Expr, @slot : MethodSlot, @layout : Descriptor) {
+        @args = [];
+        @relay = false;
+        @holds_receiver = false;
+    }
+
+    def uses_receiver_storage() -> Bool { return true; }
+
+    def region_path() -> String? {
+        path = @receiver.region_path();
+        if path is Nil { return nil; }
+        field = @slot.signature().name();
+        if path == "self" { return "@${field}"; }
+        return "${path}.${field}";
+    }
+
+    def context(code : Emitter, operands : Operands) -> i32 {
+        layout = @layout;
+        if layout is Descriptor { return layout.emit(code); }
+        zero = code.next_value();
+        code.out() << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        return zero;
+    }
+}
+
+class PlacedCall extends Expr {
+    @call : MethodCall
+    @storage : Destination
+
+    def init(@call : MethodCall, @storage : Destination) {}
+    def typ() -> ValueType { return @call.typ(); }
+    def width() -> i32 { return @call.width(); }
+    def emit(code : Emitter) -> i32 { return @call.emit_at(code, @storage); }
+
+}
+
+// A newly constructed setter argument belongs in the receiver field's regions.
+// Read the receiver once, before asking it for those allocation destinations.
+// Evaluate a fresh argument in the destinations of the field that will hold it.
+class FieldArgument extends Expr {
+    @receiver : Expr
+    @value : Expr
+    @frame : ResultFrame
+
+    def init(@receiver : Expr, @value : Expr, @frame : ResultFrame) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+
+    def emit(code : Emitter) -> i32 {
+        receiver = receiver_view(code, @receiver.emit(code), @receiver.typ().symbol());
+        old = @frame.install(code, receiver);
+        result = @value.emit(code);
+        restore_output(code, old);
+        return result;
+    }
+}
+
+class SetterCall extends Statement {
+    @receiver : Expr
+    @slot : MethodSlot
+    @argument : Argument
+    @frame : ResultFrame
+
+    def init(@receiver : Expr, @slot : MethodSlot, @argument : Argument, @frame : ResultFrame) {}
+
+    def emit(code : Emitter) -> Bool {
+        receiver = receiver_view(code, @receiver.emit(code), @receiver.typ().symbol());
+        old = @frame.install(code, receiver);
+        values = Operands{code, @slot, [@argument]};
+        restore_output(code, old);
+        CallSite{code, receiver, descriptor_array(code, values.types())}.call(@slot, values, true);
+        return false;
+    }
+}

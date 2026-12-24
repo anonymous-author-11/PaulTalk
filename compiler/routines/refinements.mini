@@ -1,0 +1,194 @@
+import routines.context;
+
+// Type facts visible after a test and types carried around a loop.
+class Refinements {
+    @reader : RoutineContext
+    @module : ModuleReader
+    @locals : Locals
+
+    def init(@reader : RoutineContext) {
+        (@module, @locals) = (@reader.module(), @reader.locals());
+    } ~> { @module == @reader.module, @locals == @reader.locals }
+
+    def branch(condition : Syntax, positive : bool) { self.visit(condition, positive, nil); }
+
+    def visit(condition : Syntax, positive : bool, loop : WhileScope?) {
+        test = @reader.inner(condition);
+        if test is not Tree { return; }
+        parts = test.children();
+        if test.label() == "parenthesized" { self.visit(parts.[1], positive, loop); }
+        if test.label() == "not" { self.visit(parts.[1], not positive, loop); }
+        if (positive and test.label() == "and") or (not positive and test.label() == "or") {
+            self.visit(parts.[0], positive, loop);
+            self.visit(parts.[2], positive, loop);
+        }
+        if test.label() != "is" and test.label() != "is_not" { return; }
+        name = @reader.inner(parts.[0]);
+        if name is not Token { return; }
+        var = @reader.local(name.text().to_string());
+        if var is not Variable { return; }
+        matches = positive == (test.label() == "is");
+        if loop is WhileScope {
+            if matches { self.carry(var, loop); }
+            return;
+        }
+        target = @reader.value_type(parts.[-1]);
+        slot = @locals.[var.slot()];
+        storage = slot.typ();
+        if storage is UnionType {
+            other = storage.other(target);
+            if not matches and other is Nil { return; }
+            if not matches and other is ValueType { target = other; }
+            @module.check_visible(test, target);
+            @module.require_vtable(target.symbol());
+            @reader.replace(NarrowedLocal{var, target, slot});
+            return;
+        }
+        if storage is NullableType and not matches {
+            empty = target is NilType;
+            if not empty and target != storage.element() { return; }
+            target = storage.element();
+            if not empty { target = NilType{}; }
+            matches = true;
+        }
+        if not matches { return; }
+        if storage is AnyType or (storage is NamedType and target.width() > 0) {
+            @reader.replace(UnboxedLocal{var.name(), var.slot(), target});
+            return;
+        }
+        @reader.replace(NarrowedLocal{var, target, slot});
+    }
+
+    // A positive type test fixes the type seen on entry to the body. The
+    // assignments inside it determine what can come back to the test.
+    def carry(local : Variable, loop : WhileScope) {
+        if local.width() == 0 or @locals.[local.slot()].width() == 0 { return; }
+        if not @reader.references(loop.body()).assigns(loop.body(), local.name()) { return; }
+        slot = loop.carried().carry(local, @locals.size());
+        if slot is Nil { return; }
+        @locals.append(slot);
+        @reader.bindings().names().shadow(local.name(), slot);
+    }
+
+    def widen(node : Syntax, carried : LoopInputs?) {
+        if node is not Tree { return; }
+        if node.label() != "assignment" {
+            for child in node.children() { self.widen(child, carried); }
+            return;
+        }
+        target = @reader.inner(node.children().[0]);
+        if target is not Token { return; }
+        var = @reader.local(target.text().to_string());
+        if var is not Variable { return; }
+        slot = @locals.[var.slot()];
+        if carried is LoopInputs and slot is NilLocal and slot.typ() is NilType {
+            rhs = @reader.inner(node.children().[2]);
+            if rhs is Token and rhs.text() == "nil" { return; }
+            if rhs is Token { self.promote_literal(slot, rhs); }
+            if rhs is Tree and rhs.label() == "call" { self.promote_call(slot, rhs); }
+            if rhs is Tree { self.promote_operation(slot, rhs); }
+            if slot.typ() is NilType { slot.backedge(rhs, @reader.bindings(), @locals); }
+        }
+        rhs = @reader.inner(node.children().[2]);
+        if slot.width() > 0 and rhs is Token and rhs.text() == "nil" and carried is LoopInputs {
+            self.allow_nil(var, carried);
+            return;
+        }
+        if self.rebuilt_local(var, rhs) { return; }
+        if slot.width() == 0 { @reader.replace(slot); }
+    }
+    def allow_nil(var : Variable, carried : LoopInputs) {
+        slot = carried.carry(var, @locals.size());
+        if slot is Nil { return; }
+        @module.require_vtable("nil_typ");
+        @module.require_vtable(var.typ().symbol());
+        slot.widen(NullableType{var.typ()});
+        @locals.append(slot);
+        @reader.bindings().names().shadow(var.name(), slot);
+    }
+    def rebuilt_local(local : Variable, rhs : Syntax) -> bool {
+        if not @reader.isolated() { return false; }
+        if local is not ConstructedLocal and local is not RebuiltLocal { return false; }
+        if rhs is not Tree or rhs.label() != "construct" { return false; }
+        (head, args) = (@reader.inner(rhs.children().[0]), rhs.children().[2]);
+        if head is not Token or args is not Tree { return false; }
+        if args.label() != "no_expressions" { return false; }
+        typ = local.typ();
+        if typ is not NamedType or head.text() != typ.name() { return false; }
+        if not direct_initializer(@module, typ, 0, @reader.signature()) { return false; }
+        if local is RebuiltLocal { return true; }
+        if local is not ConstructedLocal { return false; }
+        initial = local.construction();
+        ctor = initial.value();
+        if ctor is not Construction or not ctor.args().is_empty() { return false; }
+        dest = initial.destination();
+        if dest is not LocalPlacement {
+            dest = LocalPlacement{dest};
+            initial.place(dest);
+        }
+        @reader.replace(RebuiltLocal{local.name(), local.slot(), typ, dest});
+        return true;
+    }
+    def promote_operation(slot : NilLocal, rhs : Tree) {
+        if not scalar_operator(rhs.label()) or rhs.children().size() != 3 { return; }
+        left = self.loop_source(@reader.inner(rhs.children().[0]));
+        right = self.loop_source(@reader.inner(rhs.children().[2]));
+        if left is not ValueType or right is not ValueType { return; }
+        if left.width() > 0 and right.width() > 0 { slot.promote(@reader.expression(rhs).typ()); }
+    }
+    def promote_literal(slot : NilLocal, token : Token) {
+        words = @module.words();
+        if words.integer_base(token) != 0 { slot.promote(@reader.expression(token).typ()); }
+        if words.is_boolean(token) { slot.promote(ValueType{1}); }
+        if token.symbol() == words.float() { slot.promote(FloatType{64}); }
+    }
+    def promote_call(slot : NilLocal, call : Tree) {
+        target = @reader.inner(call.children().[0]);
+        if target is Tree and target.label() == "member" {
+            args = call.children().[2];
+            if args is not Tree or args.label() != "no_expressions" { return; }
+            source = self.loop_source(@reader.inner(target.children().[0]));
+            if source is not NamedType { return; }
+            method = @reader.name(target.children().[2]);
+            result = @reader.select_zero(source, method).slot().signature().result();
+            if not result.is_void() { slot.promote(result); }
+            return;
+        }
+        if target is not Token { return; }
+        name = target.text().to_string();
+        if @reader.local(name) is Variable { return; }
+        fn = @module.find_function(target, name);
+        if fn is Signature and not fn.result().is_void() { slot.promote(fn.result()); }
+    }
+    def loop_source(node : Syntax) -> ValueType? {
+        if node is Token {
+            text = node.text();
+            receiver = text == "self" and @reader.signature().has_receiver();
+            if receiver { return @reader.owner().typ(); }
+            if text.starts_with("@") { return @reader.field(node, text.to_string()).typ(); }
+            local = @reader.local(text.to_string());
+            if local is Variable { return @locals.[local.slot()].typ(); }
+        }
+        if node is not Tree or node.label() != "index" { return nil; }
+        base = self.loop_source(@reader.inner(node.children().[0]));
+        if base is BufferType { return base.element(); }
+        if base is not NamedType { return nil; }
+        indices = self.tuple_index(node.children().[3]);
+        if indices is Nil { return nil; }
+        lookup = CallLookup{@module, base, [indices] of Expr};
+        member = lookup.resolve(@module.selectors(base), "[]", false).member();
+        return member.slot().signature().result();
+    }
+    def tuple_index(args : Syntax) -> Expr? {
+        if args is not Tree or args.label() != "expressions" { return nil; }
+        item = args.children().[0];
+        if item is not Tree or item.label() != "one_expression" { return nil; }
+        value = @reader.inner(item);
+        if value is Tree and value.label() == "negative" {
+            value = @reader.inner(value.children().[1]);
+        }
+        if value is not Token { return nil; }
+        if @module.words().integer_base(value) == 0 { return nil; }
+        return @reader.expression(item);
+    }
+}

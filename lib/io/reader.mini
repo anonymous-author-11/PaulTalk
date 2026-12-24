@@ -1,0 +1,64 @@
+import iteration, error;
+
+// A delimiter counts against the enclosing stream's length but does not
+// count against the size of the record sent to the writer.
+class ReadLimit {
+    @left : i32
+    @remaining : i64
+    getter @remaining
+
+    def init(@left : i32) {
+        if @left < 0 { err.raise("Negative read limit." into IOError); }
+        @remaining = i64.max();
+    }
+    def restrict(size : i64) -> i64 {
+        if size >= @remaining { return 0; }
+        extra = @remaining - size;
+        @remaining = size;
+        return extra;
+    }
+
+    def restore(extra : i64) { @remaining = @remaining + extra; }
+
+    def consume(delimiter : bool) {
+        if delimiter { self.consume(0, true); }
+        else { self.consume(1, false); }
+    }
+    def consume(size : i32, delimiter : bool) {
+        if size > @left { err.raise("Record exceeds the read limit." into IOError); }
+        @left = @left - size;
+        @remaining = @remaining - (size as i64);
+        if delimiter { @remaining = @remaining - 1; }
+    }
+}
+
+class Reader[T] extends Iterator[T] {
+    def required() -> T {
+        value = self.next();
+        if value is Nil { err.raise("Unexpected end of input." into IOError); }
+        return value;
+    } ~> { ret == $nxt }
+    def read_until(out : Writer[T], stop : (T) -> bool, limit : i32) -> T? {
+        return self.scan(out, stop, ReadLimit{limit});
+    } ~> { ret == $nxt, out$dest holds $nxt }
+    def scan(out : Writer[T], stop : (T) -> bool, limit : ReadLimit) -> T? {
+        while limit.remaining() > 0 {
+            value = self.next();
+            if value is Nil { return nil; }
+            matched = stop.call(value);
+            limit.consume(matched);
+            if matched { return value; }
+            out.write(value);
+        }
+        return nil;
+    } ~> { ret == $nxt, out$dest holds $nxt }
+}
+
+class IteratorReader[T] extends Reader[T] {
+    @input : Iterator[T]
+    regions { $nxt == @input$nxt, $elems == @input$elems }
+    forwards @input
+
+    def init(@input : Iterator[T]) {}
+
+}

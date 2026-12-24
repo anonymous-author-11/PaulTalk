@@ -1,0 +1,35 @@
+import string, unicode;
+
+no_export unicode;
+
+class LineReader extends Iterator[String] {
+    @source : Iterator[i32]
+    @skip_lf : bool
+    @done : bool
+
+    def init(@source : Iterator[i32]) {
+        @skip_lf = false;
+        @done = false;
+    }
+
+    def next() -> String? {
+        if @done { return nil; }
+        codepoint = @source.next();
+        if @skip_lf and codepoint is i32 and codepoint == 10 { codepoint = @source.next(); }
+        @skip_lf = false;
+        if codepoint is Nil {
+            @done = true;
+            return nil;
+        }
+        line = String{};
+        writer = line.codepoints().writer();
+        while codepoint is i32 {
+            @skip_lf = codepoint == 13;
+            if Unicode.is_line_break(codepoint) { return line; }
+            writer.write(codepoint);
+            codepoint = @source.next();
+        }
+        @done = true;
+        return line;
+    }
+}

@@ -1,0 +1,39 @@
+import declarations.outline;
+
+class ReferenceDecoder extends InterfaceDecoder {
+
+    def tree() -> Syntax {
+        nodes = [] of Syntax;
+        while not self.done() {
+            id = self.number();
+            if id == i32.min() { nodes.append(self.statements()); }
+            else { if id < 0 { nodes.append(self.token(-1 - id)); } }
+            if id >= 0 { self.reduce(nodes, id); }
+        }
+        if nodes.size() != 1 { err.raise("Incomplete module interface."); }
+        return nodes.[0];
+    }
+    def statements() -> OmittedStatements {
+        start = self.count();
+        return OmittedStatements{start, self.count()};
+    }
+    def token(symbol : i32) -> Token {
+        start = self.count();
+        size = self.count();
+        if size > @source.text().byte_length() - start { err.raise("Invalid cached source span."); }
+        end = start + size;
+        text = @source.text().slice_bytes(start, end);
+        return Token{symbol, text, start, end};
+    }
+    def reduce(nodes : Array[Syntax], id : i32) {
+        rule = @table.parser().grammar().rules().[id];
+        children = nodes.pop(rule.right().size());
+        if children.is_empty() {
+            start = self.count();
+            nodes.append(ParsedTree{id, rule.label(), children, start, start});
+            return;
+        }
+        start = children.[0].start();
+        nodes.append(ParsedTree{id, rule.label(), children, start, children.[-1].end()});
+    }
+}

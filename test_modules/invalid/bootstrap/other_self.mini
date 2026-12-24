@@ -1,0 +1,7 @@
+class Base {
+
+    def init()
+    def fluent() -> Self { return self; }
+    def wrong(other : Base) -> Self { return other.fluent(); }
+
+}

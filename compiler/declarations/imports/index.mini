@@ -1,0 +1,306 @@
+import lookup;
+
+// A file keeps its number when its header is replaced. The derived name
+// index is valid until a file or one of its import edges changes.
+class ImportGraph {
+    @reader : HeaderReader
+    @modules : Spellings
+    @order : Array[ImportFile]
+    @aliases : Set[String]
+    @lookup : NameLookup?
+    getter @reader
+
+    def init(@reader : HeaderReader) {
+        @modules = Spellings{};
+        @order = [];
+        @aliases = SwissSet{};
+    }
+
+    def invalidate() { @lookup = nil; }
+
+    def has_variants(id : String) -> bool {
+        index = @modules.find(id);
+        return index >= 0 and not @order.get_unchecked(index).variants().is_empty();
+    }
+
+    def file(module : String, path : String) {
+        self.invalidate();
+        id = @modules.intern(module);
+        if id == @order.size() {
+            @order.append(ImportFile{module, path, id});
+            return;
+        }
+        @order.get_unchecked(id).reset(path);
+    }
+    def [](name : String) -> ImportFile {
+        id = @modules.find(name);
+        if id < 0 { err.raise(KeyNotFound{}); }
+        return @order.get_unchecked(id);
+    }
+    def bind(module : String, spec : ImportSpec, target : String) {
+        alias_name = spec.rename();
+        if alias_name is String and spec.member() is String { @aliases.insert(alias_name); }
+        if self.[module].add(spec, self.[target]) { self.invalidate(); }
+    }
+    def lookup() -> NameLookup {
+        known = @lookup;
+        if known is NameLookup { return known; }
+        index = NameLookup{@order, @reader};
+        @lookup = index;
+        return index;
+    }
+    def check(file : ImportFile, reader : SyntaxReader, nodes : Nodes) {
+        directives = Directives{self, file, reader};
+        directives.check(nodes);
+        errors : Diagnostics? = nil;
+        for edge in file.edges() {
+            if edge.namespace() { continue; }
+            matches = self.selection(file, edge);
+            if matches.size() == 1 { continue; }
+            if errors is Nil { errors = Diagnostics{}; }
+            at = ImportLocations{reader, nodes}.find(edge.spelling(), edge.entity());
+            errors.add(self.problem(edge, matches, at));
+        }
+        if errors is Diagnostics { errors.finish(); }
+    }
+    def problem(edge : ImportEdge, matches : Array[Origin], at : Location) -> SourceError {
+        name = edge.description();
+        if matches.size() > 1 {
+            a = matches.[0].module();
+            b = matches.[1].module();
+            title = "Ambiguous import '${name}' from ${a} and ${b}.";
+            return Diagnostic{at, title, Advice{"Select the declaration from one module."}};
+        }
+        reason = "No exported name '${name}'.";
+        names = Suggestions{edge.member_name()};
+        self.exports(edge.target(), names);
+        hint = names.help();
+        if hint is String { return Diagnostic{at, reason, Advice{hint}}; }
+        return at.source().error(at.start(), at.end(), reason);
+    }
+    def exports(file : ImportFile, names : Suggestions) {
+        for known in @order {
+            header = known.header();
+            if header is Nil { continue; }
+            for word in header.locals() { self.exported_candidate(file, names, word); }
+        }
+        for word in @aliases { self.exported_candidate(file, names, word); }
+    }
+    def exported_candidate(file : ImportFile, names : Suggestions, word : String) {
+        score = names.score(word);
+        if score == i32.max() { return; }
+        if self.exported(file, word).size() == 1 { names.offer(word, score); }
+    }
+    def selection(file : ImportFile, edge : ImportEdge) -> Array[Origin] {
+        names = [] of Origin;
+        member = edge.member_name();
+        for peer in file.edges() {
+            if not (peer.spec() == edge.spec()) { continue; }
+            for item in self.exported(peer.target(), member) { add_origin(names, item); }
+        }
+        return names;
+    }
+    def origin(module : String, name : String) -> Origin? {
+        file = @modules.find(module);
+        if file < 0 { return nil; }
+        origin = self.lookup().type_origin(file, name);
+        if origin is Origin { @order.[file].require(origin); }
+        return origin;
+    }
+    def origins(module : String, name : String) -> Array[Origin] {
+        file = self.[module];
+        matches = self.lookup().matches(file.index(), name, false);
+        for item in matches { file.require(item); }
+        return matches;
+    }
+    // Limit spelling hints to declarations seen during lookup. Check visibility
+    // with the normal export rules without recording new build dependencies.
+    def suggest(owner : String, names : Suggestions, types : bool) {
+        root = self.[owner];
+        for file in @order {
+            header = file.header();
+            if header is Nil { continue; }
+            self.candidates(root, names, header, types);
+        }
+        for word in @aliases { self.candidate(root, names, word, types); }
+    }
+    def candidates(root : ImportFile, names : Suggestions, header : Header, types : bool) {
+        for word in header.locals() {
+            if header.types().contains(word) == types { self.candidate(root, names, word, types); }
+        }
+    }
+    def candidate(root : ImportFile, names : Suggestions, word : String, types : bool) {
+        score = names.score(word);
+        if score == i32.max() { return; }
+        found = self.lookup().matches(root.index(), word, false);
+        if found.size() == 1 and found.[0].is_type() == types { names.offer(word, score); }
+    }
+    def exported(file : ImportFile, name : String) -> Array[Origin] {
+        return self.lookup().matches(file.index(), name, true);
+    }
+    def members(file : ImportFile, prefix : String, name : String) -> Array[Origin] {
+        found = [] of Origin;
+        for edge in file.edges() {
+            if not edge.namespace() or edge.local_name() != prefix { continue; }
+            for item in self.exported(edge.target(), name) { add_origin(found, item); }
+        }
+        return found;
+    }
+    def qualified(owner : String, prefix : String, name : String, typ : bool) -> Origin? {
+        found = self.members(self.[owner], prefix, name);
+        item = unique_origin(found, "${prefix}.${name}", typ);
+        if item is Origin {
+            self.[owner].require(item);
+            self.check_export(owner, prefix, name, item);
+        }
+        return item;
+    }
+    def check_export(owner : String, prefix : String?, name : String, item : Origin) {
+        file = self.[owner];
+        if file.imports_variants() { PortableImports{self, file}.check(prefix, name, item); }
+    }
+    def visible(owner : String, module : String, name : String) -> bool {
+        file = self.[owner];
+        wanted = Origin{module, name, true};
+        matches = self.lookup().matches(file.index(), name, false);
+        if not matches.contains(wanted) and not self.named_alias(file, wanted) { return false; }
+        file.require(wanted);
+        return true;
+    }
+    def type_aliases(owner : String) -> Array[Origin] {
+        file = self.[owner];
+        aliases = [] of Origin;
+        for module in @order { self.add_aliases(file, module, aliases); }
+        return aliases;
+    }
+    def add_aliases(file : ImportFile, module : ImportFile, aliases : Array[Origin]) {
+        for word in module.header(@reader).aliases() {
+            name = Origin{module.name(), word, true};
+            matches = self.lookup().matches(file.index(), word, false);
+            if matches.contains(name) { aliases.append(name); }
+        }
+    }
+    def named_alias(file : ImportFile, wanted : Origin) -> bool {
+        if self.qualified_alias(file, wanted.name(), wanted) { return true; }
+        for name in @aliases {
+            if self.lookup().matches(file.index(), name, false).contains(wanted) { return true; }
+            if self.qualified_alias(file, name, wanted) { return true; }
+        }
+        return false;
+    }
+    def qualified_alias(file : ImportFile, name : String, wanted : Origin) -> bool {
+        for edge in file.renames() {
+            if not edge.qualified_only() { continue; }
+            if self.exported(edge.target(), name).contains(wanted) { return true; }
+        }
+        return false;
+    }
+}
+
+class PortableImports {
+    @graph : ImportGraph
+    @file : ImportFile
+
+    def init(@graph : ImportGraph, @file : ImportFile) {}
+
+    // A portable declaration may arrive through more than one import.
+    // Only a qualified reference commits the caller to a particular route.
+    def check(prefix : String?, name : String, origin : Origin) {
+        missing : String? = nil;
+        for edge in @file.edges() {
+            word = edge.lookup(prefix, name);
+            if word is Nil { continue; }
+            target = edge.target();
+            if not @graph.exported(target, word).contains(origin) { continue; }
+            if target.variants().is_empty() or target.name() == origin.module() { return; }
+            missing = PortableImports{@graph, target}.missing_export(word, origin);
+            if missing is Nil { return; }
+        }
+        if missing is Nil { return; }
+        if origin.is_type() { err.raise("Type ${name} is not exported in ${missing}."); }
+        err.raise("Function ${name} is not defined as a function in ${missing}.");
+    }
+    def missing_export(name : String, origin : Origin) -> String? {
+        reader = @graph.reader();
+        for path in @file.variants() {
+            header = reader.header(path);
+            if header.hidden().contains(name) { return path; }
+            if not self.forwards(path, name, origin) { return path; }
+        }
+        return nil;
+    }
+    def forwards(path : String, name : String, origin : Origin) -> bool {
+        reader = @graph.reader();
+        hidden = reader.header(path).hidden();
+        for spec in reader.imports(path) {
+            if hidden.contains(spec.path()) { continue; }
+            if hidden.contains("${spec.path()}.${name}") { continue; }
+            if self.exports(spec, name, origin) { return true; }
+        }
+        return false;
+    }
+    def exports(spec : ImportSpec, name : String, origin : Origin) -> bool {
+        for edge in @file.edges() {
+            if not (edge.spec() == spec) { continue; }
+            word = edge.lookup(nil, name);
+            if word is Nil { continue; }
+            if @graph.exported(edge.target(), word).contains(origin) { return true; }
+        }
+        return false;
+    }
+}
+
+// Export directives refer to names in the importing file. Checking a name
+// must not mark its defining module as a required link dependency.
+class Directives {
+    @graph : ImportGraph
+    @file : ImportFile
+    @reader : SyntaxReader
+
+    def init(@graph : ImportGraph, @file : ImportFile, @reader : SyntaxReader) {}
+
+    def check(nodes : Nodes) {
+        locals = @file.header(@graph.reader()).locals();
+        for edge in @file.edges() {
+            if not edge.namespace() { continue; }
+            name = edge.local_name();
+            dot = name.index_of(".");
+            if dot is i32 { name = name.slice_bytes(0, dot).to_string(); }
+            if not locals.contains(name) { continue; }
+            at = ImportLocations{@reader, nodes}.find(edge.spelling(), nil);
+            title = "Local declaration conflicts with imported namespace ${name}.";
+            err.raise(at.source().error(at.start(), at.end(), title));
+        }
+        body = false;
+        for node in nodes {
+            if node is not Tree or node.label() == "import" { continue; }
+            directive = node.label() == "export" or node.label() == "no_export";
+            body = body or not directive;
+            if not directive { continue; }
+            if body { @reader.fail(node, "Exports must follow imports and precede declarations."); }
+            names = @reader.comma_list(node.children().[1], "one_name", "more_names");
+            for item in names { self.check_name(item); }
+        }
+    }
+    def check_name(item : Syntax) {
+        name = qualified_name(@reader, item);
+        if @file.header(@graph.reader()).locals().contains(name) { return; }
+        dot = name.last_index_of(".");
+        count = 0;
+        for edge in @file.edges() {
+            if edge.namespace() and edge.local_name() == name { count = 1; }
+        }
+        if dot is Nil {
+            count = count + @graph.lookup().matches(@file.index(), name, false).size();
+        } else {
+            prefix = name.slice_bytes(0, dot).to_string();
+            member = name.slice_bytes_from(dot + 1).to_string();
+            count = count + @graph.members(@file, prefix, member).size();
+        }
+        if count == 0 { @reader.fail(item, "${name} is not visible here and cannot be exported."); }
+        if count > 1 {
+            title = "${name} is ambiguous and cannot be exported without qualification.";
+            @reader.fail(item, title);
+        }
+    }
+}

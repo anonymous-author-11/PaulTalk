@@ -1,0 +1,53 @@
+import classes.contracts;
+
+// A target's contract is written relative to its own receiver. Expose the
+// same relationships through the wrapper's field, including stored getters.
+class ForwardContract {
+    @view : ClassScope
+    @site : Tree
+
+    def init(@view : ClassScope, @site : Tree)
+    def receiver() -> Tree { return syntax_at(@site, "field_region", [@site.children().[-1]]); }
+
+    def clause(origin : Syntax?, fn : MethodSignature) -> Tree {
+        if origin is Tree { return @view.tree(self.translate(origin), "method_contract"); }
+        if origin is Token and not fn.result().is_value() { return self.getter(origin); }
+        empty = syntax_at(@site, "no_contract", [] of Syntax);
+        return syntax_at(@site, "method_contract", [empty] of Syntax);
+    }
+    def getter(name : Token) -> Tree {
+        token = self.receiver();
+        ret = Token{@view.words().names().identifier(), "ret", token.start(), token.end()};
+        path = self.project(name);
+        tail = syntax_at(@site, "equal_path", [region_token(@view, @site, "=="), path] of Syntax);
+        rule = syntax_at(@site, "equality", [ret, tail] of Syntax);
+        list = syntax_at(@site, "one_relation", [rule] of Syntax);
+        left = region_token(@view, @site, "{");
+        right = region_token(@view, @site, "}");
+        group = syntax_at(@site, "contract_relations", [left, list, right] of Syntax);
+        arrow = region_token(@view, @site, "~>");
+        term = syntax_at(@site, "contract", [arrow, group] of Syntax);
+        return syntax_at(@site, "method_contract", [term] of Syntax);
+    }
+    def project(field : Token) -> Tree {
+        dot = region_token(@view, @site, ".");
+        text = field.text().remove_prefix("@");
+        name = Token{@view.words().names().identifier(), text, @site.start(), @site.end()};
+        return syntax_at(@site, "region_field", [self.receiver(), dot, name] of Syntax);
+    }
+    def translate(node : Syntax) -> Syntax {
+        if node is not Tree { return node; }
+        label = node.label().to_string();
+        if label == "named_region" and @view.spelling(node) == "self" { return self.receiver(); }
+        if label == "virtual_region" {
+            return syntax_at(@site, "region_virtual", [self.receiver(), node.children().[0]]);
+        }
+        if label == "field_region" {
+            name = node.children().[0];
+            if name is Token { return self.project(name); }
+        }
+        parts = Nodes{node.children().size()};
+        for child in node.children() { parts.append(self.translate(child)); }
+        return syntax_at(@site, label, parts);
+    }
+}

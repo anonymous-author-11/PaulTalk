@@ -1,0 +1,5 @@
+import api;
+def inspect(box : Box) -> i32 {
+    copy = box as Base;
+    return copy.inspect();
+} ~> no_alias

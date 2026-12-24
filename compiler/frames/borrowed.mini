@@ -1,0 +1,42 @@
+import calls.site;
+
+class RegionGetter {
+    @owner : String
+    @name : String
+    @offset : i32
+    getters @owner, @name, @offset
+
+    def init(@owner : String, @name : String, @offset : i32) {}
+
+    def load(code : Emitter, ptr : i32) -> i32 {
+        raw = code.load(ptr, receiver_type());
+        out = code.out();
+        view = wrapped_value(code, receiver_view(code, raw, @owner));
+        id = code.next_value();
+        bytes = 8 * (@offset + 1);
+        out << "%v${id} = \"mid.get_region\"(%v${view}) {offset = ${@offset} : i64, ";
+        out << "vtable_bytes = ${bytes} : i32, region_name = \"${@name}\"} ";
+        out << ": (!ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+class BorrowedFrame {
+    @input : i32
+    @getter : RegionGetter
+    @borrows : Array[bool]
+
+    def init(@input : i32, @getter : RegionGetter, @borrows : Array[bool]) {}
+
+    def install(code : Emitter, args : Indexed[i32], dest : Destination) -> i32 {
+        ptr = wrapped_value(code, args.[@input]);
+        backing = region_cell(code, @getter.load(code, ptr));
+        group = output_group(code, dest);
+        cells = RegionTable{code, @borrows.size()};
+        for (i, borrows) in @borrows.enumerate() {
+            if borrows { cells.append(backing); }
+            else { cells.copy(group, i); }
+        }
+        return cells.install();
+    }
+}

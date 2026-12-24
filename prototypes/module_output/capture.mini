@@ -1,0 +1,53 @@
+import frontend;
+import scalar_tables;
+import program_args;
+import lr.codec;
+
+// Retain the exact writes and their bytes. Serialization happens after each module.
+class Writes extends Writer[u8] {
+    @events : Array[i32]
+    @output : Array[u8]
+
+    def init(size : i32) {
+        @events = [];
+        @output = Array{size};
+    }
+
+    def prepare(count : i32) { @events.append(-1 - count); }
+
+    def write(value : u8) {
+        @events.append(0);
+        @output.append(value);
+    }
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        @events.append(count + 1);
+        @output.extend(source, start, count);
+        return count;
+    }
+    def save(directory : Path, name : String, size : i32) {
+        encoded = Encoder{};
+        encoded.number(size);
+        encoded.array(@events);
+        FileSystem.write(directory / "${name}.trace", encoded.data());
+        taking file = File{directory / "${name}.mlir", "wb"} {
+            file.writer().write_from(@output);
+        }
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+reader = FileParser{make_parser(), DeclarationCache{Path{args.[1]}, sources.[0]}};
+frontend = Frontend{reader};
+frontend.open_project(packet((stage / "imports").to_string()));
+jobs = packet(args.[2]);
+i = 0;
+while i < jobs.size() {
+    input = frontend.source(jobs.[i + 1]);
+    size = input.text().byte_length();
+    sink = Writes{size};
+    frontend.compile(input, jobs.[i], jobs.[i + 2] == "--main", sink);
+    sink.save(Path{args.[3]}, jobs.[i], size);
+    i = i + 4;
+}

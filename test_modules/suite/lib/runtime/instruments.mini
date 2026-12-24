@@ -1,0 +1,121 @@
+import runtime.probes, runtime.audit;
+
+// All programs in a run share immutable instrumented runtime sources. Each
+// linked program owns its own counters. The normal build cache keys include
+// the contents of these files.
+class Instruments {
+    @directory : Path
+    @regions : bool
+    @counts : Counters
+    @force_copy : bool
+    @lifetimes : bool
+
+    def init(@directory : Path, @regions : bool, @force_copy : bool, @lifetimes : bool) {
+        @counts = Counters{};
+    }
+    def setup() -> bool {
+        if FileSystem.exists(@directory) { return false; }
+        FileSystem.create_dirs(@directory);
+        taking files = FileSystem.glob(Path{"data_files"}, "*.ll") {
+            copy_files(files, @directory);
+        }
+        return true;
+    } ~> all_alias
+    def install() {
+        if not self.setup() { return; }
+        self.stacks();
+        if @regions { self.regions(); }
+        if not @regions and @lifetimes { self.heap(); }
+        self.registration();
+    } ~> all_alias
+    // Recording each allocation changes LLVM's inlining choices. When measuring
+    // stack copies, count just the two operations which move a stack slice.
+    def count_copies() {
+        if not self.setup() { return; }
+        file = RuntimeFile{@directory / "coro_runtime.ll"};
+        self.copies(file, "stack_save", "saves");
+        self.copies(file, "stack_restore", "restores");
+        if @force_copy { Self.force_copy(file); }
+        file.save();
+        self.registration();
+    } ~> all_alias
+    def registration() {
+        file = RuntimeFile{@directory / "utils.ll"};
+        for name in ["native_alloc", "native_free"] { self.native_call(file, name); }
+        file.insert("startup", "  call i32 @atexit(ptr @finish_tests)\n");
+        if @regions {
+            file.extra().extend(probe_source("runtime_checks"));
+            file.extra().extend(probe_source("audit"));
+        }
+        else { file.extra().extend("declare i32 @atexit(ptr)\n"); }
+        @counts.report(file, @regions);
+        file.save();
+    } ~> all_alias
+    def native_call(file : RuntimeFile, name : String) {
+        amount = "  %present = icmp ne i64 %arg0, 0\n  %amount = zext i1 %present to i64\n";
+        file.insert(name, amount.extend(@counts.increment(name, "%amount")));
+    }
+    def stacks() {
+        file = RuntimeFile{@directory / "coro_runtime.ll"};
+        file.instrument_allocators();
+        file.measurements();
+        self.transfer(file, "job");
+        self.transfer(file, "caller");
+        self.copies(file, "stack_save", "saves");
+        self.copies(file, "stack_restore", "restores");
+        growth = @counts.add(file, "snapshots", "1");
+        file.insert("snapshot", growth);
+        if @force_copy { Self.force_copy(file); }
+        file.save();
+    } ~> all_alias
+    def transfer(file : RuntimeFile, label : String) {
+        saves = @counts.add(file, "${label}_saves", "1");
+        bytes = @counts.add(file, "${label}_saved", "%arg0");
+        file.insert("${label}_save", saves.extend(bytes));
+        restores = @counts.add(file, "${label}_restores", "1");
+        size = @counts.add(file, "${label}_restored", "%arg0");
+        file.insert("${label}_restore", restores.extend(size));
+    }
+    def copies(file : RuntimeFile, site : String, action : String) {
+        count = @counts.add(file, "stack_${action}", "1");
+        bytes = @counts.add(file, "stack_${action}_bytes", "%arg0");
+        file.insert(site, count.extend(bytes));
+    }
+    def Self.force_copy(file : RuntimeFile) {
+        for name in ["park", "overlap", "restore"] { file.alternative(name); }
+    } ~> all_alias
+    def regions() {
+        file = RuntimeFile{@directory / "region_runtime.ll"};
+        file.instrument_allocators();
+        buckets = @counts.add(file, "buckets", "1");
+        bytes = @counts.add(file, "bucket_bytes", "%arg0");
+        file.insert("bucket", buckets.extend(bytes));
+        file.insert("growth", @counts.add(file, "growth", "1"));
+        backups = @counts.add(file, "caller_regions", "1");
+        file.insert("backup", backups);
+        retained = @counts.add(file, "input_refs", "1");
+        file.insert("retain", retained);
+        if @lifetimes { self.borrowing(file); }
+        file.save();
+        moves = RuntimeFile{@directory / "compaction.ll"};
+        change = @counts.add(moves, "compactions", "1");
+        moves.insert("compact", change);
+        moves.save();
+    } ~> all_alias
+    def borrowing(file : RuntimeFile) {
+        probe = "  call void @probe_allocation(ptr %arg0, ptr %arg1, i64 %arg2)\n";
+        file.insert("allocation", probe);
+        fresh = @counts.add(file, "borrow_records", "1");
+        reuse = @counts.add(file, "borrow_reuses", "1");
+        file.insert("borrow", fresh);
+        file.insert("reuse", reuse);
+        file.extra().extend(probe_source("borrow_checks"));
+        file.extra().extend(probe_source("variant"));
+    }
+    def heap() {
+        file = RuntimeFile{@directory / "no_region_runtime.ll"};
+        file.extra().extend(probe_source("heap"));
+        file.extra().extend(probe_source("variant"));
+        file.save();
+    } ~> all_alias
+}

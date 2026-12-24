@@ -1,0 +1,93 @@
+import file_system, file_system.transfer, io, program_args, queue_scheduler;
+
+class Source extends Iterator[u8] {
+    @writer : Writer[u8]
+    @pause : bool
+    @index : i32
+    getter @index
+
+    def init(@writer : Writer[u8], @pause : bool) { @index = 0; }
+
+    def next() -> u8? {
+        if @index == 3 { return nil; }
+        if @index == 1 {
+            if @pause { sched.yield(); }
+            else { @writer.write('X' as u8); }
+        }
+        value = (97 + @index) as u8;
+        @index = @index + 1;
+        return value;
+    }
+}
+
+class ShortFile extends File {
+    def accepted(source : Buffer[u8], count : i32) -> i32 {
+        if count > 1 { return 1; }
+        return count;
+    } ~> no_alias
+
+    def write(offset : i64, source : Buffer[u8], count : i32) -> i32 {
+        self.ensure_open();
+        count = self.accepted(source, count);
+        if count == 0 { return 0; }
+        taking transfer = FileTransfer{@control, offset, source, count} {
+            transfer.await();
+            return transfer.count();
+        }
+    }
+}
+
+class StalledFile extends ShortFile {
+    def accepted(source : Buffer[u8], count : i32) -> i32 {
+        if source.[0] != ('a' as u8) { return 0; }
+        return 1;
+    }
+}
+
+name = ProgramArgs{}.[0];
+taking file = File{name, "wb+"} {
+    writer = file.writer();
+    writer.write(65);
+    writer.write(66);
+    IO.print(writer.cursor());
+    overwriter = file.writer(1);
+    overwriter.write(67);
+    IO.print(overwriter.cursor());
+    IO.print(file.read());
+    for byte in file { IO.print(byte); }
+}
+
+for pause in [false, true] {
+    taking file = ShortFile{name, "wb+"} {
+        writer = file.writer();
+        taking queue = QueueScheduler{} {
+            begin IO.print(writer.write_from(Source{writer, pause})) with sched queue;
+            if pause { writer.write('X' as u8); }
+            queue.run();
+        }
+        IO.print(file.read());
+        IO.print(writer.cursor());
+    }
+}
+
+taking file = ShortFile{name, "wb+"} {
+    writer = file.writer();
+    source = Source{writer, false};
+    IO.print(writer.write_from(source, 0) == 0 and source.index() == 0);
+    IO.print(writer.write_from(source, 1) == 1 and source.index() == 1);
+    IO.print(file.read());
+}
+
+taking file = StalledFile{name, "wb+"} {
+    writer = file.writer();
+    begin {
+        writer.write(65);
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is FSErr); };
+    IO.print(writer.cursor() == 0);
+    begin {
+        writer.write_from("abc".bytes());
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is FSErr); };
+    IO.print(writer.cursor() == 1 and file.read() == "a");
+}

@@ -1,0 +1,34 @@
+import string;
+
+extern def borrow_variant() -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Reader {
+
+    abstract def read(value : Text) -> i32 ~> no_alias
+
+}
+
+class Probe extends Reader {
+
+    def init()
+
+    def read(value : Text) -> i32 {
+        if value is String { value.reserve(1048576); }
+        check_regions(1);
+        return value.byte_at(borrow_variant()) as i32;
+    }
+}
+
+class Client {
+
+    def init()
+
+    def run(probe : Probe) -> i32 {
+        byte = probe.read("A");
+        check_regions(2);
+        return byte;
+    }
+}
+
+print(Client{}.run(Probe{}));

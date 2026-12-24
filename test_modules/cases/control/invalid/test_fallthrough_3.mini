@@ -1,0 +1,1 @@
+def f(ok : bool) -> i32 { while ok { return 1; } }

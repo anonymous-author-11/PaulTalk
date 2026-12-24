@@ -1,0 +1,79 @@
+import keyed.keyed;
+
+class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
+
+    // Makes regions more precise
+    regions { $elems holds ($keys, $values) }
+
+    abstract def remove(key : K) -> V? ~> { ret holds $values }
+
+    def insert(key : K, value : V) {
+        self.put(key, value);
+    } ~> { $values holds value, $keys holds key }
+
+    def keys() -> Collection[K] {
+        return self.map((pair : Pair[K, V]) => { pair.first(); });
+    } ~> { ret$elems == $keys, ret holds self }
+
+    def values() -> Collection[V] {
+        return self.map((pair : Pair[K, V]) => { pair.second(); });
+    } ~> { ret$elems == $values, ret holds self }
+
+    def clear() {
+        for key in self.keys() { self.remove(key); }
+    }
+
+    def contains(pair : Pair[K, V], eq : (Pair[K, V], Pair[K, V]) -> bool) -> bool {
+        key = pair.first();
+        value = self.get(key);
+        if value is Nil { return false; }
+        return eq.call(pair, Pair{key, value});
+    } ~> no_alias
+
+    def get_or(key : K, fallback : V) -> V {
+        value = self.get(key);
+        if value is V { return value; }
+        return fallback;
+    }
+
+    def get_or_insert(key : K, fallback : V) -> V {
+        value = self.get(key);
+        if value is V { return value; }
+        self.insert(key, fallback);
+        return fallback;
+    }
+
+    def get_or_insert_with(key : K, fallback_fn : (K) -> V) -> V {
+        value = self.get(key);
+        if value is V { return value; }
+        fallback = fallback_fn.call(key);
+        self.insert(key, fallback);
+        return fallback;
+    }
+
+    def remove_or(key : K, fallback : V) -> V {
+        value = self.remove(key);
+        if value is V { return value; }
+        return fallback;
+    }
+
+    def update(key : K, f : (V) -> V) -> bool {
+        value = self.get(key);
+        if value is Nil { return false; }
+        self.insert(key, f.call(value));
+        return true;
+    }
+
+    def update_or_insert(key : K, update_fn : (V) -> V, fallback_fn : (K) -> V) -> V {
+        value = self.get(key);
+        if value is V {
+            updated = update_fn.call(value);
+            self.insert(key, updated);
+            return updated;
+        }
+        fallback = fallback_fn.call(key);
+        self.insert(key, fallback);
+        return fallback;
+    }
+
+}

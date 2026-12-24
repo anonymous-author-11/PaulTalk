@@ -1,0 +1,51 @@
+import spellings;
+import array;
+
+// The head and next indices link all facts for one spelling, newest first.
+alias Fact = Tuple[i32, u8, i32];
+
+class NameBindings {
+    @names : Spellings
+    @heads : Array[i32]
+    @facts : Array[Fact]
+    @selected : i32
+    @flags : Buffer[u8]
+    getter @flags
+
+    def init(files : i32) {
+        @names = Spellings{};
+        @heads = Array{256};
+        @facts = Array{256};
+        @flags = Buffer.new(files);
+        @selected = -1;
+    }
+    def number(name : String) -> i32 {
+        id = @names.intern(name);
+        if id == @heads.size() { @heads.append(-1); }
+        return id;
+    } ~> no_alias
+    def record(name : String, file : i32, flag : u8) {
+        id = self.number(name);
+        previous = @heads.get_unchecked(id);
+        index = @facts.size();
+        @facts.append((file, flag, previous));
+        @heads.put_unchecked(id, index);
+        if @selected == id { @flags.[file] = @flags.[file] bit_or flag; }
+    } ~> no_alias
+    def select(id : i32) {
+        if id == @selected { return; }
+        if @selected >= 0 { self.apply(@selected, false); }
+        self.apply(id, true);
+        @selected = id;
+    }
+    def apply(id : i32, selected : Bool) {
+        pos = @heads.get_unchecked(id);
+        (facts, flags) = (@facts, @flags);
+        while pos >= 0 {
+            (file, flag, next) = facts.get_unchecked(pos);
+            if selected { flags.[file] = flags.[file] bit_or flag; }
+            else { flags.[file] = 0; }
+            pos = next;
+        }
+    }
+}

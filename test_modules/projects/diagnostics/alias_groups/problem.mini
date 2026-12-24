@@ -1,0 +1,16 @@
+class Item {}
+class Box {
+    @first : Item
+    @last : Item
+
+    def init(@first : Item, @last : Item) {}
+
+}
+
+def touch(box : Box) {} ~> all_alias
+def together(a : Box, b : Box) {} ~> all_alias
+def partial(value : Box) { touch(value); } ~> { value == value.first }
+
+def separate(left : Box, right : Box) {
+    together(left, right);
+} ~> { all_alias(left), all_alias(right) }

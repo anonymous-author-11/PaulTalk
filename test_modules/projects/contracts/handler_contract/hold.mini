@@ -1,0 +1,20 @@
+class Holder {
+
+    abstract def pause(next : Coro) uses() ~> { self holds next }
+
+}
+
+def direct() uses (hold : Holder) { hold.pause(); } ~> no_alias
+def forward() uses (hold : Holder) { direct(); } ~> no_alias
+
+class Client {
+
+    def run() uses (hold : Holder) { forward(); } ~> no_alias
+
+}
+def invoke(fn : () uses (hold : Holder) ~> no_alias) uses (hold : Holder) {
+    fn.call();
+} ~> no_alias
+def literal() uses (hold : Holder) {
+    invoke(() uses (hold : Holder) => { hold.pause(); });
+} ~> no_alias

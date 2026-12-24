@@ -1,0 +1,58 @@
+import runner.document, file_system, swiss;
+
+class EventLog {
+    @events : Array[SwissMap[String, String]]
+
+    def init(@events : Array[SwissMap[String, String]])
+
+    def Self.read(folder : Path) -> Self {
+        events = [] of SwissMap[String, String];
+        text = FileSystem.read_text(folder / "events.jsonl");
+        for line in text.lines() {
+            if not line.ends_with("}") and line.end_exclusive() == text.byte_length() { break; }
+            if not line.ends_with("}") { err.raise("Incomplete record in ${folder}."); }
+            doc = Document{line};
+            events.append(doc.fields());
+            doc.finish();
+        }
+        return Self{events};
+    }
+    // A run can end before its first child returns. Keep every planned or
+    // started test pending until a successful finish or a deliberate skip.
+    def failures() -> Array[String] {
+        names = SwissSet[String]{};
+        started = false;
+        complete = false;
+        for row in @events {
+            event = row.["event"];
+            if event == "run" { started = true; }
+            if event == "summary" { complete = true; }
+            if not row.has_key("test") { continue; }
+            name = row.["test"];
+            if event == "plan" or event == "start" or event == "failure" { names.put(name); }
+            if event != "finish" { continue; }
+            outcome = row.["outcome"];
+            if outcome == "failure" or outcome == "error" { names.put(name); }
+            else { names.remove(name); }
+        }
+        if not started { err.raise("Missing run in events.jsonl."); }
+        if not complete and names.is_empty() {
+            err.raise("Interrupted run without a recorded selection.");
+        }
+        return names into Array;
+    }
+    def field(event : String, test : String, field : String) -> String {
+        for row in @events {
+            if row.["event"] != event { continue; }
+            if not test.is_empty() and row.["test"] != "CompilerTests.test_${test}" { continue; }
+            return row.[field];
+        }
+        err.raise("Missing ${event} event for ${test}.");
+    }
+
+    def outcome(name : String) -> String { return self.field("finish", name, "outcome"); }
+
+    def sequence() -> String {
+        return ",".join(@events.map((row : SwissMap[String, String]) => { row.["event"]; }));
+    }
+}

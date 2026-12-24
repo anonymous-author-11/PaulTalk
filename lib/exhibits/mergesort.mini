@@ -102,7 +102,7 @@ def merge_optimized(arr : IntArray, left : i32, mid : i32, right : i32, temp : B
 
 def mergesort_optimized(arr : IntArray) {
     n = arr.length();
-    temp = Buffer[i32].new(n);
+    temp = Buffer[i32]{n};
     
     width = 1;
     while width < n {

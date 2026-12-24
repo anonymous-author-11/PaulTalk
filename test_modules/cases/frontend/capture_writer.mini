@@ -1,0 +1,6 @@
+import text.output;
+
+def mark(output : TextWriter) -> i32 {
+    output << "x";
+    return 1;
+}

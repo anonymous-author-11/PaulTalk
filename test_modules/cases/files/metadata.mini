@@ -1,0 +1,48 @@
+import std;
+
+args = ProgramArgs{};
+name = args.[0];
+directory = args.[1];
+invalid = args.[2];
+link = args.[3];
+
+IO.print("file");
+info = FileSystem.info(name);
+IO.print(info.entry() is FileEntry and info.byte_length() == 3);
+IO.print(info.entry().path().to_string() == name);
+IO.print(info.modified().seconds());
+IO.print(info.modified().nanoseconds());
+IO.print(FileSystem.info(directory).entry() is DirEntry);
+
+IO.print("snapshot");
+FileSystem.write(name, "longer");
+updated = FileSystem.info(Path{name});
+IO.print(updated.byte_length() == 6 and info.byte_length() == 3);
+IO.print(updated.modified() != info.modified());
+listed = FileSystem.entry(name);
+FileSystem.remove(name);
+IO.print(info.byte_length() == 3 and listed is FileEntry);
+IO.print(FileSystem.get_entry(name) is Nil and FileSystem.get_info(name) is Nil);
+begin FileSystem.entry(name) with err (e : Exception) => { IO.print(e is FSErr); };
+begin FileSystem.info(name) with err (e : Exception) => { IO.print(e is FSErr); };
+begin FileSystem.get_entry(invalid) with err (e : Exception) => { IO.print(e is FSErr); };
+begin FileSystem.get_info(invalid) with err (e : Exception) => { IO.print(e is FSErr); };
+
+IO.print("time");
+before = Timestamp{-1, 999_999_999};
+epoch = Timestamp{0, 0};
+same = Timestamp{0, 0};
+IO.print(before < epoch and epoch > before);
+IO.print(epoch == same and before != same);
+IO.print(epoch <= same and epoch >= same);
+begin Timestamp{0, -1} with err (e : Exception) => { IO.print(e is TimeErr); };
+begin Timestamp{0, 1_000_000_000} with err (e : Exception) => { IO.print(e is TimeErr); };
+
+if link != "" {
+    IO.print("link");
+    IO.print(FileSystem.entry(link) is LinkEntry);
+    linked = FileSystem.info(link);
+    IO.print(linked.entry() is LinkEntry);
+    IO.print(linked.modified().seconds());
+    IO.print(linked.modified().nanoseconds());
+}

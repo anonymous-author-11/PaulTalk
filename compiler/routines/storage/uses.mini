@@ -1,0 +1,177 @@
+import routines.contracts.retention, routines.storage.references, ir.loop.LoopTarget;
+
+// Ask about operations on a single binding. A use as a receiver and a
+// second use in the same call's arguments impose independent obligations.
+class LocalUses {
+    @module : ModuleReader
+    @type : NamedType
+    @uses : Reads
+    @calls : CallSites?
+
+    def init(@module : ModuleReader, @type : NamedType, @uses : Reads, @calls : CallSites?) {}
+
+    def confined(scope : Syntax, handler : bool) -> bool {
+        for use in @uses {
+            if not use.inside(scope) or use is Definition { continue; }
+            if handler and use is InstalledLocal { continue; }
+            if use is not ReceiverRead { return false; }
+            if not self.local_call(use, not use.discarded(), true) { return false; }
+        }
+        return true;
+    }
+    def captured(site : Syntax) -> bool {
+        for use in @uses {
+            if use is Definition or use is TestedLocal { continue; }
+            if use is RecordInput and use.captured_by(site) { continue; }
+            if use is ReceiverRead and self.local_call(use, true, true) { continue; }
+            return false;
+        }
+        return true;
+    }
+    // A fresh receiver may move into the handler that retains it. Check
+    // every other use before replacing a default input destination.
+    def kept_by(handler : String) -> bool {
+        for use in @uses {
+            if use is Definition or use is TestedLocal { continue; }
+            if use is InstalledLocal { continue; }
+            if use is InputRead and self.sent_to(use, handler) { continue; }
+            if use is not ReceiverRead { return false; }
+            if self.local_call(use, not use.discarded(), false) { continue; }
+            methods = self.methods(use);
+            if methods is Nil { return false; }
+            target = retaining_handler(@module, methods);
+            if target is Nil or target != handler { return false; }
+        }
+        return true;
+    }
+    def sent_to(use : InputRead, handler : String) -> bool {
+        call = use.call().children();
+        member = @module.inner(call.[0]);
+        if member is not Tree or member.label() != "member" { return false; }
+        target = @module.inner(member.children().[0]);
+        if target is not Token or target.text() != handler { return false; }
+        return @module.argument_nodes(call.[2]).size() == 1;
+    }
+    def isolated(site : Token, loop : LoopTarget) -> bool {
+        for use in @uses {
+            if not loop.contains(use.token().start()) { continue; }
+            if use is Definition or use is TestedLocal or use.inside(site) { continue; }
+            if use is not ReceiverRead { return false; }
+            if not @module.argument_nodes(use.arguments()).is_empty() { return false; }
+            group = self.methods(use);
+            if group is Nil { return false; }
+            for method in group { if not method.result().is_value() { return false; } }
+        }
+        return true;
+    }
+    def publishable(site : Syntax) -> bool {
+        if self.published(site, nil) { return true; }
+        for use in @uses {
+            if use is not Definition { continue; }
+            stmt = use.next();
+            if stmt is not Tree { continue; }
+            if stmt.label() != "expression_statement" and stmt.label() != "assignment" { continue; }
+            if stmt.start() > site.start() or stmt.end() < site.end() { continue; }
+            return self.published(site, stmt);
+        }
+        return false;
+    }
+    def published(site : Syntax, scope : Syntax?) -> bool {
+        for use in @uses {
+            if scope is Syntax and not use.inside(scope) { continue; }
+            if use is Definition or use.inside(site) { continue; }
+            if use is InputRead and self.borrowed(use) { continue; }
+            if use is not ReceiverRead { return false; }
+            if use.discarded() and self.mutates_only(use) { continue; }
+            if not self.local_call(use, true, false) { return false; }
+        }
+        return true;
+    }
+    def borrowed(use : InputRead) -> bool {
+        calls = @calls;
+        if calls is Nil { return false; }
+        call = use.call();
+        head = @module.inner(call.children().[0]);
+        if head is Token { return calls.at(call).callee() is AliasFreeFunction; }
+        if head is not Tree or head.label() != "member" { return false; }
+        chosen = calls.get(call.children().[2], @module.name(head.children().[2]));
+        return chosen is ResolvedCall and self.borrows_input(chosen, use.index());
+    }
+    def borrows_input(call : ResolvedCall, i : i32) -> bool {
+        for fn in call.contracts(@module) {
+            node = fn.source();
+            if node is not Tree { return false; }
+            clause = MethodDecl{node}.regions(@module);
+            if clause.independent() { continue; }
+            rules = clause.rules();
+            if rules is Nil { return false; }
+            name = fn.params().[i].name();
+            for rule in rules { if rule.involves(name) { return false; } }
+        }
+        return true;
+    }
+    def methods(use : ReceiverRead) -> Signatures? {
+        calls = @calls;
+        if calls is CallSites {
+            selected = calls.get(use.arguments(), use.name());
+            if selected is ResolvedCall { return selected.methods(); }
+        }
+        // A later use can constrain placement before it has been resolved.
+        // In that case every candidate in the declared family must qualify.
+        n = @module.argument_nodes(use.arguments()).size();
+        layout = @module.selectors(@type);
+        if not layout.has(use.name(), n) { return nil; }
+        return MemberLookup{@module, @type}.group(layout, use.name(), n);
+    }
+    def mutates_only(use : ReceiverRead) -> bool {
+        methods = self.methods(use);
+        if methods is Nil { return false; }
+        for fn in contracts(@module, methods) {
+            if not only_returns_receiver(@module, @type, fn) { return false; }
+        }
+        return true;
+    }
+    def local_call(use : ReceiverRead, scalar : bool, may_store : bool) -> bool {
+        group = self.methods(use);
+        if group is Nil { return false; }
+        for method in contracts(@module, group) {
+            if scalar and not method.result().is_value() { return false; }
+            source = method.source();
+            if source is Token and method.params().is_empty() { continue; }
+            if source is not Tree { return false; }
+            method_decl = MethodDecl{source};
+            decl = method_decl.regions(@module);
+            if decl.omitted() and inherited_independence(@module, method, method_decl) { continue; }
+            if decl.independent() { continue; }
+            scalars = method.params().all((p : Variable) => { p.typ().is_value(); });
+            if decl.omitted() and scalars { continue; }
+            rules = decl.rules();
+            if rules is Nil { return false; }
+            if not may_store or not self.borrows_only(rules) { return false; }
+        }
+        return true;
+    }
+    def borrows_only(rules : RegionRules) -> bool {
+        for edge in rules {
+            if edge is not Retention or not receiver_path(edge.left()) { return false; }
+        }
+        return true;
+    }
+}
+
+def only_returns_receiver(module : ModuleReader, typ : NamedType, fn : MemberSignature) -> bool {
+    source = fn.source();
+    if source is not Tree { return false; }
+    rules = MethodDecl{source}.regions(module).rules();
+    if rules is Nil { return false; }
+    use = RegionUse{module, typ, fn.params(), fn.result()};
+    tied = false;
+    for rule in rules {
+        if not use.active(rule) { continue; }
+        if rule is not Equality { return false; }
+        root = rule.other("ret");
+        if root is not String or root != "self" { return false; }
+        tied = true;
+    }
+    return tied;
+}

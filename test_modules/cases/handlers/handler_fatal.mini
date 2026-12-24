@@ -1,0 +1,9 @@
+import io;
+
+class Error extends Exception {
+
+    def report() { IO.print("fatal"); }
+
+}
+err.raise(Error{});
+IO.print("unreachable");

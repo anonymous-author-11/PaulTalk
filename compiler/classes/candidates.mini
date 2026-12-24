@@ -1,0 +1,72 @@
+import classes.member_signature;
+
+alias MemberDeclarations = Array[Pair[ClassScope, Array[Tree]]];
+
+// Keep the written types before override checking adapts callback parameters.
+class DeclaredMethods {
+    @entries : Map[i32, MemberSignature]
+    @scope : ClassScope?
+    getter @entries
+
+    def init() { @entries = SwissMap{}; }
+
+    def remember(nodes : Array[Syntax], methods : Array[Signature]) {
+        // A scalar overload can combine several declarations into one entry.
+        // Read those declarations individually on demand.
+        if nodes.size() != methods.size() { return; }
+        for (i, node) in nodes.enumerate() {
+            if node is not Tree or MethodDecl{node}.generic() { continue; }
+            method = methods.[i];
+            params = method.params().copy();
+            erased = Array[bool]{params.size()};
+            for p in params { erased.append(p.typ().region_type() is ClassParameter); }
+            result = method.result();
+            sig = MemberSignature{node, params, result, erased};
+            sig.require(method.handlers());
+            if result.region_type() is ClassParameter { sig.erase_result(); }
+            @entries.[node.end()] = sig;
+        }
+    }
+    def scope(view : ClassScope) -> ClassScope {
+        saved = @scope;
+        if saved is not Nil { return saved; }
+        if view.typ() is not AppliedType { return view; }
+        cls = view.node();
+        open = ClassScope{view.module(), cls, generic_class(view, cls, view.typ())};
+        @scope = open;
+        return open;
+    }
+}
+
+// All declarations at one selector, in the receiver's inheritance order.
+class CandidateGroup {
+    @declarations : MemberDeclarations
+    @named : Signatures?
+    @dynamic : Signatures?
+    @contextual : bool
+    getter @declarations
+
+    def init() {
+        @declarations = [];
+        @contextual = false;
+    }
+    def add(view : ClassScope, nodes : Array[Tree]) {
+        @declarations.append(Pair{view, nodes});
+        for node in nodes {
+            if node.label() != "method" { continue; }
+            bounds = node.children().[11];
+            if MethodDecl{node}.generic() { @contextual = true; }
+            if bounds is Tree and bounds.label() == "no_bounds" { continue; }
+            if ParameterSearch{}.present(view.typ()) { @contextual = true; }
+        }
+    }
+    def get(owner : NamedType) -> Signatures? {
+        if owner is ReceiverType { return @dynamic; }
+        return @named;
+    }
+    def save(owner : NamedType, methods : Signatures) {
+        if @contextual { return; }
+        if owner is ReceiverType { @dynamic = methods; }
+        else { @named = methods; }
+    }
+}

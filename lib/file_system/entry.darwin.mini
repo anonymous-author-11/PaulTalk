@@ -1,41 +1,55 @@
-import error;
-import path;
-import info;
-import span;
+import error, path, info, span, posix_info;
 
-no_export error, path, info, span;
-no_export lstat, ptalk_errno;
+no_export error, path, info, span, posix_info;
+no_export ptalk_lstat, ptalk_errno, Stat;
 
-extern def lstat(path : Buffer[i8], status : Buffer[u16]) -> i32 ~> no_alias
-extern def ptalk_errno() -> i32 ~> no_alias
+// 64-bit-inode stat: header, four timespec pairs, size/blocks, flags and reserved fields.
+alias Stat = Tuple[
+    i32, u16, u16, u64, u32, u32, i32,
+    i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, u32, u32, i32, i64, i64
+];
 
-def query_path(path : Path) -> PathInfo? {
+extern def ptalk_lstat(path : Buffer[u8], status : Buffer[Stat]) -> i32
+extern def ptalk_errno() -> i32
+
+def query_entry(path : Path) -> Entry? {
     text = path.to_string();
-    status = Buffer[u16].new(72);
-    result = lstat(text.c_string(), status);
-    if result != 0 {
-        code = ptalk_errno();
-        if code == 2 or code == 20 { return nil; }
-        yield(FileSystemError.native("inspect", text, code));
-    }
-    mode = status.[2] bit_and (0xF000 as u16);
-    if mode == (0x8000 as u16) { return FileInfo{path}; }
-    if mode == (0x4000 as u16) { return DirectoryInfo{path}; }
-    if mode == (0xA000 as u16) { return LinkInfo{path}; }
-    return OtherInfo{path};
+    status = Buffer[Stat]{1};
+    result = ptalk_lstat(text.c_string(), status);
+    code = ptalk_errno();
+    if not stat_ok(path, result, code) { return nil; }
+    return entry_from_type(path, (status.[0].[1] >> 12) as u8);
 } ~> { ret.path == path }
 
-def entry_name(data : Buffer[i8]) -> String {
-    low = (data.[18] as i32) bit_and 0xFF;
-    high = ((data.[19] as i32) bit_and 0xFF) << 8;
+def query_info(path : Path) -> PathInfo? {
+    status = Buffer[Stat]{1};
+    result = ptalk_lstat(path.to_string().c_string(), status);
+    code = ptalk_errno();
+    if not stat_ok(path, result, code) { return nil; }
+    data = status.[0];
+    entry = entry_from_type(path, (data.[1] >> 12) as u8);
+    modified = Timestamp{data.[9], data.[10] as i32};
+    return PathInfo{entry, data.[15], modified};
+} ~> { ret.entry.path == path }
+
+def entry_name(data : Buffer[u8]) -> String {
+    low = data.[18] as i32;
+    high = (data.[19] as i32) << 8;
     return String.from_bytes(Span{data, low bit_or high, 21});
 } ~> no_alias
 
-def entry_info(path : Path, data : Buffer[i8]) -> PathInfo? {
+def dot_entry(data : Buffer[u8]) -> bool {
+    if data.[21] != 46 { return false; }
+    return data.[22] == 0 or (data.[22] == 46 and data.[23] == 0);
+} ~> no_alias
+
+def directory_item(data : Buffer[u8]) -> DirItem {
     typ = data.[20];
-    if typ == (8 as i8) { return FileInfo{path}; }
-    if typ == (4 as i8) { return DirectoryInfo{path}; }
-    if typ == (10 as i8) { return LinkInfo{path}; }
-    if typ == (0 as i8) { return query_path(path); }
-    return OtherInfo{path};
+    return DirItem{entry_name(data), typ == 8, typ == 4};
+} ~> no_alias
+
+def entry_info(path : Path, data : Buffer[u8]) -> Entry? {
+    typ = data.[20];
+    if typ == 0 { return query_entry(path); }
+    return entry_from_type(path, typ);
 } ~> { ret.path == path }

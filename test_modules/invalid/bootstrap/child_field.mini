@@ -1,0 +1,15 @@
+class Base {
+    @width : i32
+
+    def init(@width : i32)
+
+}
+
+class Child extends Base {
+    @item : Base
+
+    def init(@item : Base) { @width = 0; }
+
+}
+
+def incomplete(n : i32) -> Child { return Child{n}; }

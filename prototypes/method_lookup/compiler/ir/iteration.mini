@@ -1,0 +1,171 @@
+import loop;
+import frames.cells;
+import declarations.signature;
+
+class ControlScope {
+    @outer : ControlScope?
+
+    def init(@outer : ControlScope?) {}
+
+    def close(code : Emitter) {
+        self.finish(code);
+        outer = @outer;
+        if outer is ControlScope { outer.close(code); }
+    }
+
+    def finish(code : Emitter) {}
+
+    def protects(slot : i32) -> Bool {
+        parent = @outer;
+        return parent is ControlScope and parent.protects(slot);
+    }
+    def jump(restart : Bool) -> Statement? {
+        outer = @outer;
+        if outer is Nil { return nil; }
+        jump = outer.jump(restart);
+        if jump is Statement { return ScopeJump{self, jump}; }
+        return nil;
+    }
+}
+
+class ScopeJump extends Statement {
+    @scope : ControlScope
+    @jump : Statement
+
+    def init(@scope : ControlScope, @jump : Statement) {}
+
+    def emit(code : Emitter) -> Bool {
+        @scope.finish(code);
+        return @jump.emit(code);
+    }
+}
+
+class LoopScope extends ControlScope {
+    @target : LoopTarget
+    getter @target
+
+    def init(@target : LoopTarget, @outer : ControlScope?) {}
+
+    def jump(restart : Bool) -> Statement? {
+        if restart { return @target.restart(); }
+        return @target.exit();
+    }
+}
+
+class LeavingValue extends Expr {
+    @value : Expr
+    @scope : ControlScope
+
+    def init(@value : Expr, @scope : ControlScope) {}
+    def width() -> i32 { return @value.width(); }
+    def typ() -> ValueType { return @value.typ(); }
+
+    def emit(code : Emitter) -> i32 {
+        raw = @value.emit(code);
+        @scope.close(code);
+        return raw;
+    }
+}
+
+class ScopedReturn extends Statement {
+    @scope : ControlScope
+    @value : Expr?
+
+    def init(@scope : ControlScope, @value : Expr?) {}
+
+    def emit(code : Emitter) -> Bool {
+        value = @value;
+        if value is Expr { return Exit{LeavingValue{value, @scope}}.emit(code); }
+        @scope.close(code);
+        return Exit{nil}.emit(code);
+    }
+}
+
+class LoopStorage extends TrackedRegion {
+    @start : i32
+    getter @start
+
+    def init(@start : i32, @parent : Destination?) {
+        @cell = 0;
+        @spec = 0;
+    }
+
+    def same_root(other : Destination) -> Bool {
+        return other is LoopStorage and other.start() == @start;
+    }
+}
+
+class ForScope extends LoopScope {
+    @first : i32
+    @storage : LoopStorage
+    @allocates : Bool
+    getter @storage
+    setter @allocates
+
+    def init(@target : LoopTarget, @outer : ControlScope?, @first : i32, parent : Destination?) {
+        @storage = LoopStorage{@target.id(), parent};
+        @allocates = false;
+    }
+
+    def protects(slot : i32) -> Bool { return slot < @first; }
+
+
+    def enter(code : Emitter) {
+        spec = borrow_spec(code);
+        if @allocates { @storage.allocate(code, spec); }
+        else { @storage.enter(code, spec); }
+    }
+    def finish(code : Emitter) {
+        @storage.release(code);
+    }
+}
+
+class NextItem {
+    @next : Expr
+    @item : Variable
+
+    def init(@next : Expr, @item : Variable) {}
+
+    def advance(code : Emitter, target : LoopTarget) {
+        out = code.out();
+        value = @next.emit(code);
+        abi = @next.typ().ir_type();
+        ptr = code.next_value();
+        out << "%v${ptr} = \"mid.wrap\"(%v${value}) : (${abi}) -> !ptr\n";
+        empty = nil_value(code, ptr);
+        out << "cf.cond_br %v${empty}, ^${target.end()}, ^${target.body()}\n^${target.body()}:\n";
+        self.bind(code, ptr, value);
+    }
+    def bind(code : Emitter, ptr : i32, value : i32) {
+        typ = @item.typ();
+        storage = @next.typ();
+        if typ.ir_type() != storage.ir_type() {
+            if typ.width() > 0 { value = numeric_member(code, value, storage, typ); }
+            else { value = reference_payload(code, ptr, storage, typ); }
+        }
+        code.store_local(@item.slot(), value, typ.ir_type());
+    }
+}
+
+class Iteration extends Statement {
+    @loop : ForScope
+    @start : Assignment
+    @step : NextItem
+    @body : Array[Statement]
+
+    def init(@loop : ForScope, @start : Assignment, @step : NextItem, @body : Array[Statement]) {}
+
+    def emit(code : Emitter) -> Bool {
+        @loop.enter(code);
+        @start.emit(code);
+        out = code.out();
+        target = @loop.target();
+        head = target.head();
+        out << "cf.br ^${head}\n^${head}:\n";
+        @step.advance(code, target);
+        if not emit_block(code, @body) { out << "cf.br ^${head}\n"; }
+        out << "^${target.end()}:\n";
+        @loop.finish(code);
+        return false;
+    }
+}

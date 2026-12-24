@@ -1,0 +1,731 @@
+import ir.expression, frames.results.return_frame, handlers.frame, types.tuples;
+import classes.descriptor, syntax.relations, ir.method_symbols;
+import lr.parser.{Syntax, Tree};
+import array, types.union_type.scalar_result;
+
+alias Locals = Array[Variable];
+
+def field_spelling(name : String) -> TextView {
+    return name.remove_prefix("@");
+} ~> { ret holds name, ret$bytes == name$bytes }
+
+class Variable extends Expr {
+    @name : String
+    @slot : i32
+    @typ : ValueType
+    
+    getters @name, @slot, @typ
+
+    def init(@name : String, @slot : i32, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+    def abi_name() -> String { return @typ.name(); }
+    def binding() -> Variable { return self; }
+    def region_path() -> String? { return @name; }
+    def trace(inputs : ValueSources) { inputs.borrow(@slot); }
+
+    def emit(code : Emitter) -> i32 {
+        return code.load_local(@slot, @typ.ir_type());
+    }
+}
+
+class NarrowedLocal extends Variable {
+    @storage : Variable
+    @source : Variable
+
+    def init(@source : Variable, @typ : ValueType, @storage : Variable) {
+        (@name, @slot) = (@source.name(), @source.slot());
+    } ~> { @name == @source.name }
+
+    def region_path() -> String? { return @source.region_path(); }
+    def binding() -> Variable { return @source.binding(); }
+    def retained_path() -> String? { return @source.retained_path(); }
+
+    def emit(code : Emitter) -> i32 {
+        storage = @storage.typ();
+        raw = code.load_local(@slot, storage.ir_type());
+        if @typ.ir_type() == storage.ir_type() { return raw; }
+        if @typ.width() > 0 { return numeric_member(code, raw, storage, @typ); }
+        ptr = code.next_value();
+        code.out() << "%v${ptr} = \"mid.wrap\"(%v${raw}) : (${storage.ir_type()}) -> !ptr\n";
+        return reference_payload(code, ptr, storage, @typ);
+    }
+}
+
+def reference_payload(code : Emitter, ptr : i32, from : ValueType, to : ValueType) -> i32 {
+    out = code.out();
+    if to is NilType {
+        id = code.next_value();
+        out << "%v${id} = llvm.mlir.zero : ${to.ir_type()}\n";
+        return id;
+    }
+    if to is NamedType {
+        out.set_offset("%v${ptr}", to.symbol());
+    } else { if to is not CoroType {
+        source = ptr;
+        ptr = code.next_value();
+        op = "mid.narrow";
+        if to is UnionType { op = "mid.reunionize"; }
+        out << "%v${ptr} = \"${op}\"(%v${source}) {from_typ = ${from.ir_type()}, ";
+        out << "to_typ = ${to.ir_type()}, from_typ_name = \"union_typ\", ";
+        out << "to_typ_name = \"${to.symbol()}\"} : (!ptr) -> !ptr\n";
+    } }
+    return code.load(ptr, to.ir_type());
+}
+
+class Parameter extends Variable {
+    @abi_name : String?
+    @site : Location?
+    getter @site
+    setter @site
+
+    def init(@name : String, @slot : i32, @typ : ValueType) {}
+    def init(@name : String, @slot : i32, @typ : ValueType, @abi_name : String) {}
+
+    def abi_name() -> String {
+        explicit = @abi_name;
+        if explicit is String { return explicit; }
+        return @typ.name();
+    }
+}
+
+class Signature {
+    @name : String
+    @symbol : String
+    @params : Array[Variable]
+    @result : ValueType
+    @handlers : Handlers?
+    @yielded : ValueType?
+    @site : Location?
+    @selector : String?
+    getters @name, @symbol, @params, @result, @handlers, @yielded, @site
+    setter @site
+
+    def init(@symbol : String, @name : String, @params : Locals, @result : ValueType) {}
+    def require(handlers : Handlers?) { @handlers = handlers; }
+
+    def require(handlers : Handlers?, yielded : ValueType?) {
+        @handlers = handlers;
+        @yielded = yielded;
+    }
+
+    def has_context() -> bool { return false; }
+    def overrides() -> bool { return false; }
+    def inheritance() -> MethodInheritance? { return nil; }
+    def has_receiver() -> bool { return false; }
+    def captures_types() -> bool { return false; }
+    def needs_environment() -> bool { return false; }
+    def is_abstract() -> bool { return false; }
+    def returns_self() -> bool { return self.has_context() and self.result() is ReceiverType; }
+    def is_self_factory() -> bool { return self.returns_self() and not self.has_receiver(); }
+    def separate_factory() -> bool { return false; }
+    def has_result_entry() -> bool { return false; }
+
+    def has_native_entry() -> bool { return false; }
+    def native_result() -> ValueType { return @result; }
+    def declared_result() -> ValueType { return @result; }
+    def argument_abi(i : i32) -> String { return @params.[i].typ().ir_type(); }
+
+    def display() -> String {
+        names = Array[String]{@params.size()};
+        for p in @params { names.append("${p.name()} : ${p.typ().display()}"); }
+        head = "${@name}(${", ".join(names)})";
+        if @result.is_void() { return head; }
+        return "${head} -> ${@result.display()}";
+    }
+    def conflict(other : Signature, reason : String) {
+        site = @site;
+        if site is Nil { err.raise(reason); }
+        note = Advice{"Other declaration: ${other.display()}", other.site()};
+        err.raise(Diagnostic{site, reason, note});
+    }
+    def selector_key() -> String {
+        known = @selector;
+        if known is String { return known; }
+        name = @name;
+        if not self.has_receiver() { name = "Self.${name}"; }
+        key = "${name}/${@params.size()}";
+        @selector = key;
+        return key;
+    }
+    def same_family(other : Signature) -> bool {
+        return @name == other.name() and self.has_receiver() == other.has_receiver()
+            and @params.size() == other.params().size();
+    }
+    def same_selector(other : Signature) -> bool {
+        if not self.same_family(other) { return false; }
+        if init_pair(self, other) or grouped_method(self) or grouped_method(other) {
+            return @params.corresponds(other.params(), same_type);
+        }
+        return true;
+    }
+    def implicit_aliases() -> bool {
+        if @name == "init" { return false; }
+        if not self.has_receiver() { return not self.independent_inputs(); }
+        return self.reference_inputs() > 0 or not scalar_result(@result);
+    }
+
+    def independent_inputs() -> bool {
+        refs = self.reference_inputs();
+        return refs == 0 or (refs == 1 and scalar_result(@result));
+    }
+
+    def reference_inputs() -> i32 {
+        return @params.count((p : Variable) => { not p.typ().is_value(); });
+    }
+
+    def allocates_buffer() -> bool {
+        return @result is BufferType and self.reference_inputs() == 0;
+    }
+
+    def accepts_null_buffer() -> bool { return false; }
+    def borrowed_input() -> i32? { return nil; }
+    def result_binding() -> Projection? { return nil; }
+
+    def supports_result() -> bool {
+        typ = @result;
+        if typ is BufferType { return true; }
+        if typ is NullableType and typ.element() is BufferType { return true; }
+        return reference_result(typ) or scalar_result(typ);
+    }
+
+    def matches_result(base : Signature) -> bool {
+        if @result is ReceiverType or base.result() is ReceiverType {
+            return @result is ReceiverType and base.result() is ReceiverType;
+        }
+        return @result == base.result();
+    } ~> no_alias
+
+    def body_symbol() -> String { return extend_symbol(self.symbol(), "$body"); }
+    def receiver_entry() -> String { return extend_symbol(self.symbol(), "$receiver"); }
+
+    def write_inputs(out : TextWriter) {
+        out.separated(@params, ", ", (param : Variable, w : TextWriter) => {
+            w.write(param.typ().ir_type());
+        });
+    }
+
+    def header(out : TextWriter, external : bool) {
+        if external and self.has_result_entry() {
+            out << "func.func private " << extend_symbol(@symbol, "$result_entry");
+            out << "(!ptr) -> !ptr\n";
+        }
+        if external and self.returns_self() and self.has_result_entry() {
+            out << "func.func private " << self.receiver_entry() << "(";
+            self.formals(out, true);
+            out << "\n";
+        }
+        if external { out << "func.func private " << @symbol << "("; }
+        else { out << "\"mid.func\"() ({\n^entry("; }
+        self.formals(out, external);
+    }
+    def formals(out : TextWriter, external : bool) {
+        if self.has_receiver() {
+            fat = receiver_type();
+            if external { out << "${fat}, ${fat}, "; }
+            else { out << "%receiver: ${fat}, %unused: ${fat}, "; }
+        }
+        if self.has_context() {
+            if not external { out << "%context: "; }
+            out << "!ptr";
+        }
+        if self.needs_environment() {
+            if not external { out << "%capture: "; }
+            out << "!ptr";
+        }
+        for (index, param) in @params.enumerate() {
+            if index != 0 or self.has_context() or self.needs_environment() { out << ", "; }
+            native = self.argument_abi(index);
+            boxed = native != param.typ().ir_type();
+            if boxed and not external { out << "%in${index}: "; }
+            if not boxed and not external { out << "%arg${index}: "; }
+            out << native;
+        }
+        if not external {
+            if self.separate_factory() { out << ", %dynamic_self: !ptr"; }
+            out << "):\n";
+            unpack_init(out, self);
+            return;
+        }
+        out << ")";
+        result = self.native_result();
+        if not result.is_void() { out << " -> " << result.ir_type(); }
+    }
+}
+
+class NativeEntry {
+    @inputs : Array[String]
+    @result : ValueType
+    getters @inputs, @result
+
+    def init(@inputs : Array[String], @result : ValueType) {}
+
+}
+
+class MethodSignature extends Signature {
+    @symbols : MethodSymbols
+    @dispatch_inputs : Array[String]?
+    @declaration : MethodSignature?
+    @entry : NativeEntry?
+    @contract : Syntax?
+    @bounds : Syntax?
+    @inheritance : MethodInheritance?
+    getters @symbols, @dispatch_inputs, @entry, @contract, @bounds, @inheritance
+    setter @bounds
+
+    def init(@symbols : MethodSymbols, @params : Locals, @result : ValueType) {
+        (@symbol, @name) = (@symbols.symbol(), @symbols.name());
+    } ~> { @symbol == @symbols.symbol, @name == @symbols.name }
+
+    def owner_symbol() -> String { return @symbols.owner(); } ~> { ret == @symbols.owner }
+    def direct_symbol() -> String { return extend_symbol(@symbol, "$unframed"); }
+
+    def direct_entry() -> bool {
+        if not self.has_receiver() or self.is_abstract() or self.returns_self() { return false; }
+        if self is FieldGetter or self is ScalarOverload or @result.is_void() { return false; }
+        // A bound view may have an entry even for an unchanged scalar ABI.
+        // Decide from the same return type in the body and every vtable.
+        entry = @entry;
+        if entry is NativeEntry { return not scalar_result(entry.result()); }
+        return not scalar_result(@result);
+    }
+
+    def has_context() -> bool { return true; }
+    def overrides() -> bool { return @inheritance is MethodInheritance; }
+    def mark_override() { @inheritance = MethodInheritance{}; }
+    def bind_contract(clause : Syntax) { @contract = clause; }
+    def distinguish(index : i32) { @symbol = extend_symbol(@symbol, "__case${index}"); }
+    def inherit_domain(method : MethodSignature) { @declaration = method.original(); }
+
+    def original() -> MethodSignature {
+        decl = @declaration;
+        if decl is MethodSignature { return decl; }
+        return self;
+    }
+    def declared_result() -> ValueType {
+        result = self.original().result();
+        if result is ReceiverType { return result.bound(); }
+        // A class application keeps its object representation. Compare its
+        // arguments in the inheriting class, where the parent's T is bound.
+        if result is AppliedType and @result is AppliedType { return @result; }
+        return result;
+    }
+
+    def share_inputs(inputs : Array[String]) {
+        @dispatch_inputs = inputs;
+        entry = @entry;
+        if entry is NativeEntry { @entry = NativeEntry{inputs, entry.result()}; }
+    }
+
+    def has_result_entry() -> bool {
+        if not self.has_receiver() or self.is_abstract() { return false; }
+        return @name != "init" and @contract is Syntax and not self.result().is_void();
+    }
+
+    def has_native_entry() -> bool { return @entry is NativeEntry; }
+
+    def native_result() -> ValueType {
+        entry = @entry;
+        if entry is NativeEntry { return entry.result(); }
+        return @result;
+    }
+    def argument_abi(i : i32) -> String {
+        entry = @entry;
+        if entry is NativeEntry { return entry.inputs().[i]; }
+        inputs = @dispatch_inputs;
+        if inputs is Array[String] { return inputs.[i]; }
+        return @params.[i].typ().ir_type();
+    }
+    def use_entry(fn : Signature) {
+        // Specializing the source types cannot change an inherited implementation's ABI.
+        inputs = Array[String]{@params.size()};
+        for i in 0..@params.size() { inputs.append(fn.argument_abi(i)); }
+        @entry = NativeEntry{inputs, fn.native_result()};
+    }
+    def broaden_result(typ : ValueType) {
+        if typ.ir_type() == self.native_result().ir_type() { return; }
+        inputs = Array[String]{@params.size()};
+        for i in 0..@params.size() { inputs.append(self.argument_abi(i)); }
+        @entry = NativeEntry{inputs, typ};
+    }
+
+    def selector(owner : String) -> String { return @symbols.selector(owner); }
+
+    def implemented_by(owner : MethodOwner) -> MethodSignature {
+        return MethodSignature{MethodSymbols{owner, @name, @symbols.member()}, @params, @result};
+    }
+
+    def domain() -> Locals { return self.original().params(); }
+
+    def mangled_name() -> String {
+        member = @symbols.member();
+        if member == @name or member.starts_with("${@name}_") { return member; }
+        return "_${member}";
+    }
+    def class_selector(out : TextWriter, name : String) {
+        out << "func.func " << name << "(%args: !ptr) -> !ptr ";
+        out << "attributes {passthrough = [\"alwaysinline\"]} {\n";
+        if self.is_abstract() { out << "%method = llvm.mlir.zero : !ptr\n"; }
+        else { out << "%method = llvm.mlir.addressof ${@symbol} : !ptr\n"; }
+        out << "func.return %method : !ptr\n}\n";
+    }
+}
+
+// An overriding declaration can inherit an explicit clause or a default.
+// Both answers remain valid for its body after the class layout is finalized.
+class MethodInheritance {
+    @term : Tree?
+    @source : Source?
+    @checked : bool
+    getters @term, @checked
+
+    def init() { @checked = false; }
+
+    def bind(term : Tree?, source : Source?) {
+        @term = term;
+        @source = source;
+        @checked = true;
+    }
+    def location() -> Location? {
+        (term, source) = (@term, @source);
+        if term is Nil or source is Nil { return nil; }
+        return source.location(term.start(), term.end());
+    }
+}
+
+class AbstractClassMethod extends MethodSignature {
+
+    def is_abstract() -> bool { return true; }
+
+}
+
+class SeparateFactory extends MethodSignature {
+
+    def separate_factory() -> bool { return true; }
+
+}
+
+class MethodParameter extends TypeParameter {
+    @descriptor : Descriptor?
+    getter @descriptor
+
+    def bind(descriptor : Descriptor) { @descriptor = descriptor; }
+
+}
+
+class GenericMethod extends MethodSignature {
+    @method : MethodSignature
+    @formals : Array[MethodParameter]
+    regions {
+        @name == @method.name, @symbol == @method.symbol,
+        @params == @method.params, @result == @method.result,
+        @contract == @method.contract, @symbols == @method.symbols
+    }
+    getters @method, @formals
+
+    def init(@method : MethodSignature, @formals : Array[MethodParameter]) {
+        @symbols = @method.symbols();
+        (@name, @symbol) = (@method.name(), @method.symbol());
+        (@params, @result, @contract) = (@method.params(), @method.result(), @method.contract());
+    }
+
+    def has_receiver() -> bool { return @method.has_receiver(); }
+
+    def capture_types(code : Emitter) {
+        for formal in @formals {
+            desc = formal.descriptor();
+            if desc is Descriptor { desc.capture(code); }
+        }
+    }
+
+    def is_abstract() -> bool { return @method.is_abstract(); }
+    def separate_factory() -> bool { return @method.separate_factory(); }
+
+}
+
+// Both implementations share a native signature. Keep their source-level bodies
+// typed, and pack or unpack only at the public method entry.
+class ScalarOverload extends MethodSignature {
+    @other : MethodSignature
+    @first : bool
+    getters @other, @first
+
+    def init(fn : MethodSignature, @other : MethodSignature, @first : bool) {
+        @symbols = fn.symbols();
+        (@handlers, @name, @symbol) = (fn.handlers(), fn.name(), fn.symbol());
+        (@params, @result) = (fn.params(), fn.result());
+    } ~> { @handlers == fn.handlers, @name == fn.name, @symbol == fn.symbol,
+           @params == fn.params, @result == fn.result,
+           @symbols == fn.symbols }
+
+    def family(owner : String) -> String {
+        (left, right) = (@symbols.member(), @other.symbols().member());
+        if not @first { (left, right) = (right, left); }
+        return "@\"${owner}.B_${left}___${right}\"";
+    }
+}
+
+def scalar_abi(a : ValueType, b : ValueType) -> String {
+    if a == b { return a.ir_type(); }
+    width = a.width();
+    if b.width() > width { width = b.width(); }
+    return "!llvm.struct<(ptr, i${width})>";
+}
+
+def emit_scalar_entry(out : TextWriter, fn : ScalarOverload, body : String) {
+    (other, result) = (fn.other(), fn.result());
+    native = scalar_abi(result, other.result());
+    out << "func.func " << fn.symbol() << "(%context: !ptr";
+    args = ["%context"];
+    types = ["!ptr"];
+    for (i, p) in fn.params().enumerate() {
+        abi = scalar_abi(p.typ(), other.params().[i].typ());
+        out << ", %in${i}: ${abi}";
+        arg = "%in${i}";
+        if abi != p.typ().ir_type() { arg = "%arg${i}"; }
+        args.append(arg);
+        types.append(p.typ().ir_type());
+    }
+    out << ") -> ${native} attributes {passthrough = [\"alwaysinline\"]} {\n";
+    for (i, p) in fn.params().enumerate() {
+        abi = scalar_abi(p.typ(), other.params().[i].typ());
+        if p.typ() == other.params().[i].typ() { continue; }
+        out << "%src${i} = \"mid.wrap\"(%in${i}) : (${abi}) -> !ptr\n";
+        out << "%raw${i} = llvm.getelementptr %src${i}[0, 1] : (!ptr) -> !ptr, ${abi}\n";
+        out << "%arg${i} = llvm.load %raw${i} : !ptr -> ${p.typ().ir_type()}\n";
+    }
+    out << "%r = func.call " << body << "(";
+    out.separated(args, ", ") << ") : (";
+    out.separated(types, ", ") << ") -> ${result.ir_type()}\n";
+    if native == result.ir_type() {
+        out << "func.return %r : ${native}\n}\n";
+        return;
+    }
+    out << "%z = llvm.mlir.zero : ${native}\n";
+    out << "%p = \"mid.wrap\"(%z) : (${native}) -> !ptr\n";
+    out << "%d = llvm.getelementptr %p[0, 1] : (!ptr) -> !ptr, ${native}\n";
+    out << "%t = llvm.mlir.addressof @\"${result.symbol()}\" : !ptr\n";
+    out << "llvm.store %t, %p : !ptr, !ptr\n";
+    out << "llvm.store %r, %d : ${result.ir_type()}, !ptr\n";
+    out << "%v = llvm.load %p : !ptr -> ${native}\nfunc.return %v : ${native}\n}\n";
+}
+
+class InstanceSignature extends MethodSignature {
+
+    def has_receiver() -> bool { return true; }
+
+}
+
+class AbstractSignature extends InstanceSignature {
+
+    def is_abstract() -> bool { return true; }
+
+}
+
+// The getter's static result is the field type. Native calls return the parent method's view.
+class FieldGetter extends InstanceSignature {}
+
+class GetterOverride extends FieldGetter {
+    @base : Signature
+    getter @base
+
+    def init(method : MethodSignature, @base : Signature) {
+        (@symbol, @name, @result) = (method.symbol(), method.name(), method.result());
+        @params = [];
+        @symbols = method.symbols();
+    } ~> { @symbol == method.symbol, @name == method.name, @result == method.result,
+           @symbols == method.symbols }
+
+    def matches_result(base : Signature) -> bool { return @base.symbol() == base.symbol(); }
+
+}
+
+// Keep the selected initializer's rules with its specialized parameters.
+// A dispatch slot can have several declarations with this same signature.
+class InitSignature extends InstanceSignature {
+    @terms : Nodes?
+    getter @terms
+
+    def demand_symbol() -> String { return extend_symbol(@symbol, "$reads_output"); }
+
+    def include(term : Syntax) {
+        terms = @terms;
+        if terms is Nil { terms = Array[Syntax]{1}; }
+        terms.append(term);
+        @terms = terms;
+    }
+    def plain() -> bool {
+        terms = @terms;
+        if terms is Nil { return false; }
+        for term in terms {
+            if term is Tree and term.label() == "no_contract" { continue; }
+            if not is_independent(term) { return false; }
+        }
+        return true;
+    }
+    def fields_only() -> bool {
+        for p in @params {
+            if not p.typ().is_value() and not p.name().starts_with("@") { return false; }
+        }
+        return self.plain();
+    }
+    def reads_only() -> bool {
+        for p in @params { if p.width() == 0 and p.name().starts_with("@") { return false; } }
+        return self.plain();
+    }
+    // An explicit clause can tie fields to one another while leaving this
+    // input independent. Every candidate must make that guarantee.
+    def reads_only(reader : SyntaxReader, param : Variable) -> bool {
+        if param.name().starts_with("@") { return false; }
+        terms = @terms;
+        if terms is Nil or terms.is_empty() { return false; }
+        for term in terms {
+            if is_independent(term) { continue; }
+            rules = RegionClause{reader, term}.rules();
+            if rules is Nil { return false; }
+            for edge in rules { if edge.involves(param.name()) { return false; } }
+        }
+        return true;
+    }
+    // Moving an object into longer-lived storage requires a guarantee from
+    // every possible initializer. An omitted clause can still retain inputs.
+    def independent() -> bool {
+        if self.reference_inputs() == 0 { return true; }
+        terms = @terms;
+        if terms is Nil or terms.is_empty() { return false; }
+        for p in @params {
+            if not p.typ().is_value() and p.name().starts_with("@") { return false; }
+        }
+        for term in terms { if not is_independent(term) { return false; } }
+        return true;
+    }
+    def rules(reader : SyntaxReader) -> RegionRules {
+        terms = @terms;
+        if terms is Nil { return [] of RegionRelation; }
+        rules = RegionClause{reader, terms.[0]}.rules();
+        if rules is RegionRules { return rules; }
+        return [] of RegionRelation;
+    }
+    def copied_fields(reader : SyntaxReader) -> RegionRules {
+        for p in @params {
+            if p.typ().is_value() or p.name().starts_with("@") { continue; }
+            return self.rules(reader);
+        }
+        return [] of RegionRelation;
+    }
+}
+
+def extend_symbol(symbol : String, suffix : Text) -> String {
+    stem = symbol.slice_bytes(0, symbol.byte_length() - 1);
+    return "${stem}${suffix}\"";
+}
+
+def erased_argument() -> String { return "!llvm.struct<(ptr, i192)>"; }
+
+def unpack_init(out : TextWriter, sig : Signature) {
+    for (i, p) in sig.params().enumerate() {
+        abi = sig.argument_abi(i);
+        if abi != p.typ().ir_type() { unpack_parameter(out, p.typ(), i, abi); }
+    }
+}
+
+def narrow_init_arg(out : TextWriter, typ : ValueType, i : i32) {
+    unpack_parameter(out, typ, i, erased_argument());
+}
+
+def unpack_parameter(out : TextWriter, typ : ValueType, i : i32, erased : String) {
+    if typ is NilType {
+        out << "%arg${i} = llvm.mlir.zero : " << typ.ir_type() << "\n";
+        return;
+    }
+    if typ is NamedType {
+        value = "%in${i}";
+        native = erased_argument();
+        if erased != native and erased != receiver_type() {
+            out << "%box${i} = \"mid.wrap\"(${value}) : (${erased}) -> !ptr\n";
+            out << "%raw${i} = \"mid.reunionize\"(%box${i}) {from_typ = ${erased}, ";
+            out << "to_typ = ${native}, from_typ_name = \"union_typ\", ";
+            out << "to_typ_name = \"union_typ\"} : (!ptr) -> !ptr\n";
+            value = "%object${i}";
+            out << "${value} = \"mid.unwrap\"(%raw${i}) : (!ptr) -> ${native}\n";
+            erased = native;
+        }
+        write_view(out, "%arg${i}", value, erased, typ.symbol());
+        return;
+    }
+    out << "%box${i} = \"mid.wrap\"(%in${i}) : (${erased}) -> !ptr\n";
+    out << "%narrow${i} = \"mid.unbox\"(%box${i}) {from_typ = ${erased}, ";
+    out << "to_typ = ${typ.ir_type()}, ";
+    out << "from_typ_name = \"any_typ\", to_typ_name = \"${typ.symbol()}\", ";
+    out << "to_typ_size = ${typ.payload_width()} : i32} : (!ptr) -> !ptr\n";
+    out << "%arg${i} = \"mid.unwrap\"(%narrow${i}) : (!ptr) -> ${typ.ir_type()}\n";
+}
+
+def same_type(left : Variable, right : Variable) -> bool {
+    return left.typ() == right.typ();
+}
+
+def init_pair(left : Signature, right : Signature) -> bool {
+    return left is InitSignature and right is InitSignature
+        and left.params().size() == right.params().size();
+}
+
+def selector_count(methods : Array[Signature], end : i32) -> i32 {
+    count = end;
+    for i in 1..end {
+        if shares_selector(methods.[i - 1], methods.[i]) { count = count - 1; }
+    }
+    return count;
+}
+
+def shares_selector(left : Signature, right : Signature) -> bool {
+    // Two parents can supply one overload each, with neither compiled as a group.
+    return left.same_family(right);
+}
+
+def grouped_method(fn : Signature) -> bool {
+    return fn is MethodSignature and fn.dispatch_inputs() is Array[String];
+}
+
+// The private method entry receives [root cell, dynamic Self group, declared group].
+// Both instance and class methods construct Self using the dynamic group.
+def adapt_self(out : IRWriter, sig : Signature, name : String, fn : String, plan : ReturnFrame?) {
+    fat = receiver_type();
+    result = sig.native_result().ir_type();
+    out << "func.func " << name << "(";
+    if sig.has_receiver() { out << "%receiver: ${fat}, %unused: ${fat}, "; }
+    out << "%context: !ptr";
+    for i in 0..sig.params().size() { out << ", %a${i}: " << sig.argument_abi(i); }
+    out << ") -> " << result << " attributes {passthrough = [\"alwaysinline\"]} {\n";
+    if plan is Nil {
+        out << "%out = \"mid.region_output\"() : () -> !ptr\n";
+        out << "%one = arith.constant 1 : i64\n";
+        out << "%slot = \"mid.region_slice\"(%out, %one) : (!ptr, i64) -> !ptr\n";
+        out << "%group = \"mid.region_load\"(%slot) : (!ptr) -> !ptr\n";
+    }
+    else { plan.emit(out, sig.has_receiver()); }
+    out << "%inputs = \"mid.region_inputs\"() : () -> !ptr\n";
+    out << "%cont = \"mid.region_continuation\"() : () -> !ptr\n";
+    group = "%group";
+    separate = plan is Nil and sig.separate_factory();
+    if separate {
+        out << "%two = arith.constant 2 : i64\n";
+        out << "%decl = \"mid.region_slice\"(%out, %two) : (!ptr, i64) -> !ptr\n";
+        out << "%declared = \"mid.region_load\"(%decl) : (!ptr) -> !ptr\n";
+        group = "%declared";
+    }
+    out << "%old = \"mid.region_install\"(" << group << ", %inputs, %cont) ";
+    out << ": (!ptr, !ptr, !ptr) -> !ptr\n";
+    out << "%result = func.call " << fn << "(";
+    if sig.has_receiver() { out << "%receiver, %unused, "; }
+    out << "%context";
+    for i in 0..sig.params().size() { out << ", %a${i}"; }
+    if separate { out << ", %group"; }
+    out << ") : (";
+    if sig.has_receiver() { out << "${fat}, ${fat}, "; }
+    out << "!ptr";
+    for i in 0..sig.params().size() { out << ", " << sig.argument_abi(i); }
+    if separate { out << ", !ptr"; }
+    out << ") -> " << result << "\n";
+    out << "\"mid.restore_output_region_frame\"(%old) : (!ptr) -> ()\n";
+    out << "func.return %result : " << result << "\n}\n";
+}

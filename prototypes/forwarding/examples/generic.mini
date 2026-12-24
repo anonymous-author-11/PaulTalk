@@ -1,0 +1,45 @@
+class Source[+T] {
+    @value : T
+    getter @value
+
+    def init(@value : T)
+
+}
+
+class View[T] extends Source[T] {
+    @source : Source[T]
+    forwards @source
+
+    def init(@source : Source[T])
+
+}
+
+class Numbers extends Source[i32] {
+    @numbers : Source[i32]
+    forwards @numbers
+
+    def init(@numbers : Source[i32])
+
+}
+
+class Animal {
+
+    def id() -> i32 { return 1; }
+
+}
+
+class Dog extends Animal {
+
+    def init()
+    def id() -> i32 { return 2; }
+
+}
+
+def id(source : Source[Animal]) -> i32 { return source.value().id(); }
+
+dogs = Source[Dog]{Dog{}};
+animals = View[Animal]{dogs};
+print(id(animals));
+print(animals.value().id());
+print(View[i32]{Source[i32]{73}}.value());
+print(Numbers{Source[i32]{17}}.value());

@@ -1,0 +1,16 @@
+import generated, lexer, io, program_args;
+
+extern def exit(status : i32)
+
+def main() {
+    parser = make_parser();
+    tree = parser.parse_tokens(Lexer{ProgramArgs{}.[0], parser.grammar()});
+    output = TextWriter{IO.stdout()};
+    tree.write(output);
+    output << "\nspan: ${tree.start()}..${tree.end()}\n";
+}
+
+begin main() with err (e : Exception) => {
+    IO.print(e.message());
+    exit(1);
+};

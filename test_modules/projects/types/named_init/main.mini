@@ -1,0 +1,1 @@
+import init_base; class Child extends NamedBase { @text : String }

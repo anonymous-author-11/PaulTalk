@@ -1,0 +1,19 @@
+def ascii(value : Character) -> i32 {
+    if value is ASCIICharacter { return value.codepoint(); }
+    return -1;
+}
+
+def width(value : ASCIICharacter) -> i32 { return value.n_bytes(); }
+
+buffer = Buffer[u8]{4};
+print(Character{955}.write_into(buffer, 1));
+print(buffer.[1]);
+print(buffer.[2]);
+// Literal U+007F and U+0080 exercise opposite sides of the ASCII boundary.
+literal = '';
+print(width(literal));
+print(ascii(literal));
+print(ascii(''));
+print(ascii(Character{65}));
+print('A'.write_into(buffer, 1));
+print(buffer.[1]);

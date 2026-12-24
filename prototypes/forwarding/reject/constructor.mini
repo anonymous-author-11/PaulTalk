@@ -1,0 +1,15 @@
+class Parent {
+
+    def init()
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+
+}
+
+child = Child{};

@@ -1,0 +1,49 @@
+import std, net, process;
+
+def echo(socket : UdpSocket, expected : String) -> Address {
+    packet = socket.receive(64);
+    IO.print(String.from_bytes(packet.data()) == expected);
+    IO.print(socket.send(packet.data(), packet.peer()) == expected.byte_length());
+    return packet.peer();
+} ~> no_alias
+
+def exchange(socket : UdpSocket) {
+    peer = echo(socket, "");
+    echo(socket, "A");
+    echo(socket, "BC");
+    IO.print(peer.port() > 0 and peer.host() == socket.local_address().host());
+    begin {
+        socket.receive(2);
+        IO.print(false);
+    } with err (e : Exception) => { IO.print(e is IOError); };
+    socket.send("limit".bytes(), peer);
+    packet = socket.receive(2);
+    IO.print(String.from_bytes(packet.data()) == "ok");
+    socket.send(packet.data(), packet.peer());
+}
+
+args = ProgramArgs{};
+host = args.[2];
+scoped = Address{"fe80::1", 1234, 7};
+IO.print(scoped.ipv6() and scoped.scope_id() == 7);
+IO.print(scoped.repr() == "[fe80::1%7]:1234");
+IO.print(Address{"127.0.0.1", 65535}.port() == 65535);
+taking socket = UdpSocket{host, 0}, loop = EventLoop{} {
+    begin exchange(socket) with sched loop;
+    IO.print(not loop.is_empty());
+    command = Command{args.[0]}.arg(args.[1]).arg("${socket.local_port()}").arg(host);
+    taking peer = command.spawn() {
+        loop.run();
+        IO.print(peer.wait().success());
+        IO.print(loop.is_empty() and loop.polls() > 0);
+    }
+}
+taking socket = UdpSocket{host, 0}, loop = EventLoop{} {
+    begin {
+        socket.receive(1);
+        IO.print(false);
+    } with sched loop;
+    IO.print(not loop.is_empty());
+    loop.close();
+    IO.print(loop.is_empty());
+}

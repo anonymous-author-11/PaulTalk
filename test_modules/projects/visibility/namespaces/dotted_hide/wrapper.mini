@@ -1,0 +1,4 @@
+import inner;
+no_export inner.answer;
+
+def answer() -> i32 { return 1; }

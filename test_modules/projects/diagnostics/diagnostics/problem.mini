@@ -1,0 +1,4 @@
+def total(available : i32) -> i32 {
+	return availble;
+}
+print(missing);

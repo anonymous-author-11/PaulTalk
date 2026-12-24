@@ -1,0 +1,96 @@
+import runner.cases;
+
+// Change the selected module, its public interface, and the set of exports
+// used by the client while keeping its build directory fixed.
+class ImportDemand extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "42");
+        self.alias(project);
+        test.equal(project.transcript(), "42");
+        self.change_result(project);
+        test.equal(project.transcript(), "changed");
+        self.use_broken(project);
+        test.contains(project.rejected_edit().text(), "Unknown");
+        self.use_missing(project);
+        test.contains(project.rejected_edit().text(), "missing");
+    }
+    def alias(project : Project) {
+        project.write("main.mini", "import package as p; print(p.result());");
+    } ~> all_alias
+    def change_result(project : Project) {
+        project.write("package/values.mini", "def answer() -> String { return \"changed\"; }");
+    } ~> all_alias
+    def use_broken(project : Project) {
+        project.write("main.mini", "import package.{bad}; print(bad());");
+    } ~> all_alias
+    def use_missing(project : Project) {
+        project.write("main.mini", "import package.{missing}; print(1);");
+    } ~> all_alias
+}
+
+class VariantEdit extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "1");
+        self.change_peer(project);
+        project.rejected_edit().expect("Function used has incompatible declarations");
+    }
+    def change_peer(project : Project) {
+        peer = "windows";
+        if host_system() == "windows" { peer = "posix"; }
+        project.write("util.${peer}.mini", "def used(value : String) -> i32 { return 2; }");
+    } ~> all_alias
+}
+
+class ImportEdits extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        test.equal(project.transcript(), "41");
+        self.edit(project);
+        test.equal(project.transcript(), "42");
+        self.variant(project);
+        test.equal(project.transcript(), "43");
+        for i in 1..3 {
+            self.hide(project, i);
+            test.equal(project.transcript(), "${43 + i}");
+        }
+        self.late_export(project);
+        project.rejected_edit().expect("Exports must follow imports and precede declarations.");
+        self.late_import(project);
+        errors = project.rejected_edit();
+        test.contains(errors.text(), "app.mini:2:1");
+        errors.expect("Imports must precede statements.");
+    }
+    def edit(project : Project) {
+        path = project.sources() / "answer.mini";
+        stamp = FileSystem.info(path).modified();
+        project.replace("answer.mini", "41", "42");
+        set_modified(path, stamp);
+        if FileSystem.info(path).modified() != stamp { err.raise("Modification time changed."); }
+    } ~> all_alias
+    def variant(project : Project) {
+        path = "answer.${host_system()}.mini";
+        project.write(path, "def answer_value() -> i32 { return 43; }");
+    } ~> all_alias
+    def hide(project : Project, i : i32) {
+        header = "import answer; no_export answer_value;";
+        project.write("app.mini", "${header} print(answer_value() + ${i});");
+    } ~> all_alias
+    def late_export(project : Project) {
+        body = "import answer; print(answer_value() + 2);";
+        project.write("app.mini", "${body} no_export answer_value;");
+    } ~> all_alias
+    def late_import(project : Project) {
+        project.write("app.mini", "print(1);\nimport answer;");
+    } ~> all_alias
+}

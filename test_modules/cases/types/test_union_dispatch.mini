@@ -1,0 +1,48 @@
+class Item { def init() uses () {} }
+class Child extends Item {}
+alias MaybeItem = Item | Child | Nil;
+def child(value : MaybeItem) -> i32 uses () {
+    if value is Child { return 1; }
+    return 0;
+}
+class Pick {
+
+    def init() uses () {}
+    def pick(value : i32) -> i32 uses () { return 1; }
+    def pick(value : i64) -> i32 uses () { return 2; }
+    def pick(value : i32 | Item | Nil) -> i32 uses () { return 3; }
+
+}
+pick = Pick{};
+print(pick.pick(0));
+print(pick.pick(0 as i64));
+print(pick.pick(Item{}));
+print(pick.pick(Child{}));
+print(pick.pick(nil));
+print(child(Item{}));
+print(child(Child{}));
+print(child(nil));
+class Other {}
+class Box[T] { def init() {} }
+class Make[T, U] {
+
+    def Self.box() -> Object { return Box[T | U]{}; }
+    def Self.pair() -> Object { return Box[Tuple[T, U]]{}; }
+
+}
+class Shape {
+
+    def init() {}
+    def pick(x : Object) -> i32 { return 0; }
+    def pick(x : Box[Item | Other]) -> i32 { return 1; }
+    def pick(x : Box[Tuple[Item, Other]]) -> i32 { return 2; }
+
+}
+
+def shape(x : Object) -> i32 { return Shape{}.pick(x); }
+
+print(shape(Make[Item, Other].box()));
+print(shape(Make[Other, Item].box()));
+print(shape(Make[Other, Nil].box()));
+print(shape(Make[Item, Other].pair()));
+print(shape(Make[Other, Item].pair()));

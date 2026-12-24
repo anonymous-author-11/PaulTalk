@@ -33,7 +33,7 @@ class SwissTable[K, V] extends HashMap[K, V] {
     @entries_len : i32
     @size: i32
     @hasher: (K) -> i32
-    @eq: (K, K) -> Bool
+    @eq: (K, K) -> bool
 
     regions { $elems == @entries }
     getters @size, @entries_len
@@ -46,10 +46,10 @@ class SwissTable[K, V] extends HashMap[K, V] {
         return (h2_6bit << 1) bit_or occupied_mask();
     }
 
-    def init(@hasher: (K) -> i32, @eq : (K, K) -> Bool) {
+    def init(@hasher: (K) -> i32, @eq : (K, K) -> bool) {
         initial_capacity = 8;
-        @entries = Buffer[Entry[K,V]?].new(initial_capacity);
-        @metadata = Buffer[i8].new(initial_capacity); // zero-initialized.
+        @entries = Buffer{initial_capacity};
+        @metadata = Buffer{initial_capacity}; // zero-initialized.
         @entries_len = initial_capacity;
         @size = 0;
     }
@@ -97,8 +97,8 @@ class SwissTable[K, V] extends HashMap[K, V] {
         old_entries = @entries;
         old_len = @entries_len;
 
-        @entries = Buffer[Entry[K,V]?].new(new_capacity);
-        @metadata = Buffer[i8].new(new_capacity); // Assumed zero-initialized.
+        @entries = Buffer{new_capacity};
+        @metadata = Buffer{new_capacity}; // Assumed zero-initialized.
         @entries_len = new_capacity;
         @size = 0;
 
@@ -192,8 +192,8 @@ class SwissTable[K, V] extends HashMap[K, V] {
 
     def clear() {
         initial_capacity = 8;
-        @entries = Buffer[Entry[K,V]?].new(initial_capacity);
-        @metadata = Buffer[i8].new(initial_capacity); // Assumed zero-initialized.
+        @entries = Buffer{initial_capacity};
+        @metadata = Buffer{initial_capacity}; // Assumed zero-initialized.
         @entries_len = initial_capacity;
         @size = 0;
     }

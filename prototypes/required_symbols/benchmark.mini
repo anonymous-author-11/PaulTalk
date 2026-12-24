@@ -1,0 +1,50 @@
+import symbols;
+import lr.codec;
+import program_args;
+import file_system;
+import time;
+
+class Requests {
+    @words : Array[String]
+    @ids : Array[i32]
+    @expected : Array[String]
+
+    def init(@words : Array[String], @ids : Array[i32], @expected : Array[String]) {}
+
+    def Self.read(input : Decoder, words : Array[String]) -> Self {
+        ids = input.array();
+        values = input.array();
+        expected = Array[String]{values.size()};
+        for id in values { expected.append(words.[id]); }
+        return Self{words, ids, expected};
+    }
+    def measure() -> i64 {
+        start = Clock.nanoseconds();
+        seen = KnownSymbols{};
+        required = [] of String;
+        for id in @ids {
+            pos = id;
+            if pos < 0 { pos = -pos - 1; }
+            name = @words.get_unchecked(pos);
+            if seen.insert(name) and id >= 0 { required.append(name); }
+        }
+        elapsed = Clock.nanoseconds() - start;
+        if required != @expected { err.raise("Wrong symbol declaration order."); }
+        return elapsed;
+    }
+}
+
+args = ProgramArgs{} into Array;
+input = Decoder{FileSystem.read(args.[0])};
+count = input.count();
+words = Array[String]{count};
+for i in 0..count { words.append(input.text().to_string()); }
+count = input.count();
+modules = Array[Requests]{count};
+for i in 0..count { modules.append(Requests.read(input, words)); }
+if not input.done() { err.raise("Trailing symbol data."); }
+for trial in 0..7 {
+    elapsed = 0 as i64;
+    for module in modules { elapsed = elapsed + module.measure(); }
+    IO.print(elapsed);
+}

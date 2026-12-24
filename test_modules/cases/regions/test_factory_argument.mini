@@ -1,0 +1,17 @@
+import array;
+
+class Names {
+
+    def Self.defaults() -> Array[String] { return ["first"]; }
+    def Self.extra() -> String { return "second"; }
+
+    def Self.list(extra : bool) -> Array[String] {
+        names = Self.defaults();
+        if extra { names.append(Self.extra()); }
+        return names;
+    }
+}
+
+names = Names.list(true);
+for name in Names.list(false) { print(name); }
+for name in names { print(name); }

@@ -1,0 +1,7 @@
+class Base[T] {
+    @value : T
+
+    def init(@value : T)
+    def get() -> T { return @value; }
+
+}

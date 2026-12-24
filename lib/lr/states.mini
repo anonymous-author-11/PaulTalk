@@ -1,0 +1,188 @@
+import parser, bitmap;
+
+// Rows of terminal sets. Storage is fixed after construction.
+class Lookaheads {
+    @words : Buffer[u64]
+    @width : i32
+    getter @width
+
+    def init(rows : i32, @width : i32) {
+        @words = Buffer{rows * @width};
+        for i in 0..(rows * @width) { @words.[i] = 0; }
+    }
+
+    def word(row : i32, column : i32) -> u64 { return @words.[row * @width + column]; }
+    def row(index : i32) -> Bitmap { return Bitmap{@width * 64, @words, index * @width}; }
+    ~> no_alias
+
+    def clear(row : i32) {
+        for column in 0..@width { @words.[row * @width + column] = 0; }
+    }
+    def insert(row : i32, token : i32) {
+        index = row * @width + token / 64;
+        @words.[index] = @words.[index] bit_or ((1) << ((token % 64) as u64));
+    }
+    def merge(row : i32, source : Lookaheads, from : i32) -> bool {
+        if @width != source.width() { err.raise("Lookahead widths differ."); }
+        return source.merge_into(from, @words, row * @width);
+    } ~> no_alias
+    def merge_into(row : i32, target : Buffer[u64], offset : i32) -> bool {
+        return merge_words(target, offset, @words, row * @width, @width);
+    } ~> no_alias
+    def copy(row : i32, source : Lookaheads, from : i32) {
+        for column in 0..@width { @words.[row * @width + column] = source.word(from, column); }
+    } ~> no_alias
+    def same(other : Lookaheads, rows : i32) -> bool {
+        if @width != other.width() { return false; }
+        for index in 0..(rows * @width) {
+            if @words.[index] != other.word(index / @width, index % @width) { return false; }
+        }
+        return true;
+    } ~> no_alias
+}
+
+// Dense IDs follow production order, then dot position. Advancing adds one.
+class Positions {
+    @rules : Buffer[i32]
+    @dots : Buffer[i32]
+    @next : Buffer[i32]
+    @starts : Buffer[i32]
+    @size : i32
+    getter @size
+
+    def Self.new(grammar : Grammar) -> Self {
+        size = 0;
+        for rule in grammar.rules() { size = size + rule.right().size() + 1; }
+        result = Self{size, grammar.rules().size()};
+        index = 0;
+        for (number, rule) in grammar.rules().enumerate() {
+            result.record(rule, number, index);
+            index = index + rule.right().size() + 1;
+        }
+        return result;
+    } ~> no_alias
+    def init(@size : i32, rules : i32) {
+        @rules = Buffer{@size};
+        @dots = Buffer{@size};
+        @next = Buffer{@size};
+        @starts = Buffer{rules};
+    }
+    def record(rule : Rule, number : i32, start : i32) {
+        @starts.[number] = start;
+        for dot in 0...rule.right().size() {
+            index = start + dot;
+            @rules.[index] = number;
+            @dots.[index] = dot;
+            @next.[index] = -1;
+            if dot < rule.right().size() { @next.[index] = rule.right().[dot]; }
+        }
+    } ~> no_alias
+
+    def rule(position : i32) -> i32 { return @rules.[position]; }
+    def dot(position : i32) -> i32 { return @dots.[position]; }
+    def next(position : i32) -> i32 { return @next.[position]; }
+    def start(rule : i32) -> i32 { return @starts.[rule]; }
+
+}
+
+// Fill entries in position order before interning; interned states are immutable.
+class State extends Hashable, Equatable[Self] {
+    @positions : Buffer[i32]
+    @look : Lookaheads
+    @size : i32
+    @hash : i32
+    getters @size, @look
+
+    def init(@size : i32, width : i32) {
+        @positions = Buffer{@size};
+        @look = Lookaheads{@size, width};
+        @hash = 0;
+    }
+
+    def position(index : i32) -> i32 { return @positions.[index]; }
+
+    def put(index : i32, position : i32, source : Lookaheads, row : i32) {
+        @positions.[index] = position;
+        @look.copy(index, source, row);
+        hash = @hash * 31 + position;
+        for column in 0..@look.width() {
+            word = @look.word(index, column);
+            hash = (hash * 31) bit_xor (word as i32) bit_xor ((word >> 32) as i32);
+        }
+        @hash = hash;
+    } ~> no_alias
+
+    def hash() -> i32 { return @hash; }
+
+    def ==(other : State) -> bool {
+        return self.same_core(other) and @look.same(other.look(), @size);
+    }
+    def core_hash() -> i32 {
+        hash = 0;
+        for index in 0..@size { hash = hash * 31 + @positions.[index]; }
+        return hash;
+    }
+    def same_core(other : State) -> bool {
+        if @size != other.size() { return false; }
+        for index in 0..@size {
+            if @positions.[index] != other.position(index) { return false; }
+        }
+        return true;
+    } ~> no_alias
+}
+
+// One reusable closure workspace; completed states copy only their populated rows.
+class Closure {
+    @look : Lookaheads
+    @seen : Buffer[u64]
+    @queued : Buffer[bool]
+    @pending : Array[i32]
+    @width : i32
+    @count : i32
+    getters @look, @pending
+
+    def init(size : i32, width : i32) {
+        @look = Lookaheads{size, width};
+        @width = (size + 63) / 64;
+        @count = 0;
+        @seen = Buffer{@width};
+        @queued = Buffer{size};
+        for i in 0..@width { @seen.[i] = 0; }
+        for i in 0..size { @queued.[i] = false; }
+        @pending = Array{size};
+    }
+    def add(position : i32, source : Lookaheads, row : i32) {
+        if not @look.merge(position, source, row) { return; }
+        column = position / 64;
+        mask = 1 << ((position % 64) as u64);
+        old = @seen.[column];
+        if (old bit_and mask) == 0 { @count = @count + 1; }
+        @seen.[column] = old bit_or mask;
+        if not @queued.[position] { @pending.append(position); }
+        @queued.[position] = true;
+    } ~> no_alias
+    def take(index : i32) -> i32 {
+        position = @pending.[index];
+        @queued.[position] = false;
+        return position;
+    }
+    def finish() -> State {
+        result = State{@count, @look.width()};
+        index = 0;
+        column = 0;
+        seen = @seen;
+        while column < @width {
+            bits = seen.[column];
+            if bits == 0 { column = column + 1; }
+            if bits == 0 { continue; }
+            position = column * 64 + cttz(bits);
+            seen.[column] = bits bit_and (bits - (1));
+            result.put(index, position, @look, position);
+            @look.clear(position);
+            index = index + 1;
+        }
+        @pending.clear();
+        @count = 0;
+        return result;
+    } ~> no_alias
+}

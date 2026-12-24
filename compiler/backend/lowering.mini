@@ -1,0 +1,139 @@
+import mlir, file_system, ir.instructions.ModuleFeatures;
+
+class LoweringOptions {
+    @directory : Path
+    @debug : bool
+    @heap : bool
+    getters @directory, @debug, @heap
+
+    def init(@directory : Path, @debug : bool, @heap : bool) {}
+
+    def files() -> Array[String] {
+        names = ["lowering.mlir", "patterns.mlir", "outline.mlir", "vectors.mlir"];
+        if @heap { names.append("heap.mlir"); }
+        return names;
+    }
+}
+
+class Lowering extends Resource {
+    @context : MLIRContext
+    @patterns : i64
+    @rewrites : i64
+    @heap : i64
+    @outline : MLIRModule
+    @vectors : MLIRModule
+    @passes : LoweringPasses
+    getter @context
+
+    def init(options : LoweringOptions) {
+        mlirRegisterAllPasses();
+        ptalkRegisterPasses();
+        directory = options.directory();
+        @context = MLIRContext{};
+        @passes = LoweringPasses{@context, options.debug()};
+        @heap = 0;
+        if options.heap() {
+            heap = @context.parse(FileSystem.read(directory / "heap.mlir"));
+            @heap = ptalkCompileRewrites(heap);
+        }
+        rewrites = @context.parse(FileSystem.read(directory / "patterns.mlir"));
+        @rewrites = ptalkCompileRewrites(rewrites);
+        @outline = MLIRModule{@context, FileSystem.read(directory / "outline.mlir")};
+        @vectors = MLIRModule{@context, FileSystem.read(directory / "vectors.mlir")};
+        rules = @context.parse(FileSystem.read(directory / "lowering.mlir"));
+        op = mlirModuleGetOperation(rules);
+        metadata = ptalkGetAttribute(op, "ptalk.metadata".c_string());
+        @patterns = ptalkCompilePatterns(rules, metadata);
+    } ~> { all_alias(options) }
+    def apply(unit : MLIRModule, child : i64, features : ModuleFeatures) {
+        unit.append(child);
+        ptalkLower(unit.operation(), @patterns);
+        if @heap != 0 { ptalkLower(unit.operation(), @heap); }
+        if features.calls() { self.outline(unit, child); }
+        self.rewrite(unit);
+        if features.powers() { self.expand_powers(child); }
+        self.convert(unit, features);
+        if not mlirOperationVerify(unit.operation()) { err.raise("Invalid lowered MLIR."); }
+    }
+    def outline(unit : MLIRModule, child : i64) {
+        names = [] of i64;
+        identity = "ptalk.outline_identity".c_string();
+        symbol = "sym_name".c_string();
+        op = mlirBlockGetFirstOperation(mlirModuleGetBody(child));
+        while op != 0 {
+            name = ptalkGetAttribute(op, symbol);
+            if name != 0 { names.append(op); }
+            if name != 0 { ptalkSetAttribute(op, identity, name); }
+            op = mlirOperationGetNextInBlock(op);
+        }
+        unit.run_with(@outline, @passes.transform());
+        @passes.deduplicate().run(child);
+        for function in names { ptalkRemoveAttribute(function, identity); }
+    }
+    def rewrite(unit : MLIRModule) {
+        ptalkLower(unit.operation(), @rewrites);
+        ptalkRename(unit.operation(), @passes.calls());
+    }
+    // The pass retains function handles from the module it processed.
+    // Give it the same lifetime as that module, even on a reused worker.
+    def expand_powers(child : i64) {
+        stage = "convert-math-to-funcs{min-width-of-fpowi-exponent=33}";
+        taking powers = PassManager{@context, stage} { powers.run(child); }
+    }
+    def convert(unit : MLIRModule, features : ModuleFeatures) {
+        @passes.functions().run(unit.handle());
+        if features.vectors() { unit.run_with(@vectors, @passes.transform()); }
+        ptalkRename(unit.operation(), @passes.constants());
+        @passes.dialects().run(unit.handle());
+    }
+    def release() {
+        @passes.release();
+        @vectors.release();
+        @outline.release();
+        ptalkDestroyPatterns(@rewrites);
+        if @heap != 0 { ptalkDestroyPatterns(@heap); }
+        ptalkDestroyPatterns(@patterns);
+        @context.release();
+    }
+}
+
+class LoweringPasses extends Resource {
+    @transform : PassManager
+    @deduplicate : PassManager
+    @functions : PassManager
+    @dialects : PassManager
+    @calls : i64
+    @constants : i64
+    getters @transform, @deduplicate, @functions, @dialects, @calls, @constants
+
+    def init(context : MLIRContext, debug : bool) {
+        @transform = PassManager{context, "transform-interpreter"};
+        @deduplicate = PassManager{context, "duplicate-function-elimination"};
+        calls = "{placeholder.call=\"llvm.call\",placeholder.extractvalue=\"llvm.extractvalue\"}";
+        @calls = context.attribute(calls);
+        // Keep addresses and immediates opaque during canonicalization.
+        constants = "{mid.global=\"llvm.mlir.global\",mid.addressof=\"llvm.mlir.addressof\",";
+        constants.extend("placeholder.global=\"llvm.mlir.global\",");
+        constants.extend("placeholder.addressof=\"llvm.mlir.addressof\",");
+        @constants = context.attribute(constants.extend("immarg.constant=\"llvm.mlir.constant\"}"));
+        // The matcher expands operations. Fold once afterward, including
+        // removal of the unreachable blocks left by lowered returns.
+        passes = "canonicalize{max-iterations=1}";
+        if not debug {
+            // Merge equivalent dispatch blocks before LLVM sees them. The
+            // linked optimizer handles loop transforms with callees in view.
+            passes = "canonicalize{max-iterations=1 region-simplify=aggressive},sroa,cse";
+        }
+        @functions = PassManager{context, "${passes},convert-func-to-llvm"};
+        passes = "convert-scf-to-cf,convert-to-llvm";
+        @dialects = PassManager{context, "${passes},reconcile-unrealized-casts"};
+    }
+
+    def release() {
+        @dialects.release();
+        @functions.release();
+        @deduplicate.release();
+        @transform.release();
+    }
+
+}

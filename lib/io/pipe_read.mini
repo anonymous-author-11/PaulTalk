@@ -1,0 +1,48 @@
+import notifier, error, event_state, event_native;
+
+class ReadRequest extends Notifier {
+    @state : i64
+    @open : bool
+
+    def init(control : i64) {
+        @state = event_request(control);
+        @open = true;
+    }
+
+    def ensure_open() {
+        if not @open { err.raise("Pipe read is closed." into IOError); }
+    }
+
+    def attach(port : i64) -> bool {
+        self.ensure_open();
+        code = pipe_read_start(@state, port);
+        if code != 0 {
+            self.close();
+            err.raise(IOError{"start pipe read", code});
+        }
+        return self.ready();
+    }
+
+    def ready() -> bool { return not @open or pipe_read_ready(@state); }
+
+    def wait() {
+        self.ensure_open();
+        pipe_read_wait(@state);
+    }
+
+    def error() -> i32 {
+        self.ensure_open();
+        return pipe_read_error(@state);
+    }
+
+    def read(target : Buffer[u8]) -> i32 {
+        self.ensure_open();
+        return event_request_take(@state, target);
+    } ~> no_alias
+
+    def close() {
+        if not @open { return; }
+        @open = false;
+        event_request_drop(@state);
+    }
+}

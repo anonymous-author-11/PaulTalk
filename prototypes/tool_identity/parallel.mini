@@ -1,0 +1,83 @@
+import process, io;
+import resources;
+import file_system;
+import program_args;
+import digest.sha256;
+import time;
+import project.batches.split_work;
+
+class ToolFile {
+    @path : String
+    @digest : Array[u8]
+    getters @path, @digest
+
+    def init(@path : String) { @digest = Array{32}; }
+
+    def read(source : Iterator[u8]) {
+        @digest.clear();
+        if @digest.writer().write_from(source, 32) != 32 { err.raise("Truncated SHA-256."); }
+    }
+}
+
+// A worker returns the 32-byte SHA-256 for each file, in command-line order.
+class DigestBatch {
+    @files : Array[ToolFile]
+
+    def init(@files : Array[ToolFile]) {}
+
+    def start(worker : Path, owners : Resources) -> Process {
+        command = Command{worker.to_string()}.capture_stdout();
+        for file in @files { command.arg(file.path()); }
+        child = command.spawn();
+        owners.add(child);
+        return child;
+    }
+    def collect(child : Process) {
+        taking source = child.stdout() {
+            for file in @files { file.read(source); }
+            if source.next() is not Nil { err.raise("Extra SHA-256 bytes."); }
+        }
+        if not child.wait().success() { err.raise("Tool hash worker failed."); }
+    }
+}
+
+class ToolFiles {
+    @files : Array[ToolFile]
+
+    def init(@files : Array[ToolFile]) {}
+
+    def batches(count : i32) -> Array[DigestBatch] {
+        result = Array[DigestBatch]{count};
+        weights = Array[i64]{@files.size()};
+        for file in @files { weights.append(FileSystem.info(file.path()).byte_length()); }
+        for indices in split_work(weights, count) {
+            files = Array[ToolFile]{indices.size()};
+            for i in indices { files.append(@files.[i]); }
+            result.append(DigestBatch{files});
+        }
+        return result;
+    }
+    def checksum(worker : Path, count : i32) -> String {
+        batches = self.batches(count);
+        children = Array[Process]{count};
+        taking owners = Resources{} {
+            for batch in batches { children.append(batch.start(worker, owners)); }
+            for (i, child) in children.enumerate() { batches.[i].collect(child); }
+        }
+        check = SHA256{};
+        for file in @files { check << file.digest(); }
+        return check.hex();
+    }
+}
+
+args = ProgramArgs{} into Array;
+worker = Path{args.[0]};
+count = args.[1] into i32;
+files = Array[ToolFile]{args.size() - 2};
+for i in 2..args.size() { files.append(ToolFile{args.[i]}); }
+tools = ToolFiles{files};
+for run in 0..3 {
+    start = Clock.nanoseconds();
+    checksum = tools.checksum(worker, count);
+    IO.print("${checksum} ${Clock.nanoseconds() - start}");
+}

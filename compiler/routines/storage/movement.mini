@@ -1,0 +1,149 @@
+import routines.storage.value_flow, routines.storage.guards;
+
+// The names visible at the statement and the definitions that reach it are
+// both needed. An earlier binding of the same name can be a different object.
+class Checkpoint {
+    @step : CompactSite
+    @id : i32
+    @definitions : Definitions
+
+    def init(@step : CompactSite, @id : i32, @definitions : Definitions) {}
+
+    def place(plan : Destinations, paths : Reachability, scoped : Array[ScopedUse]?) {
+        proof = Isolation{plan, paths, @step, @id};
+        proof.bind(scoped);
+        for local in @step.visible() {
+            source = @definitions.at(local.slot());
+            if source > 0 and paths.reaches(source, @id) { proof.root(local); }
+        }
+        proof.check_shadowing(@definitions);
+    }
+}
+
+class Isolation {
+    @plan : Destinations
+    @paths : Reachability
+    @step : CompactSite
+    @id : i32
+
+    def init(@plan : Destinations, @paths : Reachability, @step : CompactSite, @id : i32) {}
+
+    def fail(reason : String) {
+        name = @step.target().name();
+        @plan.reader().fail(@step.site().children().[1], "Cannot compact '${name}'. ${reason}");
+    }
+    def owner() -> Allocation {
+        if @id <= 0 { self.fail("The target must come from a local allocation."); }
+        if self.retains(0) { self.fail("A reference can escape this routine."); }
+        for item in @plan.requests() {
+            if item.id() != @id { continue; }
+            enclosed = item.site().contains(@step.site());
+            if not enclosed { self.fail("Allocation outside this block."); }
+            return item;
+        }
+        reader = @plan.reader();
+        err.raise(reader.error(@step.site(), "Compaction needs a single local allocation."));
+    }
+    def retains(source : i32) -> bool {
+        return retains_region(@paths, source, @id);
+    }
+    def cleanup(owner : Allocation, scoped : Array[ScopedUse]?) -> ResourceScope? {
+        if scoped is Nil { return nil; }
+        result : ResourceScope? = nil;
+        for use in scoped {
+            if not self.retains(use.id()) { continue; }
+            site = use.site();
+            active = use.iterating(@step.site().start());
+            if active { self.fail("An active loop may still refer to it."); }
+            if site is not ResourceSite { continue; }
+            distinct = use.id() != @id or result is ResourceScope or owner.site().resource() is Nil;
+            if distinct { self.fail("Another resource may keep a reference to it."); }
+            result = site.scope();
+        }
+        return result;
+    }
+    def check_shadowing(bindings : Definitions) {
+        for local in @plan.reader().locals() {
+            source = bindings.at(local.slot());
+            if source <= 0 or not @paths.reaches(source, @id) { continue; }
+            if self.visible(local.slot()) { continue; }
+            self.fail("A reference is hidden by another binding of '${local.name()}'.");
+        }
+    }
+    def visible(slot : i32) -> bool {
+        for root in @step.action().roots() { if root.slot() == slot { return true; } }
+        return false;
+    }
+    def root(local : Variable) {
+        stored = @plan.reader().locals().[local.slot()];
+        typ = stored.typ();
+        descriptor : Descriptor? = nil;
+        if typ is not NamedType and typ.region_type() is not NamedType {
+            if not self.supported(typ) { self.fail("Cannot update '${local.name()}'."); }
+            descriptor = @plan.reader().module().descriptor(typ);
+        }
+        @step.action().roots().append(RootSlot{local.slot(), descriptor});
+    }
+    def supported(typ : ValueType) -> bool {
+        if typ is BufferType or typ is AnyType { return true; }
+        return typ is TupleType or typ is NullableType or typ is UnionType;
+    }
+    def bind(scoped : Array[ScopedUse]?) {
+        owner = self.owner();
+        known = owner.moving();
+        if known is MovableRegion {
+            if known.start() != 0 - @id { self.fail("Another allocation owns this storage."); }
+            @step.action().bind(known, self.cleanup(owner, scoped));
+            return;
+        }
+        (site, region) = (owner.site(), MovableRegion{0 - @id});
+        self.group(site, region);
+        cleanup = self.cleanup(owner, scoped);
+        @step.action().bind(region, cleanup);
+        if cleanup is Nil {
+            self.schedule(region, site);
+            return;
+        }
+        for fn in local_region_api() { @plan.reader().module().declare_external(fn); }
+        cleanup.storage(region);
+    }
+    def group(site : AllocationSite, region : MovableRegion) {
+        for item in @plan.requests() {
+            if not @paths.reaches(item.id(), @id) { continue; }
+            self.include(item, site, region);
+        }
+        // A container can supply storage for a local later inserted into it.
+        // Reads of the local then keep the storage alive, and compaction must
+        // update every alias of that local too.
+        for item in @plan.requests() {
+            if item.moving() is MovableRegion or not region.owns(item.destination()) { continue; }
+            item.move_to(region);
+            @paths.add(item.id(), @id);
+            @plan.graph().edge(item.id(), @id);
+        }
+        if self.retains(0) { self.fail("A reference can escape this routine."); }
+        for item in @plan.requests() {
+            if region.owns(item.moving()) { continue; }
+            if not @paths.reaches(item.id(), @id) { continue; }
+            self.fail("A separate allocation can retain a reference to it.");
+        }
+    }
+    def include(item : Allocation, site : AllocationSite, region : MovableRegion) {
+        if item.site().statement().start() != site.statement().start() {
+            self.fail("A separate allocation can retain a reference to it.");
+        }
+        if item.moving() is MovableRegion {
+            self.fail("The allocation already participates in another compaction.");
+        }
+        item.move_to(region);
+    }
+    def schedule(region : MovableRegion, site : AllocationSite) {
+        block = site.block();
+        @plan.reader().graph().track(region.select());
+        site.open(region);
+        uses = @plan.graph().solve();
+        last = uses.last(@id);
+        if last >= block.schedule().past() { self.fail("A reference outlives its block."); }
+        Reclamation{@id, uses, region}.finish(block, site.index(), last);
+    }
+}

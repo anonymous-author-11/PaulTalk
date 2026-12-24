@@ -1,26 +1,35 @@
-import array;
-import span;
-import utf16;
+import span, utf16;
 
-no_export array, span, utf16;
+no_export span, utf16, MultiByteToWideChar;
 
-def wide_c_string(text : String) -> Buffer[i8] {
-    capacity = text.byte_length() * 2 + 2;
-    buffer = Buffer[i8].new(capacity);
-    bytes = Array[i8]{buffer, 0, capacity};
-    encoder = bytes.writer() into UTF16EncoderLE;
-    for codepoint in text.codepoints() { encoder.write(codepoint); }
-    bytes.append(0 as i8);
-    bytes.append(0 as i8);
+extern def MultiByteToWideChar(
+    page : u32, flags : u32, input : Buffer[u8], size : i32, output : Buffer[u8], units : i32
+) -> i32
+
+def wide_c_string(text : String) -> Buffer[u8] {
+    size = text.byte_length();
+    if size == i32.max() { err.raise("UTF-8 string exceeds the Windows conversion limit."); }
+    // Include the final NUL explicitly so embedded NULs also survive conversion.
+    count = size + 1;
+    input = text.c_string();
+    units = count;
+    if units > i32.max() / 2 {
+        units = MultiByteToWideChar(65001, 8, input, count, Buffer[u8]{0}, 0);
+    }
+    if units <= 0 or units > i32.max() / 2 { err.raise("UTF-16 string exceeds buffer capacity."); }
+    buffer = Buffer[u8]{units * 2};
+    if MultiByteToWideChar(65001, 8, input, count, buffer, units) == 0 {
+        err.raise("Could not convert UTF-8 to UTF-16.");
+    }
     return buffer;
 } ~> no_alias
 
-def from_wide(bytes : Buffer[i8], start : i32, capacity : i32) -> String {
+def from_wide(bytes : Buffer[u8], start : i32, capacity : i32) -> String {
     length = 0;
     while length + 1 < capacity {
         first = bytes.[start + length];
         second = bytes.[start + length + 1];
-        if first == (0 as i8) and second == (0 as i8) { break; }
+        if first == 0 and second == 0 { break; }
         length = length + 2;
     }
     result = "";

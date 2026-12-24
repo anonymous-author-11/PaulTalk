@@ -1,0 +1,78 @@
+import file_system;
+import lr.codec;
+import iteration.buffer_writer;
+import time;
+
+no_export memcmp;
+extern def memcmp(a : Buffer[u8], b : Buffer[u8], size : i64) -> i32 ~> no_alias
+
+class FragmentStream {
+    @events : Buffer[i32]
+    @count : i32
+    @data : Buffer[u8]
+    @bytes : i32
+    @initial : i32
+    getters @initial, @bytes
+
+    def Self.read(directory : Path, name : String) -> Self {
+        events = FileSystem.read(directory / "${name}.trace");
+        taking file = File{directory / "${name}.mlir", "rb"} {
+            size = file.size();
+            bytes = Buffer[u8].new(size);
+            if file.read(0, bytes, size) != size { err.raise("Incomplete module text."); }
+            return Self{Decoder{events}, bytes, size};
+        }
+    }
+    def init(input : Decoder, @data : Buffer[u8], @bytes : i32) {
+        (@initial, @count) = (input.count(), input.count());
+        @events = Buffer.new(@count);
+        for i in 0..@count { @events.[i] = input.number(); }
+        if not input.done() { err.raise("Trailing fragment events."); }
+    }
+    def play(out : Writer[u8]) {
+        (events, data, count) = (@events, @data, @count);
+        (i, pos) = (0, 0);
+        while i < count {
+            item = events.[i];
+            i = i + 1;
+            if item < 0 { out.prepare(-1 - item); }
+            if item == 0 { out.write(data.[pos]); }
+            if item > 0 { pos = pos + out.transfer(data, pos, item - 1); }
+            if item == 0 { pos = pos + 1; }
+        }
+        if pos != @bytes { err.raise("Incorrect fragment lengths."); }
+    } ~> no_alias
+    def check(data : Buffer[u8], size : i32) {
+        if size != @bytes or data.[size] != 0 { err.raise("Incorrect module length."); }
+        if memcmp(@data, data, size as i64) != 0 { err.raise("Incorrect module bytes."); }
+    } ~> no_alias
+    def copy() -> i64 {
+        start = Clock.nanoseconds();
+        target = Buffer[u8].new(@bytes + 1);
+        target.copy_from(@data, 0, 0, @bytes);
+        target.[@bytes] = 0;
+        elapsed = Clock.nanoseconds() - start;
+        self.check(target, @bytes);
+        return elapsed;
+    }
+}
+
+class Discard extends Writer[u8] {
+    @size : i32
+    getter @size
+
+    def init() { @size = 0; }
+    def write(value : u8) { @size = @size + 1; }
+
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        @size = @size + count;
+        return count;
+    }
+}
+
+def read_streams(directory : Path) -> Array[FragmentStream] {
+    names = FileSystem.read(directory / "names").lines() into Array;
+    inputs = Array[FragmentStream]{names.size()};
+    for name in names { inputs.append(FragmentStream.read(directory, name.to_string())); }
+    return inputs;
+}

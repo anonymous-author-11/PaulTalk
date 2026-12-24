@@ -1,0 +1,2 @@
+class Box[T] where T <: i32 { def init() {} }
+box = Box[i8]{};

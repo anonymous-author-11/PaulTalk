@@ -1,25 +1,24 @@
-import error;
-import unicode.wide;
+import error, unicode.wide;
 
 no_export error, unicode.wide;
 no_export GetEnvironmentVariableW, SetEnvironmentVariableW, GetLastError, SetLastError;
 
-extern def GetEnvironmentVariableW(name : Buffer[i8], out : Buffer[i8], n : i32) -> i32 ~> no_alias
-extern def SetEnvironmentVariableW(name : Buffer[i8], value : Buffer[i8]) -> i32 ~> no_alias
-extern def GetLastError() -> i32 ~> no_alias
-extern def SetLastError(code : i32) ~> no_alias
+extern def GetEnvironmentVariableW(name : Buffer[u8], out : Buffer[u8], n : i32) -> i32
+extern def SetEnvironmentVariableW(name : Buffer[u8], value : Buffer[u8]) -> i32
+extern def GetLastError() -> i32
+extern def SetLastError(code : i32)
 
 def env_get(name : String) -> String? {
     wide_name = wide_c_string(name);
     capacity = 256;
     while true {
-        buffer = Buffer[i8].new(capacity * 2);
+        buffer = Buffer[u8]{capacity * 2};
         SetLastError(0);
         length = GetEnvironmentVariableW(wide_name, buffer, capacity);
         if length == 0 {
             code = GetLastError();
             if code == 203 { return nil; }
-            if code != 0 { yield(EnvironmentError.native("read", name, code)); }
+            if code != 0 { err.raise(EnvErr{"read", name, code}); }
             return "";
         }
         if length < capacity { return from_wide(buffer, 0, capacity * 2); }
@@ -35,4 +34,4 @@ def env_set(name : String, value : String) -> i32 {
 def env_unset(name : String) -> i32 {
     if SetEnvironmentVariableW(wide_c_string(name), nil) != 0 { return 0; }
     return GetLastError();
-} ~> no_alias
+}

@@ -1,0 +1,34 @@
+import text.source, declarations.signature.Signature;
+
+// A profiling build emits probes. The advice tool supplies an observer
+// instead to inspect the same decisions without emitting any code.
+class RegionProfile {
+    @observer : LoopObserver?
+    getter @observer
+
+    def init() {}
+    def init(@observer : LoopObserver) {}
+
+}
+
+class LoopObserver {
+
+    abstract def candidate(key : String, declaration : i32, offset : i32)
+    abstract def borrowed(routine : Signature, loop : Location, name : String)
+    abstract def caller(target : Signature, input : String, use : LocalUse)
+    abstract def active(call : Location, name : String)
+
+}
+
+// The definition reaching an argument can differ from the first declaration
+// of its name. Retain both source sites for the explanation in the tool.
+class LocalUse {
+    @caller : String
+    @name : String
+    @definition : Location
+    @call : Location
+    getters @caller, @name, @definition, @call
+
+    def init(@caller : String, @name : String, @definition : Location, @call : Location) {}
+
+}

@@ -1,5 +1,45 @@
 {
+  "interactive": {
+    "sockets": {
+      "file": "socket/run.mini",
+      "runner": "tools.benchmark_sockets",
+      "cases": {
+        "latency": {"clients": 8, "bytes": 64, "rounds": 1000},
+        "bulk": {"clients": 8, "bytes": 65536, "rounds": 32}
+      }
+    }
+  },
   "cases": [
+    {
+      "name": "scheduler_yield",
+      "file": "scheduler_yield.mini",
+      "expected_output": "40000400000"
+    },
+    {
+      "name": "scheduler_depth",
+      "file": "scheduler_depth.mini",
+      "expected_output": "32403870237614976"
+    },
+    {
+      "name": "scheduler_churn",
+      "file": "scheduler_churn.mini",
+      "expected_output": "32000"
+    },
+    {
+      "name": "scheduler_churn_scaled",
+      "file": "scheduler_churn_scaled.mini",
+      "expected_output": "128000"
+    },
+    {
+      "name": "scheduler_scoped",
+      "file": "scheduler_scoped.mini",
+      "expected_output": "128000"
+    },
+    {
+      "name": "scheduler_batch",
+      "file": "scheduler_batch.mini",
+      "expected_output": "512000\n512000"
+    },
     {
       "name": "matmul",
       "file": "matmul_benchmark.mini",

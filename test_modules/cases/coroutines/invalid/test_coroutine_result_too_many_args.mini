@@ -1,0 +1,9 @@
+def counter() -> i32 yields i32 {
+    yield(5);
+    return 6;
+}
+
+def test() {
+    x = Coroutine.new(counter);
+    y = x.result(5); // Too many args
+}

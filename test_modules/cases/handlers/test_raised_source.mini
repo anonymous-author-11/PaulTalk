@@ -1,0 +1,9 @@
+import text.source, io;
+
+def fail(source : Source, message : Source) -> i32 {
+    err.raise(source.error(0, 1, message.text()));
+} ~> no_alias
+
+begin { print(fail(Source{"x"}, Source{"problem"})); } with err (e : Exception) => {
+    if e is SourceError { IO.print(e.detail()); }
+};

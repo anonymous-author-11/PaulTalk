@@ -1,0 +1,13 @@
+class Sizes[A, B] {
+
+    def Self.width() -> i64 { return sizeof(A) * 100 + sizeof(B); }
+
+}
+
+class Measure {
+
+    def Self.width[T, U]() -> i64 { return Sizes[T, U].width(); }
+
+}
+
+print(Measure.width[i8, i64]());

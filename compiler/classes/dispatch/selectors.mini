@@ -1,0 +1,275 @@
+import classes.dispatch.views, swiss.swiss_map, spellings;
+import classes.forwarding.methods;
+
+alias MethodNodes = Array[Pair[String, Tree]];
+alias Contributors = Array[Pair[String, Array[Tree]]];
+
+// The last declaration of each name and arity in inheritance order fixes its slot.
+class Selectors extends ClassViews {
+    @fields : Map[String, FieldPosition]
+    @data_fields : i32
+    @pending : Map[String, MethodNodes]
+    @keys : Spellings
+    @groups : Array[Selector]
+    @generic_results : Set[String]?
+    @wrappers : Set[String]?
+    @module : Declarations
+    @declaration : Tree
+    getters @module, @declaration
+
+    def init(@module : Declarations, @declaration : Tree) {
+        @fields = SwissMap{};
+        @data_fields = 0;
+        @parameters = SwissSet{};
+        @open = SwissSet{};
+        @closed = [];
+        @path = [];
+        @seen = SwissMap{};
+        @orders = SwissMap{};
+        @pending = SwissMap{};
+        @keys = Spellings{};
+        @groups = [];
+    }
+    def infer(expected : AppliedType) -> TypeArgs? {
+        return self.infer(formal_names(@module, @declaration), expected);
+    }
+    def Self.new(imports : Imports, owner : NamedType) -> Self {
+        module = class_source(imports, owner);
+        cls = module.class_node(owner.name());
+        if cls is Nil { err.raise("Missing declaration for '${owner.symbol()}'."); }
+        prefix = Self{module, cls};
+        order = prefix.read(imports, owner, formal_names(module, cls));
+        prefix.assign(order);
+        return prefix;
+    }
+
+    def count() -> i32 { return @groups.size(); }
+    def limit() -> i32 { return @fields.size() + @parameters.size() + @groups.size(); }
+    def index(key : String) -> i32 { return @keys.find(key); }
+    def contributors(selector : i32) -> Contributors { return @groups.[selector].sources(); }
+
+    def contributors(selector : String) -> Contributors {
+        index = self.index(selector);
+        if index < 0 { return []; }
+        return self.contributors(index);
+    }
+    def slot(name : String, arity : i32) -> i32 {
+        index = self.index("${name}/${arity}");
+        if index < 0 { err.raise("No selector for '${name}/${arity}'."); }
+        // Insertion runs from the oldest ancestor to the receiver. Slots run
+        // in the opposite direction after the field and type parameter slots.
+        return self.limit() - 1 - index;
+    }
+
+    def has(name : String, arity : i32) -> bool { return self.index("${name}/${arity}") >= 0; }
+
+    def infers_result(name : String) -> bool {
+        names = @generic_results;
+        return names is Set[String] and names.contains(name);
+    }
+
+    def family(symbol : String, key : String) -> Array[Tree]? {
+        for entry in self.contributors(key) {
+            if entry.first() == symbol { return entry.second(); }
+        }
+        return nil;
+    }
+    def names(prefix : String, arity : i32) -> Array[String] {
+        suffix = "/${arity}";
+        names = [] of String;
+        for group in @groups {
+            key = group.key();
+            if not key.starts_with(prefix) { continue; }
+            stem = key.remove_suffix(suffix);
+            if stem.byte_length() < key.byte_length() { names.append(stem.to_string()); }
+        }
+        return names;
+    }
+    def arities(name : String) -> Array[String] {
+        prefix = "${name}/";
+        counts = [] of String;
+        for group in @groups {
+            key = group.key();
+            if not key.starts_with(prefix) { continue; }
+            counts.append(key.slice_bytes_from(prefix.byte_length()).to_string());
+        }
+        return counts;
+    }
+
+    def region_start() -> i32 { return @parameters.size() + @data_fields; }
+
+    def scalar_fields(views : ClassScopes) -> bool {
+        if not @parameters.is_empty() or @fields.size() != @data_fields { return false; }
+        for field in @fields.values() {
+            view = views.[field.owner()];
+            typ = view.value_type(field.node().children().[3]);
+            if typ.width() == 0 or typ is NullableType { return false; }
+        }
+        return true;
+    }
+
+    def field(name : String) -> FieldPosition {
+        field = @fields.get(name);
+        if field is Nil { err.raise("Missing field '${name}'."); }
+        if field.ambiguous() { err.raise("Unsupported field refinement: ${name}."); }
+        return field;
+    }
+
+    def has_field(name : String) -> bool { return @fields.has_key(name); }
+
+    def assign(order : Array[String]) {
+        for symbol in order.reversed() { self.add_methods(symbol); }
+        for group in @groups { group.sources().reverse(); }
+        @pending = SwissMap{};
+    }
+    // An initializer of the wrapped object cannot supply the target field.
+    // Its slot still exists on the parent view, for calls compiled against it.
+    def hidden_initializers(symbol : String) -> bool {
+        wrappers = @wrappers;
+        if wrappers is Nil { return false; }
+        for name in wrappers {
+            if name != symbol and self.order(name).contains(symbol) { return true; }
+        }
+        return false;
+    }
+    def wrapper(symbol : String) {
+        wrappers = @wrappers;
+        if wrappers is Nil { wrappers = SwissSet[String]{}; }
+        wrappers.insert(symbol);
+        @wrappers = wrappers;
+    }
+    def add_methods(symbol : String) {
+        hide = self.hidden_initializers(symbol);
+        for (key, node) in @pending.[symbol] {
+            if hide and key.starts_with("init/") { continue; }
+            id = @keys.intern(key);
+            if id == @groups.size() { @groups.append(Selector{key}); }
+            @groups.[id].add(symbol, node);
+        }
+    }
+    def visit(symbol : String, module : Declarations, cls : Tree) {
+        self.index_fields(symbol, module, cls.children().[6]);
+        entries = [] of Pair[String, Tree];
+        node = cls.children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            member = node;
+            node = member.children().[0];
+            if member.label() == "forward" { self.wrapper(symbol); }
+            for key in member_keys(module, member) { entries.append(Pair{key, member}); }
+            if member.label() == "method" { self.index_result(module, MethodDecl{member}); }
+        }
+        wrappers = @wrappers;
+        if wrappers is Set[String] and wrappers.contains(symbol) {
+            entries = self.with_forwards(module, cls, entries);
+        }
+        @pending.[symbol] = entries;
+    }
+    def with_forwards(module : Declarations, cls : Tree, own : MethodNodes) -> MethodNodes {
+        name = module.name(cls.children().[1]);
+        typ = declared_class(module, cls, module.modules().declared(name, module.module()));
+        view = ClassScope{module, cls, typ};
+        methods = ForwardMethods{view, SwissSet[String]{}};
+        methods.read(forwarding_sites(view, cls));
+        headers = methods.headers();
+        entries = MethodNodes{headers.size() + own.size()};
+        for header in headers.reversed() {
+            if not header.published() { continue; }
+            self.index_result(module, MethodDecl{header});
+            entries.append(Pair[String, Tree]{header.method().selector_key(), header});
+        }
+        return entries.extend(own);
+    }
+    def index_result(module : Declarations, method : MethodDecl) {
+        if not method.generic() or not module.parameter_nodes(method.params(), true).is_empty() {
+            return;
+        }
+        names = @generic_results;
+        if names is Nil {
+            names = SwissSet[String]{};
+            @generic_results = names;
+        }
+        names.insert(method.name(module));
+    }
+    def index_fields(owner : String, module : Declarations, node : Syntax) {
+        fields = [] of Tree;
+        while node is Tree and node.label() != "no_fields" {
+            fields.append(node);
+            node = node.children().[0];
+        }
+        data = 0;
+        regions = 0;
+        for field in fields.reversed() {
+            slot = regions;
+            physical = field.label() == "field";
+            if physical { slot = data; }
+            name = module.spelling(field.children().[1]);
+            self.add_field(name, FieldPosition{owner, field, slot}, physical);
+            if physical { data = data + 1; }
+            else { regions = regions + 1; }
+        }
+    }
+    def add_field(name : String, field : FieldPosition, physical : bool) {
+        prior = @fields.get(name);
+        if prior is FieldPosition {
+            prior.also_in(field.owner());
+            return;
+        }
+        @fields.[name] = field;
+        if physical { @data_fields = @data_fields + 1; }
+    }
+}
+
+class Selector {
+    @key : String
+    @sources : Contributors
+    getters @key, @sources
+
+    def init(@key : String) { @sources = []; }
+
+    def add(symbol : String, member : Tree) {
+        if @sources.is_empty() or @sources.[-1].first() != symbol {
+            @sources.append(Pair{symbol, [member]});
+            return;
+        }
+        @sources.[-1].second().append(member);
+    }
+}
+
+class FieldPosition {
+    @owner : String
+    @node : Tree
+    @index : i32
+    @ambiguous : bool
+    getters @owner, @node, @index, @ambiguous
+
+    def init(@owner : String, @node : Tree, @index : i32) { @ambiguous = false; }
+
+    def also_in(owner : String) {
+        if @owner != owner { @ambiguous = true; }
+    }
+}
+
+def member_keys(module : Declarations, member : Tree) -> Array[String] {
+    if member.label() == "forward" { return [] of String; }
+    if member.label() == "method" {
+        method = MethodDecl{member};
+        name = method.name(module);
+        if method.is_static() { name = "Self.${name}"; }
+        arity = module.parameter_nodes(method.params(), true).size();
+        return ["${name}/${arity}"];
+    }
+    writes = member.label() == "setter" or member.label() == "setters";
+    single = member.label() == "setter" or member.label() == "getter";
+    fields = [] of Syntax;
+    if single { fields.append(member.children().[2]); }
+    else {
+        fields = module.comma_list(member.children().[2], "one_field", "more_fields").reverse();
+    }
+    keys = Array[String]{fields.size()};
+    for field in fields {
+        name = module.field_token(field);
+        if writes { keys.append("_set_${field_spelling(name)}/1"); }
+        else { keys.append("${field_spelling(name)}/0"); }
+    }
+    return keys;
+}

@@ -1,0 +1,4 @@
+def test() {
+    x : i32 | Nil = 2;
+    if x is i32 or (x % 2) == 0 {}
+}

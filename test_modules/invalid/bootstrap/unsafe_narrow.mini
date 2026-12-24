@@ -1,0 +1,13 @@
+class Base {
+
+    def value() -> i32 { return 42; }
+
+}
+
+class Child extends Base {}
+
+def wrong(arg : Child?) -> i32 {
+    v : Base? = nil;
+    v = arg;
+    return v.value();
+}

@@ -1,0 +1,9 @@
+class Box {
+    @x : i32
+
+    def init(@x : i32) {}
+    def value() -> i32 { return @x; }
+    def Self.empty() -> Self { return Self{7}; }
+    def Self.make() -> i32 { return Self.empty().value(); }
+
+}

@@ -1,0 +1,7 @@
+class Check {
+
+    def pick(a : String, b : String) {}
+    def pick(a : i32, b : i32) {}
+    def run[T](a : T, b : T) where T <: String | i32 { self.pick(a, b); }
+
+}

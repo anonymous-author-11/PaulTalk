@@ -1,0 +1,35 @@
+import classes.vtable;
+
+// These builtins have no PaulTalk class declaration. Integer classes use the
+// same native representation hooks but also inherit ordinary methods.
+def builtin_tables(out : IRWriter, declared : Set[String]) {
+    empty = "!llvm.array<0 x i8>";
+    pointer = "!llvm.struct<(ptr)>";
+    leaf_table(out, declared, "bool_typ", "i1");
+    leaf_table(out, declared, "f32_typ", "f32");
+    leaf_table(out, declared, "f64_typ", "f64");
+    leaf_table(out, declared, "nil_typ", empty);
+    leaf_table(out, declared, "nothing_typ", empty);
+    leaf_table(out, declared, "any_typ", receiver_type());
+    leaf_table(out, declared, "coro_typ", receiver_type());
+    leaf_table(out, declared, "coroutine_typ", "!llvm.struct<(ptr, ptr)>");
+    leaf_table(out, declared, "buffer_typ", pointer);
+    leaf_table(out, declared, "function_typ", pointer);
+    leaf_table(out, declared, "tuple_typ", "!llvm.struct<()>");
+    leaf_table(out, declared, "union_typ", "!llvm.struct<(ptr, i8)>");
+}
+
+def leaf_table(out : IRWriter, declared : Set[String], name : String, type : String) {
+    declared.insert(name);
+    views = Array[Ancestor]{3};
+    views.append(Ancestor{name, 10, nil});
+    if name != "nil_typ" and name != "any_typ" { views.append(Ancestor{"Object", 10, nil}); }
+    if name != "any_typ" { views.append(Ancestor{"any_typ", 10, nil}); }
+    out << "\"mid.typedef\"() {class_name = \"${name}\", methods = [], ";
+    Ancestors{views}.emit(out);
+    match = "type_leaf";
+    if name == "union_typ" { match = "type_union"; }
+    layout = PrimitiveLayout{name, type};
+    layout.header(out, match);
+    layout.helpers(out);
+}

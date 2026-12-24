@@ -1,0 +1,12 @@
+import number_posix;
+
+no_export number_posix;
+
+def number_locale() -> Buffer[u8] { return number_locale_mask(16); } ~> no_alias
+def free_number_locale(locale : Buffer[u8]) { freelocale(locale); }
+def read_f64(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f64 {
+    return strtod_l(text, end, locale);
+}
+def read_f32(text : Buffer[u8], end : Buffer[Buffer[u8]], locale : Buffer[u8]) -> f32 {
+    return strtof_l(text, end, locale);
+}

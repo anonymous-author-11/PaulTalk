@@ -1,0 +1,16 @@
+class Item {
+
+    def init()
+
+}
+
+class Packet {
+    @value : Item
+    @copy : Item
+    @other : Item
+    getter @copy
+
+    def init(@value : Item, @other : Item) {
+        @copy = @value;
+    } ~> { @other == @copy }
+}

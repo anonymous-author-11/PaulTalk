@@ -1,0 +1,24 @@
+import core;
+import environment;
+import io;
+
+name = "PTALK_TEST_ENV_7F4A19";
+Environment.unset(name);
+IO.print(Environment.get(name) is Nil);
+Environment.set(name, "héllo");
+value = Environment.get(name);
+if value is String { IO.print(value == "héllo"); }
+else { IO.print(false); }
+Environment.set(name, "");
+value = Environment.get(name);
+if value is String { IO.print(value == ""); }
+else { IO.print(false); }
+Environment.unset(name);
+IO.print(Environment.get(name) is Nil);
+begin {
+    Environment.set("", "invalid");
+    IO.print("unexpected success");
+} with err (e : Exception) => {
+    IO.print(e is EnvErr);
+};
+IO.print("caught");

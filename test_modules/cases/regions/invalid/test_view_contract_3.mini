@@ -1,0 +1,1 @@
+class Bad { $elems : Region[i8, i32] }

@@ -21,7 +21,7 @@ def ptalk_main(args):
 			args.backend,
 			args.target,
 		)
-		return compiler_driver_main(*compiler_args)
+		return compiler_driver_main(*compiler_args, module_frontends=args.module_frontend, verify_frontend=args.verify_frontend)
 	if args.command == "version":
 		process_command = ["0install","select","https://raw.githubusercontent.com/anonymous-author-11/PaulTalk/refs/heads/main/ptalk.xml"]
 		return subprocess.run(process_command)

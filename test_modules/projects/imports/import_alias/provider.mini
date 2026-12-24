@@ -1,0 +1,7 @@
+class Box[T] {
+    @item : T
+    getter @item
+
+    def init(@item : T)
+
+}

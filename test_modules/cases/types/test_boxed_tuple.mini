@@ -1,0 +1,28 @@
+import array;
+
+alias Padded = Tuple[u8, i64, u8];
+
+class Identity {
+
+    def Self.same[T](value : T) -> T { return value; }
+    def Self.some[T](value : T) -> T? { return value; }
+
+}
+
+def show(value : Padded?) {
+    if value is Nil {
+        print(-1);
+        return;
+    }
+    print(value.[2] as i32);
+}
+
+values = [(1, "a"), (2, "bc")];
+for (id, text) in values {
+    print(id);
+    print(text.byte_length());
+}
+triple = (7 as u8, 44 as i64, 11 as u8);
+show(Identity.same[Padded?](triple));
+show(Identity.same[Padded?](nil));
+show(Identity.some(triple));

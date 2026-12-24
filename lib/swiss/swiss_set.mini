@@ -1,32 +1,32 @@
-import keyed.set;
-import swiss_store;
+import keyed.set, swiss_store;
 
 class SwissSet[T] extends SwissStore[T, T, T], Set[T] {
-    @keys : Buffer[T]
+    regions { $keys == $values }
 
-    regions { $keys == $values == @keys }
-
-    def init(@hasher : (T) -> i32, @eq : (T, T) -> Bool) {
-        entries_len = min_capacity();
-        capacity = padded_capacity(entries_len);
-        @keys = Buffer[T].new(entries_len);
-        @hashes = Buffer[i32].new(entries_len);
-        @metadata = Buffer[i8].new(capacity);
-        @entries_len = entries_len;
-        @size = 0;
-
-        for i in entries_len..capacity { @metadata.[i] = padding(); }
+    def Self.new() -> SwissSet[T] where T <: Hashable, T <: Equatable[T] {
+        return ProtocolSet[T]{};
     }
+
+    def Self.new(hasher : (T) -> i32, eq : (T, T) -> bool) -> SwissSet[T] {
+        return CallbackSet[T]{hasher, eq};
+    } ~> { ret holds (hasher, eq) }
+
+    def Self.from_iterable(items : Iterable[T]) -> SwissSet[T] where T<:Hashable, T<:Equatable[T] {
+        result = SwissSet[T]{};
+        for value in items { result.put(value); }
+        return result;
+    } ~> { ret$elems holds items$elems }
 
     def value_at(index : i32) -> T { return @keys.[index]; }
 
-    def key_at(index : i32) -> T { return @keys.[index]; }
-
-    def set_value_at(index : i32, value : T) { @keys.[index] = value; }
-
-    def set_key_at(index : i32, key : T) { @keys.[index] = key; }
-
-    def reset_records(capacity : i32) { @keys = Buffer[T].new(capacity); }
+    def put(value : T) -> bool {
+        hash = self.hash(value);
+        self.ensure_capacity(@size + 1);
+        index = self.find_slot(value, hash);
+        @keys.[index] = value;
+        if occupy(@metadata, @hashes, index, hash) { @size = @size + 1; }
+        return true;
+    }
 
     def resize(new_capacity : i32) {
         old_keys = @keys;
@@ -40,8 +40,7 @@ class SwissSet[T] extends SwissStore[T, T, T], Set[T] {
             hash = old_hashes.[i];
             slot = self.find_slot_for_new_hash(hash);
             @keys.[slot] = old_keys.[i];
-            @hashes.[slot] = hash;
-            @metadata.[slot] = h2_to_control(hash);
+            occupy(@metadata, @hashes, slot, hash);
             @size = @size + 1;
         }
     }
@@ -56,4 +55,35 @@ class SwissSet[T] extends SwissStore[T, T, T], Set[T] {
         return nil;
     }
 
+}
+
+class ProtocolSet[T] extends SwissSet[T] where T <: Hashable, T <: Equatable[T] {
+    def init() {
+        entries_len = min_capacity();
+        capacity = padded_capacity(entries_len);
+        @keys = Buffer{entries_len};
+        @hashes = Buffer{entries_len};
+        @metadata = Buffer{capacity};
+        @entries_len = entries_len;
+        @size = 0;
+        for i in entries_len..capacity { @metadata.[i] = padding(); }
+    }
+
+    def hash(key : T) -> i32 { return key.hash(); }
+
+    def same_key(left : T, right : T) -> bool { return left == right; }
+
+}
+
+class CallbackSet[T] extends SwissSet[T], CallbackStore[T, T, T] {
+    def init(@hasher : (T) -> i32, @eq : (T, T) -> bool) {
+        entries_len = min_capacity();
+        capacity = padded_capacity(entries_len);
+        @keys = Buffer{entries_len};
+        @hashes = Buffer{entries_len};
+        @metadata = Buffer{capacity};
+        @entries_len = entries_len;
+        @size = 0;
+        for i in entries_len..capacity { @metadata.[i] = padding(); }
+    }
 }

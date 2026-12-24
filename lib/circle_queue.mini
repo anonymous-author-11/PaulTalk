@@ -15,7 +15,7 @@ class CircleQueue[T] extends IndexedStore[T], Queue[T] {
     }
 
     def init() {
-        @buffer = Buffer[T].new(1);
+        @buffer = Buffer{1};
         @head = 0;
         @count = 0;
         @capacity = 1;
@@ -24,18 +24,23 @@ class CircleQueue[T] extends IndexedStore[T], Queue[T] {
     def size() -> i32 { return @count; }
 
     def append(x : T) -> Self {
-        if @count >= @capacity { self.grow(); }
-        tail = (@head + @count) bit_and (@capacity - 1);
+        (count, capacity) = (@count, @capacity);
+        if count >= capacity {
+            self.grow();
+            (count, capacity) = (@count, @capacity);
+        }
+        tail = (@head + count) bit_and (capacity - 1);
         @buffer.[tail] = x;
-        @count = @count + 1;
+        @count = count + 1;
         return self;
     }
 
     def dequeue() -> T? {
-        if @count == 0 { return nil; }
+        count = @count;
+        if count == 0 { return nil; }
         head = @head;
         @head = (head + 1) bit_and (@capacity - 1);
-        @count = @count - 1;
+        @count = count - 1;
         return @buffer.[head];
     }
 
@@ -56,11 +61,11 @@ class CircleQueue[T] extends IndexedStore[T], Queue[T] {
 
     def grow() {
         new_capacity = @capacity * 2;
-        new_buffer = Buffer[T].new(new_capacity);
+        new_buffer = Buffer[T]{new_capacity};
         for i in 0..@count { new_buffer.[i] = self.get_unchecked(i); }
         @buffer = new_buffer;
         @head = 0;
         @capacity = new_capacity;
-    } ~> no_alias
+    }
 
 }

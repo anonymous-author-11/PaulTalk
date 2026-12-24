@@ -1,0 +1,82 @@
+import frames.transfer;
+
+// An inherited method sees its declaring class's receiver table. Select each
+// cell from the calling view, falling back to the receiver's stored handle.
+class ReceiverInputs {
+    @arguments : Array[i32]
+
+    abstract def table(code : Emitter, object : i32, group : i32, zero : i32) -> i32
+
+    def groups(code : Emitter, receiver : String) -> i32 {
+        out = code.out();
+        object = code.next_value();
+        zero = code.next_value();
+        fat = receiver_type();
+        out << "%v${object} = \"mid.wrap\"(${receiver}) : (${fat}) -> !ptr\n";
+        out << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        args = [self.table(code, object, input_group(code, 0), zero)];
+        for index in @arguments {
+            while args.size() < index { args.append(zero); }
+            args.append(input_group(code, index));
+        }
+        return cell_table(code, args);
+    }
+}
+
+class FixedInputs extends ReceiverInputs {
+    @slots : Array[i32]
+    @backing : Array[InputBacking?]
+
+    def init(@slots : Array[i32], @backing : Array[InputBacking?], @arguments : Array[i32]) {}
+
+    def from_cells(code : Emitter, object : i32, outputs : Array[i32]) -> i32 {
+        inputs = Array[i32]{@slots.size()};
+        handles = SwissMap[String, i32]{};
+        zero = null_binding(code);
+        for (i, index) in @slots.enumerate() {
+            cell = zero;
+            field = @backing.get_unchecked(i);
+            if index >= 0 { cell = outputs.[index]; }
+            else { if field is InputBacking { cell = field.cell(code, object, handles); } }
+            inputs.append(cell);
+        }
+        return cell_table(code, inputs);
+    }
+    def table(code : Emitter, object : i32, group : i32, zero : i32) -> i32 {
+        cells = Array[i32]{@slots.size()};
+        handles = SwissMap[String, i32]{};
+        for (i, index) in @slots.enumerate() {
+            accessor = @backing.get_unchecked(i);
+            fallback = zero;
+            field = accessor;
+            if field is InputBacking { fallback = field.cell(code, object, handles); }
+            if index >= 0 { fallback = supplied_cell(code, group, index, fallback); }
+            cells.append(fallback);
+        }
+        return cell_table(code, cells);
+    }
+}
+
+
+class ExpandedInputs extends ReceiverInputs {
+    @size : RegionWidth
+    @parts : Array[CellTransfer]
+
+    def init(@size : RegionWidth, @parts : Array[CellTransfer], @arguments : Array[i32]) {}
+
+    def table(code : Emitter, object : i32, group : i32, zero : i32) -> i32 {
+        table = region_table(code, @size.emit(code));
+        target = FrameCells{code, table, object, group, zero};
+        for part in @parts { part.write(target); }
+        return table;
+    }
+}
+
+
+def supplied_cell(code : Emitter, group : i32, index : i32, fallback : i32) -> i32 {
+    offset = code.next_value();
+    out = code.out();
+    out << "%v${offset} = arith.constant ${index} : i64\n";
+    return input_cell(code, group, offset, fallback);
+}
+

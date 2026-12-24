@@ -1,0 +1,45 @@
+import io;
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Audit {
+    abstract def observe(buffer : Buffer[i32], pending : Coro) uses () ~> no_alias
+}
+class Scheduler {
+    abstract def observe(buffer : Buffer[i32], pending : Coro) uses (audit : Audit) ~> no_alias
+}
+class Reader extends Audit {
+    @seen : i32
+    def init() uses () { @seen = 0; }
+    def observe(buffer : Buffer[i32], pending : Coro) uses () {
+        pending.call();
+        check_regions(3);
+        @seen = checked_read(buffer);
+    } ~> no_alias
+    def seen() -> i32 uses () { return @seen; }
+}
+class Forwarder extends Scheduler {
+    @seen : i32
+    def init() uses () { @seen = 0; }
+    def observe(buffer : Buffer[i32], pending : Coro) uses (audit : Audit) {
+        pending.call();
+        audit.observe(buffer);
+        check_regions(2);
+        @seen = checked_read(buffer);
+    } ~> no_alias
+    def seen() -> i32 uses () { return @seen; }
+}
+def work() uses (worker : Scheduler, audit : Audit) {
+    buffer = Buffer[i32]{262144};
+    buffer.[0] = 42;
+    worker.observe(buffer);
+    check_regions(1);
+} ~> { cont holds audit }
+outside = Reader{};
+inside = Forwarder{};
+begin {
+    begin work() with worker inside;
+} with audit outside;
+check_regions(4);
+IO.print(inside.seen());
+IO.print(outside.seen());

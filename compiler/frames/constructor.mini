@@ -1,0 +1,498 @@
+import frames.results.stored, frames.layout, frames.inputs.cells, frames.transfer;
+
+// A hidden field initialized from an existing argument already has backing
+// regions. The initializer uses those cells even when returning a base view.
+class ConstructorFrame extends SubclassFrame {
+    @arguments : Map[i32, FrameCell]
+
+    def init(@source : Destination, @slots : Array[i32], @arguments : Map[i32, FrameCell]) {}
+
+    def with_inputs(code : Emitter, values : Array[i32]) -> i32? {
+        return ArgumentCells{@slots, @arguments}.group(code, @source, values);
+    }
+}
+
+// A subtype can add fields after the interface's last region. Preserve the
+// complete interface table, including every cell of a runtime-sized element.
+class ExtendedFrame extends Destination {
+    @source : Destination
+    @width : RegionWidth
+    @fields : Array[FieldResult]
+    @arguments : Map[i32, FrameCell]
+    @prefix_only : bool
+
+    def init(@source : Destination, @width : RegionWidth, extra : i32) {
+        @fields = Array{extra};
+        @arguments = SwissMap{};
+        @prefix_only = true;
+    }
+
+    def allocate_with_extension() { @prefix_only = false; }
+
+    def append(field : FieldResult, source : FrameCell?) {
+        if source is FrameCell { @arguments.[@fields.size()] = source; }
+        @fields.append(field);
+    }
+
+    def region(code : Emitter) -> i32 { return @source.region(code); }
+    def in_field() -> bool { return @source.in_field(); }
+
+    def group(code : Emitter) -> i32? { return self.with_inputs(code, [] of i32); }
+
+    def with_inputs(code : Emitter, values : Array[i32]) -> i32? {
+        return self.extension(code, values).emit(code);
+    }
+    def prepare(code : Emitter, values : Array[i32]) -> FrameTable? {
+        return self.extension(code, values);
+    }
+    def extension(code : Emitter, values : Array[i32]) -> ExtendedTable {
+        start = @width.emit(code);
+        source = output_group(code, @source);
+        cells = Array[i32]{@fields.size()};
+        for (i, field) in @fields.enumerate() {
+            arg = @arguments.get(i);
+            if arg is FrameCell { cells.append(arg.emit(code, values, field)); }
+            else { cells.append(output_cell(code, output_group(code, field), 0)); }
+        }
+        return ExtendedTable{source, start, cells, @prefix_only};
+    }
+}
+
+class ExtendedTable extends FrameTable {
+    @width : i32
+    @cells : Array[i32]
+    @prefix_only : bool
+
+    def init(@table : i32, @width : i32, @cells : Array[i32], @prefix_only : bool) {}
+    def dynamic() -> bool { return true; }
+
+    def allocation_prefix() -> i32? {
+        if @prefix_only { return @table; }
+        return nil;
+    }
+
+    def emit(code : Emitter) -> i32 {
+        zero = code.next_value();
+        count = code.next_value();
+        total = code.next_value();
+        out = code.out();
+        out << "%v${zero} = arith.constant 0 : i64\n";
+        out << "%v${count} = arith.constant ${@cells.size()} : i64\n";
+        out << "%v${total} = arith.addi %v${@width}, %v${count} : i64\n";
+        table = region_table(code, total);
+        copy_cells(code, table, zero, @table, @width);
+        for (i, cell) in @cells.enumerate() {
+            index = code.next_value();
+            offset = code.next_value();
+            out << "%v${index} = arith.constant ${i} : i64\n";
+            out << "%v${offset} = arith.addi %v${@width}, %v${index} : i64\n";
+            put_cell(code, table, offset, cell);
+        }
+        return table;
+    }
+}
+
+// Only the short-lived record itself uses the first cell. All its other
+// slots refer to a single existing backing region, including generic slots.
+class BackedRecord extends Destination {
+    @local : Destination
+    @backing : Destination
+    @width : RegionWidth
+
+    def init(@local : Destination, @backing : Destination, @width : RegionWidth) {}
+    def region(code : Emitter) -> i32 { return @local.region(code); }
+
+    def group(code : Emitter) -> i32? {
+        size = @width.emit(code);
+        table = region_table(code, size);
+        offset = code.next_value();
+        code.out() << "%v${offset} = arith.constant 0 : i64\n";
+        copy_cells(code, table, offset, output_group(code, @backing), size);
+        put_cell(code, table, offset, output_cell(code, output_group(code, @local), 0));
+        return table;
+    }
+}
+
+class FieldRegions {
+    @paths : Paths
+    @groups : RegionGroups
+    @index : PathIndex
+    getter @paths
+
+    def init(@paths : Paths, @groups : RegionGroups, @index : PathIndex) {}
+    def root(index : i32) -> i32 { return @groups.root(index); }
+
+    def group(path : String) -> i32? {
+        slot = @index.get(path);
+        if slot is Nil { return nil; }
+        return @groups.root(slot);
+    } ~> no_alias
+    def Self.new(scope : ModuleReader, typ : NamedType) -> Self {
+        paths = scope.specialization(typ).shape().paths();
+        groups = stored_groups(scope, typ, paths);
+        return Self{paths, groups, groups.indices()};
+    }
+}
+
+// Match the caller's fields to the concrete constructor once. If the subclass
+// unifies two distinct caller destinations, check the return contract when
+// that group is first used. A projection can use just one field.
+class PublicSlots {
+    @view : FieldRegions
+    @slots : Slots[i32]
+    @previous : Slots[i32]
+    @contract : RegionRules?
+    @aliases : RegionGroups?
+    @borrowed : Set[i32]
+
+    def init(actual : FieldRegions, @view : FieldRegions) {
+        @slots = Slots{actual.paths().size()};
+        @previous = Slots{@view.paths().size()};
+        @borrowed = SwissSet{};
+        for (i, name) in @view.paths().enumerate() {
+            group = actual.group(name);
+            if group is Nil { continue; }
+            @previous.[i] = @slots.get(group);
+            @slots.[group] = i;
+        }
+    }
+
+    def paths() -> Paths { return @view.paths(); } ~> { ret == @view.paths }
+    def require(rules : RegionRules) { @contract = rules; }
+    def has_borrows() -> bool { return not @borrowed.is_empty(); }
+    def borrowed(group : i32) -> bool { return @borrowed.contains(group); }
+
+    def slot(group : i32) -> i32? {
+        result = @slots.get(group);
+        if result is Nil { return nil; }
+        last = result;
+        prior = @previous.get(last);
+        if prior is Nil { return result; }
+        // Check adjacent public slots once, then retain the last as the
+        // representative for every field in the concrete group.
+        while prior is i32 {
+            if @view.root(prior) != @view.root(last) { self.borrow(group, prior, last); }
+            last = prior;
+            prior = @previous.get(last);
+        }
+        @previous.[result] = nil;
+        return result;
+    }
+    def borrow(group : i32, first : i32, second : i32) {
+        rules = @contract;
+        if rules is Nil { err.raise("The subclass equates separate caller destinations."); }
+        aliases = @aliases;
+        if aliases is Nil {
+            paths = Array[String]{@view.paths().size()};
+            for path in @view.paths() { paths.append("ret${path}"); }
+            aliases = joined_regions(paths, rules);
+        }
+        @aliases = aliases;
+        indices = aliases.indices();
+        a = indices.["ret${@view.paths().[first]}"];
+        b = indices.["ret${@view.paths().[second]}"];
+        if aliases.root(a) != aliases.root(b) { err.raise("Separate caller destinations."); }
+        @borrowed.insert(group);
+    }
+}
+
+class ConstructorLayout {
+    @scope : ModuleReader
+    @actual : FieldRegions
+    @public : PublicSlots
+    @sources : Map[i32, FrameCell]
+    @owner : NamedType
+    @expected : NamedType
+    @fresh : bool
+
+    def init(@scope : ModuleReader, @owner : NamedType, @expected : NamedType) {
+        @actual = FieldRegions{@scope, @owner};
+        @public = PublicSlots{@actual, FieldRegions{@scope, @expected}};
+        @sources = SwissMap{};
+        @fresh = false;
+    }
+
+    def require(rules : RegionRules) { @public.require(rules); }
+
+    def shared_inputs() -> Array[String] {
+        paths = [] of String;
+        for path in @public.paths() {
+            group = @actual.group(path);
+            if group is Nil { continue; }
+            @public.slot(group);
+            if @public.borrowed(group) { paths.append(path); }
+        }
+        return paths;
+    }
+    def supply(path : String, cell : FrameCell) {
+        group = @actual.group(path);
+        if group is i32 { @sources.[group] = cell; }
+    }
+    def field(param : Variable, typ : NamedType) -> FieldResult {
+        placement = nested_field(@scope, @owner, typ, param.name());
+        placement.relative_to(self.result(CallerResult{}));
+        return placement;
+    }
+
+    // The base supplies the exposed slots. Private allocations in a returned
+    // subtype can use its root. The callee still supplies any slots attached
+    // to its receiver or arguments by its declared contract.
+    def result(dest : Destination) -> Destination {
+        @fresh = true;
+        return self.frame(dest);
+    }
+
+    def register(slot : MethodSlot) {
+        @fresh = slot.initializer().fields_only();
+        copies = slot.initializer().copied_fields(@scope);
+        for (i, p) in slot.signature().params().enumerate() {
+            if p.typ().is_value() { continue; }
+            if p.name().starts_with("@") { self.field(i, p, slot.argument_ir(i)); }
+            self.copied(p, copies, slot.argument_ir(i));
+        }
+    }
+    def copied(p : Variable, copies : RegionRules, abi : String) {
+        for edge in copies {
+            if edge is not Equality { continue; }
+            name = edge.other(p.name());
+            if name is Nil or not name.starts_with("@") or name.contains(".") { continue; }
+            self.field(p.slot(), Variable{name, p.slot(), p.typ()}, abi);
+        }
+    }
+    def field(index : i32, p : Variable, abi : String) {
+        root = ".${field_spelling(p.name())}";
+        typ = p.typ();
+        for (i, path) in @actual.paths().enumerate() {
+            if path != root and not path.starts_with("${root}.") { continue; }
+            group = @actual.root(i);
+            if @public.slot(group) is i32 and not @public.borrowed(group) { continue; }
+            // A function pointer may point to static code or to a trampoline.
+            // Storing it needs no allocation. Future allocations use the enclosing result.
+            if typ is FunctionType and path == root and @fresh { continue; }
+            source : StoredRegion? = nil;
+            suffix = path.remove_prefix(root).to_string();
+            if typ is NamedType { source = self.input_backing(typ, suffix); }
+            if typ is BufferType and path == root { source = buffer_region(); }
+            if source is Nil and @fresh and not @public.borrowed(group) { continue; }
+            if source is Nil and typ is NamedType { source = self.exposed_input(typ, root, group); }
+            if source is Nil { err.raise("No stored region for ${@owner.name()}${path}."); }
+            cell : ArgumentCell = ArgumentCell{index, source, abi};
+            if typ is NullableType { cell = NullableArgumentCell{index, source, abi}; }
+            erased = typ is BufferType and abi == erased_ir();
+            if erased { cell = ErasedBufferCell{index, source, abi}; }
+            @sources.[group] = cell;
+        }
+    }
+    def exposed_input(typ : NamedType, root : String, group : i32) -> StoredRegion? {
+        slot = self.equivalent_input(typ, root, group);
+        if slot is Nil { return nil; }
+        paths = @scope.specialization(typ).shape().paths();
+        return @scope.types().storage(typ, paths).backing(slot);
+    }
+    def equivalent_input(typ : NamedType, root : String, group : i32) -> i32? {
+        // A field's concrete type can name an extra slot equal to one the argument exposes.
+        inputs = @scope.specialization(typ).shape().paths();
+        layout = @scope.types().storage(typ, inputs);
+        for (i, suffix) in inputs.enumerate() {
+            actual = @actual.group("${root}${suffix}");
+            if actual is Nil or actual != group { continue; }
+            if layout.backing(i) is StoredRegion { return i; }
+        }
+        return nil;
+    }
+    def input_backing(typ : NamedType, path : String) -> StoredRegion? {
+        paths = @scope.specialization(typ).shape().paths();
+        i = paths.index_of(path);
+        if i is Nil { return nil; }
+        return @scope.types().storage(typ, paths).backing(i);
+    }
+    def hidden_field(name : String) -> bool {
+        root = ".${field_spelling(name)}";
+        found = false;
+        for (i, path) in @actual.paths().enumerate() {
+            if path != root and not path.starts_with("${root}.") { continue; }
+            if @public.slot(@actual.root(i)) is i32 { return false; }
+            found = true;
+        }
+        return found;
+    }
+    def field_destination(path : String) -> Destination {
+        group = @actual.group(path);
+        if group is Nil { err.raise("Missing constructor region '${path}'."); }
+        slot = @public.slot(group);
+        if slot is Nil { return ResultRoot{}; }
+        return field_region(@scope, @expected, @public.paths().[slot], 0);
+    }
+    def frame(dest : Destination) -> Destination {
+        shape = @scope.specialization(@owner).shape();
+        base = @scope.specialization(@expected).shape();
+        if not shape.fixed() or not base.fixed() { return self.extended(dest, shape); }
+        paths = @actual.paths();
+        slots = Array[i32]{paths.size()};
+        arguments = SwissMap[i32, FrameCell]{};
+        for i in 0..paths.size() {
+            group = @actual.root(i);
+            slot = @public.slot(group);
+            supplied = slot is i32 and not @public.borrowed(group);
+            if supplied and slot is i32 { slots.append(slot); }
+            if supplied { continue; }
+            source = @sources.get(group);
+            if source is Nil and @public.borrowed(group) { self.missing_cell(paths.[i]); }
+            if source is Nil and not @fresh { self.missing_cell(paths.[i]); }
+            if source is FrameCell { arguments.[i] = source; }
+            slots.append(0);
+        }
+        return ConstructorFrame{dest, slots, arguments};
+    }
+    def missing_cell(path : String) {
+        err.raise("No result cell for ${@owner.name()}${path} through ${@expected.name()}.");
+    }
+    def check_prefix(params : RegionParameters?, end : String) {
+        if params is Nil { return; }
+        for path in params.keys() {
+            if path >= end { err.raise("Interleaved variable-width region."); }
+        }
+    }
+    def extended(dest : Destination, actual : RegionShape) -> Destination {
+        if @public.has_borrows() { err.raise("Variable-width borrowed constructor fields."); }
+        base = @scope.specialization(@expected).shape();
+        if actual.ambiguous() or base.ambiguous() { err.raise("Ambiguous constructor regions."); }
+        if not base.same_parameters(actual, nil) or not actual.same_parameters(base, nil) {
+            return self.expanded(dest, actual, base);
+        }
+        prefix = base.paths().size();
+        paths = actual.paths();
+        if paths.size() < prefix { err.raise("Missing inherited constructor regions."); }
+        for i in 0..prefix {
+            if base.paths().[i] != paths.[i] { err.raise("Interleaved constructor regions."); }
+            @public.slot(@actual.root(i));
+        }
+        if prefix == paths.size() { return dest; }
+        formals = base.parameters_before(paths.[prefix]);
+        self.check_prefix(base.parameters(), paths.[prefix]);
+        descriptors = Array[Descriptor]{formals.size()};
+        for param in formals { descriptors.append(@scope.descriptor(param)); }
+        width = RegionWidth{base.width(formals, nil), descriptors};
+        frame = ExtendedFrame{dest, width, paths.size() - prefix};
+        for i in prefix..paths.size() {
+            if self.allocator_reads(paths.[i]) { frame.allocate_with_extension(); }
+            group = @actual.root(i);
+            slot = @public.slot(group);
+            source = @sources.get(group);
+            name = "";
+            if slot is i32 { name = base.paths().[slot]; }
+            if slot is i32 { source = nil; }
+            missing = slot is Nil and source is Nil and not @fresh;
+            if missing { err.raise("No hidden field source."); }
+            field = field_region(@scope, @expected, name, 0);
+            field.relative_to(dest);
+            frame.append(field, source);
+        }
+        return frame;
+    }
+    // Allocation initializes hidden region handles and nullable direct fields.
+    // Ordinary fields and their nested destinations are used by the initializer.
+    def allocator_reads(path : String) -> bool {
+        name = path.remove_prefix(".").to_string();
+        if name.contains(".") { return false; }
+        if name.starts_with("$") { return true; }
+        field = "@${name}";
+        if not @scope.selectors(@owner).has_field(field) { return true; }
+        return @scope.types().field(@owner, field).nullable();
+    }
+    def expanded(dest : Destination, shape : RegionShape, base : RegionShape) -> Destination {
+        keys = shape.parts();
+        exposed = base.parts();
+        groups = region_groups(@scope.specialization(@owner).views(), keys);
+        types = @scope.types();
+        mapping = FrameMapping{types, base, shape};
+        frame = ExpandedConstructor{dest, types.region_width(shape, nil), keys.size()};
+        for (i, key) in keys.enumerate() {
+            path = groups.visible(i, exposed);
+            if exposed.contains(key) { path = key; }
+            frame.append(mapping.part(key, path, nil));
+            if path is String { continue; }
+            if shape.parameter(key) is ValueType { err.raise("No public region for '${key}'."); }
+            arg = self.backing(key);
+            if arg is FrameCell { frame.bind(i, arg); }
+            if arg is Nil and not @fresh { err.raise("No source for hidden region '${key}'."); }
+        }
+        return frame;
+    }
+    def backing(key : String) -> FrameCell? {
+        group = @actual.group(key);
+        if group is i32 { return @sources.get(group); }
+        return nil;
+    }
+}
+
+class ExpandedConstructor extends Destination {
+    @source : Destination
+    @width : RegionWidth
+    @parts : Array[CellTransfer]
+    @inputs : Map[i32, FrameCell]
+
+    def init(@source : Destination, @width : RegionWidth, count : i32) {
+        @parts = Array{count};
+        @inputs = SwissMap{};
+    }
+
+    def append(part : CellTransfer) { @parts.append(part); }
+    def bind(index : i32, input : FrameCell) { @inputs.[index] = input; }
+    def region(code : Emitter) -> i32 { return @source.region(code); }
+    def group(code : Emitter) -> i32? { return self.with_inputs(code, [] of i32); }
+
+    def with_inputs(code : Emitter, values : Array[i32]) -> i32? {
+        group = output_group(code, @source);
+        table = region_table(code, @width.emit(code));
+        root = output_cell(code, group, 0);
+        zero = null_binding(code);
+        cells = FrameCells{code, table, zero, group, root};
+        for (i, part) in @parts.enumerate() {
+            input = @inputs.get(i);
+            fallback = root;
+            if input is FrameCell { fallback = input.emit(code, values, @source); }
+            part.write(cells, fallback);
+        }
+        return table;
+    }
+}
+
+// Under the default initializer contract the only incoming references stored
+// by this shape come through field parameters. Their groups were mapped above.
+// For a fresh record moved to a handler, its reference fields keep the
+// storage supplied by their arguments. Only new storage follows the handler.
+def record_cells(m : ModuleReader, typ : NamedType, slot : MethodSlot) -> ArgumentCells? {
+    layout = m.specialization(typ);
+    if not layout.shape().fixed() or not slot.initializer().fields_only() { return nil; }
+    for view in layout.views().values() {
+        clause = view.node().children().[7];
+        if clause is Tree and clause.label() == "class_regions" { return nil; }
+    }
+    paths = layout.paths();
+    cells = SwissMap[i32, FrameCell]{};
+    for (i, p) in slot.signature().params().enumerate() {
+        if p.typ().is_value() { continue; }
+        if slot.argument_ir(i) != p.typ().ir_type() { return nil; }
+        obj = result_object(p.typ());
+        if obj is Nil { return nil; }
+        start = paths.index_of(".${field_spelling(p.name())}");
+        if start is Nil { return nil; }
+        child = m.specialization(obj);
+        prefix = paths.[start];
+        storage = m.types().storage(obj, child.paths());
+        for j in storage.sources().indices() {
+            source = storage.sources().get(j);
+            if start + j >= paths.size() { return nil; }
+            if paths.[start + j] != "${prefix}${child.paths().[j]}" { return nil; }
+            if source is Nil { return nil; }
+            abi = p.typ().ir_type();
+            cell = ArgumentCell{i, source, abi};
+            if p.typ() is NullableType { cell = NullableArgumentCell{i, source, abi}; }
+            cells.[start + j] = cell;
+        }
+    }
+    return ArgumentCells{Array[i32].filled(paths.size(), 0), cells};
+}
+
+def buffer_region() -> StoredRegion { return StoredRegion{[] of FieldAccess, nil, true}; }

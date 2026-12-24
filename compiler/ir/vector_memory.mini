@@ -1,0 +1,141 @@
+import literals.vector;
+
+// A scalar starting index denotes a contiguous ramp. Otherwise each lane
+// supplies its own index. Both forms evaluate the source and operands once.
+class VectorAccess extends BufferAccess {
+    @indices : Expr
+    @typ : TupleType
+    @mask : Expr
+    @fallback : Expr?
+    getter @typ
+
+    def init(@source : Expr, @indices : Expr, @typ : TupleType, @mask : Expr, @fallback : Expr?) {}
+    def width() -> i32 { return 0; }
+
+    def addresses(code : Emitter) -> i32 {
+        buffer = @source.emit(code);
+        base = code.next_value();
+        out = code.out();
+        out << "%v${base} = llvm.extractvalue %v${buffer}[0] : ${@source.typ().ir_type()}\n";
+        indices = @indices.emit(code);
+        id = code.next_value();
+        out << "%v${id} = llvm.getelementptr %v${base}[%v${indices}] : ";
+        out << "(!ptr, ${@indices.typ().ir_type()}) -> ${self.pointer_type()}, ";
+        out << @typ.elements().[0].ir_type() << "\n";
+        return id;
+    }
+
+    def pointer_type() -> String {
+        if @indices.typ() is TupleType { return "!llvm.vec<${@typ.elements().size()} x ptr>"; }
+        return "!ptr";
+    }
+    def emit(code : Emitter) -> i32 {
+        ptr = self.addresses(code);
+        active = @mask.emit(code);
+        fallback = @fallback;
+        if fallback is Nil { fallback = ZeroVector{@typ}; }
+        fill = fallback.emit(code);
+        op = "load";
+        if @indices.typ() is TupleType { op = "gather"; }
+        out = code.out();
+        id = code.next_value();
+        shape = @typ.ir_type();
+        out << "%v${id} = \"llvm.intr.masked.${op}\"(%v${ptr}, %v${active}, %v${fill}) ";
+        out << "{alignment = 1 : i32} : (${self.pointer_type()}, ${@mask.typ().ir_type()}, ";
+        out << "${shape}) -> ${shape}\n";
+        return id;
+    }
+    def store(code : Emitter, value : Expr) {
+        ptr = self.addresses(code);
+        active = @mask.emit(code);
+        raw = value.emit(code);
+        op = "store";
+        if @indices.typ() is TupleType { op = "scatter"; }
+        out = code.out();
+        out << "\"llvm.intr.masked.${op}\"(%v${raw}, %v${ptr}, %v${active}) ";
+        out << "{alignment = 1 : i32} : (${@typ.ir_type()}, ${self.pointer_type()}, ";
+        out << @mask.typ().ir_type() << ") -> ()\n";
+    }
+}
+
+// Each lane needs the same index and mask operands. Evaluate them once.
+class LaneInputs {
+    @indices : TupleOperand
+    @mask : TupleOperand
+    @fallback : Expr?
+    getters @indices, @mask, @fallback
+
+    def init(indices : Expr, mask : Expr, @fallback : Expr?) {
+        @indices = TupleOperand{indices};
+        @mask = TupleOperand{mask};
+    }
+    def evaluate(code : Emitter) {
+        @indices.evaluate(code);
+        @mask.evaluate(code);
+    }
+}
+
+// Values without a native vector representation use the ordinary buffer
+// operation inside the guard. Inactive lanes need no valid address.
+class ElementAccess extends BufferAccess {
+    @typ : TupleType
+    @inputs : LaneInputs
+    @layout : BufferLayout
+    getter @typ
+
+    def init(@source : Expr, @typ : TupleType, @inputs : LaneInputs, @layout : BufferLayout) {}
+    def width() -> i32 { return 0; }
+
+    def trace(inputs : ValueSources) {
+        inputs.include(@source);
+        value = @inputs.fallback();
+        if value is Expr { inputs.include(value); }
+    }
+    def tuple_sources() -> Array[Expr]? {
+        fill = @inputs.fallback();
+        if fill is Expr { return [@source, fill]; }
+        return [@source];
+    }
+    def prepare(code : Emitter) -> Operand {
+        source = Operand{@source.typ(), @source.emit(code)};
+        @inputs.evaluate(code);
+        return source;
+    }
+    def emit(code : Emitter) -> i32 {
+        source = self.prepare(code);
+        other = @inputs.fallback();
+        fill : Operand? = nil;
+        if other is Expr { fill = Operand{other.typ(), other.emit(code)}; }
+        items = Array[Expr]{@typ.elements().size()};
+        for i in @typ.elements().indices() {
+            items.append(self.lane(code, source, fill, i));
+        }
+        return TupleLiteral{items, @typ}.emit(code);
+    }
+    def lane(code : Emitter, source : Operand, fill : Operand?, i : i32) -> Expr {
+        item = BufferElement{source, @inputs.indices().at(i), @layout};
+        if fill is Nil { return item; }
+        active = @inputs.mask().at(i).emit(code);
+        id = code.next_value();
+        typ = @layout.element();
+        out = code.out();
+        out << "%v${id} = scf.if %v${active} -> (${typ.ir_type()}) {\n";
+        loaded = item.emit(code);
+        out << "scf.yield %v${loaded} : ${typ.ir_type()}\n} else {\n";
+        other = fill.emit(code);
+        if fill.typ() == @typ { other = tuple_element(code, other, @typ, i); }
+        out << "scf.yield %v${other} : ${typ.ir_type()}\n}\n";
+        return Operand{typ, id};
+    }
+    def store(code : Emitter, value : Expr) {
+        source = self.prepare(code);
+        saved = TupleOperand{value};
+        saved.evaluate(code);
+        for i in @typ.elements().indices() {
+            active = @inputs.mask().at(i).emit(code);
+            code.out() << "scf.if %v${active} {\n";
+            BufferElement{source, @inputs.indices().at(i), @layout}.store(code, saved.at(i));
+            code.out() << "}\n";
+        }
+    }
+}

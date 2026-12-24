@@ -1,0 +1,29 @@
+import state, queue, blocking;
+
+extern def atoi(text : Buffer[u8]) -> i32 ~> no_alias
+
+args = ProgramArgs{};
+port = atoi(args.[1].c_string());
+count = atoi(args.[2].c_string());
+size = atoi(args.[3].c_string());
+rounds = atoi(args.[4].c_string());
+if count < 1 or size < 1 or rounds < 1 { err.raise("Invalid benchmark dimensions." into IOError); }
+clients = Clients{port, count, size, rounds};
+clients.connect();
+mode = args.[0];
+if mode != "blocking" and mode != "state" and mode != "coro" {
+    err.raise("Unknown socket benchmark mode." into IOError);
+}
+if mode == "blocking" {
+    for session in clients.sessions() { session.socket().blocking(true); }
+}
+start = Clock.nanoseconds();
+polls = 0 as i64;
+if mode == "blocking" { polls = run_blocking(clients); }
+if mode == "state" { polls = run_states(clients); }
+if mode == "coro" { polls = run_coroutines(clients); }
+elapsed = Clock.nanoseconds() - start;
+clients.close();
+IO.print(elapsed);
+IO.print(polls);
+clients.print();

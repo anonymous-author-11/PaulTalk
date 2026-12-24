@@ -1,0 +1,145 @@
+import types.environment;
+import time;
+import io;
+
+// A small result stands in for a constructed specialization. Each miss receives
+// a new serial so reusing an entry after invalidation changes the checked answer.
+class Binding {
+    @typ : NamedType
+    @serial : i32
+    getters @typ, @serial
+
+    def init(@typ : NamedType, @serial : i32) {}
+
+}
+
+class Directory {
+    @imports : Imports
+
+    def init(@imports : Imports) {}
+
+    abstract def find(candidate : Binding) -> i32
+    abstract def refresh(typ : NamedType)
+
+}
+
+class Reference extends Directory {
+    @families : Map[i32, Array[Binding]]
+
+    def init(@imports : Imports) { @families = SwissMap{}; }
+    def refresh(typ : NamedType) { @families.remove(@imports.number(typ)); }
+
+    def find(candidate : Binding) -> i32 {
+        typ = candidate.typ();
+        id = @imports.number(typ);
+        family = @families.get_or_insert_with(id, (k : i32) => { [] of Binding; });
+        for item in family { if item.typ().same_shape(typ) { return item.serial(); } }
+        family.append(candidate);
+        return candidate.serial();
+    }
+}
+
+class Event {
+
+    abstract def run(table : Directory) -> i32
+    abstract def expected() -> i32
+    abstract def ordinal(imports : Imports) -> i32
+    abstract def matches() -> bool
+
+}
+
+class Lookup extends Event {
+    @candidate : Binding
+    @answer : Binding
+
+    def init(@candidate : Binding, @answer : Binding) {}
+    def run(table : Directory) -> i32 { return table.find(@candidate); }
+    def expected() -> i32 { return @answer.serial(); }
+    def ordinal(imports : Imports) -> i32 { return imports.number(@candidate.typ()); }
+    def matches() -> bool { return @answer.typ().same_shape(@candidate.typ()); }
+
+}
+
+class Invalidation extends Event {
+    @typ : NamedType
+
+    def init(@typ : NamedType) {}
+    def expected() -> i32 { return 0; }
+    def ordinal(imports : Imports) -> i32 { return imports.number(@typ); }
+    def matches() -> bool { return true; }
+
+    def run(table : Directory) -> i32 {
+        table.refresh(@typ);
+        return 0;
+    }
+}
+
+class Trace {
+    @events : Array[Event]
+    @families : Map[i32, Array[Binding]]
+    @sum : i64
+
+    def init() {
+        @events = [];
+        @families = SwissMap{};
+        @sum = 0 as i64;
+    }
+    def add(typ : NamedType, id : i32) {
+        family = @families.get_or_insert_with(id, (k : i32) => { [] of Binding; });
+        candidate = Binding{typ, @events.size() + 1};
+        answer = candidate;
+        for prior in family {
+            if not prior.typ().same_shape(typ) { continue; }
+            answer = prior;
+            break;
+        }
+        if answer.serial() == candidate.serial() { family.append(candidate); }
+        @sum = @sum + answer.serial();
+        @events.append(Lookup{candidate, answer});
+    }
+    def refresh(typ : NamedType, id : i32) {
+        @families.remove(id);
+        @events.append(Invalidation{typ});
+    }
+    def check(table : Directory) {
+        for i in @events.indices() {
+            event = @events.get_unchecked(i);
+            if event.run(table) != event.expected() { err.raise("Wrong class lookup at ${i}."); }
+        }
+    }
+    def compare_archive(serials : Indexed[String]) {
+        if serials.size() != @events.size() { err.raise("Different class request count."); }
+        for i in @events.indices() {
+            expected = @events.get_unchecked(i).expected();
+            if expected == (serials.get_unchecked(i) into i32) { continue; }
+            err.raise("Different reference answer at request ${i}.");
+        }
+    }
+    def measure(table : Directory) -> i64 {
+        (i, count, sum) = (0, @events.size(), 0 as i64);
+        start = Clock.nanoseconds();
+        while i < count {
+            sum = sum + @events.get_unchecked(i).run(table);
+            i = i + 1;
+        }
+        elapsed = Clock.nanoseconds() - start;
+        if sum != @sum { err.raise("Wrong specialization checksum."); }
+        return elapsed;
+    }
+    def calibrate(imports : Imports) {
+        (i, count, sum) = (0, @events.size(), 0 as i64);
+        start = Clock.nanoseconds();
+        while i < count {
+            sum = sum + @events.get_unchecked(i).ordinal(imports);
+            i = i + 1;
+        }
+        ranked = Clock.nanoseconds();
+        i = 0;
+        while i < count {
+            if not @events.get_unchecked(i).matches() { err.raise("Inconsistent type shape."); }
+            i = i + 1;
+        }
+        end = Clock.nanoseconds();
+        IO.print("cost ${count} ${ranked - start} ${end - ranked} ${sum}");
+    }
+}

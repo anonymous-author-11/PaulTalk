@@ -1,0 +1,75 @@
+import project.compilation, diagnostics.reporter, text.json, time, swiss;
+
+class BuildBatch {
+    @session : BuildSession
+    @requests : Array[BuildRequest]
+    @passed : bool
+    @index : i32
+    getter @passed
+
+    def Self.new(options : BuildRequest) -> Self {
+        requests = Array[BuildRequest]{};
+        here = FileSystem.current_dir();
+        for line in FileSystem.read_text(options.entry()).lines() {
+            if line.trim().is_empty() { continue; }
+            requests.append(Self.request(line, here, options));
+        }
+        Self.validate(requests, options.entry());
+        return Self{BuildSession{options}, requests};
+    }
+    def init(@session : BuildSession, @requests : Array[BuildRequest]) {
+        (@passed, @index) = (true, 0);
+    }
+    def Self.request(line : Text, here : Path, options : BuildRequest) -> BuildRequest {
+        pair = JSONReader{line.codepoints().iterator()};
+        pair.space();
+        pair.expect('['.codepoint());
+        source = pair.string();
+        pair.space();
+        pair.expect(','.codepoint());
+        output = pair.string();
+        pair.space();
+        pair.expect(']'.codepoint());
+        pair.finish();
+        if source.is_empty() or output.is_empty() { err.raise("Expected input and output paths."); }
+        return BuildRequest{here / source, here / output, options.directory(), options.options()};
+    }
+    // Check the complete manifest before the first program can overwrite a later input.
+    def Self.validate(requests : Array[BuildRequest], manifest : Path) {
+        if requests.is_empty() { err.raise("The batch file is empty."); }
+        paths = SwissSet[Path]{};
+        paths.put(manifest);
+        for request in requests { paths.put(request.entry()); }
+        for request in requests {
+            output = request.output();
+            if paths.contains(output) { err.raise("Conflicting batch output: ${output}"); }
+            paths.put(output);
+        }
+    }
+    // Give compact a chance to reclaim per-project state between groups of builds.
+    def advance() -> bool {
+        stop = Math.min(@requests.size(), @index + 16);
+        while @index < stop {
+            self.run(@requests.[@index]);
+            @index = @index + 1;
+        }
+        return @index < @requests.size();
+    } ~> all_alias
+    def run(request : BuildRequest) {
+        start = Clock.nanoseconds();
+        result = Reporter{};
+        result.collect(request.options().["color"], request.error_limit());
+        begin self.compile(request) with err result;
+        elapsed = Clock.nanoseconds() - start;
+        message = String{};
+        JSONWriter{message.codepoints().writer()}.write(result.message());
+        status = 0;
+        if result.failed() { (status, @passed) = (1, false); }
+        IO.print("[${status},${elapsed},${message}]");
+    }
+    def compile(request : BuildRequest) {
+        request.check_source();
+        Compilation{@session, request}.run();
+    }
+}
+

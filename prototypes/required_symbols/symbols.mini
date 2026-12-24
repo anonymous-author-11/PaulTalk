@@ -1,0 +1,78 @@
+import array;
+import io.chunk_writer.bytes_at;
+
+no_export memcmp;
+extern def memcmp(a : Buffer[u8], b : Buffer[u8], size : i64) -> i32 ~> no_alias
+
+// A module recognizes a linker symbol by its exact UTF-8 spelling.
+class KnownSymbols {
+    @entries : Buffer[Tuple[i32, i32, i32]]
+    @bytes : Buffer[u8]
+    @used : i32
+    @capacity : i32
+    @count : i32
+    @mask : i32
+
+    def init() {
+        @count = 0;
+        @used = 0;
+        @capacity = 128;
+        @bytes = Buffer.new(@capacity);
+        @mask = 15;
+        @entries = Buffer.new(@mask + 1);
+    }
+
+    def insert(name : String) -> Bool {
+        (bytes, size) = (name.c_string(), name.byte_length());
+        (i, hash) = (0, 0x811c9dc5 as i32);
+        while i < size {
+            hash = (hash bit_xor (bytes.[i] as i32)) * 16777619;
+            i = i + 1;
+        }
+        if hash == 0 { hash = 1; }
+        (entries, mask, stored) = (@entries, @mask, @bytes);
+        slot = hash bit_and mask;
+        while entries.[slot].[2] != 0 {
+            (start, width, digest) = entries.[slot];
+            match = width == size and digest == hash;
+            if match and memcmp(bytes_at(stored, start), bytes, size as i64) == 0 { return false; }
+            slot = (slot + 1) bit_and mask;
+        }
+        offset = self.save(bytes, size);
+        entries.[slot] = (offset, size, hash);
+        @count = @count + 1;
+        if @count > mask - (mask >> 2) { self.grow(); }
+        return true;
+    } ~> no_alias
+    def save(bytes : Buffer[u8], size : i32) -> i32 {
+        if size > i32.max() - @used { err.raise("Symbol spellings are too large."); }
+        end = @used + size;
+        if end > @capacity { self.reserve(end); }
+        @bytes.copy_from(bytes, 0, @used, size);
+        start = @used;
+        @used = end;
+        return start;
+    } ~> no_alias
+    def reserve(end : i32) {
+        capacity = i32.max();
+        if @capacity <= i32.max() / 2 { capacity = Math.max(end, @capacity * 2); }
+        buffer = Buffer[u8].new(capacity);
+        buffer.copy_from(@bytes, 0, 0, @used);
+        (@bytes, @capacity) = (buffer, capacity);
+    }
+    def grow() {
+        count = @mask + 1;
+        if count >= 1 << 30 { err.raise("Too many symbol names."); }
+        mask = count * 2 - 1;
+        entries = Buffer[Tuple[i32, i32, i32]].new(mask + 1);
+        for i in 0..count {
+            key = @entries.[i];
+            hash = key.[2];
+            if hash == 0 { continue; }
+            slot = hash bit_and mask;
+            while entries.[slot].[2] != 0 { slot = (slot + 1) bit_and mask; }
+            entries.[slot] = key;
+        }
+        (@entries, @mask) = (entries, mask);
+    }
+}

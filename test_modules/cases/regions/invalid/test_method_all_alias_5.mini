@@ -1,0 +1,18 @@
+class Item {}
+class Base {
+    $item : Region
+
+    def inspect() -> i32 uses () { return 1; } ~> all_alias
+
+}
+class Box extends Base {
+    @item : Item
+    regions { $item == @item }
+
+    def init(@item : Item) uses () {}
+
+}
+def inspect(box : Box) -> i32 uses () {
+    copy = box as Base;
+    return copy.inspect();
+} ~> no_alias

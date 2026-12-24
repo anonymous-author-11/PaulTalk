@@ -1,0 +1,8 @@
+class Test {
+
+    def init(x : i32) {}
+
+}
+def test() {
+    t : Test = Test.new(); // Arg count mismatch
+}

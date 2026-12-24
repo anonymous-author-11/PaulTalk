@@ -1,0 +1,1 @@
+x = (1, 2) as Tuple[2 x bool];

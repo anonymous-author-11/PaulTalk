@@ -1,0 +1,33 @@
+import array, spellings;
+
+// Keep bindings in declaration order. Each distinct UTF-8 spelling owns
+// one position, even when a later pass updates the binding.
+class NameIndex[T] {
+    @names : Spellings
+    @values : Array[T]
+    $elems : Region[T]
+    regions { $elems == @values$elems }
+
+    def init() {
+        @names = Spellings{};
+        @values = [];
+    }
+
+    def values() -> Indexed[T] { return @values; } ~> { ret == @values }
+
+    def get(name : Text) -> T? {
+        slot = @names.find(name);
+        if slot < 0 { return nil; }
+        return @values.get_unchecked(slot);
+    } ~> { ret holds $elems }
+    def insert(name : Text, value : T) -> bool {
+        if not @names.insert(name) { return false; }
+        @values.append(value);
+        return true;
+    } ~> { $elems holds value }
+    def []=(name : Text, value : T) {
+        slot = @names.intern(name);
+        if slot == @values.size() { @values.append(value); }
+        else { @values.[slot] = value; }
+    } ~> { $elems holds value }
+}

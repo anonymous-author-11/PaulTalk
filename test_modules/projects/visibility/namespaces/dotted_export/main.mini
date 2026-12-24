@@ -1,0 +1,2 @@
+import wrapper;
+value : Box = Box{1};

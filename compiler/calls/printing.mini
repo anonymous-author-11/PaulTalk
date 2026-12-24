@@ -1,0 +1,74 @@
+import calls.graph, calls.handler, calls.members, strings.globals.string_address;
+
+class PrintString extends Expr {
+    @bytes : Expr
+
+    def init(@bytes : Expr) {}
+    def needs_handlers() -> bool { return @bytes.needs_handlers(); }
+    def width() -> i32 { return 32; }
+
+    def emit(code : Emitter) -> i32 {
+        value = @bytes.emit(code);
+        address = code.next_value();
+        result = code.next_value();
+        out = code.out();
+        out << "%v${address} = llvm.extractvalue %v${value}[0] : !llvm.struct<(ptr)>\n";
+        out << "%v${result} = \"mid.print_string\"(%v${address}) : (!ptr) -> i32\n";
+        return result;
+    }
+}
+
+class PrintNumber extends Expr {
+    @value : Expr
+    @format : i32
+    getter @value
+
+    def init(@value : Expr, @format : i32) {}
+    def needs_handlers() -> bool { return @value.needs_handlers(); }
+
+    def emit(code : Emitter) -> i32 {
+        value = @value.emit(code);
+        fmt = string_address(code, @format);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"mid.printf\"(%v${fmt}, %v${value}) : (!ptr, ";
+        out << @value.typ().ir_type() << ") -> i32\n";
+        return id;
+    }
+}
+
+class Printf extends Signature {
+
+    def header(out : TextWriter, external : bool) {
+        out << "llvm.func @printf(!ptr, ...) -> i32";
+    }
+
+}
+
+def print_number(m : ModuleReader, site : Syntax, value : Expr) -> Expr {
+    typ = value.typ();
+    fmt = "%d\n";
+    if typ is FloatType and value.width() < 64 { value = Cast{value, FloatType{64}}; }
+    if typ is FloatType { fmt = "%f\n"; }
+    else {
+        if value.width() < 32 { value = Cast{value, ValueType{32}}; }
+        if value.width() == 64 { fmt = "%lld\n"; }
+        if value.width() > 64 { m.fail(site, "print requires at most 64 bits."); }
+    }
+    m.declare_external(Printf{"@printf", "printf", [] of Variable, ValueType{32}});
+    return PrintNumber{value, m.strings().intern(fmt)};
+}
+
+def print_value(m : ModuleReader, graph : CallGraph, site : Syntax, value : Expr) -> Expr {
+    if value.width() > 0 { return print_number(m, site, value); }
+    typ = nominal(m, site, value.typ());
+    if not standard_string(typ) { m.fail(site, "Expected a String to print."); }
+    member = MemberLookup{m, typ}.select(m.selectors(typ), "c_string", 0);
+    check_no_alias(m, site, member.source());
+    storage = TrackedRegion{};
+    bytes = graph.bind(MethodCall{value, member.slot(), [] of Argument, CallerOutput{storage}});
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    m.declare_external(NativeSignature{"@puts", "puts", [Variable{"text", 0, ptr}], ValueType{32}});
+    for fn in abort_api() { m.declare_external(fn); }
+    return TemporaryValue{PrintString{bytes}, storage};
+}

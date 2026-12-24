@@ -1,0 +1,159 @@
+import array, swiss;
+
+no_export array, swiss;
+no_export postorder, descend, collect;
+
+// Edges are directed; add_edge also adds missing endpoints and ignores duplicate edges.
+// Nodes must keep stable hashing/equality while stored. Queries return snapshots of node references.
+// Missing nodes have no neighbors. Reachability excludes its starting node, including through cycles.
+// For dependency_order(), source -> target means source depends on target.
+// Groups are strongly connected components, dependencies first, members in node insertion order.
+class Digraph[T] where T <: Hashable, T <: Equatable[T] {
+    $nodes : Region
+    @nodes : Array[T]
+    @index : SwissMap[T, i32]
+    @outgoing : Array[Array[i32]]
+    @incoming : Array[Array[i32]]
+    @edges : SwissSet[i64]
+
+    regions { $nodes == @nodes$elems == @index$keys }
+
+    def init() {
+        @nodes = [];
+        @index = SwissMap{};
+        @outgoing = [];
+        @incoming = [];
+        @edges = SwissSet{};
+    }
+
+    def size() -> i32 { return @nodes.size(); }
+    def edge_count() -> i32 { return @edges.size(); }
+    def contains(node : T) -> bool { return @index.has_key(node); } ~> no_alias
+
+    def add_node(node : T) {
+        if @index.has_key(node) { return; }
+        @index.insert(node, @nodes.size());
+        @nodes.append(node);
+        @outgoing.append([] of i32);
+        @incoming.append([] of i32);
+    } ~> { $nodes holds node }
+
+    def add_edge(source : T, target : T) {
+        self.add_node(source);
+        self.add_node(target);
+        left = @index.[source];
+        right = @index.[target];
+        key = ((left as i64) << 32) bit_or (right as i64);
+        if @edges.contains(key) { return; }
+        @edges.insert(key);
+        @outgoing.[left].append(right);
+        @incoming.[right].append(left);
+    } ~> { $nodes holds (source, target) }
+
+    def nodes() -> Array[T] { return self.select(0..self.size()); } ~> { ret$elems holds $nodes }
+
+    def successors(node : T) -> Array[T] {
+        return self.adjacent(node, @outgoing);
+    } ~> { ret$elems holds $nodes }
+
+    def predecessors(node : T) -> Array[T] {
+        return self.adjacent(node, @incoming);
+    } ~> { ret$elems holds $nodes }
+
+    def descendants(node : T) -> Array[T] {
+        return self.reachable(node, @outgoing);
+    } ~> { ret$elems holds $nodes }
+
+    def ancestors(node : T) -> Array[T] {
+        return self.reachable(node, @incoming);
+    } ~> { ret$elems holds $nodes }
+
+    def adjacent(node : T, edges : Array[Array[i32]]) -> Array[T] {
+        index = @index.get(node);
+        if index is not i32 { return Array[T]{}; }
+        return self.select(edges.[index]);
+    } ~> { ret$elems holds $nodes }
+
+    def reachable(node : T, edges : Array[Array[i32]]) -> Array[T] {
+        index = @index.get(node);
+        if index is not i32 { return Array[T]{}; }
+        seen = Buffer[u8]{self.size()};
+        ids = collect(edges, index, seen);
+        return self.select(ids.slice(1, ids.size()));
+    } ~> { ret$elems holds $nodes }
+
+    def select(ids : Iterable[i32]) -> Array[T] {
+        result = Array[T]{};
+        for id in ids { result.append(@nodes.[id]); }
+        return result;
+    } ~> { ret$elems holds $nodes }
+
+    def dependency_order() -> Array[Array[T]] {
+        order = postorder(@incoming);
+        seen = Buffer[u8]{self.size()};
+        component = Buffer[i32]{self.size()};
+        count = 0;
+        for root in order.reversed() {
+            if seen.[root] != 0 { continue; }
+            members = collect(@outgoing, root, seen);
+            for member in members { component.[member] = count; }
+            count = count + 1;
+        }
+        result = Array[Array[T]]{};
+        for i in 0..count { result.append([] of T); }
+        for i in 0..self.size() { result.[component.[i]].append(@nodes.[i]); }
+        return result;
+    } ~> { ret$elems holds $nodes }
+}
+
+// Finish a DFS on the reversed graph before collecting components on the original graph.
+def postorder(edges : Array[Array[i32]]) -> Array[i32] {
+    seen = Buffer[u8]{edges.size()};
+    path = Array[i32]{};
+    next = Array[i32]{};
+    result = Array[i32]{};
+    for offset in 0..edges.size() {
+        root = edges.size() - 1 - offset;
+        if seen.[root] != 0 { continue; }
+        seen.[root] = 1;
+        path.append(root);
+        next.append(0);
+        while not path.is_empty() {
+            node = path.[-1];
+            if descend(edges.[node], next, seen, path) { continue; }
+            path.pop();
+            next.pop();
+            result.append(node);
+        }
+    }
+    return result;
+} ~> no_alias
+
+def descend(row : Array[i32], next : Array[i32], seen : Buffer[u8], path : Array[i32]) -> bool {
+    cursor = next.[-1];
+    if cursor == row.size() { return false; }
+    next.[-1] = cursor + 1;
+    node = row.[cursor];
+    if seen.[node] != 0 { return true; }
+    seen.[node] = 1;
+    path.append(node);
+    next.append(0);
+    return true;
+} ~> no_alias
+
+def collect(edges : Array[Array[i32]], root : i32, seen : Buffer[u8]) -> Array[i32] {
+    result = Array[i32]{};
+    result.append(root);
+    seen.[root] = 1;
+    cursor = 0;
+    while cursor < result.size() {
+        node = result.[cursor];
+        cursor = cursor + 1;
+        for next in edges.[node] {
+            if seen.[next] != 0 { continue; }
+            seen.[next] = 1;
+            result.append(next);
+        }
+    }
+    return result;
+} ~> no_alias

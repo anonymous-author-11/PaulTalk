@@ -1,0 +1,272 @@
+import routines.class_calls, literals.arrays, literals.maps, strings.interpolation;
+import syntax.document.RewrittenTree;
+
+class Literals {
+    @reader : ExpressionReader
+    @classes : ClassCalls
+
+    def init(@reader : ExpressionReader, @classes : ClassCalls) {}
+
+    def text_literal(at : Syntax, typ : NamedType, data : StringContents) -> StringLiteral {
+        inputs = LiteralInputs{};
+        values = Array[Expr]{inputs.values().size()};
+        for value in inputs.values() { values.append(value); }
+        sites = Array[Syntax].filled(values.size(), at);
+        args = CallInputs{at, sites, values};
+        slot = @classes.initializer(typ, args);
+        sig = slot.initializer();
+        operands = @classes.init_arguments(typ, sig, args);
+        call = @classes.allocate(typ, slot, operands);
+        return StringLiteral{data, call, inputs, self.literal_backing(typ, sig)};
+    }
+    def literal_backing(typ : NamedType, sig : InitSignature) -> i32 {
+        m = @reader.module();
+        param = sig.params().[0];
+        path = param.name();
+        if not receiver_path(path) {
+            rules = sig.rules(m);
+            owner = receiver_destination(rules, param.name(), "");
+            if owner is Nil { err.raise("No unique destination for the literal buffer."); }
+            path = owner;
+        }
+        if not receiver_path(path) or path == "self" { return 0; }
+        suffix = path.remove_prefix("self.").remove_prefix("@");
+        index = m.output_paths(typ).index_of(".${suffix}");
+        if index is i32 { return index; }
+        err.raise("Missing allocation destination for '${typ.name()}.${suffix}'.");
+    }
+    def character_literal(token : Token) -> Result {
+        chars = EscapeReader{@reader, token};
+        cp = chars.character();
+        typ = @reader.module().character_class(token, cp);
+        inputs = CallInputs{token, [token] of Syntax, [ScalarConstant{cp}] of Expr};
+        factory = @classes.factory_result(typ, inputs, false);
+        if factory is ClassCall { return factory; }
+        slot = @classes.initializer(typ, inputs);
+        return @classes.build(typ, slot, inputs);
+    }
+
+    def range_value(node : Tree, dest : Destination) -> Expr {
+        m = @reader.module();
+        parts = node.children();
+        integer = ValueType{32};
+        start = @reader.fit_literal(parts.[0], @reader.pending(parts.[0]), integer);
+        end = @reader.fit_literal(parts.[2], @reader.pending(parts.[2]), integer);
+        if start.typ() != integer or end.typ() != integer {
+            @reader.fail(node, "Range limits must be i32.");
+        }
+        typ = nominal(@reader, node, m.named_type(node, "Range", 0, [] of String));
+        inclusive = Truth{node.label() == "inclusive_range"};
+        args = [start, end, inclusive] of Expr;
+        inputs = CallInputs{node, [parts.[0], parts.[2], node] of Syntax, args};
+        slot = @classes.initializer(typ, inputs);
+        operands = @classes.init_arguments(typ, slot.initializer(), inputs);
+        m.require_vtable(integer.symbol());
+        return PlacedResult{@classes.allocate(typ, slot, operands), dest};
+    }
+
+    def array(node : Tree, dest : Destination, expected : NamedType?) -> Expr {
+        m = @reader.module();
+        parts = node.children();
+        suffix = parts.[3];
+        declared : ValueType? = nil;
+        if suffix is Tree and suffix.label() == "array_type" {
+            declared = @reader.value_type(suffix.children().[1]);
+        }
+        element = declared;
+        base = nominal(@reader, node, m.named_type(node, "Array", 1, [] of String));
+        if element is Nil and expected is AppliedType and expected.symbol() == base.symbol() {
+            element = expected.arguments().[0];
+        }
+        if element is Nil and expected is AppliedType {
+            layout = m.selectors(base);
+            inferred = layout.infer(expected);
+            if inferred is TypeArgs { element = inferred.[0]; }
+        }
+        args = self.array_inputs(parts.[1], suffix, declared);
+        (nodes, values) = (args.nodes(), args.values());
+        if element is Nil { element = self.infer_element(args); }
+        typ = bound_application(base, [element]);
+        calls = @reader.calls();
+        if calls is CallSites {
+            calls.at(node).construct(typ);
+            calls.at(parts.[1]).arguments(args);
+        }
+        if expected is Nil { dest = @reader.intermediate(node, typ, dest); }
+        if expected is NamedType and typ != expected {
+            valid = conforms(m.imports(), typ, expected);
+            if not valid { @reader.fail(node, "Wrong array type."); }
+            forwarded = dest is CallerResult or dest is FieldResult;
+            if forwarded { dest = ConstructorLayout{m, typ, expected}.result(dest); }
+        }
+        items = Array[Expr]{nodes.size()};
+        buffer = ArrayBuffer{items, dest, @reader.buffer_layout(element)};
+        size = ScalarConstant{nodes.size()};
+        capacity = ScalarConstant{nodes.size() + 1};
+        sites = Array[Syntax].filled(3, node);
+        inputs = CallInputs{node, sites, [buffer, size, capacity] of Expr};
+        slot = @classes.initializer(typ, inputs);
+        index = self.literal_backing(typ, slot.initializer());
+        backing = ResultRegion{dest, index};
+        storage : Destination = backing;
+        uniform = not element.is_value() and self.shared_elements(values, dest);
+        if uniform and @reader.isolated() and dest is TrackedRegion {
+            storage = LocalPlacement{storage};
+        }
+        if not element.is_value() and calls is CallSites {
+            storage = ArrayElements{storage, node, calls};
+        }
+        contents = "${origin_key(node)}.$elems";
+        fresh = uniform;
+        for (i, item) in values.enumerate() {
+            if fresh and item is OwnedLocal { fresh = false; }
+            check = @reader.isolated() and not element.is_value() and item is not StringLiteral;
+            if check { item = self.array_element(nodes.[i], item, storage, dest); }
+            placed = item is StringLiteral;
+            if placed and item is StringLiteral { item = PlacedResult{item, storage}; }
+            if item is BufferedResult and item.fresh_elements() and check { placed = true; }
+            at = @reader.inner(nodes.[i]);
+            if placed and calls is CallSites { calls.at(at).place(contents); }
+            value = @reader.convert(nodes.[i], item, element);
+            adjust = value.typ() != element;
+            if element is NamedType and adjust { value = ObjectView{value, element}; }
+            items.append(value);
+        }
+        buffer.place(storage);
+        built = @classes.build(typ, slot, inputs);
+        value = BufferedResult{built, dest, backing};
+        if uniform { value.own_elements(storage, fresh); }
+        if element.is_value() or values.is_empty() { value.own_elements(nil, true); }
+        if expected is NamedType { return ObjectView{value, expected}; }
+        return value;
+    }
+    def infer_element(args : CallInputs) -> ValueType {
+        values = args.values();
+        if values.is_empty() { err.raise("An empty array needs an element type."); }
+        typ = values.[0].typ();
+        for i in 1..values.size() {
+            typ = self.literal_union(args.nodes().[i], typ, values.[i].typ());
+        }
+        return typ;
+    }
+    def array_inputs(list : Syntax, suffix : Syntax, declared : ValueType?) -> CallInputs {
+        nodes = @reader.argument_nodes(list);
+        values = Array[Expr]{nodes.size()};
+        for (i, item) in nodes.enumerate() {
+            value = self.array_item(item);
+            values.append(value);
+            if declared is Nil or not self.needs_conversion(value.typ(), declared) { continue; }
+            // Keep the conversion visible to the same lifetime checks as explicit 'into'.
+            expression = @reader.tree(item, "expression");
+            operand = expression.children().[0];
+            clause = @reader.tree(suffix, "array_type").children();
+            nodes.[i] = RewrittenTree{expression, "into", [operand, clause.[0], clause.[1]]};
+            site = operand;
+            if declared is not NamedType { site = nodes.[i]; }
+            values.[i] = @reader.convert_to(ValueSite{site, value}, declared, nil);
+        }
+        return CallInputs{list, nodes, values};
+    }
+    def needs_conversion(actual : ValueType, target : ValueType) -> bool {
+        if actual == target { return false; }
+        if target is NamedType { return not @reader.proves(actual, target); }
+        return actual is NamedType and (target.width() > 0 or target is TypeParameter);
+    }
+    def shared_elements(values : Array[Expr], dest : Destination) -> bool {
+        if values.is_empty() { return false; }
+        isolated = @reader.isolated();
+        for item in values {
+            if item is StringLiteral { continue; }
+            if isolated and item is BufferedResult and item.fresh_elements() { continue; }
+            // In isolated routines array_element places independent calls in the element region.
+            if isolated and item is MethodCall and item.output() is IndependentOutput { continue; }
+            if item is not OwnedLocal or dest is not TrackedRegion { return false; }
+            if not item.lifetime().same_root(dest) { return false; }
+        }
+        return true;
+    }
+    def array_element(at : Syntax, item : Expr, cell : Destination, array : Destination) -> Expr {
+        // Moving a nested literal must move its backing storage as well.
+        if item is BufferedResult and item.fresh_elements() {
+            item.place(cell);
+            return item;
+        }
+        if item is MethodCall and item.output() is IndependentOutput {
+            return PlacedCall{item, cell};
+        }
+        if item is PlacedResult and (item.value().movable() or fresh_input(item.value())) {
+            return PlacedResult{item.value(), cell};
+        }
+        if array is TrackedRegion {
+            // The caller keeps its inputs live throughout this local scope.
+            if item is Variable and @reader.original_input(item) { return item; }
+            if survives(item, array) { return item; }
+        }
+        placed = self.array_record(@reader.inner(at), item, cell);
+        if placed is Expr { return placed; }
+        err.raise(@reader.error(at, "Unproven element lifetime."));
+    }
+    def array_record(site : Syntax, item : Expr, storage : Destination) -> Expr? {
+        if site is not Tree or not constructs_object(site) { return nil; }
+        if item is not PlacedResult { return nil; }
+        made = item.value();
+        if made is not Construction { return nil; }
+        return @classes.field_record(site, made, storage);
+    }
+    def array_item(node : Syntax) -> Expr {
+        term = @reader.inner(node);
+        if term is Tree and term.label() == "string" { return read_string(@reader, term); }
+        return @reader.pending(node);
+    }
+
+    def dictionary(node : Tree, dest : Destination) -> Expr {
+        m = @reader.module();
+        pairs = [] of Tree;
+        part = node.children().[1];
+        while part is Tree and part.label() == "more_pairs" {
+            pairs.append(part);
+            part = part.children().[0];
+        }
+        pairs.append(@reader.tree(part, "first_pair"));
+        entries = Array[CallInputs]{pairs.size()};
+        keys = Array[ValueType]{pairs.size()};
+        values = Array[ValueType]{pairs.size()};
+        for pair in pairs.reversed() {
+            items = pair.children();
+            key = self.array_item(items.[-3]);
+            value = self.array_item(items.[-1]);
+            entries.append(CallInputs{pair, [items.[-3], items.[-1]], [key, value]});
+            keys.append(key.typ());
+            values.append(value.typ());
+        }
+        types = [self.literal_type(node, keys), self.literal_type(node, values)];
+        base = nominal(@reader, node, m.named_type(node, "DefaultMap", 2, [] of String));
+        typ = bound_application(base, types);
+        m.check_visible(node, typ);
+        @reader.application(node, typ);
+        empty = CallInputs{node, [] of Syntax, [] of Expr};
+        map = SavedOperand{PlacedResult{@classes.instance(empty, typ, false), dest}};
+        inserts = Array[Expr]{pairs.size()};
+        for entry in entries { inserts.append(@reader.apply(map, "insert", entry, nil)); }
+        return MapLiteral{map, inserts};
+    }
+    def literal_type(site : Syntax, values : Array[ValueType]) -> ValueType {
+        m = @reader.module();
+        typ = values.[0];
+        for value in values {
+            if accepts_value(m.imports(), value, typ) { continue; }
+            if accepts_value(m.imports(), typ, value) { typ = value; }
+            else { typ = self.literal_union(site, typ, value); }
+        }
+        return typ;
+    }
+    def literal_union(at : Syntax, left : ValueType, right : ValueType) -> ValueType {
+        m = @reader.module();
+        if left == right { return left; }
+        if left is NilType { return @reader.nullable_type(at, right); }
+        if right is NilType { return @reader.nullable_type(at, left); }
+        if accepts_value(m.imports(), right, left) { return left; }
+        if accepts_value(m.imports(), left, right) { return right; }
+        return UnionType{left, right};
+    }
+}

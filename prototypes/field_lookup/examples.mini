@@ -1,0 +1,16 @@
+import io;
+
+class Box[T] {
+    @value : T
+    getter @value
+
+    def init(@value : T) {}
+
+}
+
+class Words extends Box[String] {}
+
+numbers = Box[i32]{42};
+words = Words{"word"};
+IO.print(numbers.value());
+IO.print(words.value());

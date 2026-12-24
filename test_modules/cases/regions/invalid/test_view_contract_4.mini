@@ -1,0 +1,8 @@
+class Choice[T, U] {
+    $elems : Region[T | U]
+
+    def read(source : Buffer[i8]) {} ~> { $elems holds source }
+
+}
+
+def bad(out : Choice[i8, String], source : Buffer[i8]) { out.read(source); } ~> no_alias

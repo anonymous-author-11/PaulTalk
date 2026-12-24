@@ -1,0 +1,127 @@
+import classes.forwarding.calls, classes.forwarding.contracts, classes.forwarding.interface;
+
+class ForwardedMethod extends InstanceSignature {
+    def Self.new(owner : MethodOwner, fn : MethodSignature, target : ForwardTarget) -> Self {
+        symbols = MethodSymbols{owner, fn.name(), fn.symbols().member()};
+        result = fn.result();
+        if result is ReceiverType { result = target.typ(); }
+        return Self{symbols, fn.params(), result};
+    }
+}
+
+// A wrapper contributes its own signatures, plus the instance methods of
+// each field it forwards. Only actual parents participate in subtyping.
+class ForwardMethods {
+    @view : ClassScope
+    @owner : MethodOwner
+    @own : Interface
+    @parents : Interface
+    @headers : Array[ForwardHeader]
+    @active : Set[String]
+    getters @own, @headers
+
+    def init(@view : ClassScope, @active : Set[String]) {
+        @owner = MethodOwner{@view.module().module(), @view.typ().name()};
+        @own = Interface{};
+        @parents = Interface{};
+        @headers = [];
+    } ~> all_alias
+
+    def read(sites : Array[Tree]) {
+        fields = [] of Field;
+        @own.read(@view, fields);
+        if sites.is_empty() { return; }
+        self.expand(sites, fields);
+    }
+    def expand(sites : Array[Tree], fields : Fields) {
+        name = @view.typ().symbol();
+        if not @active.insert(name) { @view.fail(sites.[0], "Cyclic forwarding."); }
+        targets = ForwardTargets{@view, fields};
+        for site in sites { targets.bind(site); }
+        for parent in parent_types(@view, @view.node()) {
+            typ = nominal(@view, parent, @view.value_type(parent));
+            self.collect(@parents, typ);
+        }
+        for field in fields { if field is ForwardTarget { self.forward(field); } }
+        @active.remove(name);
+    }
+
+    // Read declarations in method resolution order, including inherited
+    // methods on the field type and any forwards declared there.
+    def collect(result : Interface, typ : NamedType) {
+        files = @view.module().modules();
+        views = ClassScopes{files, typ};
+        top = views.[typ.symbol()];
+        order = ClassViews{}.read(files, typ, formal_names(top, top.node()));
+        for symbol in order {
+            view = views.[symbol];
+            methods = ForwardMethods{view, @active};
+            methods.read(forwarding_sites(view, view.node()));
+            for item in methods.own().members() { result.inherit(item, views); }
+        }
+    }
+    def forward(target : ForwardTarget) {
+        typ = nominal(@view, target.site(), target.typ());
+        surface = Interface{};
+        self.collect(surface, typ);
+        first = @headers.size();
+        for item in surface.members() {
+            fn = item.signature();
+            prior = @own.covering(item);
+            if prior is InterfaceMethod and not self.generated(prior.signature()) { continue; }
+            if prior is InterfaceMethod { self.reject(target, fn, "Two targets supply it."); }
+            self.add(target, item);
+        }
+        for i in first..@headers.size() { @own.include(@headers.[i].member()); }
+    }
+    def generated(fn : MethodSignature) -> bool {
+        if fn is GenericMethod { return fn.method() is ForwardedMethod; }
+        return fn is ForwardedMethod;
+    }
+    def reject(target : ForwardTarget, fn : MethodSignature, why : String) {
+        site = target.site().children().[-1];
+        name = @owner.name();
+        @view.explain(site, "Implement '${fn.name()}' explicitly in ${name}.", Advice{why});
+    }
+    def check(target : ForwardTarget, fn : MethodSignature, base : InterfaceMethod?) {
+        if base is InterfaceMethod and base.signature().returns_self() {
+            self.reject(target, fn, "The target cannot promise to return the wrapper's Self.");
+        }
+        if fn.yielded() is ValueType {
+            self.reject(target, fn, "Yielding methods need an override.");
+        }
+        for arg in fn.params() {
+            if arg.typ() is not ReceiverType and not arg.name().starts_with("@") { continue; }
+            self.reject(target, fn, "This parameter depends on the original receiver.");
+        }
+    }
+    def signature(target : ForwardTarget, fn : MethodSignature) -> MethodSignature {
+        sig = ForwardedMethod{@owner, fn, target};
+        if fn is GenericMethod { return GenericMethod{sig, fn.formals()}; }
+        return sig;
+    }
+    def add(target : ForwardTarget, item : InterfaceMethod) {
+        fn = item.signature();
+        base = @parents.find(fn);
+        self.check(target, fn, base);
+        site = target.site();
+        sig = self.signature(target, fn);
+        sig.site() = @view.location(site.children().[-1]);
+        sig.require(fn.handlers());
+        origin : Syntax? = nil;
+        if base is Nil { origin = item.contract(); }
+        clause = ForwardContract{@view, site}.clause(origin, sig);
+        if mentions(clause, "ret") { sig.bind_contract(clause); }
+        call = ForwardCall{site, @view.words(), sig};
+        method = call.declaration(clause, item);
+        publish = base is Nil or base.signature().result() != sig.result();
+        if base is InterfaceMethod and not base.same_conditions(item) { publish = true; }
+        if origin is Syntax { origin = clause; }
+        if base is InterfaceMethod { origin = base.contract(); }
+        if origin is Token and result_object(sig.result()) is NamedType {
+            method = getter_body(@view, method, origin);
+        }
+        member = item.through(target.name(), sig, origin);
+        @headers.append(ForwardHeader{method, member, publish});
+    }
+}

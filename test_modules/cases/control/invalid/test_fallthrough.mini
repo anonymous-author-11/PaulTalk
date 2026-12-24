@@ -1,0 +1,4 @@
+def f(ok : bool) -> i32 {
+    if ok { return 1; }
+    print(42);
+}

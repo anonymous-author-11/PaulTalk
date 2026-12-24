@@ -1,0 +1,39 @@
+import lr.parser, io;
+
+class Pairs[T] extends Collection[Pair[i32, T]] {
+    @source : Collection[T]
+    regions { $elems == @source$elems }
+    def init(@source : Collection[T]) {}
+    def size() -> i32 { return @source.size(); }
+    def iterator() -> Iterator[Pair[i32, T]] { return Enumerator{@source.iterator()}; }
+}
+
+values = Array[i32]{32};
+for value in 0..32 { values.append(value); }
+for width in [1, 16, 17, 32] {
+    table = Table{width, [1, 0, 1, 1], values};
+    for state in 0..table.size() {
+        count = 0;
+        nonzero = 0;
+        for (symbol, value) in Pairs{table.row(state)} {
+            if value != table.action(state, symbol) { err.raise("Row differs from lookup."); }
+            if value != 0 { nonzero = nonzero + 1; }
+            count = count + 1;
+        }
+        if count != width { err.raise("Incorrect row length."); }
+        count = 0;
+        for (symbol, value) in table.row(state).entries() {
+            if value == 0 or value != table.action(state, symbol) { err.raise("Invalid entry."); }
+            count = count + 1;
+        }
+        if count != nonzero { err.raise("Incorrect entry count."); }
+    }
+    IO.print(width);
+}
+table = Table{17, [0, 1], values};
+begin table.row(1) with err (e : Exception) => { IO.print("state"); };
+bad = Table{17, [0, 2], values};
+source = bad.row(0).iterator();
+begin { for value in source {} } with err (e : Exception) => { IO.print("block"); };
+begin source.next() with err (e : Exception) => { IO.print("retry"); };
+for (index, text) in Pairs{["left", "right"]} { IO.print("${index}:${text}"); }

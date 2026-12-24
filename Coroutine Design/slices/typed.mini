@@ -1,0 +1,37 @@
+// The extern declarations spell out the candidate ABI. The handler
+// receives a fresh resumption each time and supplies a typed reply.
+alias Handle = Buffer[u8];
+alias Words = Buffer[i32];
+alias Reply = (Words, Handle, Words) uses ();
+alias Body = (Handle, Words) uses ();
+
+extern def CreateRegion() -> Handle
+extern def RemoveRegionExact(owner : Handle)
+extern def deferred(owner : Handle, body : Body, args : Words, bytes : i64) -> Handle
+extern def scoped(owner : Handle, body : Body, args : Words)
+extern def ask(task : Handle, handler : Reply, obj : Words, arg : Words, to : Words, size : i64)
+extern def resume(task : Handle, reply : Words)
+
+def answer(state : Words, next : Handle, input : Words) uses () {
+    state.[1] = input.[0] + 2;
+    resume(next, state);
+    print(state.[0]);
+} ~> no_alias
+
+def request(task : Handle, state : Words) uses () {
+    ask(task, answer, state, state, state, 8);
+    print(state.[1]);
+    state.[0] = state.[1] + 1;
+} ~> no_alias
+
+owner = CreateRegion();
+args = Buffer[i32]{2};
+args.[0] = 40;
+task = deferred(owner, request, args, 8);
+args.[0] = 0;
+resume(task, args);
+print(args.[0]);
+args.[0] = 50;
+scoped(owner, request, args);
+print(args.[0]);
+RemoveRegionExact(owner);

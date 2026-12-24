@@ -11,62 +11,83 @@ class Array[T] extends
 
     regions { $elems == @buffer }
 
+    getters @size, @capacity
+
     def Self.empty() -> Self { return Self{}; }
+
+    def Self.filled(count : i32, value : T) -> Array[T] {
+        if count < 0 { err.raise("Negative array length."); }
+        result = Array[T]{count};
+        for i in 0..count { result.append(value); }
+        return result;
+    } ~> { ret$elems holds value }
 
     // When iterable is actually a Collection, the optimized dispatch for Array.extend(collection) will be used
     // A great example of why multimethods are so powerful: always dispatches on argument's runtime type
     def Self.from_iterable(iterable : Iterable[T]) -> Self {
         return Self.empty().extend(iterable);
-    }
+    } ~> { ret$elems holds iterable }
 
-    getters @size, @capacity
+    def Self.sorted(source : Iterable[T]) -> Array[T] where T <: Comparable[T] {
+        return (source into Array).sort();
+    } ~> { ret$elems holds source }
+
+    def Self.sorted(source : Iterable[T], compare : (T, T) -> i32) -> Array[T] {
+        return (source into Array).sort(compare);
+    } ~> { ret$elems holds source }
 
 	def init() {
-		@buffer = Buffer[T].new(1);
+		@buffer = Buffer{1};
 		@size = 0;
 		@capacity = 1;
 	}
     def init(@capacity : i32) {
         if @capacity < 1 { @capacity = 1; }
-        @buffer = Buffer[T].new(@capacity);
+        @buffer = Buffer{@capacity};
         @size = 0;
     }
     
     def init(@buffer : Buffer[T], @size : i32, @capacity : i32) {}
 
     // Representable override
+
     def repr() -> String { return "Array"; }
 
     // Indexed[T] overrides
 
     def get_unchecked(index : i32) -> T { return @buffer.[index]; }
 
-    def canonicalize(index : i32) -> i32 {
-        // Allow negative indices to index in reverse
-        if index < 0 { return @size + index; }
-        return index;
-    }
-    
     // IndexedStore[T] override
+
     def put_unchecked(index : i32, value : T) { @buffer.[index] = value; }
+
+    def transfer_to(output : Writer[T], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, @size - start);
+        if count <= 0 { return 0; }
+        return BufferIterator{@buffer, start, start + count}.transfer_to(output, count);
+    }
 
     // List[T] overrides
 
     def append(x : T) -> Self {
-        if @size >= @capacity { self.reserve(@capacity * 2); }
+        self.grow(@size + 1);
         @buffer.[@size] = x;
         @size = @size + 1;
         return self;
     }
     
     def extend(other : Collection[T]) -> Self {
-        old_len = @size;
-        new_len = old_len + other.size();
-        self.reserve(new_len);
-        for (i, elem) in other.enumerate() {
-            self.put_unchecked(i + old_len, elem);
-        }
-        @size = new_len;
+        count = other.size();
+        self.grow(@size + count);
+        self.writer().write_from(other.iterator(), count);
+        return self;
+    }
+
+    def extend(other : Buffer[T], start : i32, count : i32) -> Self {
+        needed = @size + count;
+        self.grow(needed);
+        for i in 0..count { @buffer.[@size + i] = other.[start + i]; }
+        @size = needed;
         return self;
     }
 
@@ -80,6 +101,21 @@ class Array[T] extends
 
     def clear() { @size = 0; }
 
+    def truncate(size : i32) {
+        if size < 0 or size > @size { err.raise("Invalid stack size."); }
+        @size = size;
+    }
+
+    // The removed suffix owns its storage and preserves the original order.
+    def pop(count : i32) -> Array[T] {
+        if count < 0 or count > @size { err.raise("Invalid stack count."); }
+        start = @size - count;
+        result = Array[T]{count};
+        for i in start..@size { result.append(@buffer.[i]); }
+        @size = start;
+        return result;
+    } ~> { ret$elems holds $elems }
+
     def remove_at(index : i32) -> T? {
         index = self.canonicalize(index);
         if not self.is_inbounds(index) { return nil; }
@@ -88,18 +124,22 @@ class Array[T] extends
         for i in index..last_index { @buffer.[i] = @buffer.[i + 1]; }
         @size = last_index;
         return removed;
-    }
+    } ~> { ret holds $elems }
 
     def copy() -> Array[T] {
         return Array[T]{@capacity}.extend(self);
     } ~> { ret$elems holds self }
 
+    def grow(needed : i32) {
+        if needed > @capacity { self.reserve(Math.max(needed, @capacity * 2)); }
+    }
+
     def reserve(new_capacity : i32) {
         if new_capacity <= @capacity { return; }
         @capacity = new_capacity;
         old_buffer = @buffer;
-        @buffer = Buffer[T].new(@capacity);
+        @buffer = Buffer{@capacity};
         for i in 0..@size { @buffer.[i] = old_buffer.[i]; }
-    } ~> no_alias
+    }
     
 }

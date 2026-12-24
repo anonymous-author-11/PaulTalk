@@ -1,0 +1,6 @@
+class Box {
+    @x : i32
+
+    def init(@x : i32)
+
+}

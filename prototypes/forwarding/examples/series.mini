@@ -1,0 +1,31 @@
+import array;
+
+class Series[Element] {
+    @items : Indexed[Element]
+    forwards @items
+
+    def init(@items : Indexed[Element])
+
+}
+
+class Numbers {
+    @items : Indexed[i32]
+    forwards @items
+
+    def init(@items : Indexed[i32])
+
+}
+
+class Unordered {
+
+    def init()
+
+}
+
+class Entries {
+    @items : Indexed[Unordered]
+    forwards @items
+
+    def init(@items : Indexed[Unordered])
+
+}

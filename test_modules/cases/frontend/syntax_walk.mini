@@ -1,0 +1,15 @@
+import parse_context, io;
+
+class Group extends Tree {}
+
+tree = Group{"root", [] of Syntax, 1, 2};
+leaf = Token{0, "x", 7, 8};
+ctx = ParseContext{Source{"input", "x"}, Grammar{["ID"] of Text, 1, [] of Rule}};
+IO.print(ctx.source().name());
+IO.print(ctx.grammar().terminals());
+IO.print(ctx.leaf(tree, leaf).start());
+IO.print(ctx.leaf(leaf, tree).start());
+IO.print(ctx.tree(tree).label().to_string());
+IO.print(ctx.steps(0));
+IO.print(ctx.steps(3));
+IO.print(ctx.steps(9));

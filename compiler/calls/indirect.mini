@@ -1,0 +1,33 @@
+import classes.slots;
+
+// Write the hidden operands and their types directly. Instance methods pass
+// both receivers, class methods only the context, callbacks neither.
+class IndirectCall {
+    @slot : DispatchSlot
+    @args : Indexed[i32]
+    @receiver : i32?
+    @context : i32?
+
+    def init(@slot : DispatchSlot, @args : Indexed[i32]) {}
+    def init(@slot : DispatchSlot, @args : Indexed[i32], @receiver : i32?, @context : i32) {}
+
+    def emit(code : Emitter, ptr : i32, result : String) -> i32 {
+        (id, out) = (code.next_value(), code.out());
+        if result != "()" { out << "%v${id} = "; }
+        out << "llvm.call %v${ptr}(";
+        (receiver, context) = (@receiver, @context);
+        if receiver is i32 { out << "%v${receiver}, %v${receiver}, "; }
+        if context is i32 { out << "%v${context}"; }
+        if context is i32 and not @args.is_empty() { out << ", "; }
+        out.operands(@args);
+        out << ") : !ptr, (";
+        if receiver is i32 { out << "${receiver_type()}, ${receiver_type()}, "; }
+        if context is i32 { out << "!ptr"; }
+        for i in 0..@args.size() {
+            if context is i32 or i != 0 { out << ", "; }
+            out << @slot.argument_ir(i);
+        }
+        out << ") -> " << result << "\n";
+        return id;
+    }
+}

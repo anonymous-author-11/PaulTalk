@@ -1,0 +1,40 @@
+import digest.sha256, project.units;
+
+// Several checked modules can share one input to the linker.
+class LinkInputs {
+    @units : Indexed[CompiledModule]
+    @files : Array[Path]?
+    @digest : String?
+    getters @units, @digest
+
+    def init(@units : Indexed[CompiledModule], @digest : String?) {}
+
+    def entry() -> Path { return @units.[0].path(); }
+
+    def include(path : Path) { self.collect(1).append(path); }
+    def files() -> Indexed[Path] { return self.collect(0); }
+
+    def collect(additional : i32) -> Array[Path] {
+        known = @files;
+        if known is Array[Path] { return known; }
+        paths = Array[Path]{@units.size() + additional};
+        for unit in @units { paths.append(unit.path()); }
+        @files = paths;
+        return paths;
+    }
+
+    def checksum() -> String {
+        known = @digest;
+        if known is String { return known; }
+        hash = SHA256{};
+        entry = self.entry();
+        for path in self.files() {
+            if path == entry { hash.write(1); }
+            else { hash.write(0); }
+            hash << SHA256.digest(path);
+        }
+        key = hash.hex();
+        @digest = key;
+        return key;
+    }
+}

@@ -1,0 +1,94 @@
+import project.catalog;
+import handlers.installation;
+import routines.entry;
+import routines.bodies;
+import project.modules;
+import io.buffered_writer;
+import ir.emit_module;
+
+class Frontend {
+    @parser : FileParser
+    @args : Array[String]
+    @tree : Syntax?
+    @imports : ModuleEnvironment?
+    @project : ModuleEnvironment?
+
+    def init(@parser : FileParser) { @args = []; }
+
+    def source(path : String) -> Source { return @parser.source(path); }
+    def inputs() -> Collection[SourceFile] { return @parser.inputs(); }
+
+    def open_project(catalog : Array[String]) -> Imports {
+        files = project_imports(@parser, catalog);
+        @project = ModuleEnvironment{files};
+        return files.modules();
+    }
+    def discover(search : SourceSearch, system : String, entry : Path) -> SourceProject {
+        project = SourceProject{@parser, search, system};
+        project.open(entry, search.library() / "builtins.mini");
+        @project = ModuleEnvironment{project.files()};
+        return project;
+    }
+
+    def compile(args : Array[String], out : Writer[u8]) {
+        if args.size() < 2 { err.raise("Expected module ID and source path."); }
+        if args.[0] == "--inputs" { import_arguments(args); }
+        source = Source{args.[1], source_text(args.[1])};
+        tree = @parser.parse(source);
+        imports = self.environment(args, tree);
+        name = escape_symbol(args.[0]);
+        types = ModuleTypes{imports};
+        module = ModuleReader{source, @parser.grammar(), name, types};
+        symbol : String? = nil;
+        if args.size() > 2 and args.[2] == "--main" { symbol = "_main_${name}"; }
+        self.emit(module, tree, symbol, out);
+    }
+    def compile(source : Source, name : String, main : Bool, out : Writer[u8]) -> Bool {
+        project = @project;
+        if project is Nil { err.raise("Missing source project."); }
+        unit = ModuleReader{source, @parser.grammar(), name, ModuleTypes{project}};
+        symbol : String? = nil;
+        if main { symbol = "main"; }
+        return self.emit(unit, @parser.parse(source), symbol, out);
+    }
+    def emit(module : ModuleReader, tree : Syntax, symbol : String?, out : Writer[u8]) -> Bool {
+        decls = module.declare(tree);
+        entry = entry_point(module, tree, symbol);
+        routines = read_bodies(module, decls);
+        ir = IRWriter{out, module.types().constants()};
+        write_ir(module, routines, ir, entry);
+        return ir.calls();
+    }
+    def environment(args : Array[String], tree : Syntax) -> ModuleEnvironment {
+        project = @project;
+        if project is ModuleEnvironment { return project; }
+        previous = @tree;
+        saved = @imports;
+        if saved is ModuleEnvironment and previous is Syntax and self.same_inputs(args) {
+            if same_declarations(previous, tree) { return saved; }
+        }
+        @args = args;
+        @tree = tree;
+        inputs = args.copy();
+        import_arguments(inputs);
+        fresh = ModuleEnvironment{read_imports(@parser, inputs)};
+        @imports = fresh;
+        return fresh;
+    }
+    def same_inputs(args : Array[String]) -> Bool {
+        if args.size() != @args.size() or args.[0] != @args.[0] { return false; }
+        for i in 2..args.size() { if args.[i] != @args.[i] { return false; } }
+        return true;
+    }
+}
+
+def same_declarations(a : Syntax, b : Syntax) -> Bool {
+    if a is Token and b is Token { return a.symbol() == b.symbol() and a.text() == b.text(); }
+    if a is not Tree or b is not Tree { return false; }
+    if a is ParsedTree and b is ParsedTree {
+        if a.rule() != b.rule() { return false; }
+    }
+    else { if a.label() != b.label() { return false; } }
+    if a.label() == "block" { return true; }
+    return a.children().corresponds(b.children(), same_declarations);
+}

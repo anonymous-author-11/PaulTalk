@@ -1,0 +1,102 @@
+import routines.storage.locals;
+import frames.cells;
+
+// At program entry, a group with only scalar inputs and no surviving local
+// references can release its allocations just as a void routine can.
+class StatementUses {
+    @reads : Set[String]
+    @writes : Set[String]
+    @exits : Bool
+    getters @reads, @writes, @exits
+
+    def init() {
+        @reads = SwissSet{};
+        @writes = SwissSet{};
+        @exits = false;
+    }
+    def visit(r : SyntaxReader, node : Syntax, target : Bool) {
+        if node is Token {
+            symbol = r.grammar().symbols().[node.symbol()];
+            if symbol != "ID" and symbol != "TYPE" { return; }
+            name = node.text().to_string();
+            @reads.insert(name);
+            if target { @writes.insert(name); }
+            return;
+        }
+        if node is not Tree { return; }
+        label = node.label();
+        if label == "return" or label == "break" or label == "continue" { @exits = true; }
+        assign = label == "assignment" or label == "declaration";
+        binds = label == "for" or resource_binding(label);
+        handler = label == "binding" or label == "bindings";
+        for (i, child) in node.children().enumerate() {
+            if handler and i == node.children().size() - 2 { continue; }
+            self.visit(r, child, target or (assign and i == 0) or (binds and i == 1));
+        }
+    }
+    def independent(inputs : Locals) -> Bool {
+        if @exits or @reads.contains("err") or @reads.contains("sched") { return false; }
+        for var in inputs {
+            if @writes.contains(var.name()) { return false; }
+            if not var.typ().is_value() and @reads.contains(var.name()) { return false; }
+        }
+        return true;
+    }
+}
+
+class LastUses {
+    @uses : Array[StatementUses]
+    @last : Map[String, i32]
+
+    def init(count : i32) {
+        @last = SwissMap{};
+        @uses = Array{count};
+    }
+    def Self.new(r : SyntaxReader, statements : Nodes) -> Self {
+        result = Self{statements.size()};
+        for stmt in statements {
+            uses = StatementUses{};
+            uses.visit(r, stmt, false);
+            result.append(uses);
+        }
+        return result;
+    }
+    def append(uses : StatementUses) {
+        i = @uses.size();
+        for name in uses.reads() { @last.[name] = i; }
+        @uses.append(uses);
+    }
+    def end(first : i32, inputs : Locals) -> i32? {
+        last = first;
+        i = first;
+        while i <= last {
+            uses = @uses.[i];
+            if not uses.independent(inputs) { return nil; }
+            for name in uses.writes() { last = Math.max(last, @last.[name]); }
+            i = i + 1;
+        }
+        return last;
+    }
+}
+
+class LocalBlock extends Statement {
+    @storage : ExpressionRegion
+    @body : Array[Statement]
+
+    def init(@storage : ExpressionRegion, @body : Array[Statement]) {}
+
+    def emit(code : Emitter) -> Bool {
+        spec = borrow_spec(code);
+        if self.starts_with_allocation() { @storage.allocate(code, spec); }
+        else { @storage.enter(code, spec); }
+        if emit_block(code, @body) { return true; }
+        @storage.release(code);
+        return false;
+    }
+    def starts_with_allocation() -> Bool {
+        first = @body.first();
+        if first is not Store { return false; }
+        value = first.value();
+        return value is PlacedResult and value.shares_root(@storage) and value.value().allocates();
+    }
+}

@@ -1,0 +1,50 @@
+import performance.program;
+
+class Benchmarks {
+    @document : Document
+    @catalog : Catalog
+    @names : SwissSet[String]
+    @log : BenchmarkLog
+    regions { all_alias(@catalog, @document, @names, @log) }
+    getter @log
+
+    def init(@catalog : Catalog, args : Arguments) {
+        text = FileSystem.read_text("test_modules/perf_cases/manifest.json");
+        @document = Document{text};
+        @log = BenchmarkLog{args};
+        @names = SwissSet{};
+    } ~> all_alias
+    def load() -> BenchmarkLog {
+        @document.open('{');
+        while true {
+            key = @document.key();
+            if key == "cases" { self.cases(); }
+            else { @document.skip(); }
+            if not @document.more('}') { break; }
+        }
+        @document.finish();
+        if @names.is_empty() { err.raise("Empty benchmark manifest."); }
+        @log.count() = @catalog.found().size();
+        return @log;
+    } ~> all_alias
+    def cases() {
+        @document.open('[');
+        while true {
+            self.entry();
+            if not @document.more(']') { break; }
+        }
+    } ~> all_alias
+    def entry() {
+        fields = @document.fields();
+        name = fields.["name"];
+        if name.trim().is_empty() or not @names.insert(name) {
+            err.raise("Invalid or repeated benchmark '${name}'.");
+        }
+        file = fields.["file"];
+        if file.trim().is_empty() { err.raise("Empty path for benchmark '${name}'."); }
+        path = "test_modules/perf_cases/${file}";
+        group = "test_modules.performance.CompilerPerformanceTests";
+        timing = Timing{name, fields.["expected_output"], @log};
+        @catalog.matrix("${group}.test_${name}", path, timing);
+    } ~> all_alias
+}

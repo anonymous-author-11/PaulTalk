@@ -1,0 +1,61 @@
+import io;
+
+class Loader {
+    def Self.get[T](src : Buffer[T], mask : Tuple[2 x bool], other : T) -> Tuple[2 x T] {
+        return src.[(0, i32.max()), mask, other];
+    } ~> { ret holds (src, other) }
+}
+
+def fallback() -> String {
+    IO.print("fallback");
+    return "skip";
+}
+
+buf = Buffer[i32]{5};
+buf.[4 from 0] = (1, 2, 3, 4);
+buf.[4] = 5;
+indices = (2, i32.max(), 1, 0);
+active = (true, false, true, false);
+tail = (4 from 3) < (4 of 5);
+IO.print(buf.[4 from 3, tail].sum());
+IO.print(buf.[4 from 3, tail, 1].product());
+IO.print(buf.[indices, active, (1, 2, 3, 4)].sum());
+buf.[4 from 3, tail] = (9, 8, 7, 6);
+buf.[indices, active] = (40, 30, 20, 10);
+IO.print(buf.[4 from 0].sum());
+IO.print(buf.[4]);
+
+bytes = Buffer[i32]{256};
+narrow = (0, 128, 200, 255) as Tuple[4 x u8];
+bytes.[narrow] = (10, 20, 30, 40);
+IO.print(bytes.[200]);
+IO.print(bytes.[narrow, active].sum());
+bytes.[narrow, active] = (1, 2, 3, 4);
+IO.print(bytes.[narrow].sum());
+
+names = Buffer[String]{2};
+names.[0] = "a";
+names.[1] = "b";
+positions = (1, i32.max(), 0);
+enabled = (true, false, true);
+values = names.[positions, enabled, fallback()];
+IO.print(values.[0]);
+IO.print(values.[1]);
+IO.print(values.[2]);
+names.[positions, enabled] = ("c", "unused", "d");
+IO.print(names.[0]);
+IO.print(names.[1]);
+
+two = Loader.get(names, (true, false), "inactive");
+IO.print(two.[0]);
+IO.print(two.[1]);
+nums = Loader.get(buf, (true, false), 20);
+IO.print(nums.sum());
+
+flags = Buffer[bool]{2};
+flags.[0] = true;
+flags.[1] = false;
+IO.print(flags.[(0, 4), (true, false), true].all());
+flags.[2 from 0, (true, false)] = (false, true);
+IO.print(flags.[0]);
+IO.print(flags.[1]);

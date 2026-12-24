@@ -1,0 +1,49 @@
+import io, io.loop, process, program_args, time;
+
+class BrokenWatch extends Notifier {
+
+    def init() {}
+    def ready() -> bool { return false; }
+    def attach(port : i64) -> bool { return false; }
+    def wait() { err.raise("Unexpected blocking wait."); }
+    def close() { err.raise("close"); }
+
+}
+
+class Guard extends Resource {
+
+    def init() {}
+    def release() { IO.print("released"); }
+
+}
+
+args = ProgramArgs{};
+if args.size() > 0 {
+    if args.[0] == "wait" { Clock.sleep(30000); }
+} else {
+    // EOF can arrive while the child is still finishing its exit.
+    done = Command{args.program_name()}.arg("done").capture_stdout();
+    taking child = done.spawn() { IO.print(child.stdout().next() is Nil); }
+
+    command = Command{args.program_name()}.arg("wait");
+    (output, errors) = ("", "");
+    taking loop = EventLoop{} {
+        begin command.run(output, errors) with sched loop;
+        IO.print(not loop.is_empty());
+    }
+    begin {
+        taking loop = EventLoop{} {
+            begin command.run(output, errors) with sched loop;
+            err.raise("stop");
+        }
+    } with err (e : Exception) => { IO.print(e.message()); return; };
+
+    // A failed unregister must still cancel the waiting job.
+    taking loop = EventLoop{} {
+        begin {
+            taking guard = Guard{} { BrokenWatch{}.await(); }
+        } with sched loop;
+        begin loop.cancel() with err (e : Exception) => { IO.print(e.message()); return; };
+        IO.print(loop.is_empty());
+    }
+}

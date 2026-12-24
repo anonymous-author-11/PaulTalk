@@ -1,0 +1,91 @@
+import sensors, http.websocket, text.output;
+
+class SessionEvent {
+
+    abstract def deliver(client : Session) -> bool
+
+}
+
+class Command extends SessionEvent {
+    @read : Task[String]
+
+    def init(@read : Task[String]) {}
+
+    def deliver(client : Session) -> bool {
+        message = @read.value();
+        if message is Nil { return false; }
+        client.command(message);
+        return true;
+    }
+}
+
+class Update extends SessionEvent {
+    @id : i32
+    @stream : Subscription[f64]
+
+    def init(@id : i32, @stream : Subscription[f64]) {}
+
+    def deliver(client : Session) -> bool {
+        client.send(@id, @stream);
+        return true;
+    }
+}
+
+// The command read can suspend midway through a frame. Each subscription
+// remains independently selectable, with a single writer for this socket.
+class Session extends Resource {
+    @ws : WebSocket
+    @feeds : Array[Feed]
+    @inputs : Selection[SessionEvent]
+    regions { all_alias(@inputs) }
+
+    def init(@ws : WebSocket, @feeds : Array[Feed]) {
+        @inputs = Selection[SessionEvent]{@feeds.size() + 1};
+    }
+
+    def run() {
+        for (id, feed) in @feeds.enumerate() {
+            @ws.send("feed ${id} ${feed.name()} ${feed.unit()} ${feed.label()}");
+            self.start(id);
+        }
+        @ws.send("ready ${@feeds.size()}");
+        commands = Task[String].read(@ws);
+        @inputs.set(@feeds.size(), commands, Command{commands});
+        while true {
+            input = @inputs.next();
+            if input is Nil or not input.deliver(self) { return; }
+        }
+    } ~> all_alias
+    def command(message : String) {
+        parts = message.split_once(" ");
+        if parts is Nil { return; }
+        id = parts.second().parse_int[i32]();
+        if id is Nil or id < 0 or id >= @feeds.size() { return; }
+        if parts.first() == "start" { self.start(id); }
+        if parts.first() == "stop" {
+            @inputs.remove(id);
+            @ws.send("stop ${id}");
+        }
+    }
+    def start(id : i32) {
+        if @inputs.has(id) { return; }
+        stream = @feeds.[id].subscribe();
+        @inputs.on(id, stream, Update{id, stream});
+        @ws.send("start ${id}");
+    }
+    def send(id : i32, stream : Subscription[f64]) {
+        failure = stream.error();
+        if failure is Nil {
+            skipped = stream.skipped();
+            value = decimal(stream.receive());
+            @ws.send("sample ${id} ${value} ${skipped}");
+            return;
+        }
+        @inputs.remove(id);
+        if failure is Timeout { @ws.send("timeout ${id}"); }
+        else { @ws.send("error ${id} ${failure.message()}"); }
+    }
+
+    def release() { @inputs.release(); }
+
+}

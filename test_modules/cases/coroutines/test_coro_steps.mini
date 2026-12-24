@@ -1,0 +1,12 @@
+import std;
+
+def count(n : i32) yields i32 {
+    yield(n);
+    yield(n + 1);
+    yield(n + 2);
+}
+
+co = Coroutine.new(count, 4);
+IO.print(co.call());
+IO.print(co.call());
+IO.print(co.call());

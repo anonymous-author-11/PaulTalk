@@ -1,0 +1,403 @@
+import syntax.reader, syntax.document.node_id, swiss.multimap;
+
+// Build one ordered list per name. Contract checking needs to distinguish the
+// receiver of a discarded call, an argument, and a captured reference even if
+// none of the three occurrences has been type checked yet.
+class References {
+    @reader : SyntaxReader
+    @id : i32
+    @body : Syntax
+    @uses : MultiMap[String, Reference]
+    @calls : Map[i32, Tree]
+    @handlers : Set[String]?
+    @writes : Array[WrittenName]
+    @returns : Nodes
+    @all : Set[String]?
+    getters @returns, @body, @writes
+
+    def Self.new(reader : SyntaxReader, body : Syntax) -> Self { return Self{reader, body, nil}; }
+
+    def init(@reader : SyntaxReader, @body : Syntax, statements : Nodes?) {
+        @id = @reader.words().names().identifier();
+        @uses = MultiMap{};
+        @calls = SwissMap{};
+        @writes = [];
+        @returns = [];
+        if statements is Nodes { self.sequence(statements, true); }
+        else { self.visit(@body); }
+    } ~> all_alias
+
+    def named(name : String) -> Reads { return @uses.values(name); }
+    def add(use : Reference) { @uses.add(use.token().text().to_string(), use); }
+
+    def installs(handler : String) -> bool {
+        names = @handlers;
+        return names is Set[String] and names.contains(handler);
+    }
+    def mentions(name : String, within : Syntax) -> bool {
+        for use in self.named(name) { if use.inside(within) { return true; } }
+        return false;
+    }
+    def writes(name : String) -> i32 {
+        return self.named(name).count((use : Reference) => { use is WrittenName; });
+    }
+
+    def assigns(block : Syntax, name : String) -> bool {
+        for use in self.named(name) {
+            if use is WrittenName and use.inside(block) { return true; }
+        }
+        return false;
+    }
+    def changes() -> Set[String] {
+        known = @all;
+        if known is Set[String] { return known; }
+        changed = self.changes(@body);
+        @all = changed;
+        return changed;
+    }
+    def changes(block : Syntax) -> Set[String] {
+        names = SwissSet[String]{};
+        for write in @writes {
+            if write.inside(block) { names.insert(write.token().text().to_string()); }
+        }
+        return names;
+    }
+    def definition(name : String) -> Definition? {
+        result : Definition? = nil;
+        for use in self.named(name) {
+            if use is not WrittenName { continue; }
+            if use is not Definition or result is Definition { return nil; }
+            result = use;
+        }
+        return result;
+    }
+
+    // Follow aliases only through single assignments in the outer block.
+    // Each step must precede its use, even for invalid cyclic inputs.
+    def allocation(token : Token, calls : bool) -> String? {
+        while token.symbol() == @id {
+            name = token.text().to_string();
+            source = self.definition(name);
+            if source is Nil or not source.outer() { return nil; }
+            if source.token().start() >= token.start() { return nil; }
+            value = source.value();
+            if fresh_literal(value) { return name; }
+            if value is Tree and constructs_object(value) { return name; }
+            if value is Tree and constructs_buffer(value) { return name; }
+            if value is Tree and calls and value.label() == "call" { return name; }
+            if value is not Token { return nil; }
+            token = value;
+        }
+        return nil;
+    }
+    def returned_local(calls : bool) -> String? {
+        producer : String? = nil;
+        for term in @returns {
+            if fresh_literal(term) { continue; }
+            if term is not Token { return nil; }
+            name = self.allocation(term, calls);
+            if name is Nil { return nil; }
+            if producer is String and producer != name { return nil; }
+            producer = name;
+        }
+        return producer;
+    }
+    def returned_binding() -> String? {
+        if @returns.size() != 1 { return nil; }
+        token = @returns.[0];
+        if token is not Token or token.symbol() != @id { return nil; }
+        name = token.text().to_string();
+        if self.writes(name) != 1 { return nil; }
+        return name;
+    }
+    def returns_name(block : Syntax, name : String) -> bool {
+        for term in @returns {
+            if term is not Token or term.text() != name { continue; }
+            if block.start() <= term.start() and term.end() <= block.end() { return true; }
+        }
+        return false;
+    }
+
+    def first_argument(name : String) -> Tree? {
+        for use in self.named(name) {
+            if use is not InputRead { continue; }
+            head = @reader.inner(use.call().children().[0]);
+            if head is Tree and head.label() == "member" { return use.call(); }
+        }
+        return nil;
+    }
+    def stored_field(name : String) -> Token? {
+        target : Token? = nil;
+        for use in self.named(name) {
+            if use is not FieldSource { continue; }
+            if target is Token { return nil; }
+            target = use.field();
+        }
+        return target;
+    }
+
+    // A freshly initialized local used only as the receiver of a returned call.
+    def consumed(name : String, site : Syntax) -> bool {
+        uses = self.named(name);
+        if uses.size() != 2 { return false; }
+        (write, read) = (uses.[0], uses.[1]);
+        if write is not Definition or read is not ReceiverRead { return false; }
+        if node_id(read.arguments()) != node_id(site) { return false; }
+        stmt = write.next();
+        if stmt is not Tree or stmt.label() != "return" { return false; }
+        return node_id(@reader.inner(stmt.children().[1])) == node_id(read.call());
+    }
+
+    def first_use(name : String, site : Syntax) -> bool {
+        for use in self.named(name) {
+            if use is not WrittenName { return use.token().start() >= site.start(); }
+        }
+        return true;
+    }
+    def first_call(name : String, args : Syntax) -> bool {
+        call = @calls.get(node_id(args));
+        return call is Tree and self.first_use(name, call);
+    }
+    def calls_only(name : String, rhs : Syntax) -> bool {
+        for use in self.named(name) {
+            if use is Definition and use.assigns(rhs) { continue; }
+            if use is not CalledLocal { return false; }
+        }
+        return true;
+    }
+    def indexed_only(name : String, allocation : Syntax) -> bool {
+        return self.indexed_only(name, allocation, nil);
+    }
+    def indexed_only(name : String, allocation : Syntax, except : Syntax?) -> bool {
+        for use in self.named(name) {
+            if use is Definition and use.assigns(allocation) { continue; }
+            if except is Syntax and use.inside(except) { continue; }
+            if use is not IndexedLocal { return false; }
+        }
+        return true;
+    }
+
+    def visit(node : Syntax) {
+        if node is Token and node.symbol() == @id { self.add(Reference{node}); }
+        if node is not Tree { return; }
+        (label, parts) = (node.label(), node.children());
+        if label == "return" {
+            term = @reader.inner(parts.[1]);
+            if term is not Token or term.text() != "nil" { @returns.append(term); }
+            self.visit(term);
+            return;
+        }
+        if label == "declared_assignment" {
+            name = @reader.inner(parts.[0]);
+            if name is Token { self.write(WrittenName{name}); }
+            self.visit(parts.[3]);
+            return;
+        }
+        if label == "block" {
+            self.block(node);
+            return;
+        }
+        if label == "function_literal" {
+            self.capture(node);
+            return;
+        }
+        if label == "handler_statement" {
+            self.handlers(node);
+            return;
+        }
+        if label == "member" {
+            self.visit(parts.[0]);
+            return;
+        }
+        if label == "call" {
+            self.call(node, false);
+            return;
+        }
+        if label == "expression_statement" {
+            root = @reader.inner(parts.[0]);
+            if root is Tree and root.label() == "call" { self.call(root, true); }
+            else { self.visit(root); }
+            return;
+        }
+        if label == "assignment" {
+            self.assignment(node, nil, false);
+            return;
+        }
+        if label == "index" or label == "is" or label == "is_not" {
+            base = @reader.inner(parts.[0]);
+            if base is Token and base.symbol() == @id { self.access(node, base); }
+            else { self.visit(base); }
+            if label == "index" { self.visit(parts.[3]); }
+            return;
+        }
+        for child in parts { self.visit(child); }
+    }
+    def block(node : Tree) {
+        self.sequence(@reader.statements(node), node_id(@body) == node_id(node));
+    }
+    def sequence(items : Nodes, outer : bool) {
+        for (i, stmt) in items.enumerate() {
+            next = items.get(i + 1);
+            if stmt is Tree and stmt.label() == "assignment" { self.assignment(stmt, next, outer); }
+            else { self.visit(stmt); }
+        }
+    }
+    def assignment(node : Tree, next : Syntax?, outer : bool) {
+        (lhs, rhs) = (@reader.inner(node.children().[0]), node.children().[2]);
+        value = @reader.inner(rhs);
+        if lhs is Token { self.write(Definition{lhs, value, next, outer}); }
+        else { self.targets(lhs); }
+        if value is not Token or value.symbol() != @id {
+            self.visit(rhs);
+            return;
+        }
+        if lhs is Token and outer and lhs.text().starts_with("@") {
+            self.add(FieldSource{value, lhs});
+            return;
+        }
+        if lhs is Tree and lhs.label() == "tuple_literal" { self.add(UnpackedLocal{value}); }
+        else { self.add(Reference{value}); }
+    }
+    def targets(lhs : Syntax) {
+        if lhs is not Tree or lhs.label() != "tuple_literal" {
+            self.visit(lhs);
+            return;
+        }
+        for target in @reader.tuple_items(lhs) {
+            name = @reader.inner(target);
+            if name is Token { self.write(WrittenName{name}); }
+            else { self.visit(name); }
+        }
+    }
+    def write(target : WrittenName) {
+        @writes.append(target);
+        self.add(target);
+    }
+    def access(node : Tree, base : Token) {
+        if node.label() != "index" {
+            self.add(TestedLocal{base});
+            return;
+        }
+        self.add(IndexedLocal{base});
+    }
+    def call(node : Tree, discarded : bool) {
+        head = @reader.inner(node.children().[0]);
+        args = node.children().[2];
+        @calls.[node_id(args)] = node;
+        if head is Tree and head.label() == "member" { self.member(head, node, discarded); }
+        else { self.visit(head); }
+        for (i, arg) in @reader.argument_nodes(args).enumerate() {
+            actual = @reader.inner(arg);
+            if actual is Token and actual.symbol() == @id { self.add(InputRead{actual, node, i}); }
+            else { self.visit(arg); }
+        }
+    }
+    def member(head : Tree, call : Tree, discarded : bool) {
+        base = @reader.inner(head.children().[0]);
+        if base is Token and base.symbol() == @id {
+            name = @reader.name(head.children().[2]);
+            if name == "call" { self.add(CalledLocal{base, call, name, discarded}); }
+            else { self.add(ReceiverRead{base, call, name, discarded}); }
+            return;
+        }
+        if base is not Tree or not constructs_object(base) {
+            self.visit(base);
+            return;
+        }
+        args = call.children().[2];
+        for arg in @reader.argument_nodes(base.children().[2]) {
+            value = @reader.inner(arg);
+            if value is Token and value.symbol() == @id { self.add(RecordInput{value, args}); }
+            else { self.visit(arg); }
+        }
+    }
+    def handlers(node : Tree) {
+        self.visit(node.children().[1]);
+        names = @handlers;
+        if names is Nil { names = SwissSet[String]{}; }
+        for clause in @reader.handler_clauses(node.children().[3]) {
+            names.insert(@reader.name(clause.children().[-2]));
+            value = @reader.inner(clause.children().[-1]);
+            if value is Token and value.symbol() == @id { self.add(InstalledLocal{value}); }
+            else { self.visit(value); }
+        }
+        @handlers = names;
+    }
+    def capture(node : Syntax) {
+        if node is Token and node.symbol() == @id { self.add(Reference{node}); }
+        if node is not Tree { return; }
+        if node.label() == "member" {
+            self.capture(node.children().[0]);
+            return;
+        }
+        for child in node.children() { self.capture(child); }
+    }
+}
+
+alias Reads = Indexed[Reference];
+
+class Reference {
+    @token : Token
+    getter @token
+
+    def init(@token : Token) {}
+
+    def inside(scope : Syntax) -> bool {
+        return scope.start() <= @token.start() and @token.end() <= scope.end();
+    }
+}
+
+class WrittenName extends Reference {}
+
+class Definition extends WrittenName {
+    @value : Syntax
+    @next : Syntax?
+    @outer : bool
+    getters @value, @next, @outer
+
+    def init(@token : Token, @value : Syntax, @next : Syntax?, @outer : bool) {}
+    def assigns(rhs : Syntax) -> bool { return node_id(@value) == node_id(rhs); }
+
+}
+
+class FieldSource extends Reference {
+    @field : Token
+    getter @field
+
+    def init(@token : Token, @field : Token) {}
+
+}
+
+class ReceiverRead extends Reference {
+    @call : Tree
+    @name : String
+    @discarded : bool
+    getters @call, @name, @discarded
+
+    def init(@token : Token, @call : Tree, @name : String, @discarded : bool) {}
+    def arguments() -> Syntax { return @call.children().[2]; }
+
+}
+
+class InputRead extends Reference {
+    @call : Tree
+    @index : i32
+    getters @call, @index
+
+    def init(@token : Token, @call : Tree, @index : i32) {}
+
+}
+
+class RecordInput extends Reference {
+    @args : Syntax
+
+    def init(@token : Token, @args : Syntax) {}
+    def captured_by(use : Syntax) -> bool { return node_id(@args) == node_id(use); }
+
+}
+
+class UnpackedLocal extends Reference {}
+class IndexedLocal extends Reference {}
+class CalledLocal extends ReceiverRead {}
+class InstalledLocal extends Reference {}
+class TestedLocal extends Reference {}

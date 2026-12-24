@@ -1,0 +1,47 @@
+import std;
+
+class Holder {
+    $value : Region
+    @value : String
+
+    regions { $value == @value }
+
+    def init(@value : String) {}
+
+    def get() -> String {
+        return @value;
+    } ~> { ret == $value }
+}
+
+class Leaf {
+
+    def init() {}
+
+}
+
+class Box {
+    @value : Leaf
+
+    def init(@value : Leaf) {}
+    def merge() {} ~> { self == @value }
+
+}
+
+def touch(value : Holder) {
+} ~> all_alias
+
+def touch_separately(left : Box, right : Box) {
+} ~> { all_alias(left), all_alias(right) }
+
+def invoke_separately(left : Box, right : Box) {
+    touch_separately(left, right);
+} ~> { left == left.value, right == right.value }
+
+def read(keep : Holder, touched : Holder) -> String {
+    touch(touched);
+    return keep.get();
+} ~> { ret == keep$value, all_alias(touched) }
+
+invoke_separately(Box{Leaf{}}, Box{Leaf{}});
+Box{Leaf{}}.merge();
+IO.print(read(Holder{"ok"}, Holder{"ignored"}));

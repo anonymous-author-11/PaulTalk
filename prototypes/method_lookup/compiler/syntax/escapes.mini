@@ -1,0 +1,84 @@
+import reader;
+import ascii;
+
+// Decode source text to Unicode scalars before measuring or quoting its UTF-8 bytes.
+class EscapeReader {
+    @at : i32
+    @end : i32
+    @syntax : SyntaxReader
+    @site : Token
+
+    def init(@syntax : SyntaxReader, @site : Token) {
+        @at = 0;
+        @end = @site.text().byte_length();
+    }
+
+    def digits(count : i32, base : i32) -> i32 {
+        value = 0;
+        read = 0;
+        text = @site.text();
+        while read < count and @at < @end {
+            n = ASCII.digit_value(text.byte_at(@at) as i32, base);
+            if n < 0 { break; }
+            value = value * base + n;
+            if value > 0x10ffff { @syntax.fail(@site, "Escape is not a Unicode scalar."); }
+            @at = @at + 1;
+            read = read + 1;
+        }
+        if base == 16 and read != count { @syntax.fail(@site, "Incomplete hexadecimal escape."); }
+        if value >= 0xd800 and value <= 0xdfff { @syntax.fail(@site, "Surrogate in string."); }
+        return value;
+    }
+    def escape() -> i32 {
+        text = @site.text();
+        if @at == @end { @syntax.fail(@site, "Incomplete string escape."); }
+        byte = text.byte_at(@at);
+        if byte >= 48 and byte <= 55 { return self.digits(3, 8); }
+        @at = @at + 1;
+        if byte == ('x' as u8) { return self.digits(2, 16); }
+        if byte == ('u' as u8) { return self.digits(4, 16); }
+        if byte == ('U' as u8) { return self.digits(8, 16); }
+        if byte == ('N' as u8) { @syntax.fail(@site, "Named Unicode escapes are unsupported."); }
+        if byte == ('$' as u8) and @at < @end and text.byte_at(@at) == 123 {
+            return 36;
+        }
+        names = "abtnvfr\\\"'";
+        for i in 0..names.byte_length() {
+            if names.byte_at(i) != byte { continue; }
+            return "\a\b\t\n\v\f\r\\\"'".byte_at(i) as i32;
+        }
+        @at = @at - 1;
+        return 92;
+    }
+    def decode(out : String) {
+        if @syntax.grammar().symbols().[@site.symbol()] == "CHAR" {
+            out.append_codepoint(self.character());
+            return;
+        }
+        text = @site.text();
+        while @at < @end {
+            start = @at;
+            while @at < @end and text.byte_at(@at) != 92 { @at = @at + 1; }
+            if @at > start { out.extend(text.slice_bytes(start, @at)); }
+            if @at == @end { break; }
+            @at = @at + 1;
+            out.append_codepoint(self.escape());
+        }
+    }
+    def character() -> i32 {
+        text = @site.text();
+        @end = text.byte_length() - 1;
+        if @end <= 1 { @syntax.fail(@site, "Empty character literal."); }
+        if text.byte_at(1) == 92 {
+            @at = 2;
+            cp = self.escape();
+            if @at == @end { return cp; }
+        }
+        else {
+            chars = text.slice_bytes(1, @end).codepoints().iterator();
+            cp = chars.next();
+            if cp is i32 and chars.next() is Nil { return cp; }
+        }
+        @syntax.fail(@site, "Expected one Unicode scalar.");
+    }
+}

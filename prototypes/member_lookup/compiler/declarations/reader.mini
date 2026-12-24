@@ -1,0 +1,874 @@
+import classes.slots;
+import classes.fields;
+import declarations.functions;
+import declarations.method;
+import types.function;
+import syntax.type_names;
+import syntax.projection;
+import syntax.relations;
+import swiss.swiss_map;
+
+def check_no_alias(reader : SyntaxReader, method : MethodDecl) {
+    node = method.term(reader);
+    if not is_independent(node) {
+        name = method.name(reader);
+        reader.fail(method.node(), "Method '${name}' requires an independent result here.");
+    }
+}
+
+def isolated_method(reader : SyntaxReader, method : MethodDecl) -> Bool {
+    term = method.term(reader);
+    if term is Tree and term.label() == "no_contract" { return false; }
+    rule = reader.tree(term, "contract").children().[1];
+    if rule is Tree and rule.label() == "contract_no_alias" { return true; }
+    if rule is Tree and rule.label() == "contract_all_alias" { return false; }
+    reader.tree(rule, "contract_relations");
+    return false;
+}
+
+def standard_string(typ : ValueType) -> Bool { return typ.symbol() == "String$lib.string"; }
+
+def nominal(reader : SyntaxReader, node : Syntax, typ : ValueType) -> NamedType {
+    if typ is NamedType { return typ; }
+    reader.fail(node, "Expected an object type, got '${typ.name()}'.");
+}
+
+class ClassRequest extends Exception {}
+
+class SetterName extends Token {
+    @parameter : String
+    getter @parameter
+
+    def init(@symbol : i32, @text : Text, @start : i32, @end : i32, @parameter : String) {}
+
+}
+
+def default_aliases(fn : Signature) -> RegionRules {
+    return shared_regions(fn.params(), fn.result(), fn.has_receiver());
+}
+
+def shared_regions(params : Locals, result : ValueType, receiver : Bool) -> RegionRules {
+    roots = Array[String]{params.size() + 2};
+    if receiver { roots.append("self"); }
+    for p in params { if not p.typ().is_value() { roots.append(p.name()); } }
+    if not scalar_result(result) { roots.append("ret"); }
+    group = RegionRules{roots.size()};
+    for root in roots { group.append(SharedStorage{roots.[0], root}); }
+    return group;
+}
+
+def effect_rules(r : SyntaxReader, rule : Tree, sig : Signature) -> RegionRules? {
+    if not scalar_result(sig.result()) { return nil; }
+    list = rule.children().[1];
+    relations = region_relations(r, list);
+    for edge in relations {
+        if not effect_path(sig, edge.left()) or not effect_path(sig, edge.right()) {
+            r.fail(rule, "Unknown reference in the function contract.");
+        }
+    }
+    return relations;
+}
+
+def effect_path(sig : Signature, path : String) -> Bool {
+    if path == "cont" { return true; }
+    root = path;
+    dot = path.index_of(".");
+    if dot is i32 { root = path.slice_bytes(0, dot).to_string(); }
+    for p in sig.params() { if p.name() == root and p.width() == 0 { return true; } }
+    return handler_index(effective_handlers(sig.handlers()), root) is i32;
+}
+
+def result_or_input(fn : Signature, path : String) -> Bool {
+    return path == "ret" or path.starts_with("ret.") or effect_path(fn, path);
+}
+
+def view_result(rules : RegionRules) -> Bool {
+    if rules.size() != 2 { return false; }
+    index = 0;
+    if rules.[0] is Equality { index = 1; }
+    hold = rules.[index];
+    eq = rules.[1 - index];
+    if hold is not Retention or eq is not Equality or hold.left() != "ret" { return false; }
+    if hold.right() == "self" and eq.right().starts_with("$") {
+        return eq.left().starts_with("ret.$");
+    }
+    source = "${hold.right()}.$";
+    return eq.left().starts_with("ret.$") and eq.right().starts_with(source);
+}
+
+def job_factory(r : SyntaxReader, fn : Signature, rule : Tree) -> JobFactory {
+    effects = region_relations(r, rule.children().[1]);
+    handlers = effective_handlers(fn.handlers());
+    owned = false;
+    for edge in effects {
+        if edge is Retention and edge.left() == "ret" and effect_path(fn, edge.right()) {
+            continue;
+        }
+        name = edge.right();
+        if edge.right() == "ret" { name = edge.left(); }
+        index = handler_index(handlers, name);
+        if edge is Equality and edge.involves("ret") and index is i32 and not owned {
+            owned = true;
+            continue;
+        }
+        r.fail(rule, "Unsupported lifetime for the returned Coro.");
+    }
+    factory = JobFactory{fn, effects};
+    factory.require(fn.handlers());
+    return factory;
+}
+
+def constructs_job(r : SyntaxReader, node : Syntax) -> Bool {
+    root = r.inner(node);
+    if root is not Tree { return false; }
+    if root.label() != "construct" and root.label() != "call" { return false; }
+    target = r.inner(root.children().[0]);
+    if root.label() == "call" {
+        if target is not Tree or target.label() != "member" { return false; }
+        if r.name(target.children().[2]) != "new" { return false; }
+        target = r.inner(target.children().[0]);
+    }
+    return target is Token and target.text() == "Coro";
+}
+
+def external_signature(reader : DeclarationReader, node : Tree) -> ExternalFunction {
+    fn = external_declaration(reader, node);
+    fn.require([] of HandlerType);
+    return fn;
+}
+
+def external_declaration(reader : DeclarationReader, node : Tree) -> ExternalFunction {
+    parts = node.children();
+    name = reader.name(parts.[2]);
+    list = parts.[4];
+    params = [] of Variable;
+    if list is Tree and list.label() == "extern_parameters" {
+        for arg in reader.comma_list(list.children().[0], "first_parameter", "more_parameters") {
+            params.append(reader.read_parameter(arg, params.size()));
+        }
+    }
+    else { reader.tree(list, "no_extern_parameters"); }
+    typ = ValueType{0};
+    ret = parts.[6];
+    if ret is Tree and ret.label() == "result" { typ = reader.value_type(ret.children().[1]); }
+    reader.tree(parts.[7], "no_yields");
+    symbol = "@\"${name}\"";
+    annotation = parts.[8];
+    // An extern without a contract contributes no alias edges in the host compiler.
+    if annotation is Tree and annotation.label() == "no_contract" {
+        return IndependentExternal{symbol, name, params, typ};
+    }
+    if annotation is Tree and annotation.label() == "contract" {
+        rule = annotation.children().[1];
+        if rule is Tree and rule.label() == "contract_relations" and typ is BufferType {
+            index = returned_input(reader, rule, params, typ);
+            fn = ExternalFunction{symbol, name, params, typ};
+            if index is i32 { return BorrowedExternal{fn, index}; }
+        }
+        if rule is Tree and rule.label() == "contract_no_alias" {
+            return IndependentExternal{symbol, name, params, typ};
+        }
+    }
+    return ExternalFunction{symbol, name, params, typ};
+}
+
+def returned_input(r : SyntaxReader, rule : Tree, params : Locals, typ : ValueType) -> i32? {
+    list = rule.children().[1];
+    if list is not Tree or list.label() != "one_relation" { return nil; }
+    eq = list.children().[0];
+    if eq is not Tree or eq.label() != "equality" { return nil; }
+    tail = eq.children().[1];
+    if tail is not Tree or tail.label() != "equal_path" { return nil; }
+    left = r.inner(eq.children().[0]);
+    right = r.inner(tail.children().[1]);
+    if left is not Token or right is not Token { return nil; }
+    for p in params {
+        match = left.text() == "ret" and right.text() == p.name();
+        match = match or (right.text() == "ret" and left.text() == p.name());
+        if match and p.typ() == typ { return p.slot(); }
+    }
+    return nil;
+}
+
+// A routine with independent inputs can use private storage for temporaries.
+def can_isolate_locals(fn : Signature) -> Bool {
+    return fn is AliasFreeFunction or (scalar_result(fn.result()) and fn.independent_inputs());
+}
+
+class MethodDeclaration extends DeclarationReader {
+    @base : DeclarationReader
+    @formals : Array[MethodParameter]
+    @owner : String
+    regions { @source == @base.source, @grammar == @base.grammar }
+
+    def init(@base : DeclarationReader, @owner : String, @formals : Array[MethodParameter]) {
+        (@source, @grammar) = (@base.source(), @base.grammar());
+    }
+    def prepare(method : MethodDecl, names : Array[Syntax]) {
+        origin = BoundSpelling{@owner};
+        for (i, item) in names.enumerate() {
+            name = self.name(item);
+            if self.formal(name) is MethodParameter { self.fail(item, "Duplicate parameter."); }
+            @formals.append(MethodParameter{name, origin, i});
+        }
+        parts = method.node().children();
+        self.tree(parts.[9], "no_yields");
+        self.bounds(parts.[11]);
+    }
+    def formal(name : String) -> MethodParameter? {
+        for param in @formals { if param.name() == name { return param; } }
+        return nil;
+    }
+    def named_type(at : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        param = self.formal(name);
+        if param is Nil { return @base.named_type(at, name, arity, trail); }
+        if arity != 0 { self.fail(at, "A method parameter takes no type arguments."); }
+        return param;
+    }
+    def bounds(node : Syntax) {
+        if node is Tree and node.label() == "no_bounds" { return; }
+        part = self.tree(node, "bounds").children().[1];
+        while part is Tree {
+            items = part.children();
+            param = self.value_type(items.[-3]);
+            if param is not TypeParameter { self.fail(items.[-3], "Expected a type parameter."); }
+            bound = self.value_type(items.[-1]);
+            // A condition on the class's T applies only while calling this method.
+            self.add_bound(param, bound);
+            if part.label() == "bound" { return; }
+            part = self.tree(part, "more_bounds").children().[0];
+        }
+    }
+    def add_bound(param : ValueType, bound : ValueType) {
+        if param is not MethodParameter or param.owner() != @owner { return; }
+        param.bounds().append(bound);
+    }
+
+    def derives(typ : NamedType, base : NamedType) -> Bool { return @base.derives(typ, base); }
+
+    def signature(method : Signature, static : Bool) -> Signature {
+        if method is not MethodSignature { err.raise("Expected a method signature."); }
+        if method is InitSignature { err.raise("Generic initializer ABI is unsupported."); }
+        tail = method.params().size();
+        for param in @formals {
+            if descriptor_input(param, method.params(), static) { continue; }
+            param.bind(MethodDescriptor{param.descriptor_base(), tail, static});
+            tail = tail + 1;
+        }
+        name = method.selector("");
+        return GenericMethod{method, @formals, name.slice_bytes_from(4).to_string()};
+    }
+}
+
+class TypeOccurrence extends TypeVisitor {
+    @param : MethodParameter
+    @found : Bool
+    @index : i32
+    @indices : Array[i32]
+    getter @indices
+
+    def init(@param : MethodParameter) {
+        @found = false;
+        @index = 0;
+        @indices = [];
+    }
+
+    def find(typ : ValueType) -> Bool {
+        if typ == @param { return true; }
+        @index = 0;
+        typ.visit_children(self);
+        return @found;
+    }
+    def visit(child : ValueType) {
+        if @found { return; }
+        i = @index;
+        if self.find(child) {
+            @indices.append(i);
+            @found = true;
+        }
+        @index = i + 1;
+    }
+}
+
+def descriptor_input(param : MethodParameter, params : Locals, static : Bool) -> Bool {
+    occurrence = TypeOccurrence{param};
+    for arg in params {
+        typ = arg.typ();
+        if not occurrence.find(typ) { continue; }
+        name = param.descriptor_base();
+        indices = occurrence.indices();
+        root : Descriptor = MethodDescriptor{name, arg.slot(), static};
+        if typ is AppliedType {
+            slot = indices.pop();
+            if slot is Nil { err.raise("Missing method parameter in applied type."); }
+            root = ArgumentDescriptor{name, typ, arg.slot(), slot};
+        }
+        if not indices.is_empty() { root = NestedDescriptor{root, indices.reverse()}; }
+        param.bind(root);
+        return true;
+    }
+    return false;
+}
+
+// ret.field == parameter also binds the regions beneath that field.
+def input_field(reader : SyntaxReader, rule : Tree, params : Indexed[Variable]) -> Projection? {
+    list = rule.children().[1];
+    if list is not Tree or list.label() != "one_relation" { return nil; }
+    eq = list.children().[0];
+    if eq is not Tree or eq.label() != "equality" { return nil; }
+    tail = eq.children().[1];
+    if tail is not Tree or tail.label() != "equal_path" { return nil; }
+    left = reader.inner(eq.children().[0]);
+    right = reader.inner(tail.children().[1]);
+    if left is Token {
+        swap = right;
+        right = left;
+        left = swap;
+    }
+    if right is not Token { return nil; }
+    suffix = result_path(reader, left);
+    if suffix is Nil { return nil; }
+    name = right.text().to_string();
+    for p in params {
+        if p.name() == name and p.typ() is NamedType { return Projection{name, "", suffix}; }
+    }
+    return nil;
+}
+
+class DeclaredHandler extends HandlerType {
+    @scope : DeclarationReader
+
+    def init(@scope : DeclarationReader, @name : String, @typ : ValueType) {}
+
+    def supplies(typ : ValueType) -> Bool {
+        if @typ == typ { return true; }
+        actual = @typ;
+        if actual is not NamedType or typ is not NamedType or typ is AppliedType { return false; }
+        return @scope.derives(actual, typ);
+    }
+}
+
+class LocalHandler extends DeclaredHandler {
+    @origin : String
+    @capture : String?
+    @forwarded : Bool
+    @private_storage : Bool
+    @parent : HandlerType?
+    getters @private_storage, @parent, @forwarded
+    setter @parent
+
+    def init(@scope : DeclarationReader, @name : String, @typ : ValueType, @origin : String) {
+        @private_storage = false;
+        @forwarded = false;
+    }
+
+    def mark_private() { @private_storage = true; }
+    def forward() { @forwarded = true; }
+    def capture(path : String) { @capture = path; }
+    def region_name() -> String { return @origin; }
+    def retains() -> Bool { return @forwarded or @capture is String; }
+    def continuation_path() -> String { return self.continuation_at(@origin); }
+
+    def continuation_at(origin : String) -> String {
+        parent = @parent;
+        if @forwarded and parent is HandlerType { return parent.continuation_path(); }
+        path = @capture;
+        if path is Nil { return "cont"; }
+        if origin.is_empty() or path.is_empty() { return origin; }
+        return "${origin}.${path}";
+    }
+}
+
+class DeclarationReader extends SyntaxReader {
+    def handlers(uses : Syntax) -> Handlers? {
+        if uses is Tree and uses.label() == "no_uses" { return nil; }
+        parts = self.tree(uses, "uses").children();
+        params = self.parameters(parts.[3], false);
+        row = Array[HandlerType]{params.size() + 2};
+        extra = parts.[1];
+        if extra is Tree and extra.label() == "addition" { row.extend(default_handlers()); }
+        for p in params {
+            if handler_index(row, p.name()) is i32 { self.fail(uses, "Duplicate handler name."); }
+            typ = p.typ();
+            valid = typ is NamedType or typ.width() > 0;
+            if not valid { self.fail(uses, "Unsupported handler storage."); }
+            row.append(DeclaredHandler{self, p.name(), typ});
+        }
+        return row.sort(compare_channels);
+    }
+    def scalar_type(name : String) -> ValueType? {
+        length = name.byte_length();
+        if length == 3 {
+            if name == "Any" { return AnyType{}; }
+            if name == "f32" { return FloatType{32}; }
+            if name == "f64" { return FloatType{64}; }
+            if name == "Nil" { return NilType{}; }
+        }
+        if length == 4 {
+            if name == "Bool" { return ValueType{1}; }
+            if name == "Coro" { return CoroType{}; }
+        }
+        return integer_type(name);
+    }
+    def bits(node : Syntax) -> i32 {
+        typ = self.scalar_type(self.name(node));
+        if typ is ValueType { return typ.width(); }
+        self.fail(node, "Unsupported scalar type.");
+    }
+
+    def erased(node : Syntax) -> Bool { return false; }
+
+    def function_type(node : Tree, aliases : Array[String]) -> FunctionType {
+        parts = node.children();
+        self.tree(parts.[4], "no_yields");
+        contract = parts.[6];
+        independent = is_independent(contract);
+        if not independent { self.tree(contract, "no_contract"); }
+        nodes = callback_parameters(self, node);
+        args = Array[Variable]{nodes.size()};
+        erased = Array[Bool]{nodes.size()};
+        for (i, arg) in nodes.enumerate() {
+            typ = self.read_type(arg, aliases);
+            args.append(Variable{"arg${i}", i, typ});
+            erased.append(typ is TypeParameter or self.erased(arg));
+        }
+        result = parts.[3];
+        typ = ValueType{0};
+        boxed = false;
+        if result is Tree and result.label() == "result" {
+            ret = result.children().[1];
+            typ = self.read_type(ret, aliases);
+            boxed = typ is TypeParameter or self.erased(ret);
+        }
+        fn = FunctionType{args, typ, erased, boxed};
+        if independent { fn.isolate(); }
+        fn.require(self.handlers(parts.[5]));
+        return fn;
+    }
+    def value_type(node : Syntax) -> ValueType {
+        return self.read_type(node, [] of String);
+    }
+    def read_type(node : Syntax, aliases : Array[String]) -> ValueType {
+        root = self.inner(node);
+        if root is Token { return self.named_type(root, root.text().to_string(), 0, aliases); }
+        if root is Tree and root.label() == "function_type" {
+            return self.function_type(root, aliases);
+        }
+        if root is Tree and root.label() == "union" {
+            parts = root.children();
+            a = self.read_type(parts.[0], aliases);
+            b = self.read_type(parts.[2], aliases);
+            return self.union_type(root, a, b);
+        }
+        if root is Tree and root.label() == "nullable" {
+            payload = self.read_type(root.children().[0], aliases);
+            return self.nullable_type(root, payload);
+        }
+        generic = self.tree(root, "generic_type");
+        name = self.name(generic.children().[0]);
+        items = type_arguments(self, generic);
+        if name == "Coroutine" {
+            if items.size() != 1 { self.fail(generic, "Coroutine takes one function type."); }
+            return self.coroutine_type(self.tree(self.inner(items.[0]), "function_type"), aliases);
+        }
+        if name == "Tuple" {
+            elements = Array[ValueType]{items.size()};
+            for item in items { elements.append(self.read_type(item, aliases)); }
+            return TupleType{elements};
+        }
+        if name == "Buffer" {
+            if items.size() != 1 { self.fail(generic, "Buffer takes one type argument."); }
+            return BufferType{self.read_type(items.[0], aliases)};
+        }
+        if name == "Coro" {
+            if items.size() != 1 { self.fail(generic, "Coro takes one input type."); }
+            return InputCoro{self.read_type(items.[0], aliases)};
+        }
+        base = nominal(self, generic, self.named_type(generic, name, items.size(), aliases));
+        args = Array[ValueType]{items.size()};
+        for arg in items { args.append(self.read_type(arg, aliases)); }
+        return self.application(generic, bound_application(base, args));
+    }
+    def coroutine_type(fn : Tree, aliases : Array[String]) -> CoroutineType {
+        args = callback_parameters(self, fn);
+        types = Array[ValueType]{args.size()};
+        for arg in args { types.append(self.read_type(arg, aliases)); }
+        output = fn.children().[3];
+        result = ValueType{0};
+        if output is Tree and output.label() == "result" {
+            result = self.read_type(output.children().[1], aliases);
+        }
+        clause = fn.children().[4];
+        exchange : ValueType = NullableType{external_class("Exception", "lib.exception")};
+        if clause is Tree and clause.label() == "yields" {
+            exchange = self.nullable_type(clause, self.read_type(clause.children().[1], aliases));
+        }
+        return CoroutineType{types, exchange, result};
+    }
+
+    def nullable_type(site : Syntax, payload : ValueType) -> ValueType {
+        if payload is NullableType or payload is NilType { return payload; }
+        if payload is TupleType or payload is FunctionType { return NullableType{payload}; }
+        if payload is CoroType or payload is BufferType or payload is UnionType {
+            return NullableType{payload};
+        }
+        if payload is TypeParameter or object_payload(payload) or payload.width() > 0 {
+            return NullableType{payload};
+        }
+        self.fail(site, "Expected an object or scalar in a union with Nil.");
+    }
+    def union_type(site : Syntax, a : ValueType, b : ValueType) -> ValueType {
+        if a == b { return a; }
+        if a is NilType { return self.nullable_type(site, b); }
+        if b is NilType { return self.nullable_type(site, a); }
+        if a is not NamedType or b is not NamedType { return UnionType{a, b}; }
+        left = nominal(self, site, a);
+        right = nominal(self, site, b);
+        applied = left is AppliedType or right is AppliedType;
+        if applied { return union_of(self, site, left, right); }
+        if self.derives(left, right) { return right; }
+        if self.derives(right, left) { return left; }
+        return UnionType{left, right};
+    }
+
+    def application(site : Syntax, typ : AppliedType) -> ValueType { return typ; }
+
+    def named_type(node : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        scalar = self.scalar_type(name);
+        if scalar is ValueType and arity == 0 { return scalar; }
+        self.fail(node, "Unknown type '${name}'.");
+    }
+
+    def derives(typ : NamedType, base : NamedType) -> Bool {
+        if typ.symbol() == base.symbol() { return true; }
+        err.raise("Determining inheritance requires a class scope.");
+    }
+
+    def expand_alias(decl : Tree, arity : i32, trail : Array[String]) -> ValueType {
+        key = "${@source.name()}:${decl.start()}";
+        if trail.contains(key) { self.fail(decl, "Cyclic type alias."); }
+        trail.append(key);
+        target = self.inner(decl.children().[3]);
+        if arity == 0 {
+            result = self.read_type(target, trail);
+            trail.pop();
+            return result;
+        }
+        if target is Token {
+            result = self.named_type(target, target.text().to_string(), arity, trail);
+            trail.pop();
+            return result;
+        }
+        self.fail(decl, "An applied alias does not take more type arguments.");
+    }
+    def check_arity(cls : Tree, arity : i32) {
+        formals = cls.children().[2];
+        count = 0;
+        if formals is Tree and formals.label() == "type_parameters" {
+            item = formals.children().[1];
+            count = self.comma_list(item, "type_parameter", "more_type_parameters").size();
+        }
+        if count != arity { self.fail(cls, "Wrong number of type arguments."); }
+    }
+
+    def stored_regions(typ : ValueType) -> i32 { return 0; }
+
+    def parameters(node : Syntax, method : Bool) -> Locals {
+        nodes = self.parameter_nodes(node, method);
+        params = Array[Variable]{nodes.size()};
+        for (i, arg) in nodes.enumerate() {
+            param = self.read_parameter(arg, i);
+            self.check_param(params, param, arg);
+            params.append(param);
+        }
+        return params;
+    }
+    def check_param(params : Locals, param : Variable, arg : Syntax) {
+        for prior in params {
+            if prior.name() == param.name() { self.fail(arg, "Duplicate parameter."); }
+        }
+    }
+    def read_parameter(node : Syntax, index : i32) -> Variable {
+        if node is Tree and node.label() == "ordinary_parameter" { node = node.children().[0]; }
+        field = node is Tree and node.label() == "field_parameter";
+        label = "parameter";
+        if field { label = "field_parameter"; }
+        parts = self.tree(node, label).children();
+        name = self.spelling(parts.[0]);
+        if field { name = self.field_token(parts.[0]); }
+        spelling = parameter_spelling(self, parts.[2]);
+        return Parameter{name, index, self.value_type(parts.[2]), spelling};
+    }
+    def function(module : String, decl : Tree) -> Signature {
+        parts = decl.children();
+        name = self.name(parts.[1]);
+        if name.starts_with("_") or name.ends_with("_") {
+            self.fail(parts.[1], "Unsupported function name.");
+        }
+        params = self.parameters(parts.[3], false);
+        result = parts.[5];
+        typ = ValueType{0};
+        if result is Tree and result.label() == "result" {
+            typ = self.value_type(result.children().[1]);
+        }
+        else { self.tree(result, "no_result"); }
+        symbol = "@\"_fn_${module}$${name}\"";
+        if name == "report_exception" { symbol = "@\"report_exception\""; }
+        base = Signature{symbol, name, params, typ};
+        uses = self.handlers(parts.[7]);
+        base.require(uses);
+        sig = self.function_contract(parts.[9], base);
+        sig.require(uses);
+        clause = parts.[6];
+        if clause is Tree and clause.label() == "yields" {
+            sig.yielded() = self.value_type(clause.children().[1]);
+        }
+        return sig;
+    }
+    def function_contract(annotation : Syntax, sig : Signature) -> Signature {
+        (symbol, name, params) = (sig.symbol(), sig.name(), sig.params());
+        typ = sig.result();
+        if annotation is Tree and annotation.label() == "no_contract" {
+            return sig;
+        }
+        rule = self.tree(annotation, "contract").children().[1];
+        if rule is Tree and rule.label() == "contract_all_alias" {
+            return EffectFunction{sig, default_aliases(sig)};
+        }
+        if rule is not Tree or rule.label() != "contract_relations" {
+            self.tree(rule, "contract_no_alias");
+            return AliasFreeFunction{symbol, name, params, typ};
+        }
+        if typ is BufferType { return self.buffer_contract(rule, sig, typ); }
+        if typ is CoroType { return job_factory(self, sig, rule); }
+        slot = self.borrowed_result(rule, sig);
+        if slot is i32 { return BorrowedFunction{sig, slot}; }
+        effects = effect_rules(self, rule, sig);
+        if effects is RegionRules { return EffectFunction{sig, effects}; }
+        field = input_field(self, rule, params);
+        if field is Projection { return FieldFunction{sig, field}; }
+        regions = region_relations(self, rule.children().[1]);
+        if view_result(regions) {
+            return ViewFunction{sig, borrowed_view(self, rule)};
+        }
+        for edge in regions {
+            valid = result_or_input(sig, edge.left()) and result_or_input(sig, edge.right());
+            if not valid { self.fail(rule, "Unknown reference in the function contract."); }
+        }
+        return EffectFunction{sig, regions};
+    }
+    def buffer_contract(rule : Tree, sig : Signature, typ : BufferType) -> Signature {
+        slot = returned_input(self, rule, sig.params(), typ);
+        if slot is i32 { return BorrowedFunction{sig, slot}; }
+        rules = region_relations(self, rule.children().[1]);
+        first = rules.get(0);
+        if rules.size() == 1 and first is Equality {
+            path = first.other("ret");
+            if path is String and effect_path(sig, path) { return BorrowedBuffer{sig, rules}; }
+        }
+        for edge in rules {
+            output = edge is Retention and edge.left() == "ret";
+            valid = output and effect_path(sig, edge.right());
+            if not valid { self.fail(rule, "Invalid buffer view."); }
+        }
+        return EffectFunction{sig, rules};
+    }
+    def borrowed_result(rule : Tree, sig : Signature) -> i32? {
+        typ = sig.result();
+        if typ is NamedType { return returned_input(self, rule, sig.params(), typ); }
+        return nil;
+    }
+
+    def receiver_bound(name : String, symbol : String) -> NamedType {
+        return NamedType{ClassName{name, symbol}};
+    }
+
+    def method_signature(module : String, owner : String, decl : Tree) -> Signature {
+        method = MethodDecl{decl};
+        env : DeclarationReader = self;
+        types = decl.children().[4];
+        if types is Tree and types.label() == "method_types" {
+            names = self.comma_list(types.children().[1], "identifier_list", "more_identifiers");
+            // The method list is left-recursive. Its start belongs to the first sibling.
+            id = "${owner}$${module}.${method.name(self)}.${types.start()}";
+            scope = MethodDeclaration{self, id, Array[MethodParameter]{names.size()}};
+            scope.prepare(method, names);
+            env = scope;
+        }
+        else {
+            method.check_parameters(self);
+            self.method_bounds(decl.children().[11]);
+        }
+        result = method.result();
+        symbol = "${owner}$${module}";
+        typ = ValueType{0};
+        if result is Tree and result.label() == "result" {
+            node = self.inner(result.children().[1]);
+            self_result = node is Token and node.text() == "Self";
+            if self_result { typ = ReceiverType{self.receiver_bound(owner, symbol)}; }
+            else { typ = env.value_type(node); }
+        }
+        else { self.tree(result, "no_result"); }
+        prefix = method_owner(module, owner);
+        params = env.parameters(method.params(), true);
+        for (i, p) in params.enumerate() {
+            if p is not Parameter or p.abi_name() != "Self" { continue; }
+            current = ReceiverType{self.receiver_bound(owner, symbol)};
+            params.[i] = Parameter{p.name(), i, current, p.abi_name()};
+        }
+        sig = method.bind(self, prefix, params, typ);
+        if env is MethodDeclaration { sig = env.signature(sig, method.is_static()); }
+        sig.require(env.handlers(decl.children().[10]));
+        return sig;
+    }
+    def field_token(node : Syntax) -> String {
+        if node is Token and @grammar.symbols().[node.symbol()] == "FIELD" {
+            return node.text().to_string();
+        }
+        self.fail(node, "Expected a field name.");
+    }
+
+    def method_bounds(node : Syntax) { self.tree(node, "no_bounds"); }
+    def class_bounds(node : Syntax) { self.tree(node, "no_bounds"); }
+
+    def members(cls : Tree, fields : Array[Field]) -> Array[Syntax] {
+        parts = cls.children();
+        self.class_bounds(parts.[4]);
+        self.read_fields(parts.[6], fields);
+        methods = [] of Syntax;
+        read_one : Syntax? = nil;
+        read_many : Syntax? = nil;
+        write_one : Syntax? = nil;
+        write_many : Syntax? = nil;
+        item = parts.[8];
+        while item is Tree and item.label() != "no_methods" {
+            parts = item.children();
+            label = item.label();
+            if label == "getter" { read_one = parts.[1]; }
+            if label == "getters" { read_many = parts.[1]; }
+            if label == "setter" { write_one = parts.[1]; }
+            if label == "setters" { write_many = parts.[1]; }
+            if label == "method" { methods.append(item); }
+            else { methods.extend(self.accessors(item, cls.children().[6])); }
+            item = parts.[0];
+        }
+        self.check_spelling(read_one, read_many);
+        self.check_spelling(write_one, write_many);
+        self.tree(item, "no_methods");
+        return methods.reverse();
+    }
+    def check_spelling(single : Syntax?, plural : Syntax?) {
+        if single is Nil or plural is Nil { return; }
+        site = single;
+        if plural.start() > single.start() { site = plural; }
+        word = self.spelling(single);
+        self.fail(site, "Cannot mix '${word}' and '${word}s' in one class.");
+    }
+    def accessors(item : Tree, fields : Syntax) -> Array[Syntax] {
+        if item.label() == "getter" { return [item.children().[2]]; }
+        if item.label() == "setter" { return [self.setter_name(item.children().[2], fields)]; }
+        if item.label() == "setters" {
+            names = self.comma_list(item.children().[2], "one_field", "more_fields");
+            result = Array[Syntax]{names.size()};
+            for name in names.reversed() { result.append(self.setter_name(name, fields)); }
+            return result;
+        }
+        list = self.tree(item, "getters").children().[2];
+        return self.comma_list(list, "one_field", "more_fields").reverse();
+    }
+    def setter_name(node : Syntax, fields : Syntax) -> SetterName {
+        if node is not Token { err.raise("Expected a setter field name."); }
+        while fields is Tree and fields.label() != "no_fields" {
+            field = fields;
+            fields = field.children().[0];
+            if field.label() != "field" { continue; }
+            if self.spelling(field.children().[1]) != node.text() { continue; }
+            param = parameter_spelling(self, field.children().[3]);
+            return SetterName{node.symbol(), node.text(), node.start(), node.end(), param};
+        }
+        self.fail(node, "Missing setter field.");
+    }
+    def member(module : String, owner : String, decl : Syntax, fields : Fields) -> Signature {
+        if decl is Tree { return self.method_signature(module, owner, decl); }
+        field = self.named_field(decl, fields);
+        name = field_spelling(field.name()).to_string();
+        prefix = method_owner(module, owner);
+        if decl is SetterName {
+            param = Parameter{"value", 0, field.typ(), decl.parameter()};
+            tail = "_set_${name}_value${param.abi_name()}\"";
+            inputs = [param] of Variable;
+            return InstanceSignature{prefix, tail, "_set_${name}", inputs, ValueType{0}};
+        }
+        return FieldGetter{prefix, "_${name}\"", name, [] of Variable, field.typ()};
+    }
+    def named_field(node : Syntax, fields : Array[Field]) -> Field {
+        name = self.field_token(node);
+        for field in fields { if field.name() == name { return field; } }
+        self.fail(node, "Unknown field '${name}'.");
+    }
+    def read_fields(node : Syntax, fields : Array[Field]) {
+        if node is Tree and node.label() == "no_fields" { return; }
+        if node is Tree and node.label() == "region" {
+            parts = node.children();
+            self.read_fields(parts.[0], fields);
+            name = self.spelling(parts.[1]);
+            self.check_region(parts.[3]);
+            fields.append(RegionField{name, fields.size(), PointerType{0}});
+            return;
+        }
+        parts = self.tree(node, "field").children();
+        self.read_fields(parts.[0], fields);
+        name = self.field_token(parts.[1]);
+        for field in fields { if field.name() == name { self.fail(node, "Duplicate field."); } }
+        typ = self.value_type(parts.[3]);
+        fields.append(Field{name, fields.size(), typ});
+    }
+    def check_region(node : Syntax) {
+        view = self.inner(node);
+        if view is Token and view.text() == "Region" { return; }
+        generic = self.tree(view, "generic_type");
+        if self.name(generic.children().[0]) != "Region" { self.fail(view, "Expected Region."); }
+        args = type_arguments(self, generic);
+        if args.size() != 1 { self.fail(view, "Expected one region type."); }
+        self.value_type(args.[0]);
+    }
+    def add_signature(decl : Syntax, sig : Signature, functions : Array[Signature]) {
+        name = sig.name();
+        for fn in functions {
+            if fn.name() != name { continue; }
+            if sig.has_context() and not fn.same_selector(sig) { continue; }
+            self.fail(decl, "Duplicate function or unsupported same-arity overload.");
+        }
+        functions.append(sig);
+    }
+    def region_count(cls : Tree) -> i32 {
+        parts = cls.children();
+        self.tree(parts.[2], "no_type_parameters");
+        self.tree(parts.[3], "no_parents");
+        self.tree(parts.[7], "no_class_regions");
+        count = 1;
+        field = parts.[6];
+        while field is Tree and field.label() != "no_fields" {
+            members = field.children();
+            if field.label() == "region" { count = count + self.region_slot(members.[3]); }
+            else { self.bits(members.[3]); }
+            field = members.[0];
+        }
+        return count;
+    }
+    def region_slot(node : Syntax) -> i32 {
+        typ = self.inner(node);
+        if typ is Token and self.name(typ) == "Region" { return 1; }
+        generic = self.tree(typ, "generic_type").children();
+        if self.name(generic.[0]) != "Region" { self.fail(node, "Expected a Region."); }
+        self.bits(self.inner(generic.[2]));
+        return 1;
+    }
+}
+
+def union_of(scope : DeclarationReader, at : Syntax, a : NamedType, b : NamedType) -> ValueType {
+    if scope.derives(a, b) or scope.derives(b, a) {
+        scope.fail(at, "Related generic union members require comparing their type arguments.");
+    }
+    return UnionType{a, b};
+}

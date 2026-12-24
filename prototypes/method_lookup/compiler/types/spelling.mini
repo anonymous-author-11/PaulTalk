@@ -1,0 +1,47 @@
+import string;
+import bytes.equal_bytes;
+import declarations.imports.spellings;
+
+class Spelling {
+    @text : String
+    getter @text
+
+    def init(text : String) { @text = text; } ~> { @text == text }
+    def fixed() -> Bool { return false; }
+    def number(names : Spellings) -> i32 { return names.intern(@text); }
+    def ==(other : Spelling) -> Bool { return other.matches(@text); } ~> no_alias
+    def matches(text : String) -> Bool { return @text == text; } ~> no_alias
+
+    def matches(bytes : Buffer[u8], size : i32) -> Bool {
+        return @text.byte_length() == size and equal_bytes(@text.c_string(), bytes, size);
+    } ~> no_alias
+}
+
+// An owner is bound to the complete spelling at declaration time.
+class BoundSpelling extends Spelling {
+    @bytes : Buffer[u8]
+    @size : i32
+
+    def init(text : String) {
+        @size = text.byte_length();
+        @text = String.from_bytes(text.bytes());
+        @bytes = Buffer.new(@size);
+        @text.copy_into(@bytes, 0);
+    }
+
+    def fixed() -> Bool { return true; }
+    def number(names : Spellings) -> i32 { return names.search(@bytes, @size, true); }
+    def ==(other : Spelling) -> Bool { return other.matches(@bytes, @size); }
+
+    def matches(text : String) -> Bool {
+        return text.byte_length() == @size and equal_bytes(@bytes, text.c_string(), @size);
+    }
+    def matches(bytes : Buffer[u8], size : i32) -> Bool {
+        return @size == size and equal_bytes(@bytes, bytes, size);
+    }
+}
+
+def spelling(source : String | Spelling) -> Spelling {
+    if source is Spelling { return source; }
+    return Spelling{source};
+}

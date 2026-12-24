@@ -1,0 +1,53 @@
+import array;
+
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+    def +(increment : i32) -> Child { return Child{@value + increment}; }
+
+}
+
+class Child extends Item {}
+
+class Match[T] {
+
+    def init() {}
+    def accepts(value : T?) -> bool { return value is T; }
+    def rejects(value : T?) -> bool { return value is not T; }
+
+}
+
+def present(items : Array[Child]) -> Item? { return items.[0]; }
+def successor(item : Item) -> Item? { return item + 1; }
+
+def report(value : bool) {
+    if value { print(1); }
+    else { print(0); }
+}
+
+def check(value : Item?) {
+    report(value is Nil);
+    report(value is Item);
+    report(value is Child);
+}
+
+items = Buffer[Item?]{3};
+items.[1] = nil;
+items.[2] = Child{41};
+check(items.[0]);
+check(items.[1]);
+check(items.[2]);
+value = items.[2];
+if value is Item { print(value.value()); }
+report(Match[i32?]{}.accepts(nil));
+report(Match[i32]{}.accepts(nil));
+report(Match[i32 | Item]{}.accepts(42));
+report(Match[Array[i32]?]{}.accepts([1]));
+report(Match[Array[i32]?]{}.accepts(nil));
+report(Match[Array[i32]?]{}.rejects([1]));
+value = present([Child{42}]);
+if value is Item { print(value.value()); }
+next = successor(Item{42});
+if next is Item { print(next.value()); }

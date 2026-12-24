@@ -1,37 +1,57 @@
 import builtins;
 
 class ASCII {
-    def Self.is_whitespace(byte : i8) -> Bool {
-        if byte == (32 as i8) { return true; }
-        if byte == (9 as i8) { return true; }
-        if byte == (10 as i8) { return true; }
-        if byte == (11 as i8) { return true; }
-        if byte == (12 as i8) { return true; }
-        if byte == (13 as i8) { return true; }
+    def Self.lower(byte : u8) -> u8 {
+        if byte >= 65 and byte <= 90 { return byte + 32; }
+        return byte;
+    }
+    def Self.upper(byte : u8) -> u8 {
+        if byte >= 97 and byte <= 122 { return byte - 32; }
+        return byte;
+    }
+
+    def Self.is_whitespace(byte : u8) -> bool {
+        if byte == 32 { return true; }
+        if byte == 9 { return true; }
+        if byte == 10 { return true; }
+        if byte == 11 { return true; }
+        if byte == 12 { return true; }
+        if byte == 13 { return true; }
         return false;
     }
 
-    def Self.is_alpha(byte : i8) -> Bool {
-        code = byte as i32;
-        if code >= 65 and code <= 90 { return true; }
-        if code >= 97 and code <= 122 { return true; }
+    def Self.is_alpha(byte : u8) -> bool {
+        if byte >= 65 and byte <= 90 { return true; }
+        if byte >= 97 and byte <= 122 { return true; }
         return false;
     }
 
-    def Self.is_digit(byte : i8) -> Bool {
-        code = byte as i32;
-        return code >= 48 and code <= 57;
+    def Self.is_digit(byte : u8) -> bool {
+        return byte >= 48 and byte <= 57;
     }
 
-    def Self.is_alnum(byte : i8) -> Bool {
+    def Self.is_alnum(byte : u8) -> bool {
         return ASCII.is_alpha(byte) or ASCII.is_digit(byte);
     }
 
-    def Self.is_hex(byte : i8) -> Bool {
-        if ASCII.is_digit(byte) { return true; }
-        code = byte as i32;
-        if code >= 65 and code <= 70 { return true; }
-        if code >= 97 and code <= 102 { return true; }
-        return false;
+    def Self.is_hex(byte : u8) -> bool {
+        return ASCII.digit_value(byte as i32, 16) >= 0;
+    }
+    // Encode the low four bits as an ASCII digit.
+    def Self.hex_digit(value : u8, upper : bool) -> u8 {
+        digit = value bit_and 15;
+        if digit < 10 { return digit + 48; }
+        if upper { return digit + 55; }
+        return digit + 87;
+    }
+    // A negative result means the code is not a digit in the given radix.
+    def Self.digit_value(code : i32, radix : i32) -> i32 {
+        if radix < 2 or radix > 36 { return -1; }
+        digit = -1;
+        if code >= 48 and code <= 57 { digit = code - 48; }
+        if code >= 65 and code <= 90 { digit = code - 55; }
+        if code >= 97 and code <= 122 { digit = code - 87; }
+        if digit >= radix { return -1; }
+        return digit;
     }
 }

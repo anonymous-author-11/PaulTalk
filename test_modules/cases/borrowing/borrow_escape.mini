@@ -1,0 +1,52 @@
+import io;
+
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Stop {
+    def init() uses () {}
+    def stop() uses () {}
+}
+
+class Gate {
+    @pending : Coro?
+    def init() uses () { @pending = nil; }
+    def hold(pending : Coro) uses (halt : Stop) {
+        @pending = pending;
+        halt.stop();
+    } ~> { @pending == pending }
+    def run() uses () {
+        pending = @pending;
+        @pending = nil;
+        if pending is Coro { pending.call(); }
+    }
+}
+
+class Observer {
+    @seen : i32
+    def init() uses () { @seen = 0; }
+    def observe(buffer : Buffer[i32], pending : Coro) uses (gate : Gate, halt : Stop) {
+        pending.call();
+        @seen = checked_read(buffer);
+    } ~> no_alias
+    def seen() -> i32 uses () { return @seen; }
+}
+
+def work() uses (worker : Observer, gate : Gate, halt : Stop) {
+    buffer = Buffer[i32]{262144};
+    buffer.[0] = 42;
+    worker.observe(buffer);
+    gate.hold();
+}
+
+queue = Gate{};
+observer = Observer{};
+begin {
+    begin {
+        begin work() with worker observer;
+    } with gate queue;
+} with halt Stop{};
+check_regions(1);
+queue.run();
+check_regions(2);
+IO.print(observer.seen());

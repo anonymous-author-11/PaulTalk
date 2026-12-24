@@ -1,0 +1,20 @@
+import pair, record_base, io;
+
+numbers = Pair{7 as i8, 4294967301 as i64};
+numbers.first() = 11 as i8;
+wide = numbers.swapped();
+IO.print(wide.first());
+IO.print(wide.second());
+
+record = Pair{wide, "outer"};
+reversed = record.swapped();
+reversed.first() = "changed";
+IO.print(reversed.first());
+IO.print(reversed.second().first());
+IO.print(record.second());
+
+item = Tagged[String, i8]{73, "key", 21 as i8};
+base : Entry[String, i8] = item;
+IO.print(base.read_key());
+IO.print(base.value());
+IO.print(item.version());

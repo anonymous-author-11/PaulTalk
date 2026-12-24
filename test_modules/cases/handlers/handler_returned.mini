@@ -1,0 +1,60 @@
+import io;
+
+class Stepper {
+    @pending : Coro?
+    @count : i32
+    getters @count
+
+    def init() {
+        @pending = nil;
+        @count = 0;
+    }
+
+    def step(continuation : Coro) {
+        @count = @count + 1;
+        @pending = continuation;
+    } ~> { @pending == continuation }
+
+    def take() -> Coro? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+def work() uses also (step : Stepper) {
+    buffer = Buffer[i32]{4};
+    buffer.[0] = 41;
+    step.step();
+    IO.print(buffer.[0]);
+    buffer.[0] = buffer.[0] + 1;
+    step.step();
+    IO.print(buffer.[0]);
+} ~> { step.pending == cont }
+
+def install(stepper : Stepper) {
+    begin work() with step stepper;
+    IO.print(20);
+} ~> { cont == stepper == stepper.pending, stepper holds (err, sched) }
+
+def relay(pending : Coro) {
+    pending.call();
+}
+
+def dispatch(pending : Coro) {
+    scratch = Buffer[i32]{16};
+    scratch.[0] = 91;
+    IO.print(scratch.[0]);
+    relay(pending);
+    IO.print(scratch.[0] + 1000);
+}
+
+stepper = Stepper{};
+install(stepper);
+IO.print(21);
+pending = stepper.take();
+if pending is Coro { dispatch(pending); }
+pending = stepper.take();
+if pending is Coro { dispatch(pending); }
+IO.print(stepper.count());
+IO.print(17);

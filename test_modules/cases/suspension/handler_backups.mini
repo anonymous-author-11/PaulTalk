@@ -1,0 +1,31 @@
+import scheduler;
+
+extern def argc() -> i32
+
+class Ready extends Waitable {
+
+    def init() {}
+    def wait() {}
+
+}
+
+class Counter extends BlockingScheduler {
+    @count : i32
+    getter @count
+
+    def init() uses () { @count = 0; }
+
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        next.call();
+        @count = @count + 1;
+    }
+}
+
+counter = Counter{};
+job = Ready{};
+begin {
+    for i in 0..(64 * argc()) { sched.wait(job); }
+    print(counter.count());
+} with sched counter;
+print(counter.count());

@@ -1,25 +1,30 @@
-import builtins;
-import writer;
-import peek;
-import exception;
-import string;
+import builtins, iteration, peek, exception, string;
 
 no_export exception;
 no_export string;
 
+def check_ascii(codepoint : i32) {
+    if codepoint < 0 or codepoint > 127 { err.raise("Invalid ASCII character."); }
+}
+
 class Unicode {
 
-    def Self.is_valid_codepoint(codepoint : i32) -> Bool {
+    def Self.is_valid_codepoint(codepoint : i32) -> bool {
         return codepoint >= 0 and codepoint <= 0x10FFFF;
     }
 
-	def Self.is_valid_scalar(scalar : i32) -> Bool {
+	def Self.is_valid_scalar(scalar : i32) -> bool {
 		if not Unicode.is_valid_codepoint(scalar) { return false; }
 		return scalar < 0xD800 or scalar > 0xDFFF;
 	}
 
 	def Self.replacement_codepoint() -> i32 {
-        return 0xFFFD as i32;
+        return 0xFFFD;
+    }
+
+    def Self.is_line_break(codepoint : i32) -> bool {
+        return (codepoint >= 10 and codepoint <= 13)
+            or codepoint == 0x85 or codepoint == 0x2028 or codepoint == 0x2029;
     }
 }
 
@@ -33,12 +38,12 @@ class UnicodeValidator extends Iterator[i32] {
     setter @replacer
 
     def init(@iterator : Iterator[i32]) {
-        @replacer = (codepoint : i32) => { yield(InvalidUnicodeError{}); return -1; };
+        @replacer = (codepoint : i32) => { err.raise(InvalidUnicodeError{}); return -1; };
     }
 
     def init(@iterator : Iterator[i32], @replacer : (i32) -> i32) {}
 
-    abstract def is_valid(codepoint : i32) -> Bool ~> no_alias
+    abstract def is_valid(codepoint : i32) -> bool
 
     def next() -> i32? {
         codepoint = @iterator.next();
@@ -55,7 +60,7 @@ class CodepointValidator extends UnicodeValidator {
         return CodepointValidator{iterator, replacer};
     } ~> { ret.iterator == iterator }
 
-    def is_valid(codepoint : i32) -> Bool {
+    def is_valid(codepoint : i32) -> bool {
         return Unicode.is_valid_codepoint(codepoint);
     }
 }
@@ -67,20 +72,20 @@ class ScalarValidator extends UnicodeValidator {
         return ScalarValidator{iterator, replacer};
     } ~> { ret.iterator == iterator }
     
-    def is_valid(codepoint : i32) -> Bool {
+    def is_valid(codepoint : i32) -> bool {
         return Unicode.is_valid_scalar(codepoint);
     }
 }
 
 class UnicodeEncoder extends Writer[i32] {
-    @writer : Writer[i8]
-    @replacer : (Writer[i8])
+    @writer : Writer[u8]
+    @replacer : (Writer[u8])
 
     regions { $dest == @writer$dest }
 
     getter @replacer
     setter @replacer
 
-    abstract def encoded_width(codepoint : i32) -> i32 ~> no_alias
+    abstract def encoded_width(codepoint : i32) -> i32
 
 }

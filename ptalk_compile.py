@@ -3,16 +3,23 @@ import time
 start_time = time.time()
 
 from parser import module_declaration, parse, source_directories
-from AST import silent, AST
+from AST import silent, AST, AbstractMethodDef, ClassDef, FunctionDef
 from program_repository import ProgramRepository
-from qualified_names import SYMBOL_NAMING_VERSION, main_symbol_name, qualified_file_stem
+from qualified_names import SYMBOL_NAMING_VERSION, logical_module_path, main_symbol_name, qualified_file_stem
+from frontend_inputs import import_catalog
 from compilation_target import CompilationTarget
 from variants import ModuleSources
-from xdsl.dialects.builtin import ModuleOp, StringAttr
-from xdsl.context import MLContext
+from lto_cache import LtoCache, VERSION as LTO_CACHE_VERSION
+from llvm_opt import HOT_CALLSITE, cgscc_section, infer_attributes, optimize, pass_list, without_attributor
+from llvm_module import llvm
+from cache_files import publish, read_cache, store_bitcode, write_cache
+from filelock import FileLock
+from xdsl.dialects.builtin import ArrayAttr, FunctionType, ModuleOp, StringAttr
+from utils import builtin_types
 from xdsl.printer import Printer
 from io import StringIO
 from lower import do_lowering
+from native_mlir import NativeModule, development_module
 from dataclasses import dataclass
 import sys
 import argparse
@@ -26,15 +33,14 @@ import re
 import graph_utils as nx
 import hashlib
 import shlex
+import json
+from threading import Lock
 
 # When compiled with Nuitka, DIST_FOLDER will point to the ptalk.dist folder
 DIST_FOLDER = Path(__file__).parent.resolve()
 DATA_FILES_PATH = DIST_FOLDER / "data_files"
 
 DEBUGIR_PATH = DIST_FOLDER / "executables/debugir.exe"
-STANDALONE_OPT_PATH = DIST_FOLDER / "executables/standalone-opt.exe"
-MLIR_OPT_PATH = DIST_FOLDER / "executables/mlir-opt.exe"
-MLIR_TRANSLATE_PATH = DIST_FOLDER / "executables/mlir-translate.exe"
 LLVM_AR_PATH = DIST_FOLDER / "executables/llvm-ar.exe"
 LLVM_EXTRACT_PATH = DIST_FOLDER / "executables/llvm-extract.exe"
 LLVM_LINK_PATH = DIST_FOLDER / "executables/llvm-link.exe"
@@ -45,20 +51,55 @@ CLANG_PATH = DIST_FOLDER / "executables/clang.exe"
 
 STDLIB_PATH = DIST_FOLDER / "lib"
 
-PDL_PATTERNS_PATH = DATA_FILES_PATH / "patterns.mlir"
 LAYOUT_PATH = DATA_FILES_PATH / "datalayout.ll"
 UTILS_PATH = DATA_FILES_PATH / "utils.ll"
 WRAPPERS_PATH = DATA_FILES_PATH / "wrappers.ll"
 CORO_RUNTIME_PATH = DATA_FILES_PATH / "coro_runtime.ll"
+BORROW_RUNTIME_PATH = DATA_FILES_PATH / "borrow_runtime.ll"
+REGION_FRAMES_PATH = DATA_FILES_PATH / "region_frames.ll"
+TYPE_CACHE_PATH = DATA_FILES_PATH / "type_cache.ll"
+CODEGEN_VERSION = b"virtual-result-entries-v2"
+MAIN_CODEGEN_VERSION = b"resource-root-three-links-v2"
+TARGET_BITCODE_VERSION = b"target-bitcode-v1"
 BUMP_ALLOCATOR_PATH = DATA_FILES_PATH / "bump_allocator.ll"
 GC_ALLOCATOR_PATH = DATA_FILES_PATH / "gc_allocator.ll"
 NO_REGION_RUNTIME_PATH = DATA_FILES_PATH / "no_region_runtime.ll"
 REGION_RUNTIME_PATH = DATA_FILES_PATH / "region_runtime.ll"
+COMPACTION_PATH = DATA_FILES_PATH / "compaction.ll"
+COMPILER_LOCK = Lock()
 
-def compiler_driver_main(path, output=None, build_dir=Path(), debug=False, timings=True, show_deps=False, backend="region", target=None):
-    CompilationJob(path, output, build_dir, debug, timings, show_deps, backend, target).run()
+@functools.cache
+def target_layout(triple):
+    clang = (CLANG_PATH, f"--target={triple}", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-")
+    ir = run_checked(clang, input_text="")
+    match = re.search(r'^target datalayout = "([^"]+)"$', ir, re.MULTILINE)
+    if not match: raise ValueError(f"Clang did not report a data layout for target {triple}.")
+    parts = match.group(1).split("-")
+    pointer = next((p for p in parts if p.startswith(("p:", "p0:"))), None)
+    if pointer and pointer.split(":")[1] != "64": raise ValueError(f"32-bit target {triple} is not supported.")
+    custom = ("p270:32:32", "p271:32:32", "p272:64:64", "p273:32:32", "i160:64", "i192:64")
+    prefixes = tuple(f"{entry.split(':')[0]}:" for entry in custom)
+    return "-".join([p for p in parts if not p.startswith(prefixes)] + list(custom))
+
+def module_codegen_stamp(path: Path) -> bytes:
+    # Only builtins defines the primitive vtables; its callers reference them by symbol.
+    return b"union-matcher-v1" if path.name == "builtins.mini" else b""
+
+def compiler_driver_main(*args, module_frontends=(), verify_frontend=False, **kwargs):
+    CompilationJob(*args, **kwargs).run(module_frontends=module_frontends, verify_frontend=verify_frontend)
+
+@dataclass(frozen=True)
+class BuildFiles:
+    output: str | Path | None
+    intermediates: Path | None = None
+    runtime: Path = DATA_FILES_PATH
+    libraries: tuple[str, ...] = ()
+
 
 class CompilationJob:
+    ast: AST
+    debug_passes = "always-inline"
+    verify_frontend = False
     input: "SourceFile"
     output_path: Path
     build: "BuildDirectory"
@@ -72,25 +113,28 @@ class CompilationJob:
     @property
     def obj_path(self):
         if self.target.is_object_output(self.output_path): return self.output_path
-        if ".exe" in self.output_path.name: return self.build.dir / f"{self.output_path.stem}{self.target.object_suffix}"
-        return self.output_path.parent / f"{self.output_path.stem}{self.target.object_suffix}"
+        return self.build.dir / f"{self.output_path.stem}{self.target.object_suffix}"
     
     def __init__(self, path, output=None, build_dir=Path(), debug=False, timings=True, show_deps=False, backend="region", target=None):
         self.metrics = Metrics()
         self.record_time("after_imports")
     
-        input_path = Path(path)
+        source = path if isinstance(path, SourceFile) else None
+        input_path = source.path if source else Path(path)
         if not input_path.exists(): raise Exception(f"Input path {input_path} does not exist.")
         if not input_path.is_file(): raise Exception(f"Input path {input_path} should point to a .mini file.")
         if input_path.suffix != ".mini": raise Exception(f"Input path {input_path} should point to a .mini file.")
 
-        self.build = BuildDirectory(build_dir, debug)
+        self.files = output if isinstance(output, BuildFiles) else BuildFiles(output)
+        output = self.files.output
+        self.build = source.build if source else BuildDirectory(build_dir, debug, output or input_path, self.files.intermediates)
         self.repository = ProgramRepository(parse, module_declaration)
         self.dependencies = Dependencies(self.build, show_deps, self.repository.module_id)
-        self.input = SourceFile(input_path.resolve(), self.build)
+        self.input = source or self.dependencies.source(input_path.resolve())
         self.time_printer = OptionalPrinter(timings)
         self.status_printer = OptionalPrinter(not silent[0])
         self.settings = OptimizationSettings(debug)
+        self.private_targets = {}
         if backend not in ("region", "bump", "gc"): raise ValueError(f"Unknown allocation backend: {backend}")
         self.backend = backend
         self.target = CompilationTarget.from_triple(target) if target else CompilationTarget.host()
@@ -99,13 +143,24 @@ class CompilationJob:
         self.output_path = Path(output)
         if not "." in self.output_path.name: raise Exception("Please provide an file extension in the output name.")
 
-    def run(self):
-        self.status_printer.print(f"Compiling {self.input.path.name}")
+    def run(self, fresh=False, module_frontends=(), *, verify_frontend=False):
+        self.verify_frontend = verify_frontend
+        self.dependencies.fresh = fresh
+        lock = self.output_path.with_suffix(".compile.lock") if self.output_path else self.build.dir / "compile.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        # Parser/type state is process-global; independent CLI processes still run concurrently.
+        with COMPILER_LOCK, FileLock(lock): self.compile(module_frontends)
 
+    def check(self):
         add_source_directories(self.input.path)
         ast = self.run_parse()
         self.run_typeflow(ast)
-        self.lower_all(ast)
+        return ast
+
+    def compile(self, module_frontends=()):
+        self.status_printer.print(f"Compiling {self.input.path.name}")
+        ast = self.check()
+        self.lower_all(ast, module_frontends)
         self.llvm_link()
 
         # not creating an output file
@@ -163,6 +218,7 @@ class CompilationJob:
     def run_typeflow(self, ast):
         ast.typeflow()
         self.dependencies.graph = ast.global_scope.comp_unit.dependency_graph
+        self.dependencies.main = ast.global_scope.comp_unit.main
         self.dependencies.input_path = self.input.path
         self.repository.validate_module_ids([self.input.path, *self.dependencies.selected_list(self.target)])
         self.dependencies.print()
@@ -173,23 +229,26 @@ class CompilationJob:
         self.record_time("after_codegen")
         return module
 
-    def lower_all(self, own_ast):
-
-        sorted_dependencies = self.dependencies.recompiled_dependencies(self.input.path)
+    def lower_all(self, own_ast, module_frontends=()):
+        replacements = ()
+        if module_frontends:
+            replacements = self.compile_replacements(module_frontends)
+        checked = self.required_modules(own_ast, replacements)
+        sorted_dependencies = [p for p in self.dependencies.list if p in checked]
 
         self.metrics.source_lines += line_count(self.input.path)
         for path in sorted_dependencies: self.metrics.source_lines += line_count(path)
 
         if len(sorted_dependencies) > 0:
-            labels = self.dependencies.shortest_unique_labels(self.dependencies.recompiled_dependencies(self.input.path))
+            labels = self.dependencies.shortest_unique_labels(sorted_dependencies)
             dependencies_string = ", ".join(labels)
             self.status_printer.print(f"Recompiling dependencies: {dependencies_string}")
 
-        jobs = [CompilationJob(dependency, build_dir=self.build.dir, timings=False) for dependency in sorted_dependencies]
-        asts = self.parse_dependencies(jobs)
+        jobs = [checked[path] for path in sorted_dependencies]
+        asts = [job.ast for job in jobs]
+        self.record_time("parse_dependencies")
         
-        needs_lowering = any(path.samefile(self.input.path) for path in self.dependencies.recompile_list)
-        if needs_lowering:
+        if self.input.path not in replacements and self.dependencies.needs_build(self.input):
             asts.append(own_ast)
             jobs.append(self)
 
@@ -208,117 +267,208 @@ class CompilationJob:
         # Only relevant if there were more than 0 modules
         self.time_printer.print(f'Time to codegen: {self.time_between("parse_dependencies", "codegen_done")} seconds')
         
-        module_str = self.lower_mlir(modules)
-        llvm_string = self.lower_to_llvm(module_str)
+        llvm_string = self.lower_modules(modules)
         self.make_bitcodes(jobs, llvm_string)
 
-    def parse_dependencies(self, jobs):
-        # by construction, all of these asts should already be in the parsed cache
-        asts = [job.run_parse() for job in jobs]
-        self.record_time("parse_dependencies")
-        return asts
+    def compile_replacements(self, module_frontends):
+        selected = [*self.dependencies.selected_list(self.target), self.input.path]
+        frontends = {}
+        for source, exe in module_frontends:
+            path = Path(source).resolve()
+            if path not in selected: raise ValueError(f"Module frontend source is outside the selected program: {path}")
+            if path in frontends: raise ValueError(f"Multiple module frontends specified for {path}")
+            frontends[path] = Path(exe).resolve()
+        environment = functools.cache(functools.partial(frontend_environment, self.build.root))
+        groups = {}
+        for path in selected:
+            if path in frontends: groups.setdefault(frontends[path], []).append(path)
+        for exe, paths in groups.items(): self.compile_group(paths, exe, environment)
+        return frontends.keys()
+
+    def compile_group(self, paths, frontend, environment):
+        for path in paths: self.compile_external(path, frontend, environment)
+
+    def compile_external(self, path: Path, frontend: Path, environment):
+        with tempfile.TemporaryDirectory(dir=self.build.dir) as folder:
+            args = self.frontend_arguments(path, frontend, Path(folder), entry=path == self.input.path)
+            env = environment(frontend) if len(args) > 3 else None
+            mlir = subprocess.check_output(args, env=env)
+        self.accept_external(path, mlir)
+
+    def accept_external(self, path, mlir):
+        source = self.input if path == self.input.path else self.dependencies.source(path)
+        interface = self.expected_interface(path) if self.verify_frontend else {}
+        source.pending_bc.parent.mkdir(parents=True, exist_ok=True)
+        lower = self.external_object if self.settings.debug_mode else self.optimized_external
+        try: lower(source, mlir, interface=interface)
+        except ValueError as error: raise ValueError(f"Invalid frontend output for {path}: {error}") from error
+        # The alternate producer has no entry in the Python frontend's shared source cache.
+        source.artifact = source.pending_bc
+
+    def optimized_external(self, source, mlir, *, interface):
+        with NativeModule() as module: ir = module.external(mlir, **interface)
+        process = self.pre_link_opt(source, ir)
+        if process.wait(): raise subprocess.CalledProcessError(process.returncode, process.args)
+
+    def expected_interface(self, path):
+        program, scope = self.repository.import_programs[path]
+        classes = program.namespace.statements_of(ClassDef)
+        signatures = self.external_signatures(scope, classes, program.namespace.statements_of(FunctionDef))
+        tables = self.external_tables(scope, classes)
+        entry = main_symbol_name(self.repository.module_id(path)) if path == self.input.path else None
+        return dict(functions=signatures, tables=tables, entry=entry, slots=tables)
+
+    def frontend_arguments(self, path, frontend, folder, *, entry=False):
+        owner = self.repository.module_id(path)
+        program, _ = self.repository.import_programs[path]
+        arguments = [frontend, str(owner), path]
+        if entry: arguments.append("--main")
+        direct = set()
+        bindings = ((imp, module) for imp in program.namespace.imports() for module in self.repository.module_targets(imp.target))
+        for imp, module in bindings:
+            dependency = module.sources.select(self.target)
+            direct.add(dependency)
+            arguments.extend((".".join(imp.qualified_name.parts), str(self.repository.module_id(dependency)), dependency))
+        inputs = import_catalog(self.repository, path, self.target, direct, STDLIB_PATH / "builtins.mini")
+        if not inputs: return arguments
+        catalog = folder / "origins"
+        catalog.write_bytes("\0".join(map(str, inputs)).encode("utf-8"))
+        return [*arguments, "--inputs", catalog]
+
+    def external_signatures(self, scope, classes, functions):
+        methods = (method for cls in classes for method in cls.method_definitions)
+        expected = {m.qualified_name():m.native_signature() for m in methods if not isinstance(m, AbstractMethodDef)}
+        for fn in functions:
+            params = [param.type(scope.type_env).base_typ() for param in fn.params]
+            result = fn.return_type()
+            results = [scope.simplify(result).base_typ()] if result else []
+            expected[fn.symbol_name()] = FunctionType.from_lists(params, results)
+        return expected
+
+    def external_tables(self, scope, classes):
+        # The PaulTalk frontend shares single-method selectors by implementation slot.
+        tables = {cls.cls.symbol_name():cls.vtable_symbols(cls.cls.self_scope(scope), shared_selectors=True) for cls in classes}
+        if classes and classes[0].info.filepath.name == "builtins.mini":
+            tables.update({name: ArrayAttr([]) for name in builtin_types.keys() - tables.keys()})
+        return tables
+
+    def required_modules(self, main, replacements):
+        deps = self.dependencies
+        available = {logical_module_path(path):path for path in deps.selected_list(self.target)}
+        pending = list(main.global_scope.comp_unit.required)
+        prelude = self.repository.implicit_core(main.root)
+        if prelude: pending.extend(map(logical_module_path, self.repository.core_closure(prelude)))
+        pending.extend(map(logical_module_path, replacements))
+        checked = {}
+        deps.active = set()
+        while pending:
+            path = available.get(pending.pop())
+            if not path or path in deps.active: continue
+            deps.active.add(path)
+            source = deps.source(path)
+            if path not in replacements and deps.needs_build(source): checked[path] = self.check_dependency(source)
+            required = source.required
+            if required is None: required = map(logical_module_path, deps.graph.successors(path))
+            pending.extend(required)
+        return checked
+
+    @staticmethod
+    def check_dependency(source):
+        job = CompilationJob(source, timings=False)
+        job.ast = job.run_parse()
+        job.ast.typeflow()
+        source.required = job.ast.global_scope.comp_unit.required
+        return job
 
     def codegen_dependencies(self, jobs, asts):
         modules = [job.run_codegen(ast) for (job, ast) in zip(jobs, asts)]
         self.record_time("codegen_dependencies")
         return modules
 
-    def lower_mlir(self, modules):
-
+    def lower_modules(self, modules):
         self.record_time("before_firstpass")
         combined_module = ModuleOp([*modules], {"sym_name":StringAttr("ir")})
+        stream = StringIO()
+        Printer(stream).print(combined_module)
+        source = stream.getvalue()
+        self.metrics.hi_ir_lines = source.count("\n")
+        self.write_side_ir(self.build.in_mlir, source)
 
-        stringio = StringIO()
-        Printer(stringio).print(combined_module)
-        module_str = stringio.getvalue()
-        self.metrics.hi_ir_lines = module_str.count('\n')
-        self.write_side_ir(self.build.in_mlir, module_str)
-        
-        # Using multiprocessing invariably leeds to a recursion limit exceeded while pickling the IR
-        # Using non-parallel concurrency (threading) is not measurably any faster than serial processing
-        # If we want more lowering in parallel, we have to migrate more lowering patterns from python to PDL
-        module_str = self.run_python_lowering(combined_module)
+        lowered = do_lowering(combined_module)
+        stream = StringIO()
+        Printer(stream).print(lowered)
+        source = stream.getvalue()
+        self.write_side_ir(self.build.out_mlir, source)
         self.record_time("after_firstpass")
-        self.time_printer.print(f'Time to do python lowering: {self.time_between("before_firstpass", "after_firstpass")} seconds')
+        elapsed = self.time_between("before_firstpass", "after_firstpass")
+        self.time_printer.print(f"Time to do python lowering: {elapsed} seconds")
 
-        # MLIR is already natively multithreaded, which is great. This is why we combined all the modules into one.
-        module_str = run_pdl_lowering(module_str, self.build.out_mlir)
-        self.record_time("after_pdl")
-        self.time_printer.print(f'Time to do PDL lowering: {self.time_between("after_firstpass", "after_pdl")} seconds')
-
-        module_str = run_mlir_opt(module_str)
-        self.record_time("after_translate")
-        self.time_printer.print(f'Time to do mlir-opt: {self.time_between("after_pdl", "after_translate")} seconds')
-
-        return module_str
-
-    def run_python_lowering(self, module) -> str:
-        lowered_module = do_lowering(module)
-        stringio = StringIO()
-        Printer(stringio).print(lowered_module)
-        module_str = stringio.getvalue()
-        return module_str
-
-    def lower_to_llvm(self, module_str):
-        scf = "--convert-scf-to-cf"
-        arith = "--convert-arith-to-llvm"
-        func = "--convert-func-to-llvm"
-        index = "--convert-index-to-llvm"
-        memref = "--finalize-memref-to-llvm"
-        cf = "--convert-cf-to-llvm"
-        ub = "--convert-ub-to-llvm"
-        vec = "--convert-vector-to-llvm"
-        unreg = "--allow-unregistered-dialect"
-
-        self.record_time("before_mlir_opt_lower")
-        to_llvm_dialect = f"{MLIR_OPT_PATH} {unreg} {scf} {arith} {func} {index} {memref} {cf} {ub} {vec} --reconcile-unrealized-casts"
-        cmd_out = subprocess.run(to_llvm_dialect, text=True, shell=True, input=module_str, capture_output=True)
-        if cmd_out.returncode != 0: raise Exception(cmd_out.stderr)
-
-        outer = "module @ir {\n"
-        outer_start = cmd_out.stdout.index(outer)
-        aliases = cmd_out.stdout[:outer_start]
-        body = cmd_out.stdout[outer_start + len(outer):-3]
-        starts = [match.start() for match in re.finditer(r"(?m)^  module\b", body)]
-        if not starts: raise Exception("Combined MLIR module contained no child modules.")
-        ends = [*starts[1:], len(body)]
-        sections = [aliases + body[start:end] for start, end in zip(starts, ends)]
-        module_str = "\n// -----\n".join(sections)
-
-        self.metrics.llvm_ir_lines = module_str.count("\n")
-        self.record_time("after_mlir_opt_lower")
-        self.time_printer.print(f'Time to mlir-opt lower: {self.time_between("before_mlir_opt_lower", "after_mlir_opt_lower")} seconds')
-
-        # We wait to translate immarg constants so the optimizer doesn't hoist them
-        module_str = module_str.replace("immarg.constant", "llvm.mlir.constant")
-
-        mlir_translate = f"{MLIR_TRANSLATE_PATH} --split-input-file --output-split-marker=\"// -----\" --mlir-to-llvmir"
-        cmd_out = subprocess.run(mlir_translate, text=True, shell=True, input=module_str, capture_output=True)
-        if cmd_out.returncode != 0: raise Exception(cmd_out.stderr)
-        self.record_time("after_mlir_translate")
-        self.time_printer.print(f'Time to mlir-translate: {self.time_between("after_mlir_opt_lower", "after_mlir_translate")} seconds')
-        return cmd_out.stdout
+        with NativeModule() as module:
+            module.load(source)
+            self.write_side_ir(self.build.out_mlir, module.lower(dump=True))
+            self.record_time("after_pdl")
+            elapsed = self.time_between("after_firstpass", "after_pdl")
+            self.time_printer.print(f"Time to do native lowering: {elapsed} seconds")
+            module.optimize()
+            self.record_time("after_translate")
+            elapsed = self.time_between("after_pdl", "after_translate")
+            self.time_printer.print(f"Time to optimize MLIR: {elapsed} seconds")
+            module.convert()
+            self.metrics.llvm_ir_lines = module.text().count("\n")
+            self.record_time("after_mlir_opt_lower")
+            elapsed = self.time_between("after_translate", "after_mlir_opt_lower")
+            self.time_printer.print(f"Time to lower to LLVM dialect: {elapsed} seconds")
+            result = module.translate()
+            self.record_time("after_mlir_translate")
+            elapsed = self.time_between("after_mlir_opt_lower", "after_mlir_translate")
+            self.time_printer.print(f"Time to translate LLVM IR: {elapsed} seconds")
+            return result
 
     def make_bitcodes(self, jobs, llvm_string):
 
         os.makedirs(self.build.bitcodes_folder, exist_ok=True)
         os.makedirs(self.build.hashes_folder, exist_ok=True)
+        (self.build.dir / "bitcodes").mkdir(exist_ok=True)
 
         # Split the big llvm IR string into individual bitcode files and save them
         # This can be done fully concurrently
         self.write_side_ir(self.build.dir / "simple_lower.ll", llvm_string)
         sections = llvm_string.split("// -----")
-        processes = [self.pre_link_opt(job, section) for (job, section) in zip(jobs, sections)]
-        for process in processes:
-            process.wait()
-        for job in jobs:
-            job.input.add_dependencies(self.dependencies)
-            job.input.write_hash()
+        processes = [self.pre_link_opt(job.input, section) for (job, section) in zip(jobs, sections)]
+        failed = [process for process in processes if process.wait() != 0]
+        if failed: raise subprocess.CalledProcessError(failed[0].returncode, failed[0].args)
+        for job in jobs: job.input.publish()
 
         self.record_time("lower_to_llvm")
         self.time_printer.print(f'Time to generate bitcodes: {self.time_between("after_mlir_translate", "lower_to_llvm")} seconds')
 
-    def pre_link_opt(self, job, section):
+    def external_object(self, source, mlir, output=None, *, interface=None):
+        api = llvm()
+        generic = source.pending_bc
+        generic.parent.mkdir(parents=True, exist_ok=True)
+        target = self.build.dir / "target_bitcodes" / generic.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with development_module(mlir, interface or {}) as program:
+            layout = LAYOUT_PATH.read_bytes()
+            frames = api.frames(layout + b"\n" + CORO_RUNTIME_PATH.read_bytes(), OPT_PATH, LLVM_EXTRACT_PATH)
+            api.prepare(program, WRAPPERS_PATH.read_bytes(), layout, frames)
+            api.save(program, generic)
+            api.triple(program, self.target.triple.encode())
+            api.layout(program, self.target_layout.encode())
+            if self.target.object_suffix == ".obj": api.coff_groups(program)
+            api.save(program, target)
+            if output: self.emit_external_object(api, program, target, output)
+        self.private_targets[generic] = target
+
+    def emit_external_object(self, api, program, target, output):
+        # Fast register allocation leaves large spill frames in recursive development code.
+        flags = (*self.settings.llc_options, "--optimize-regalloc", *self.target.llc_options)
+        if self.target == CompilationTarget.host():
+            api.object(program, output, self.target.triple.encode(), flags)
+            return
+        subprocess.run([LLC_PATH, "-filetype=obj", *flags, "-mtriple="+self.target.triple, target, "-o", output], check=True)
+
+    def pre_link_opt(self, source, section):
 
         # since mlir-opt ran mem2reg and sroa, we run reg2mem before doing opt
         # this has shown to improve the optimization potential for unclear reasons
@@ -329,9 +479,11 @@ class CompilationJob:
         # The LTO pre-link pipeline is generally a good fit for this stage
         passes = "--passes=\"lto-pre-link<O3>,vector-combine\""
         link_layout = f"{LLVM_LINK_PATH} - {WRAPPERS_PATH} {LAYOUT_PATH}"
-        opt = f"{OPT_PATH} {passes} {self.settings.vec} {self.settings.attributor('all')} --inline-threshold=-10000"
+        # AArch64 Attributor can mistake function alignment for an external pointer return's alignment.
+        attributes = self.settings.attributor("all").replace("--attributor-annotate-decl-cs", "--attributor-annotate-decl-cs=false")
+        opt = f"{OPT_PATH} {passes} {self.settings.vec} {attributes} --inline-threshold=-10000"
         hoist_allocas = f"{OPT_PATH} --bugpoint-enable-legacy-pm --alloca-hoisting"
-        inject_lto_metadata = f"{OPT_PATH} --thinlto-bc --unified-lto -o {job.input.bc_file}"
+        inject_lto_metadata = f'{OPT_PATH} --thinlto-bc --unified-lto -o "{source.pending_bc}"'
 
         #subprocess.run(f"{reg2mem} | {opt}", text=True, shell=True, input=section)
         #link_layout = f"{LLVM_LINK_PATH} {job.input.bc_file} {LAYOUT_PATH} -o {job.input.bc_file}"
@@ -345,24 +497,20 @@ class CompilationJob:
         return process
 
     # link runtime support and layout into the main module
-    def llvm_link(self) -> str:
-
-        self.record_time("before_llvm_link")
-
+    def runtime_paths(self):
         region_runtime_path = REGION_RUNTIME_PATH if self.backend == "region" else NO_REGION_RUNTIME_PATH
+        borrow_runtime = [BORROW_RUNTIME_PATH, COMPACTION_PATH] if self.backend == "region" else []
         allocator_path = GC_ALLOCATOR_PATH if self.backend == "gc" else BUMP_ALLOCATOR_PATH
-        link_utils = (
-            LLVM_LINK_PATH,
-            UTILS_PATH,
-            CORO_RUNTIME_PATH,
-            allocator_path,
-            region_runtime_path,
-            *self.target.utility_paths(DATA_FILES_PATH),
-            self.input.bc_file,
-            LAYOUT_PATH,
-            "-S",
-        )
-        utils_ir = run_checked(link_utils)
+        paths = [UTILS_PATH, CORO_RUNTIME_PATH, allocator_path, region_runtime_path, *borrow_runtime,
+                 REGION_FRAMES_PATH, TYPE_CACHE_PATH, *self.target.utility_paths(DATA_FILES_PATH), LAYOUT_PATH]
+        if self.files.runtime == DATA_FILES_PATH: return paths
+        return [self.files.runtime / path.name for path in paths]
+
+    def llvm_link(self) -> str:
+        self.record_time("before_llvm_link")
+        link_utils = (LLVM_LINK_PATH, "-", *self.runtime_paths(), self.input.bc_file, "-S")
+        runtime_target = f"@coroutine_home = hidden constant i64 {self.target.call_home}\n"
+        utils_ir = run_checked(link_utils, input_text=runtime_target)
 
         # use the correct main function
         main_symbol = main_symbol_name(self.repository.module_id(self.input.path))
@@ -387,25 +535,44 @@ class CompilationJob:
 
     @functools.cached_property
     def target_module_header(self):
-        clang = (CLANG_PATH, f"--target={self.target.triple}", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-")
-        clang_ir = run_checked(clang, input_text="")
-        match = re.search(r'^target datalayout = "([^"]+)"$', clang_ir, re.MULTILINE)
-        if not match: raise ValueError(f"Clang did not report a data layout for target {self.target.triple}.")
-        layout_parts = match.group(1).split("-")
-        default_pointer = next((part for part in layout_parts if part.startswith(("p:", "p0:"))), None)
-        if default_pointer and default_pointer.split(":")[1] != "64":
-            raise ValueError(f"32-bit target {self.target.triple} is not supported.")
-        custom = ("p270:32:32", "p271:32:32", "p272:64:64", "p273:32:32", "i160:64", "i192:64")
-        prefixes = tuple(f"{entry.split(':')[0]}:" for entry in custom)
-        parts = [part for part in layout_parts if not part.startswith(prefixes)]
-        layout = "-".join((*parts, *custom))
-        return f'target datalayout = "{layout}"\ntarget triple = "{self.target.triple}"\n'
+        return f'target datalayout = "{self.target_layout}"\ntarget triple = "{self.target.triple}"\n'
 
-    def target_bitcode(self, source: Path, destination: Path):
+    @property
+    def target_layout(self):
+        return target_layout(self.target.triple)
+
+    def target_bitcode(self, source: Path, destination: Path, *, infer=False):
         os.makedirs(destination.parent, exist_ok=True)
         linked = run_checked((LLVM_LINK_PATH, "-S", "-", source), input_text=self.target_module_header)
         linked = clean_lto_metadata(linked)
+        if infer:
+            # The entry now includes the runtime. Library bitcodes already underwent attribute inference.
+            command = (OPT_PATH, "-", "--passes=attributor", *self.settings.lto_final_options, "-S", "-o", "-")
+            linked = infer_attributes(command, linked, run_checked)
         run_checked((OPT_PATH, "-", "--thinlto-bc", "--unified-lto", "-o", destination), input_text=linked)
+        return destination
+
+    @functools.cached_property
+    def target_cache_key(self):
+        key = hashlib.sha256(TARGET_BITCODE_VERSION)
+        key.update(self.target_module_header.encode("utf-8"))
+        for tool in (LLVM_LINK_PATH, OPT_PATH):
+            with tool.open("rb") as stream: key.update(hashlib.file_digest(stream, "sha256").digest())
+        return key.digest()
+
+    def cached_target_bitcode(self, source: Path):
+        if source in self.private_targets: return self.private_targets[source]
+        key = hashlib.sha256(self.target_cache_key + source.read_bytes()).hexdigest()
+        # The target key already includes the source bytes. Appending a second
+        # digest as the filename can exceed Windows path limits on publication.
+        destination = self.build.root / "target_bitcodes" / "cache" / f"{key}.bc"
+        if destination.is_file(): return destination
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # Publish only completed conversions; keep the target-agnostic source untouched.
+        with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+            temporary = Path(directory) / "module.bc"
+            self.target_bitcode(source, temporary)
+            publish(temporary, destination)
         return destination
 
     def run_opt(self, linked_dbg_ir: str) -> str:
@@ -427,7 +594,7 @@ class CompilationJob:
 
         # Remove a hell of a lot of binary size
         if self.output_path and self.output_path.suffix == ".exe":
-            optimized_ir = remove_fluff(optimized_ir, [self.build.out_optimized])
+            optimized_ir = remove_fluff(optimized_ir, self.build.out_optimized)
             self.write_side_ir(self.build.out_optimized, optimized_ir)
 
         self.record_time("after_opt")
@@ -438,48 +605,53 @@ class CompilationJob:
 
         out_thin_path = self.build.dir / "out_thin.bc"
         target_dir = self.build.dir / "target_bitcodes"
-        target_main = self.target_bitcode(out_thin_path, target_dir / "main.bc")
-        source_bitcodes = [SourceFile(path, self.build).bc_file for path in self.dependencies.selected_list(self.target)]
-        thin_paths = [self.target_bitcode(path, target_dir / "dependencies" / path.name) for path in source_bitcodes]
+        prune = self.output_path and self.output_path.suffix == ".exe"
+        target_main = self.target_bitcode(out_thin_path, target_dir / "main.bc", infer=prune and not self.settings.debug_mode)
+        source_bitcodes = [self.dependencies.source(path).bc_file for path in self.dependencies.selected_list(self.target)]
+        thin_paths = [self.cached_target_bitcode(path) for path in source_bitcodes]
 
         out2_path = self.build.dir / "out2.lib"
         if out2_path.exists(): os.remove(out2_path)
-        make_archive = (LLVM_AR_PATH, "cr", out2_path, *thin_paths)
-        run_checked(make_archive)
+        members = self.build.dir / "archive.rsp"
+        members.write_text("\n".join(subprocess.list2cmdline([path.as_posix()]) for path in thin_paths), encoding="utf-8")
+        run_checked((LLVM_AR_PATH, "cr", out2_path, f"@{members}"))
 
         if self.settings.debug_mode:
             linked_ir = run_checked((LLVM_LINK_PATH, target_main, out2_path, "--only-needed", "-S"))
             linked_ir = remove_invariant_on_globals(linked_ir)
             self.write_side_ir(self.build.dir / "after_lto.ll", linked_ir)
-            if self.output_path and self.output_path.suffix == ".exe":
-                linked_ir = remove_fluff(linked_ir, [self.build.dir / "after_lto.ll"])
-            linked_ir = run_checked((OPT_PATH, "-S", "-", "--passes=always-inline"), input_text=linked_ir)
+            if self.output_path and self.output_path.suffix == ".exe": linked_ir = remove_fluff(linked_ir, self.build.dir / "after_lto.ll")
+            linked_ir = run_checked((OPT_PATH, "-S", "-", f"--passes={self.debug_passes}"), input_text=linked_ir)
             linked_ir = run_checked((OPT_PATH, "-S", "-", "--bugpoint-enable-legacy-pm", "--alloca-hoisting"), input_text=linked_ir)
             self.write_side_ir(self.build.out_optimized, linked_ir)
             self.record_time("after_lto")
             self.time_printer.print(f'Time to lto: {self.time_between("after_llvm_link", "after_lto")} seconds')
             return linked_ir
         
-        # attributor is a module-level pass, so this pipeline runs it twice
-        passes = f"--lto-newpm-passes=lto-pre-link<O3>,default<O3>"
-        lto_file = self.build.dir / "out_lto.bc"
-        full_lto = (
-            LLD_PATH, "-flavor", "gnu", target_main,
-            out2_path,
-            "--lto=full", passes, "--lto-emit-llvm",
-            "-o", lto_file, *self.settings.lto_options
-        )
-        subprocess.run(full_lto, cwd=self.build.dir, check=True)
+        cache = self.lto_cache(out2_path) if prune else None
+        source = cache.input(target_main, out2_path) if cache else None
+        ir = self.lto_stages(target_main, out2_path, cache, source)
+        if cache: cache.trace(ir)
+        if source is not None: ir = cache.link(self.prune_lto(ir))
+        if ir is None:
+            self.status_printer.print("Refreshing LTO cache for new function bodies")
+            ir = self.lto_stages(target_main, out2_path, cache)
+            cache.trace(ir)
+            source = None
 
         # Need to hoist allocas created with heap2stack
-        optimized_ir = run_checked((OPT_PATH, lto_file, "--bugpoint-enable-legacy-pm", "--alloca-hoisting", "-S", "--strip-debug"))
+        binary = self.build.dir / "out_lto.bc"
+        run_checked((OPT_PATH, "-", "-o", binary), input_text=ir)
+        final = (OPT_PATH, binary, "--bugpoint-enable-legacy-pm", "--alloca-hoisting", "-S", "--strip-debug", "--discard-value-names")
+        optimized_ir = run_checked(final)
         optimized_ir = remove_invariant_on_globals(optimized_ir)
         optimized_ir = clean_lto_metadata(optimized_ir)
         self.write_side_ir(self.build.dir / "after_lto.ll", optimized_ir)
 
         # Remove a hell of a lot of binary size
-        if self.output_path and self.output_path.suffix == ".exe":
-            optimized_ir = remove_fluff(optimized_ir, [self.build.dir / "after_lto.ll"])
+        if prune:
+            optimized_ir = remove_fluff(optimized_ir, self.build.dir / "after_lto.ll")
+        if cache and source is None: cache.save(optimized_ir, self.runtime_paths())
 
         self.write_side_ir(self.build.out_optimized, optimized_ir)
 
@@ -487,6 +659,66 @@ class CompilationJob:
         self.time_printer.print(f'Time to lto: {self.time_between("after_llvm_link", "after_lto")} seconds')
 
         return optimized_ir
+
+    def lto_cache(self, archive):
+        key = hashlib.sha256(LTO_CACHE_VERSION + self.target_cache_key)
+        main = main_symbol_name(self.repository.module_id(self.input.path))
+        key.update(json.dumps([main, self.settings.lto_options, self.settings.lto_final_options]).encode())
+        for path in (LLD_PATH, LLVM_EXTRACT_PATH, archive, *self.runtime_paths()):
+            with path.open("rb") as stream: key.update(hashlib.file_digest(stream, "sha256").digest())
+        return LtoCache(self.build.root / "lto_cache" / key.hexdigest(), self.build.dir / "lto", OPT_PATH.parent, run_checked)
+
+    def prune_lto(self, ir):
+        ir = clean_lto_metadata(remove_invariant_on_globals(ir))
+        path = self.build.dir / "lto_prelink.ll"
+        self.write_side_ir(path, ir)
+        return remove_fluff(ir, path)
+
+    def lto_stages(self, main, archive, cache, source=None):
+        cold = cache is not None and source is None
+        if source is None:
+            binary = self.build.dir / "out_lto.bc"
+            command = (LLD_PATH, "-flavor", "gnu", main, archive, "--lto=full", "--lto-newpm-passes=no-op-module",
+                       "--lto-emit-llvm", "-o", binary, *self.settings.lto_options)
+            run_checked(command)
+            source = run_checked((OPT_PATH, binary, "-S", "--strip-debug", "-o", "-"))
+        else:
+            source = clean_lto_metadata(source)
+        options = self.settings.lto_opt_options
+        if cache: options = without_attributor(options)
+        if cold:
+            first = self.import_callees(source, main, options, cache)
+        else:
+            first = self.lto_stage(source, "lto-pre-link<O3>", options, cache, "first")
+        if cache is None: return self.lto_stage(first, "default<O3>", self.settings.lto_opt_options, cache, "second")
+        cache.first = first
+        return self.lto_stage(self.prune_lto(first), "default<O3>", self.settings.lto_final_options, cache, "second")
+
+    def import_callees(self, source, main, options, cache):
+        # llvm-link --only-needed still appends module assembly and appending globals
+        # (including global constructors) from both inputs. Optimize these as one module.
+        if re.search(r"^(?:module asm |@[^\n]+ = appending )", source, re.M):
+            return self.lto_stage(source, "lto-pre-link<O3>", options, cache, "first")
+        provider = cache.directory / "resolved.bc"
+        ir = clean_lto_metadata(remove_invariant_on_globals(source))
+        run_checked((LLVM_EXTRACT_PATH, "-", "--delete", "-o", provider), input_text=ir)
+        command = (OPT_PATH, "-", "--passes=lto-pre-link<O3>", *options, "-S", "-o", "-")
+        pipeline = pass_list(command, self.target_module_header, run_checked)
+        section = cgscc_section(pipeline)
+        tool = OPT_PATH.with_name("ptalk-lto.exe")
+        # The stock inliner sees newly direct callees on the next traversal.
+        stages = [pipeline[:section.start - 1], pipeline[section], pipeline[section.stop + 1:]]
+        flags = [*options, HOT_CALLSITE, "--pass-remarks-missed=inline"]
+        optimized = run_checked((tool, provider, main, cache.remarks("first"), *stages, *flags))
+        # Calls still indirect at the end can reach definitions in the original library.
+        restore = (LLVM_LINK_PATH, "-", provider, "--only-needed", "-S", "-o", "-")
+        return run_checked(restore, input_text=self.prune_lto(optimized))
+
+    def lto_stage(self, ir, passes, options, cache, name):
+        command = (OPT_PATH, "-", f"--passes={passes}", *options, "-S", "-o", "-")
+        if cache:
+            command += (f"--pass-remarks-output={cache.remarks(name)}", "--pass-remarks-filter=inline", "--pass-remarks-missed=inline")
+        return optimize(command, ir, self.target_module_header, run_checked)
 
     def record_all_passes(self):
         #clang = "clang -x ir out_linked.ll -fsanitize=bounds -O1 -S -emit-llvm -o clang.ll -mllvm -print-after-all -mllvm -inline-threshold=10000 -Xclang -triple=x86_64-pc-windows-msvc"
@@ -515,6 +747,8 @@ class CompilationJob:
 
         self.record_time("before_llc")
         llc_options = self.settings.llc_options
+        if "@llvm.eh.sjlj.setjmp(" in optimized_ir:
+            llc_options = (*llc_options, "--frame-pointer=all")
         cross_architecture = self.target.architecture != CompilationTarget.host().architecture
         if cross_architecture: llc_options = tuple(option for option in llc_options if option != "-mcpu=native")
         llc = (LLC_PATH, "-filetype=obj", "-", *llc_options, target_triple, *self.target.llc_options, "-o", self.obj_path)
@@ -523,10 +757,13 @@ class CompilationJob:
         self.record_time("after_llc")
         self.time_printer.print(f'Time to llc: {self.time_between("before_llc", "after_llc")} seconds')
 
+    def link_inputs(self):
+        return self.files.libraries
+
     def run_lld(self):
         os.makedirs(self.output_path.parent, exist_ok=True)
         linker = self.target.linker_command(CLANG_PATH, LLD_PATH, self.obj_path, self.output_path, self.backend)
-        run_checked(linker)
+        run_checked([*linker, *self.link_inputs()])
 
         self.record_time("after_lld")
         self.time_printer.print(f'Time to native link: {self.time_between("after_llc", "after_lld")} seconds')
@@ -596,20 +833,35 @@ class OptimizationSettings:
 
     @property
     def lto_options(self):
+        options = (*self.lto_opt_options, "--enable-lto-internalization=false")
+        return [f"--mllvm={option}" for option in options]
+
+    @property
+    def lto_opt_options(self):
         no_dce = "--compute-dead=false"
-        no_internalize = "--enable-lto-internalization=false"
         import_all = "--import-instr-limit=10000000"
         inlining = "--inline-threshold=1000 --inline-cold-callsite-threshold=1000 --inline-enable-cost-benefit-analysis"
+        # Reach dead handler bookkeeping stores before they block allocation elimination.
+        dse = "--memssa-check-limit=512 --dse-memoryssa-walklimit=768 --dse-memoryssa-scanlimit=512"
+        # Named region frames can put empty boundary heads beyond GVN's default search budget.
+        memory = "--memdep-block-scan-limit=128"
+        splitting = "--hotcoldsplit-max-params=100 --hotcoldsplit-threshold=-1 --enable-cold-section"
         attributor = self.attributor().replace("--max-heap-to-stack-size=0", "--max-heap-to-stack-size=1024")
-        settings = f"{self.devirt} {inlining} {attributor} {no_dce} {no_internalize} {import_all}"
-        mllvm_options = tuple(f"--mllvm={option}" for option in settings.split())
-        return mllvm_options
+        # Generic region frames need more iterations for hashmap escape proofs to converge.
+        attributor += " --attributor-max-iterations=96"
+        settings = f"{self.devirt} {inlining} {attributor} {dse} {memory} {splitting} {no_dce} {import_all}"
+        return settings.split()
+
+    @property
+    def lto_final_options(self):
+        annotation = "--attributor-annotate-decl-cs"
+        return [f"{annotation}=false" if option == annotation else option for option in self.lto_opt_options]
 
     @property
     def llc_options(self):
         # Inlined coroutine continuations retain their spills while the caller runs.
         # Coalescing can overwrite a saved base pointer with a derived pointer before resumption.
-        options = ("--no-stack-slot-sharing", "--join-liveintervals=false")
+        options = ("--no-stack-slot-sharing", "--no-stack-coloring", "--join-liveintervals=false")
         if self.debug_mode: return (*options, "-O=0")
         return (*options, "-O=3", "-fp-contract=fast", "-mcpu=native")
 
@@ -639,11 +891,22 @@ class BuildDirectory:
     dir: Path
     debug_mode: bool
 
-    def __init__(self, dir, debug_mode):
-        os.makedirs(dir, exist_ok=True)
-        self.dir = Path(dir).resolve()
+    def __init__(self, dir, debug_mode, output=None, save_temps=None):
+        self.root = Path(dir).resolve()
+        # An existing build root can be the project directory itself.
+        try:
+            self.root.mkdir(parents=True)
+            with (self.root / ".gitignore").open("x") as ignore: ignore.write("*")
+        except FileExistsError:
+            pass
+        self.dir = self.root
+        if save_temps:
+            self.dir = Path(save_temps).resolve()
+        elif output:
+            key = hashlib.sha256(str(Path(output).resolve()).encode()).hexdigest()
+            self.dir = self.root / "jobs" / key
+        self.dir.mkdir(parents=True, exist_ok=True)
         self.debug_mode = debug_mode
-        with open(self.dir / ".gitignore", "w") as f: f.write("*")
 
     @property
     def final_ir(self):
@@ -651,11 +914,11 @@ class BuildDirectory:
 
     @property
     def bitcodes_folder(self):
-        return self.dir / "bitcodes"
+        return self.root / "bitcodes"
 
     @property
     def hashes_folder(self):
-        return self.dir / "hashes"
+        return self.root / "hashes"
 
     @property
     def in_mlir(self):
@@ -708,7 +971,6 @@ class Dependencies:
     build: BuildDirectory
     print_graph: bool
     _list: list
-    _recompile_list: list
     input_path: Path
 
     def __init__(self, build, print_graph: bool, module_id):
@@ -716,11 +978,18 @@ class Dependencies:
         self.build = build
         self.module_id = module_id
         self._list = None
-        self._recompile_list = None
         self.input_path = None
+        self.sources = {}
+        self.active = None
+        self.fresh = False
+        self.main = None
 
         # Will be added by CompilationJob.run_typeflow()
         self.graph = None
+
+    def source(self, path):
+        if path not in self.sources: self.sources[path] = SourceFile(path, self.build)
+        return self.sources[path]
 
     @property
     def list(self):
@@ -729,33 +998,21 @@ class Dependencies:
         self._list = [path for path in dependency_list if path != self.input_path]
         return self._list
 
-    @property
-    def recompile_list(self) -> set:
-        if self._recompile_list: return self._recompile_list
-        to_recompile = set()
-        # ordered in reverse-topological order; input file is included
-        sorted_paths = list(reversed(list(self.graph.topological_sort())))
-        for path in sorted_paths:
-            if path in to_recompile: continue
-            src = SourceFile(path, self.build)
-            src.add_dependencies(self)
-            if src.already_perfect(): continue
-            dependents = set(self.graph.ancestors(path))
-            to_recompile.add(path)
-            to_recompile = to_recompile.union(dependents)
-        self._recompile_list = [path for path in sorted_paths if path in to_recompile]
-        return self._recompile_list
+    def needs_build(self, source):
+        # The key covers every reachable source, including alternative platform
+        # declarations. Only modules used on this target need a bitcode file.
+        source.add_dependencies(self)
+        source.input_hash = source.source_hash()
+        if self.fresh and source.path == self.input_path: return True
+        return not source.already_perfect(source.input_hash)
 
     def print(self):
         if not self.print_graph: return
         print("Dependency graph:")
         print(self.graph.repr())
 
-    def recompiled_dependencies(self, input_path):
-        input_path = input_path.resolve()
-        return [path for path in self.recompile_list if path != input_path]
-
     def selected_list(self, target):
+        if self.active is not None: return [path for path in self.list if path in self.active]
         selected = set()
         pending = [self.input_path]
         while pending:
@@ -799,16 +1056,24 @@ class SourceFile:
         self.path = path
         self.build = build
         self.dependencies = None
+        self.artifact = None
+        self.required = None
 
     def add_dependencies(self, dependencies):
         deps = dependencies.graph.descendants(self.path)
         sorted_deps = [p for p in dependencies.list if p in deps]
         self.dependencies = sorted_deps
         self.module_id = dependencies.module_id
+        self.has_main = self.path == dependencies.main
 
     @property
     def bc_file(self):
-        return self.build.bitcodes_folder / f"{qualified_file_stem(self.path)}.bc"
+        if self.artifact is None: raise ValueError(f"No compiled bitcode for {self.path}")
+        return self.artifact
+
+    @property
+    def pending_bc(self):
+        return self.build.dir / "bitcodes" / f"{qualified_file_stem(self.path)}.bc"
 
     @property
     def hash_file(self):
@@ -816,20 +1081,38 @@ class SourceFile:
 
     def source_hash(self) -> bytes:
         combined = hashlib.sha256(SYMBOL_NAMING_VERSION)
-        for path in (*self.dependencies, self.path):
-            combined.update(hashlib.sha256(path.read_bytes()).digest())
+        combined.update(CODEGEN_VERSION)
+        combined.update(module_codegen_stamp(self.path))
+        if self.has_main: combined.update(MAIN_CODEGEN_VERSION)
+        # Importers can give the same dependency closure different topological orders.
+        for path in (*sorted(self.dependencies), self.path):
+            content = path.read_bytes()
+            # Only the defining module publishes the additional entry used
+            # by separately compiled subclasses of a Self-returning method.
+            if path == self.path and b"Self" in content: combined.update(b"receiver-result-v1")
+            combined.update(hashlib.sha256(content).digest())
             combined.update(str(self.module_id(path)).encode("utf-8"))
             combined.update(b"\0")
         return combined.digest()
 
-    def already_perfect(self) -> bool:
-        if not (self.hash_file.exists() and self.bc_file.exists()): return False
-        with open(self.hash_file, "rb") as f: stored_hash = f.read()
-        if self.source_hash() == stored_hash: return True
-        return False
+    def already_perfect(self, digest=None) -> bool:
+        stored = read_cache(self.hash_file)
+        if stored is None: return False
+        record = json.loads(stored)
+        stored = bytes.fromhex(record["source"])
+        artifact = self.build.bitcodes_folder / record["bitcode"]
+        if digest is None: digest = self.source_hash()
+        if digest != stored or not artifact.is_file(): return False
+        self.artifact = artifact
+        if "required" in record: self.required = set(map(Path, record["required"]))
+        return True
 
-    def write_hash(self):
-        with open(self.hash_file, "wb") as f: f.write(self.source_hash())
+    def publish(self):
+        directory = self.build.bitcodes_folder / qualified_file_stem(self.path)
+        self.artifact = store_bitcode(self.pending_bc, directory)
+        record = dict(source=self.input_hash.hex(), bitcode=self.artifact.relative_to(self.build.bitcodes_folder).as_posix())
+        if self.required is not None: record["required"] = sorted(map(str, self.required))
+        write_cache(self.hash_file, json.dumps(record).encode())
 
 @dataclass
 class Metrics:
@@ -879,8 +1162,17 @@ def is_devirt_limit_error(message: str) -> bool:
     mentions_limit = ("limit" in lowered) or ("max-devirt-iterations" in lowered)
     return mentions_devirt and mentions_limit
 
-def run_checked(command, *, input_text=None, shell=False) -> str:
-    cmd_out = subprocess.run(command, capture_output=True, text=True, input=input_text, shell=shell)
+def frontend_environment(build_root, frontend):
+    # A changed lexer or grammar must validate the dependency again, including its bodies.
+    with Path(frontend).open("rb") as stream: image = hashlib.file_digest(stream, "sha256").hexdigest()
+    directory = Path(build_root) / "frontend_declarations" / image
+    directory.mkdir(parents=True, exist_ok=True)
+    path = os.pathsep.join([str(OPT_PATH.parent), os.environ.get("PATH", "")])
+    return {**os.environ, "PATH":path, "PTALK_DECL_CACHE":str(directory.resolve())}
+
+
+def run_checked(command, *, input_text=None, shell=False, env=None) -> str:
+    cmd_out = subprocess.run(command, capture_output=True, text=True, input=input_text, shell=shell, env=env)
     if cmd_out.returncode != 0:
         message = cmd_out.stderr if cmd_out.stderr else f"Command failed: {command}"
         if is_opt_command(command) and is_devirt_limit_error(message):
@@ -919,52 +1211,6 @@ def add_source_directories(input_path):
         if not folder.exists(): continue
         folder = folder.resolve()
         source_directories[folder] = folder
-
-def run_pdl_lowering(module_str, side_output_path) -> str:
-    with open(PDL_PATTERNS_PATH, "r") as patterns_file: patterns = patterns_file.read()
-
-    to_pdl_bytecode = f"{MLIR_OPT_PATH} -allow-unregistered-dialect --mlir-print-op-generic --convert-pdl-to-pdl-interp"
-    run_bytecode = f"{STANDALONE_OPT_PATH} -allow-unregistered-dialect --mlir-print-op-generic --my-custom-pass"
-    
-    with open(side_output_path, "w", encoding="utf-8") as outfile:
-        outfile.write(module_str)
-
-    cmd_out = subprocess.run(to_pdl_bytecode, capture_output=True, shell=True, text=True, input=patterns)
-    if cmd_out.returncode != 0: raise Exception(cmd_out.stderr)
-    patterns = cmd_out.stdout
-
-    # the IR verifier will complain about temporary symbol-table inconsistencies unless we use these placeholders
-    replacements = {
-        "mid.addressof": "placeholder.addressof",
-        "\"mid.global\"": "\"placeholder.global\"",
-        #"\"llvm.load\"": "\"placeholder.load\"",
-        #"\"llvm.extractvalue\"": "\"placeholder.extractvalue\"",
-        "\"llvm.call\"": "\"placeholder.call\""
-    }
-
-    pattern = re.compile('|'.join(f'(?:{re.escape(k)})' for k in replacements))
-    module_str = pattern.sub(lambda m: replacements[m.group()], module_str)
-    module_str = patterns + module_str
-
-    cmd_out = subprocess.run(run_bytecode, capture_output=True, shell=True, text=True, input=module_str)
-    if cmd_out.returncode != 0: raise Exception(cmd_out.stderr)
-    stringio = StringIO()
-    Printer(stringio).print(cmd_out.stdout)
-    module_str = stringio.getvalue()
-
-    # trim off the residual PDL bytecode while preserving top-level attribute aliases
-    wrapper = '"builtin.module"() ({\n'
-    wrapper_start = module_str.index(wrapper)
-    wrapper_end = '}) : () -> ()\n\n'
-    if not module_str.endswith(wrapper_end): raise Exception("Unexpected PDL module wrapper.")
-    module_str = module_str[:wrapper_start] + module_str[wrapper_start + len(wrapper):-len(wrapper_end)]
-    module_str = module_str.replace("placeholder.call", "llvm.call")
-    module_str = module_str.replace("placeholder.extractvalue", "llvm.extractvalue")
-    with open(side_output_path, "w", encoding="utf-8") as outfile:
-        outfile.write(module_str)
-
-    if "\"mid." in module_str: raise Exception(f"PDL ops not fully lowered!")
-    return module_str
 
 # overwrite every fn defined in bitcode_file with its optimized version in optimized_module
 # unused currently, may be used down the line
@@ -1013,13 +1259,12 @@ def remove_invariant_on_globals(ir_string):
     kept = [line for line in ir_string.splitlines(keepends=True) if not pattern.match(line)]
     return "".join(kept)
 
-# extract main, and link back in only symbols referenced therein
-def remove_fluff(ir_string, paths):
-    paths_str = " ".join(f"{path}" for path in paths)
-    extract = f"{LLVM_EXTRACT_PATH} -S - -func=main -o - | {LLVM_LINK_PATH} -S - {paths_str} --only-needed"
-    new_ir = subprocess.run(extract, shell=True, text=True, input=ir_string, capture_output=True, check=True).stdout
-    if not new_ir: raise Exception(new_ir)
-    return new_ir
+def remove_fluff(ir_string, path):
+    # Use one promoted snapshot so extracted references still resolve to private definitions.
+    source = path.with_name("prune_source.bc")
+    run_checked((LLVM_EXTRACT_PATH, "-", "--delete", "-o", source), input_text=ir_string)
+    roots = run_checked((LLVM_EXTRACT_PATH, source, "--func=main", "--recursive", "-S", "-o", "-"))
+    return run_checked((LLVM_LINK_PATH, "-", source, "--only-needed", "-S", "-o", "-"), input_text=roots)
 
 def clean_lto_metadata(llvm_string):
     if "EnableSplitLTOUnit" not in llvm_string: return llvm_string
@@ -1046,28 +1291,6 @@ def line_count(filename):
         f_gen = _make_gen(f.raw.read)
         return sum(buf.count(b'\n') for buf in f_gen)
 
-def run_mlir_opt(module_str) -> str:
-    unregistered = "--allow-unregistered-dialect"
-    generic = "--mlir-print-op-generic"
-    cf_to_scf = "--lift-cf-to-scf"
-    canon = "--canonicalize=region-simplify=aggressive"
-    licm = "--loop-invariant-code-motion"
-    lish = "--loop-invariant-subset-hoisting"
-    cfs = "--control-flow-sink"
-    func_to_llvm = "--convert-func-to-llvm"
-
-    cmd = (f"{MLIR_OPT_PATH}", unregistered, generic, canon, "--sroa", cf_to_scf, canon, "--sccp", licm, lish, "--cse", cfs, func_to_llvm)
-    cmd_out = subprocess.run(cmd, capture_output=True, text=True, input=module_str)
-    if cmd_out.returncode != 0: raise Exception(cmd_out.stderr)
-    #with open("liveness_log.txt", "w") as outfile: outfile.write(cmd_out.stderr)
-    module_str = cmd_out.stdout
-    
-    module_str = module_str.replace("placeholder", "llvm.mlir")
-    stringio = StringIO()
-    Printer(stringio).print(module_str)
-    module_str = stringio.getvalue()
-    return module_str
-
 def add_compiler_args(parser):
     parser.add_argument('input_file_path', help='The input file which will be compiled')
     parser.add_argument('-o','--output','--out', dest='output_path', help='The output file produced by the compilation')
@@ -1077,14 +1300,24 @@ def add_compiler_args(parser):
     parser.add_argument('--dependencies', dest='show_dependencies', action='store_true', help='Print the dependency graph of imported files')
     parser.add_argument('--backend', choices=("region", "bump", "gc"), default="region", help='Select the allocation backend')
     parser.add_argument('--target', help='Select the LLVM target triple')
+    parser.add_argument('--save-temps', type=Path, help='Write intermediate files under this directory')
+    parser.add_argument('--runtime-dir', type=Path, default=DATA_FILES_PATH, help='Use this LLVM runtime')
+    parser.add_argument('--check', action='store_true', help='Stop after type checking')
+    help_text = 'Use EXE to emit MLIR for dependency SOURCE; repeat for additional dependencies'
+    parser.add_argument('--module-frontend', nargs=2, action='append', default=[], metavar=('SOURCE', 'EXE'), help=help_text)
+    parser.add_argument('--verify-frontend', action='store_true', help='Check module frontend output against the reference ABI')
 
 if __name__ == "__main__":
     compiler_parser = argparse.ArgumentParser(description='The PaulTalk compiler')
     add_compiler_args(compiler_parser)
-    args = compiler_parser.parse_args()
+    words = sys.argv[1:]
+    boundary = words.index("--") if "--" in words else len(words)
+    args = compiler_parser.parse_args(words[:boundary])
+    libraries = tuple(words[boundary + 1:])
+    files = BuildFiles(args.output_path, args.save_temps, args.runtime_dir.resolve(), libraries)
     compiler_args = (
         args.input_file_path,
-        args.output_path,
+        files,
         args.build_dir,
         args.debug_mode,
         not args.no_timings,
@@ -1092,4 +1325,8 @@ if __name__ == "__main__":
         args.backend,
         args.target,
     )
-    compiler_driver_main(*compiler_args)
+    job = CompilationJob(*compiler_args)
+    if args.check:
+        job.check()
+    else:
+        job.run(module_frontends=args.module_frontend, verify_frontend=args.verify_frontend)

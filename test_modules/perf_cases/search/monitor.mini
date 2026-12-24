@@ -1,0 +1,62 @@
+import search;
+
+class Monitor {
+    @foreground : Document
+    @period : i64
+    @start : i64
+    @next : i64
+    @last : i64
+    @gap : i64
+    @background : i64
+    @elapsed : i64
+    @found : i64
+    @latencies : Array[i64]
+
+    def init(@foreground : Document, @period : i64) {
+        @latencies = Array{65536};
+        @start = 0 as i64;
+        @next = 0 as i64;
+        @last = 0 as i64;
+        @gap = 0 as i64;
+        @background = 0 as i64;
+        @elapsed = 0 as i64;
+        @found = 0 as i64;
+    }
+
+    def start() {
+        @start = Clock.nanoseconds();
+        @next = @start + @period;
+        @last = @start;
+    }
+
+    def poll() {
+        now = Clock.nanoseconds();
+        gap = now - @last;
+        if gap > @gap { @gap = gap; }
+        // Admit requests by their original schedule, including arrivals while scanning was blocked.
+        while @next <= now {
+            @foreground.matches().clear();
+            @foreground.scan(0, @foreground.end());
+            finished = Clock.nanoseconds();
+            @latencies.append(finished - @next);
+            @found = @found + (@foreground.matches().size() as i64);
+            @next = @next + @period;
+        }
+        @last = Clock.nanoseconds();
+    }
+
+    def finish() {
+        @background = Clock.nanoseconds() - @start;
+        self.poll();
+        @elapsed = Clock.nanoseconds() - @start;
+    }
+
+    def print() {
+        IO.print(@elapsed);
+        IO.print(@background);
+        IO.print(@gap);
+        IO.print(@found);
+        IO.print(@latencies.size());
+        for latency in @latencies { IO.print(latency); }
+    }
+}

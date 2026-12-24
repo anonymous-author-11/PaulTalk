@@ -1,0 +1,41 @@
+import range;
+import exception;
+
+// Slots are addressed by number. A vacancy leaves the later numbers intact.
+class Slots[T] {
+    $elems : Region[T]
+    @items : Buffer[T?]
+    @size : i32
+    @capacity : i32
+    regions { $elems == @items }
+    getter @size
+
+    def init(@capacity : i32) {
+        @size = 0;
+        @items = Buffer.new(@capacity);
+    }
+
+    def indices() -> Range { return 0..@size; } ~> no_alias
+
+    def get(index : i32) -> T? {
+        if index < 0 or index >= @size { return nil; }
+        return @items.[index];
+    } ~> { ret holds $elems }
+
+    def []=(index : i32, value : T?) {
+        if index < 0 or index == i32.max() { err.raise("Invalid slot number."); }
+        if index >= @capacity { self.grow(index + 1); }
+        if index >= @size { @size = index + 1; }
+        @items.[index] = value;
+    } ~> { $elems holds value }
+
+    def append(value : T?) { self.[@size] = value; } ~> { $elems holds value }
+
+    def grow(count : i32) {
+        if @capacity <= i32.max() / 2 and count < @capacity * 2 { count = @capacity * 2; }
+        old = @items;
+        @items = Buffer.new(count);
+        @items.copy_from(old, 0, 0, @size);
+        @capacity = count;
+    }
+}

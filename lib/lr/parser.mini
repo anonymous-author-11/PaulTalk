@@ -1,0 +1,475 @@
+import array, text.output, text.source, catalog, codec;
+import stacktrace;
+
+no_export TokenStream, codec, stacktrace;
+
+// Zero is error. Positive entries are shifts/gotos, negative entries reductions.
+class Action {
+
+    def Self.shift(state : i32) -> i32 { return state + 1; }
+    def Self.reduce(rule : i32) -> i32 { return -rule - 1; }
+    def Self.accept() -> i32 { return i32.max(); }
+    def Self.target(action : i32) -> i32 { return action - 1; }
+    def Self.rule(action : i32) -> i32 { return -action - 1; }
+
+}
+
+class Rule {
+    @label : Text
+    @left : i32
+    @right : Indexed[i32]
+    getters @label, @left, @right
+
+    def init(@label : Text, @left : i32, @right : Indexed[i32]) {}
+
+}
+
+class Grammar {
+    @symbols : Indexed[Text]
+    @terminals : i32
+    @rules : Indexed[Rule]
+    getters @symbols, @terminals, @rules
+
+    def init(@symbols : Indexed[Text], @terminals : i32, @rules : Indexed[Rule]) {}
+
+    def symbol(name : Text) -> i32 {
+        for (index, symbol) in @symbols.enumerate() {
+            if symbol == name { return index; }
+        }
+        err.raise("Unknown grammar symbol ${name}.");
+    } ~> no_alias
+}
+
+// Exact 16-cell blocks are shared. Both levels remain flat integer arrays.
+class Table {
+    @width : i32
+    @stride : i32
+    @blocks : Indexed[i32]
+    @values : Indexed[i32]
+    getters @blocks, @values
+
+    def init(@width : i32, @blocks : Indexed[i32], @values : Indexed[i32]) {
+        if @width <= 0 { err.raise("Invalid parser table width."); }
+        @stride = (@width + 15) / 16;
+    }
+
+    def size() -> i32 { return @blocks.size() / @stride; }
+
+    def action(state : i32, symbol : i32) -> i32 {
+        if symbol < 0 or symbol >= @width { err.raise("Invalid parser symbol."); }
+        block = @blocks.[state * @stride + (symbol >> 4)];
+        return @values.[block * 16 + (symbol bit_and 15)];
+    }
+
+    def row(state : i32) -> Row {
+        if state < 0 or state >= self.size() { err.raise("Invalid parser state."); }
+        return Row{self, state * @stride, (state + 1) * @stride, @width};
+    } ~> { ret.table == self }
+}
+
+class Row extends Indexed[i32] {
+    @table : Table
+    @start : i32
+    @end : i32
+    @size : i32
+    getter @size
+
+    def init(@table : Table, @start : i32, @end : i32, @size : i32) {}
+
+    def get_unchecked(index : i32) -> i32 {
+        block = @table.blocks().[@start + (index >> 4)];
+        return @table.values().[block * 16 + (index bit_and 15)];
+    }
+
+    def iterator() -> Iterator[i32] {
+        blocks = @table.blocks().slice(@start, @end);
+        return RowIterator{blocks.iterator(), @table.values(), @size};
+    }
+
+    def entries() -> Iterator[Pair[i32, i32]] { return RowEntries{self.iterator()}; }
+    ~> { ret holds self }
+
+}
+
+class RowIterator extends Iterator[i32] {
+    @blocks : Iterator[i32]
+    @values : Indexed[i32]
+    @remaining : i32
+    @cursor : i32
+    @end : i32
+
+    def init(@blocks : Iterator[i32], @values : Indexed[i32], @remaining : i32) {
+        @cursor = 0;
+        @end = 0;
+    }
+
+    def next() -> i32? {
+        if @remaining == 0 { return nil; }
+        if @cursor == @end { self.advance(); }
+        value = @values.get_unchecked(@cursor);
+        @cursor = @cursor + 1;
+        @remaining = @remaining - 1;
+        return value;
+    }
+
+    def advance() {
+        block = @blocks.next();
+        if block is Nil { err.raise("Truncated parser row."); }
+        cursor = block * 16;
+        end = cursor + Math.min(16, @remaining);
+        @values.bounds_check_slice(cursor, end);
+        @cursor = cursor;
+        @end = end;
+    }
+}
+
+class RowEntries extends Iterator[Pair[i32, i32]] {
+    @source : Iterator[i32]
+    @symbol : i32
+
+    def init(@source : Iterator[i32]) { @symbol = 0; }
+
+    def next() -> Pair[i32, i32]? {
+        while true {
+            value = @source.next();
+            if value is Nil { return nil; }
+            symbol = @symbol;
+            @symbol = @symbol + 1;
+            if value != 0 { return Pair{symbol, value}; }
+        }
+    }
+}
+
+
+class Syntax {
+    @start : i32
+    @end : i32
+    getters @start, @end
+
+    abstract def write(output : TextWriter) ~> no_alias
+
+}
+
+class Token extends Syntax {
+    @symbol : i32
+    @text : Text
+    getters @symbol, @text
+
+    def init(@symbol : i32, @text : Text, @start : i32, @end : i32) {}
+    def write(output : TextWriter) { output << @text; }
+
+}
+
+class Tree extends Syntax {
+    @label : Text
+    @children : Indexed[Syntax]
+    getters @label, @children
+
+    def init(@label : Text, @children : Indexed[Syntax], @start : i32, @end : i32) {}
+
+    def write(output : TextWriter) {
+        output << "(" << @label;
+        for child in @children {
+            output << " ";
+            child.write(output);
+        }
+        output << ")";
+    }
+}
+
+class ParsedTree extends Tree {
+    @rule : i32
+    getter @rule
+
+    def init(@rule : i32, @label : Text, @children : Indexed[Syntax], @start : i32, @end : i32) {}
+
+}
+
+class TokenContext {
+
+    abstract def allows(symbol : i32) -> bool
+
+}
+
+class Tokenizer {
+    $elems : Region[Token]
+    $nxt : Region[Token]
+    $source : Region[Source]
+    regions { $nxt holds $elems }
+
+    abstract def next(context : TokenContext) -> Token? ~> { ret == $nxt }
+    def source() -> Source? { return nil; } ~> { ret == $source }
+
+}
+
+class TokenStream extends Tokenizer {
+    @source : Iterator[Token]
+    regions { $elems == @source$elems, $nxt == @source$nxt }
+
+    def init(@source : Iterator[Token]) {}
+    def next(context : TokenContext) -> Token? { return @source.next(); }
+
+}
+
+class Rejection {
+    @state : i32
+    @index : i32
+    getters @state, @index
+
+    def init(@state : i32, @index : i32) {}
+
+}
+
+def rejection(parser : Parser, example : Indexed[i32]) -> Rejection? {
+    parse = Machine{parser};
+    for (index, symbol) in example.enumerate() {
+        if parse.accepted() { return nil; }
+        if not parse.feed(symbol) { return Rejection{parse.state(), index}; }
+    }
+    return nil;
+} ~> no_alias
+
+class Parser {
+    @grammar : Grammar
+    @table : Table
+    @messages : Indexed[Text]
+    getters @grammar, @table, @messages
+
+    def init(@grammar : Grammar, @table : Table, @messages : Indexed[Text]) {}
+
+    def Self.from_data(data : String) -> Parser {
+        input = TableDecoder{data};
+        names = input.texts();
+        terminals = input.count();
+        count = input.count();
+        rules = Array[Rule]{count};
+        for i in 0..count {
+            label = input.text();
+            left = input.count();
+            rules.append(Rule{label, left, input.array()});
+        }
+        blocks = input.array();
+        table = Table{names.size(), blocks, input.array()};
+        texts = input.texts();
+        ids = input.array();
+        messages = Array[Text]{ids.size()};
+        for index in ids { messages.append(texts.[index]); }
+        if not input.done() { err.raise("Trailing parser data."); }
+        if messages.size() != table.size() { err.raise("Invalid parser message count."); }
+        return Parser{Grammar{names, terminals, rules}, table, messages};
+    }
+
+    def encode() -> String {
+        output = Encoder{};
+        output.number(@grammar.symbols().size());
+        for name in @grammar.symbols() { output.text(name); }
+        output.number(@grammar.terminals());
+        output.number(@grammar.rules().size());
+        for rule in @grammar.rules() {
+            output.text(rule.label());
+            output.number(rule.left());
+            output.array(rule.right());
+        }
+        output.array(@table.blocks());
+        output.array(@table.values());
+        texts = Catalog[Text]{};
+        ids = Array[i32]{@messages.size()};
+        for message in @messages { ids.append(texts.intern(message)); }
+        output.number(texts.size());
+        for message in texts { output.text(message); }
+        output.array(ids);
+        return output.data();
+    } ~> no_alias
+
+    def action(state : i32, symbol : i32) -> i32 { return @table.action(state, symbol); }
+    def row(state : i32) -> Row { return @table.row(state); } ~> { ret.table == @table }
+    def size() -> i32 { return @table.size(); }
+
+    def parse(source : Tokenizer) -> Syntax {
+        return Parse{self}.read(source);
+    } ~> { ret holds (self, source) }
+
+    def parse_tokens(source : Iterator[Token]) -> Syntax {
+        return self.parse(TokenStream{source});
+    } ~> { ret holds (self, source) }
+
+    def fail(state : i32, token : Token, source : Source?) {
+        err.raise(ParseError{self, state, token, source});
+    } ~> no_alias
+
+    def expected(state : i32) -> Indexed[i32] {
+        result = Array[i32]{@grammar.terminals()};
+        for (token, action) in self.row(state).entries() {
+            if token >= @grammar.terminals() { break; }
+            result.append(token);
+        }
+        return result;
+    } ~> no_alias
+
+    def describe(state : i32, token : Token) -> String {
+        message = @messages.[state];
+        if message.byte_length() != 0 { return message.to_string(); }
+        result = "Unexpected ${token.text()}.";
+        expected = self.expected(state);
+        if expected.is_empty() or expected.size() > 8 { return result; }
+        output = TextWriter{result};
+        output << " Expected: ";
+        for (index, symbol) in expected.enumerate() {
+            if index != 0 { output << ", "; }
+            output << @grammar.symbols().[symbol];
+        }
+        output << ".";
+        return result;
+    } ~> no_alias
+}
+
+class ParseError extends SourceError {
+    @parser : Parser
+    @state : i32
+    @token : Token
+    getters @parser, @state, @token
+
+    def init(@parser : Parser, @state : i32, @token : Token, @source : Source?) {
+        (@start, @end) = (@token.start(), @token.end());
+        @line_number = 0;
+        @file_name = "";
+        @message = @parser.describe(@state, @token);
+        @stacktrace = Stacktrace{};
+    }
+
+    def expected() -> Indexed[i32] { return @parser.expected(@state); } ~> no_alias
+
+}
+
+class Machine extends TokenContext {
+    @parser : Parser
+    // Keep predecessors in the array and the frequently read current state separately.
+    @states : Array[i32]
+    @state : i32
+    @accepted : bool
+    getter @accepted
+
+    def init(@parser : Parser) {
+        @states = [];
+        @state = 0;
+        @accepted = false;
+    }
+
+    def state() -> i32 { return @state; }
+    def depth() -> i32 { return @states.size() + 1; }
+    def allows(symbol : i32) -> bool { return @parser.action(self.state(), symbol) != 0; }
+
+    // One table action, shared by tree construction and tree-free example replay.
+    def step(symbol : i32) -> i32 {
+        if @accepted { err.raise("Input supplied after acceptance."); }
+        action = @parser.action(self.state(), symbol);
+        if action == Action.accept() {
+            @accepted = true;
+            return action;
+        }
+        if action > 0 {
+            @states.append(@state);
+            @state = Action.target(action);
+        }
+        if action < 0 {
+            rule = @parser.grammar().rules().[Action.rule(action)];
+            count = rule.right().size();
+            if count == 0 { @states.append(@state); }
+            if count > 1 { @states.truncate(@states.size() + 1 - count); }
+            @state = Action.target(@parser.action(@states.[-1], rule.left()));
+            if @state < 0 { err.raise("Invalid parser goto."); }
+        }
+        return action;
+    }
+
+    def feed(symbol : i32) -> bool {
+        action = self.step(symbol);
+        while action < 0 { action = self.step(symbol); }
+        return action != 0;
+    }
+}
+
+class Parse {
+    @parser : Parser
+    @machine : Machine
+    @values : Array[Syntax]
+    regions { @values$elems holds @parser, @machine.parser == @parser }
+
+    def init(@parser : Parser) {
+        @machine = Machine{@parser};
+        @values = [];
+    }
+
+    def state() -> i32 { return @machine.state(); }
+    def context() -> TokenContext { return @machine; } ~> { ret == @machine }
+
+    def result() -> Syntax {
+        if not @machine.accepted() { err.raise("The token stream ended without accepting EOF."); }
+        return @values.[0];
+    } ~> { ret holds @values$elems }
+
+    def read(source : Tokenizer) -> Syntax {
+        token = source.next(self.context());
+        while token is Token {
+            if not self.feed(token) { @parser.fail(self.state(), token, source.source()); }
+            token = source.next(self.context());
+        }
+        return self.result();
+    } ~> { @values$elems holds source, ret holds @values$elems }
+
+    def feed(token : Token) -> bool {
+        action = @machine.step(token.symbol());
+        while action < 0 {
+            self.reduce(Action.rule(action), token.start());
+            action = @machine.step(token.symbol());
+        }
+        if action > 0 and action != Action.accept() { @values.append(token); }
+        return action != 0;
+    } ~> { @values$elems holds token }
+
+    def reduce(index : i32, position : i32) {
+        if self.omitted(index) { return; }
+        rule = @parser.grammar().rules().[index];
+        children = @values.pop(rule.right().size());
+        start = position;
+        end = position;
+        if not children.is_empty() { start = children.[0].start(); }
+        if not children.is_empty() { end = children.[-1].end(); }
+        @values.append(ParsedTree{index, rule.label(), children, start, end});
+    }
+
+    def omitted(index : i32) -> bool { return false; }
+
+}
+
+// Omitting a unary reduction leaves its only child on the syntax stack.
+class CompactParser extends Parser {
+    @omitted : Array[bool]
+    getter @omitted
+
+    def init(parser : Parser, labels : Set[Text]) {
+        (@grammar, @table, @messages) = (parser.grammar(), parser.table(), parser.messages());
+        rules = @grammar.rules();
+        @omitted = Array{rules.size()};
+        for rule in rules {
+            omit = labels.contains(rule.label());
+            if omit and rule.right().size() != 1 { err.raise("Expected a unary rule."); }
+            @omitted.append(omit);
+        }
+    } ~> { @grammar == parser.grammar, @table == parser.table, @messages == parser.messages }
+    def parse(source : Tokenizer) -> Syntax {
+        return CompactParse{self, @omitted}.read(source);
+    } ~> { ret holds (self, source) }
+}
+
+class CompactParse extends Parse {
+    @omitted : Indexed[bool]
+
+    def init(@parser : Parser, @omitted : Indexed[bool]) {
+        @machine = Machine{@parser};
+        @values = [];
+    }
+
+    def omitted(index : i32) -> bool { return @omitted.[index]; }
+
+}

@@ -1,0 +1,33 @@
+import std;
+
+class Document {
+    @text : String
+    @needle : String
+    @matches : Array[i32]
+    @end : i32
+    getters @matches, @end
+
+    def init(@text : String, @needle : String) {
+        @matches = [];
+        @end = Math.max(0, @text.byte_length() - @needle.byte_length() + 1);
+    }
+
+    def scan(start : i32, count : i32) -> i32 {
+        end = Math.min(@end, start + count);
+        for position in start..end {
+            if self.matches_at(position) { @matches.append(position); }
+        }
+        return end;
+    }
+    def matches_at(position : i32) -> bool {
+        for i in 0..@needle.byte_length() {
+            if @text.byte_at(position + i) != @needle.byte_at(i) { return false; }
+        }
+        return true;
+    }
+
+    def print() {
+        IO.print(@matches.size());
+        for position in @matches { IO.print(position); }
+    }
+}

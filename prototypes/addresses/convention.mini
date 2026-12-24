@@ -1,0 +1,170 @@
+import llvm, swiss.swiss_map;
+
+// The object layout stays the same in fields and arrays. Only the way a
+// reference crosses a call changes. An input is borrowed until this call
+// returns. An output, when present, is private storage owned by the caller.
+class Convention {
+    @object : i64
+    @fields : Buffer[i64]
+    @pointer : i64
+    @void : i64
+    @options : Options
+    @signatures : SwissMap[i64, i64]
+    @readonly : i64
+    @noalias : i64
+    @nocapture : i64
+    getters @object, @fields, @options
+
+    def init(context : i64, @options : Options) {
+        @signatures = SwissMap[i64, i64]{};
+        @pointer = LLVMPointerTypeInContext(context, 0);
+        @void = LLVMVoidTypeInContext(context);
+        @fields = Buffer[i64]{5};
+        @fields.[0] = @pointer;
+        @fields.[1] = @pointer;
+        @fields.[2] = LLVMInt64TypeInContext(context);
+        @fields.[3] = LLVMInt32TypeInContext(context);
+        @fields.[4] = LLVMInt32TypeInContext(context);
+        @object = LLVMStructTypeInContext(context, @fields, 5, 0);
+        @readonly = Self.attribute(context, "readonly");
+        @noalias = Self.attribute(context, "noalias");
+        @nocapture = Self.attribute(context, "nocapture");
+    }
+    def Self.attribute(context : i64, name : String) -> i64 {
+        kind = LLVMGetEnumAttributeKindForName(name.c_string(), name.byte_length() as i64);
+        return LLVMCreateEnumAttribute(context, kind, 0);
+    }
+    def signature(original : i64) -> i64 {
+        known = @signatures.get(original);
+        if known is i64 { return known; }
+        changed = self.lower(original);
+        @signatures.put(original, changed);
+        return changed;
+    }
+    def lower(original : i64) -> i64 {
+        if LLVMIsFunctionVarArg(original) != 0 { return original; }
+        size = LLVMCountParamTypes(original);
+        result = LLVMGetReturnType(original);
+        params = Buffer[i64]{2 * size + 1};
+        LLVMGetParamTypes(original, params);
+        extra = self.views(result, params, size);
+        if extra < 0 { return original; }
+        offset = 0;
+        if @options.results() and result == @object {
+            offset = 1;
+            result = @void;
+        }
+        changed = offset != 0;
+        i = size;
+        while i > 0 {
+            i = i - 1;
+            typ = params.[i];
+            params.[i + offset] = typ;
+            if typ != @object { continue; }
+            params.[i + offset] = @pointer;
+            changed = true;
+        }
+        if not changed { return original; }
+        if offset == 1 { params.[0] = @pointer; }
+        for j in 0..extra { params.[size + offset + j] = @fields.[3]; }
+        return LLVMFunctionType(result, params, size + offset + extra, 0);
+    }
+    // Keep both sides of the runtime's indirect calls compatible, including
+    // user functions with an indistinguishable LLVM signature.
+    def views(result : i64, params : Buffer[i64], size : i32) -> i32 {
+        if size == 1 and result == @object and params.[0] == @pointer { return -1; }
+        if size == 1 and result == @pointer and params.[0] == @object { return -1; }
+        if result == @pointer and size == 2 and params.[0] == @object {
+            if params.[1] != @pointer { return -1; }
+        }
+        if @options.all_views() { return self.objects(params, size); }
+        if size >= 3 and params.[0] == @object and params.[1] == @object {
+            if @options.split() and params.[2] == @pointer { return 2; }
+        }
+        if result != @pointer { return 0; }
+        selector = size == 2 and params.[0] == @object;
+        wrapper = size == 3 and params.[0] == @pointer and params.[1] == @object;
+        if not selector and not wrapper { return 0; }
+        if @options.selectors() { return 1; }
+        return -1;
+    } ~> no_alias
+    def objects(params : Buffer[i64], size : i32) -> i32 {
+        count = 0;
+        for i in 0..size {
+            if params.[i] == @object { count = count + 1; }
+        }
+        return count;
+    } ~> no_alias
+    def declare(module : i64, old : i64) -> i64 {
+        original = LLVMGlobalGetValueType(old);
+        signature = self.signature(original);
+        if original == signature { return old; }
+        fn = LLVMAddFunction(module, "".c_string(), signature);
+        length = Buffer[i64]{1};
+        source = LLVMGetValueName2(old, length);
+        name = Buffer[u8]{length.[0] as i32};
+        name.copy_from(source, 0, 0, length.[0] as i32);
+        LLVMSetValueName2(old, "".c_string(), 0);
+        LLVMSetValueName2(fn, name, length.[0]);
+        LLVMSetLinkage(fn, LLVMGetLinkage(old));
+        LLVMSetVisibility(fn, LLVMGetVisibility(old));
+        LLVMSetSubprogram(fn, LLVMGetSubprogram(old));
+        LLVMSetSubprogram(old, 0);
+        self.attributes(old, fn);
+        LLVMReplaceAllUsesWith(old, fn);
+        return fn;
+    }
+    def attributes(old : i64, fn : i64) {
+        copy_attributes(old, fn, -1, -1);
+        original = LLVMGlobalGetValueType(old);
+        size = LLVMCountParamTypes(original);
+        offset = result_offset(original, LLVMGlobalGetValueType(fn));
+        if offset == 0 { copy_attributes(old, fn, 0, 0); }
+        if offset == 1 {
+            LLVMAddAttributeAtIndex(fn, 1, @noalias);
+            LLVMAddAttributeAtIndex(fn, 1, @nocapture);
+        }
+        for i in 0..size {
+            index = i + 1 + offset;
+            copy_attributes(old, fn, i + 1, index);
+            if LLVMTypeOf(LLVMGetParam(old, i)) != @object { continue; }
+            LLVMAddAttributeAtIndex(fn, index, @readonly);
+            LLVMAddAttributeAtIndex(fn, index, @nocapture);
+        }
+    }
+}
+
+// A result address precedes the ordinary arguments. Independent receiver
+// offsets follow them. The two receiver values stay distinct throughout.
+def result_offset(original : i64, lowered : i64) -> i32 {
+    if LLVMGetReturnType(original) != LLVMGetReturnType(lowered) { return 1; }
+    return 0;
+}
+
+class Options {
+    @results : bool
+    @split : bool
+    @selectors : bool
+    @reuse : bool
+    @direct : bool
+    @all_views : bool
+    getters @results, @split, @selectors, @reuse, @direct, @all_views
+
+    def init(mode : String) {
+        @results = mode != "inputs";
+        @all_views = mode == "views";
+        @direct = @all_views or mode == "direct";
+        @reuse = @direct or mode == "reuse";
+        @selectors = @reuse or mode == "slots";
+        @split = @selectors or mode == "split";
+    }
+}
+
+// In particular, the environment of a closure travels in a dedicated register.
+def copy_attributes(old : i64, fn : i64, source : i32, dest : i32) {
+    count = LLVMGetAttributeCountAtIndex(old, source);
+    if count == 0 { return; }
+    attrs = Buffer[i64]{count};
+    LLVMGetAttributesAtIndex(old, source, attrs);
+    for i in 0..count { LLVMAddAttributeAtIndex(fn, dest, attrs.[i]); }
+}

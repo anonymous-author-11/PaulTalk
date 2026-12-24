@@ -1,0 +1,12 @@
+import array;
+import io;
+
+nums = [1,2,3,4];
+i32_eq = (a : i32, b : i32) => { a == b; };
+IO.print(nums.contains(3, i32_eq));
+IO.print(nums.contains(9, i32_eq));
+
+words = ["alpha", "beta", "gamma"];
+string_eq_fn = (a : String, b : String) => { a == b; };
+IO.print(words.contains("beta", string_eq_fn));
+IO.print(words.contains("delta", string_eq_fn));

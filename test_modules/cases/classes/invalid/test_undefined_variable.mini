@@ -1,0 +1,3 @@
+def test() {
+    y = x;  // x not declared
+}

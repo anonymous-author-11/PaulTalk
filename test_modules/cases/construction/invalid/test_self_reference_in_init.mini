@@ -1,0 +1,8 @@
+class Test {
+    @value : i32
+    def init(ready : bool) {
+        if ready { @value = 1; }
+        x = self;
+        @value = 2;
+    }
+}

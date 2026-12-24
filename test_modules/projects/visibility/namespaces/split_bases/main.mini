@@ -1,0 +1,7 @@
+import a.box;
+import b.box;
+class Child extends a.box.Box[i32], b.box.Box[String] {}
+def test(x : Child) {
+    i : i32 = x.left();
+    s : String = x.right();
+}

@@ -1,0 +1,86 @@
+import parser, catalog;
+
+no_export Block;
+
+class Block extends Hashable, Equatable[Self] {
+    @values : Buffer[i32]
+    @hash : i32
+
+    def init(source : Buffer[i32], start : i32) {
+        @values = Buffer{16};
+        @hash = 0;
+        for i in 0..16 {
+            value = source.[start + i];
+            @values.[i] = value;
+            @hash = @hash * 31 + value;
+        }
+    }
+
+    def value(index : i32) -> i32 { return @values.[index]; }
+    def hash() -> i32 { return @hash.hash(); }
+    def ==(other : Block) -> bool {
+        for i in 0..16 {
+            if @values.[i] != other.value(i) { return false; }
+        }
+        return true;
+    }
+    def append_to(values : Array[i32]) {
+        for i in 0..16 { values.append(@values.[i]); }
+    } ~> no_alias
+}
+
+// One mutable row; completed rows retain only their shared block indices.
+class TableBuilder {
+    @width : i32
+    @stride : i32
+    @row : Buffer[i32]
+    @used : Buffer[bool]
+    @blocks : Catalog[Block]
+    @indices : Array[i32]
+    @zero : i32
+
+    def init(@width : i32) {
+        if @width <= 0 { err.raise("Invalid parser table width."); }
+        @stride = (@width + 15) / 16;
+        @row = Buffer{@stride * 16};
+        @used = Buffer{@stride};
+        @blocks = Catalog{};
+        @indices = [];
+        @zero = -1;
+        for i in 0..(@stride * 16) { @row.[i] = 0; }
+        for i in 0..@stride { @used.[i] = false; }
+    }
+
+    def get(symbol : i32) -> i32 {
+        if symbol < 0 or symbol >= @width { err.raise("Invalid parser symbol."); }
+        return @row.[symbol];
+    }
+    def put(symbol : i32, action : i32) {
+        if symbol < 0 or symbol >= @width { err.raise("Invalid parser symbol."); }
+        @row.[symbol] = action;
+        @used.[symbol / 16] = true;
+    }
+
+    def finish_row() {
+        for i in 0..@stride { @indices.append(self.finish_block(i)); }
+    }
+
+    def finish_block(index : i32) -> i32 {
+        if not @used.[index] and @zero >= 0 { return @zero; }
+        start = index * 16;
+        result = @blocks.intern(Block{@row, start});
+        if not @used.[index] {
+            @zero = result;
+            return result;
+        }
+        for i in start..(start + 16) { @row.[i] = 0; }
+        @used.[index] = false;
+        return result;
+    }
+
+    def finish() -> Table {
+        values = Array[i32]{@blocks.size() * 16};
+        for block in @blocks { block.append_to(values); }
+        return Table{@width, @indices, values};
+    } ~> { ret.blocks == @indices }
+}

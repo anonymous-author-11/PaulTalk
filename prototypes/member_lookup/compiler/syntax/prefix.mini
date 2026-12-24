@@ -1,0 +1,112 @@
+import cursor;
+
+// A module name and the leading imports, read using the compiler's lexer and
+// grammar tables. The full parse diagnoses an import after a top-level statement.
+class ImportSection {
+    @names : Array[String]
+    @module : String?
+    getters @names, @module
+
+    def init(@names : Array[String], @module : String?) {}
+
+    def Self.new(source : Source, language : Language) -> Self {
+        text = source.text();
+        bytes = text.c_string();
+        cursor = Cursor{source, bytes, language};
+        spelling = DirectiveNames{text};
+        read_directives(cursor, language, spelling);
+        return Self{spelling.names(), spelling.module()};
+    }
+}
+
+class DirectiveNames {
+    @names : Array[String]
+    @module : String?
+    @source : String
+    @first : i32
+    @end : i32
+    @joined : String?
+    getters @names, @module
+
+    def init(@source : String) {
+        @names = [];
+        (@first, @end) = (-1, -1);
+    }
+
+    def include(start : i32, end : i32) {
+        if start != @end and @first >= 0 { self.flush(); }
+        if start != @end { @first = start; }
+        @end = end;
+    }
+    def span() -> StringView {
+        // Identifiers and the separating dots are ASCII tokens.
+        return StringView{@source, @first, @end, @end - @first};
+    } ~> { ret.str == @source }
+    def flush() {
+        joined = @joined;
+        if joined is Nil { joined = ""; }
+        joined.extend(self.span());
+        @joined = joined;
+    }
+    def finish(declared : Bool) {
+        joined = @joined;
+        if joined is Nil { joined = self.span().to_string(); }
+        else { joined.extend(self.span()); }
+        @joined = nil;
+        (@first, @end) = (-1, -1);
+        if declared { @module = joined; }
+        else { @names.append(joined); }
+    }
+}
+
+def read_directives(input : Cursor, language : Language, spelling : DirectiveNames) {
+    table = language.tables();
+    (blocks, actions, stride) = (table.blocks(), table.actions(), table.stride());
+    (left, sizes) = (table.left(), table.lengths());
+    symbols = language.statements();
+    (imported, declared) = (symbols.import_token(), symbols.module_token());
+    semi = symbols.semicolon();
+    (state, top, capacity) = (0, 0, 16);
+    stack = Buffer[i32].new(capacity);
+    directive = -1;
+    token = input.next(state);
+    while directive >= 0 or token == imported or token == declared {
+        block = blocks.[state * stride + (token >> 4)];
+        action = actions.[block * 16 + (token bit_and 15)];
+        if action == 0 { input.fail(state, token); }
+        if action == i32.max() { break; }
+        state = action - 1;
+        if action < 0 {
+            rule = -action - 1;
+            top = top - sizes.[rule];
+            if top < 0 { err.raise("Invalid parser reduction."); }
+            lhs = left.[rule];
+            block = blocks.[stack.[top] * stride + (lhs >> 4)];
+            state = actions.[block * 16 + (lhs bit_and 15)] - 1;
+            if state < 0 { err.raise("Invalid parser goto."); }
+        }
+        top = top + 1;
+        if top == capacity {
+            if capacity > i32.max() / 2 { err.raise("Parser stack is too large."); }
+            capacity = capacity * 2;
+            next = Buffer[i32].new(capacity);
+            next.copy_from(stack, 0, 0, top);
+            stack = next;
+        }
+        stack.[top] = state;
+        if action < 0 { continue; }
+        shifted = token;
+        (start, end) = (input.start(), input.position());
+        token = input.next(state);
+        if directive < 0 {
+            directive = shifted;
+            continue;
+        }
+        if shifted != semi {
+            spelling.include(start, end);
+            continue;
+        }
+        spelling.finish(directive == declared);
+        directive = -1;
+    }
+}

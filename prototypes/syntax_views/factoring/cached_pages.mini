@@ -1,0 +1,36 @@
+import exception;
+import iteration.buffer_writer;
+
+class PageSource[T] {
+    $elems : Region[T]
+
+    abstract def read(index : i32) -> T ~> { ret holds $elems }
+
+}
+
+// The loader supplies the same logical sequence on every call. A failed
+// read leaves the page unpublished and the next caller can retry.
+class CachedPages[T] {
+    @items : Buffer[T]
+    @loaded : Buffer[Bool]
+    @size : i32
+    $elems : Region[T]
+    regions { $elems == @items }
+
+    def init(@size : i32) {
+        if @size < 0 { err.raise("Negative page cache size."); }
+        @items = Buffer.new(@size);
+        @loaded = Buffer.new((@size >> 5) + 1);
+    }
+    def get_or_load(index : i32, source : PageSource[T]) -> T {
+        if index < 0 or index >= @size { err.raise(OutOfBounds{@size, index}); }
+        page = index >> 5;
+        if @loaded.[page] { return @items.[index]; }
+        first = page << 5;
+        end = first + Math.min(32, @size - first);
+        dest = BufferWriter[T]{@items, first, end};
+        for i in first..end { dest.write(source.read(i)); }
+        @loaded.[page] = true;
+        return @items.[index];
+    } ~> { ret holds $elems, $elems holds source$elems }
+}

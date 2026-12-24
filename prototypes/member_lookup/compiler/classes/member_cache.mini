@@ -1,0 +1,122 @@
+import classes.member_header;
+import declarations.imports.spellings;
+import swiss.swiss_map;
+
+// A specialization owns both its declaration templates and its selected families.
+class MemberCache {
+    @declared : Map[u64, MemberSignature]
+    @names : declarations.imports.spellings.Spellings
+    @families : Array[Array[MemberFamily?]]
+    @accessors : Map[String, MemberSignature]
+    @prepared : Map[i32, CheckedMember]
+    @bound : Map[i32, BoundMember]
+    getters @declared, @accessors, @prepared, @bound
+
+    def init() {
+        @declared = SwissMap{};
+        @names = declarations.imports.spellings.Spellings{};
+        @families = [];
+        @accessors = SwissMap{};
+        @prepared = SwissMap{};
+        @bound = SwissMap{};
+    }
+    def remember(node : Syntax, signature : Signature) {
+        if node is not Tree or node.label() != "method" { return; }
+        if MethodDecl{node}.generic() or @prepared.has_key(node.end()) { return; }
+        @prepared.[node.end()] = CheckedMember{node, signature};
+    }
+
+    def family(name : String, arity : i32) -> MemberFamily? {
+        index = @names.find(name);
+        if index < 0 { return nil; }
+        row = @families.[index];
+        if arity >= row.size() { return nil; }
+        return row.[arity];
+    }
+    def add_family(name : String, arity : i32, family : MemberFamily) {
+        index = @names.intern(name);
+        if index == @families.size() { @families.append(Array[MemberFamily?]{arity + 1}); }
+        row = @families.[index];
+        while row.size() <= arity { row.append(nil); }
+        row.[arity] = family;
+    }
+}
+
+class BoundMember {
+    @signature : MemberSignature
+    @self_params : Array[i32]
+    @self_result : Bool
+
+    def init(@signature : MemberSignature, @self_params : Array[i32], @self_result : Bool) {}
+
+    def bind(owner : NamedType) -> MemberSignature {
+        params = @signature.params();
+        if not @self_params.is_empty() { params = params.copy(); }
+        for index in @self_params {
+            param = params.[index];
+            params.[index] = Variable{param.name(), param.slot(), owner};
+        }
+        result = @signature.result();
+        if @self_result { result = owner; }
+        sig = MemberSignature{@signature.source(), params, result, @signature.erased()};
+        sig.require(@signature.handlers());
+        if @signature.erased_result() { sig.erase_result(); }
+        if @self_result or not @self_params.is_empty() { sig.use_self(); }
+        return sig;
+    }
+}
+
+class CheckedMember {
+    @source : Tree
+    @params : Locals
+    @result : ValueType
+    @handlers : Handlers?
+    getters @source, @params, @result, @handlers
+
+    def init(@source : Tree, signature : Signature) {
+        @params = signature.params().copy();
+        (@result, @handlers) = (signature.result(), signature.handlers());
+    } ~> { @result == signature.result, @handlers == signature.handlers,
+           @params$elems holds signature.params }
+}
+
+class MemberFamily {
+    @declarations : MemberDeclarations
+    @contextual : Bool
+    @instance : Signatures?
+    @receiver : Signatures?
+    getters @declarations, @contextual
+
+    def init(@declarations : MemberDeclarations) {
+        @contextual = false;
+        for entry in @declarations {
+            @contextual = @contextual or MemberFamily.contextual(entry);
+        }
+    }
+    def Self.contextual(entry : MemberGroup) -> Bool {
+        for node in entry.nodes() {
+            if node.label() != "method" { continue; }
+            if MethodDecl{node}.generic() { return true; }
+            bounds = node.children().[11];
+            if bounds is Tree and bounds.label() == "no_bounds" { continue; }
+            if FreeParameters{entry.view().typ()}.present() { return true; }
+        }
+        return false;
+    }
+    def get(receiver : Bool) -> Signatures? {
+        if @contextual { return nil; }
+        if receiver { return @receiver; }
+        return @instance;
+    }
+    def put(receiver : Bool, methods : Signatures) {
+        if @contextual { return; }
+        shared = true;
+        for method in methods { shared = shared and not method.uses_self(); }
+        if shared {
+            (@instance, @receiver) = (methods, methods);
+            return;
+        }
+        if receiver { @receiver = methods; }
+        else { @instance = methods; }
+    }
+}

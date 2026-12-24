@@ -1,25 +1,76 @@
-import collection;
-import exception;
-import string;
-import keyed.keyed;
-import range;
+import collection, exception, string, keyed.keyed;
+import math;
 
 no_export exception;
 no_export string;
+no_export RangeIterator;
 
 // A Collection[T] keyed by a contiguous range of integers
-class Indexed[T] extends Keyed[i32, T, T] {
+class Indexed[T] extends Sequence[T], Keyed[i32, T, T] {
+
+    def ==(other : Indexed[T]) -> bool where T <: Equatable[T] {
+        if self.size() != other.size() { return false; }
+        for i in self.indices() {
+            if self.get_unchecked(i) != other.get_unchecked(i) { return false; }
+        }
+        return true;
+    }
+
+    def !=(other : Indexed[T]) -> bool where T <: Equatable[T] {
+        return not (self == other);
+    }
+
+    def compare(other : Indexed[T]) -> i32 where T <: Comparable[T] {
+        left = self.size();
+        right = other.size();
+        for i in 0..Math.min(left, right) {
+            order = self.get_unchecked(i).compare(other.get_unchecked(i));
+            if order != 0 { return order; }
+        }
+        return left.compare(right);
+    }
+
+    // In an ascending collection, equal elements begin at the insertion point.
+    def lower_bound(key : T) -> i32 where T <: Comparable[T] {
+        (low, high) = (0, self.size());
+        while low < high {
+            mid = low + (high - low) / 2;
+            if self.get_unchecked(mid).compare(key) < 0 { low = mid + 1; }
+            else { high = mid; }
+        }
+        return low;
+    } ~> no_alias
+    def binary_search(key : T) -> i32? where T <: Comparable[T] {
+        i = self.lower_bound(key);
+        if i == self.size() or self.get_unchecked(i).compare(key) != 0 { return nil; }
+        return i;
+    } ~> no_alias
+
+    def index_from(target : T, start : i32) -> i32? where T <: Equatable[T] {
+        if start < 0 { return nil; }
+        for i in start..self.size() { if self.get_unchecked(i) == target { return i; } }
+        return nil;
+    }
 
 	abstract def get_unchecked(canonical_index : i32) -> T ~> { ret holds $elems }
+
+    def reversed() -> Indexed[T] {
+        return ReverseView{self};
+    } ~> { ret$elems == $elems, ret holds self }
 
 	def slice(start : i32, end_exclusive : i32) -> Slice[T] {
 	    return Slice{self, start, end_exclusive};
 	} ~> { ret.source == self }
 
-	// Default: just return index unchanged
-	// Should always be idempotent
-	// Should produce a value between 0 and self.size()
-	def canonicalize(index : i32) -> i32 { return index; } ~> no_alias
+    def slice_from(start : i32) -> Slice[T] {
+        return self.slice(start, self.size());
+    } ~> { ret.source == self }
+
+    // Translate once, relative to this sequence. Bounds checks use the result.
+    def canonicalize(index : i32) -> i32 {
+        if index < 0 { return self.size() + index; }
+        return index;
+    }
 
 	def indices() -> Range { return 0..self.size(); } ~> no_alias
 
@@ -35,31 +86,24 @@ class Indexed[T] extends Keyed[i32, T, T] {
 		return self.get_unchecked(canonical);
 	}
 
-	def fail_index(key : i32) {
-		yield(OutOfBounds{self.size(), key});
+	def index_error(key : i32) -> Exception {
+		return OutOfBounds{self.size(), key};
 	}
 
-	// def [](key : OneStepRange) -> Collection[T] {
-	// 	return self.slice(key.start(), key.end() + 1);
-	// }
-
-	def is_inbounds(canonical_index : i32) -> Bool {
+	def is_inbounds(canonical_index : i32) -> bool {
 		return canonical_index >= 0 and canonical_index < self.size();
-	} ~> no_alias
+	}
 
 	def bounds_check(canonical_index : i32) {
 		if self.is_inbounds(canonical_index) { return; }
-		self.fail_index(canonical_index);
-	} ~> no_alias
+		err.raise(self.index_error(canonical_index));
+	}
 
-	// We only need to bounds-check the start + end indices
-	def bounds_check_slice(canonical_start : i32, canonical_end : i32) {
-		self.bounds_check(canonical_start);
-		if canonical_start == canonical_end { return; }
-		self.bounds_check(canonical_end - 1);
-		diff = canonical_end - canonical_start;
-		if diff < 0 { self.fail_index(diff); }
-	} ~> no_alias
+    def bounds_check_slice(start : i32, end : i32) {
+        count = self.size();
+        if start < 0 or start > count { err.raise(self.index_error(start)); }
+        if end < start or end > count { err.raise(self.index_error(end)); }
+    }
 
 	// Iterable[T] overrides
 
@@ -75,28 +119,156 @@ class Indexed[T] extends Keyed[i32, T, T] {
 		return self.get_unchecked(self.size() - 1);
 	}
 
-	// Anything that can be indexed by integers can be iterated!
-	def iterator() -> Iterator[T] { return IndexedIterator{self}; }
+    def iterator() -> Iterator[T] { return IndexedIterator{self, 0, i32.max()}; }
 
+    // Bounded iteration uses canonical, half-open positions.
+    def iterator(start : i32, end : i32) -> Iterator[T] {
+        self.bounds_check_slice(start, end);
+        return IndexedIterator{self, start, end};
+    } ~> { ret holds self, ret$elems == $elems }
+
+    def transfer_to(output : Writer[T], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, self.size() - start);
+        if count <= 0 { return 0; }
+        for i in 0..count { output.write(self.get_unchecked(start + i)); }
+        return count;
+    } ~> { output$dest holds $elems }
+
+}
+
+// Range{a, b} and a...b include b. The literal a..b excludes it in either direction.
+class Range extends Indexed[i32] {
+    @start : i32
+    @end : i32
+    @inclusive : bool
+    @step : i32
+
+    def init(@end : i32) {
+        @start = 0;
+        @inclusive = true;
+        @step = 1;
+    }
+
+    def init(@start : i32, @end : i32) {
+        @inclusive = true;
+        @step = 1;
+    }
+
+    def init(@start : i32, @end : i32, @inclusive : bool) {
+        @step = 1;
+    }
+
+    def init(@start : i32, @end : i32, @inclusive : bool, step : i32) {
+        if step == 0 { err.raise("Range step cannot be zero."); }
+        @step = step;
+    }
+
+    def step(stride : i32) -> Range { return Range{@start, @end, @inclusive, stride}; }
+
+    def size() -> i32 {
+        // The distance between i32 endpoints can exceed i32 even for a short sequence.
+        distance = (@end as i64) - (@start as i64);
+        stride = @step as i64;
+        if stride < 0 {
+            distance = 0 - distance;
+            stride = 0 - stride;
+        }
+        if not @inclusive { distance = distance - 1; }
+        if distance < 0 { return 0; }
+        if stride == 1 { return (distance + 1) as i32; }
+        return (distance / stride + 1) as i32;
+    }
+
+    def get_unchecked(index : i32) -> i32 {
+        return ((@start as i64) + (index as i64) * (@step as i64)) as i32;
+    }
+
+    def iterator() -> Iterator[i32] { return RangeIterator{@start, @step, self.size()}; }
+
+}
+
+class RangeIterator extends Iterator[i32] {
+    @current : i32
+    @step : i32
+    @remaining : i32
+
+    def init(@current : i32, @step : i32, @remaining : i32) {}
+
+    def next() -> i32? {
+        if @remaining == 0 { return nil; }
+        value = @current;
+        @remaining = @remaining - 1;
+        if @remaining > 0 { @current = @current + @step; }
+        return value;
+    }
 }
 
 class IndexedStore[T] extends Indexed[T], KeyedStore[i32, T, T] {
 
 	abstract def put_unchecked(canonical_index : i32, value : T) ~> { $elems holds value }
+
+    def fill(value : T) {
+        for i in self.indices() { self.put_unchecked(i, value); }
+    } ~> { $elems holds value }
+
+    def sort() -> Self where T <: Comparable[T] {
+        return self.sort((left : T, right : T) => { left.compare(right); });
+    } ~> { ret == self }
+
+    // Stable sorting. A failing comparison or write can leave the collection partially rearranged.
+    def sort(compare : (T, T) -> i32) -> Self {
+        count = self.size();
+        if count < 2 { return self; }
+        work = Buffer[T]{count};
+        width = 1;
+        cursor = 0;
+        left = 0;
+        middle = 1;
+        right = middle;
+        end = 2;
+        for i in 0..end { work.[i] = self.get_unchecked(i); }
+
+        while width < count {
+            first = right == end;
+            both = left < middle and right < end;
+            if both { first = compare.call(work.[left], work.[right]) <= 0; }
+            if left == middle { first = false; }
+            source = right;
+            if first { source = left; }
+            self.put_unchecked(cursor, work.[source]);
+            if first { left = left + 1; }
+            if not first { right = right + 1; }
+            cursor = cursor + 1;
+            if cursor < end { continue; }
+
+            // Start the next pair of runs, or double the run width after a complete pass.
+            next_pass = cursor == count;
+            if next_pass and width >= count - width { break; }
+            if next_pass { width = width * 2; }
+            if next_pass { cursor = 0; }
+            left = cursor;
+            middle = left + Math.min(width, count - left);
+            right = middle;
+            end = middle + Math.min(width, count - middle);
+            for i in left..end { work.[i] = self.get_unchecked(i); }
+        }
+        return self;
+    } ~> { ret == self }
 	
-	def put_slice(start : i32, end_exclusive : i32, values : Collection[T]) {
-		start = self.canonicalize(start);
-		end_exclusive = self.canonicalize(end_exclusive);
-		self.bounds_check_slice(start, end_exclusive);
-		zipped = (start..end_exclusive).zip(values);
-		for (i, value) in zipped { self.put_unchecked(i, value); }
-	} ~> { $elems holds values$elems }
+    // Write left to right until either side ends. Overlapping reads see earlier writes.
+    def put_slice(start : i32, end_exclusive : i32, values : Collection[T]) {
+        start = self.canonicalize(start);
+        end_exclusive = self.canonicalize(end_exclusive);
+        self.bounds_check_slice(start, end_exclusive);
+        source = values.iterator();
+        for i in start..end_exclusive {
+            value = source.next();
+            if value is Nil { break; }
+            self.put_unchecked(i, value);
+        }
+    } ~> { $elems holds values$elems }
 
-	// def []=(key : OneStepRange, value : Collection[T]) {
-	// 	  self.put_slice(key.start(), key.end() + 1, value);
-	// }
-
-	def put(key : i32, value : T) -> Bool {
+	def put(key : i32, value : T) -> bool {
 		canonical = self.canonicalize(key);
 		if not self.is_inbounds(canonical) { return false; }
 		self.put_unchecked(canonical, value);
@@ -119,21 +291,39 @@ class IndexedStore[T] extends Indexed[T], KeyedStore[i32, T, T] {
     } ~> { ret == self }
 }
 
+class ReverseView[T] extends Indexed[T] {
+    @source : Indexed[T]
+    regions { $elems == @source$elems }
+
+    def init(@source : Indexed[T]) {}
+    def size() -> i32 { return @source.size(); }
+
+    def get_unchecked(index : i32) -> T {
+        return @source.get_unchecked(self.size() - 1 - index);
+    }
+}
+
 class IndexedIterator[T] extends Iterator[T] {
 	@indexed : Indexed[T]
 	@cursor : i32
+    @end : i32
 
 	regions { $elems == @indexed$elems }
 
-	def init(@indexed : Indexed[T]) { @cursor = 0; }
+    def init(@indexed : Indexed[T], @cursor : i32, @end : i32) {}
 
 	def next() -> T? {
-		// re-check the .size() on every call
-		if @cursor >= @indexed.size() { return nil; }
+        if @cursor >= @end or @cursor >= @indexed.size() { return nil; }
 		result = @indexed.get_unchecked(@cursor);
 		@cursor = @cursor + 1;
 		return result;
 	}
+
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        count = @indexed.transfer_to(output, @cursor, Math.min(limit, @end - @cursor));
+        @cursor = @cursor + count;
+        return count;
+    }
 }
 
 class View[T] extends Indexed[T] {
@@ -142,23 +332,35 @@ class View[T] extends Indexed[T] {
 	regions { $elems == $source$elems }
 
 	abstract def source() -> Indexed[T] ~> { ret == $source }
-	abstract def start() -> i32 ~> no_alias
-	abstract def end_exclusive() -> i32 ~> no_alias
+	abstract def start() -> i32
+	abstract def end_exclusive() -> i32
 
 	def size() -> i32 {
 		return self.end_exclusive() - self.start();
 	}
 
-	def canonicalize(index : i32) -> i32 {
-		start = self.start();
-		return self.source().canonicalize(index + start) - start;
-	}
+    def iterator() -> Iterator[T] {
+        return self.source().iterator(self.start(), self.end_exclusive());
+    }
+
+    def iterator(start : i32, end : i32) -> Iterator[T] {
+        self.bounds_check_slice(start, end);
+        offset = self.start();
+        return self.source().iterator(offset + start, offset + end);
+    }
 
 	def get_unchecked(index : i32) -> T {
 		return self.source().get_unchecked(index + self.start());
 	}
+
+    def transfer_to(output : Writer[T], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, self.size() - start);
+        if count <= 0 { return 0; }
+        return self.source().transfer_to(output, self.start() + start, count);
+    }
 }
 
+// A live window on positions. Its original bounds must be valid whenever it is used.
 class Slice[T] extends View[T] {
 	@source : Indexed[T]
 	@start : i32

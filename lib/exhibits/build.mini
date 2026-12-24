@@ -1,0 +1,233 @@
+// Build independent inputs in bounded batches, publishing successful outputs individually.
+// Example: build -s src -o obj -j 4 -- clang -c -O2
+// Uses Clang/GCC dependency files and a .build sidecar for each output.
+import digest.sha256, ascii, file_system, io, io.loop;
+import options, peek, process, program_args, swiss, text.output;
+
+extern def exit(status : i32)
+
+def dep_escape(source : Peeker[i32], value : i32) -> i32 {
+    if value == ('#' as i32) { err.raise("Unescaped comment in dependency file."); }
+    if value == ('$' as i32) {
+        next = source.next();
+        if next is not i32 or next != ('$' as i32) { err.raise("Invalid dollar escape."); }
+        return value;
+    }
+    if value != ('\\' as i32) { return value; }
+    next = source.peek();
+    if next is not i32 { return value; }
+    if next != (' ' as i32) and next != ('\t' as i32) and next != ('#' as i32) {
+        if next != ('\\' as i32) { return value; }
+    }
+    source.next();
+    return next;
+}
+
+def dependencies(text : Text) -> Array[String] {
+    rule = text.split_once(":");
+    if rule is Nil { err.raise("Missing dependency rule."); }
+    if rule.first().trim() != "paultalk" { err.raise("Unexpected dependency target."); }
+    body = rule.second().to_string().replace("\\\r\n", "").replace("\\\n", "");
+    source = body.codepoints().iterator() into Peeker;
+    result = [] of String;
+    word = String{};
+    for value in source {
+        if value <= 127 and ASCII.is_whitespace(value as u8) {
+            if word.is_empty() { continue; }
+            result.append(word);
+            word = String{};
+            continue;
+        }
+        word.codepoints().append(dep_escape(source, value));
+    }
+    if not word.is_empty() { result.append(word); }
+    if result.is_empty() { err.raise("Empty dependency list."); }
+    return result;
+} ~> no_alias
+
+
+class Failure extends ErrHandler {
+    @message : String?
+    regions { all_alias(@message) }
+    getter @message
+
+    def raise(e : Exception) { @message = e.message().copy(); }
+
+}
+
+class Build {
+    @command : Array[String]
+    @directory : Path
+    @source : Path
+    @output : Path
+    @pattern : String
+    @extension : String
+    @jobs : i32
+    @failed : bool
+    regions { all_alias(@source, @output, @directory, @pattern, @extension) }
+
+    getters @command, @directory, @jobs, @failed
+
+    def init(args : Arguments) {
+        @jobs = args.["jobs"] into i32;
+        if @jobs <= 0 { err.raise("The job count must be positive."); }
+        here = FileSystem.current_dir();
+        @source = here / args.["source"];
+        @output = here / args.["output"];
+        @directory = here / args.["directory"];
+        @pattern = args.["pattern"];
+        @extension = args.["extension"];
+        if @extension.contains("/") or @extension.contains("\\") {
+            err.raise("An extension cannot contain a path separator.");
+        }
+        @command = args.positionals();
+        if @command.is_empty() { @command = ["clang", "-c"]; }
+        @failed = false;
+    } ~> { @command == args.positionals, @output holds args$elems }
+
+    def fail() { @failed = true; }
+
+    def pending() -> Array[Target] {
+        paths = [] of Path;
+        taking entries = FileSystem.glob(@source, @pattern) {
+            for entry in entries { if entry is FileEntry { paths.append(entry.path()); } }
+        }
+        inputs = paths into SwissSet;
+        outputs = SwissSet[Path]{};
+        result = [] of Target;
+        for source in paths.sort() {
+            label = source.relative_to(@source);
+            output = (@output / label).with_extension(@extension);
+            if inputs.contains(output) { err.raise("Output would overwrite an input: ${output}"); }
+            if outputs.contains(output) { err.raise("Multiple inputs map to ${output}"); }
+            outputs.insert(output);
+            target = Target{self, source, output, label};
+            if not target.current() { result.append(target); }
+        }
+        return result;
+    } ~> { ret$elems holds self }
+}
+
+class Target {
+    @build : Build
+    @source : Path
+    @output : Path
+    @label : Path
+
+    regions { all_alias(@output) }
+
+    def init(@build : Build, @source : Path, @output : Path, @label : Path) {}
+
+    def record_path() -> Path { return Path{"${@output}.build"}; } ~> { all_alias(ret) }
+
+    def fingerprint(text : Text, artifact : Path) -> String {
+        hash = SHA256{};
+        writer = TextWriter{hash};
+        writer << "paultalk-build-3\n${@build.directory()}\n${@source}\n${@output}\n";
+        for word in @build.command() { writer << "${word.byte_length()}:" << word; }
+        hash << SHA256.digest(@source);
+        for name in dependencies(text) {
+            path = @build.directory() / name;
+            if path == @source { continue; }
+            writer << "${name.byte_length()}:" << name;
+            hash << SHA256.digest(path);
+        }
+        hash << SHA256.digest(artifact);
+        return hash.hex();
+    } ~> no_alias
+
+    def current() -> bool {
+        begin {
+            saved = FileSystem.read(self.record_path()).split_once("\n");
+            if saved is Nil { return false; }
+            return saved.first() == self.fingerprint(saved.second(), @output);
+        } with err (e : Exception) => {};
+        return false;
+    }
+
+    def run() {
+        output = [] of u8;
+        errors = [] of u8;
+        failure = Failure{};
+        begin self.compile(output.writer(), errors.writer()) with err failure;
+        problem = failure.message();
+        state = "ok";
+        if problem is String {
+            state = "failed";
+            @build.fail();
+        }
+        report = [] of u8;
+        bytes = report.writer();
+        writer = TextWriter{bytes};
+        writer << "[${state}] ${@label}\n";
+        for (channel, data) in [Pair{"stdout", output}, Pair{"stderr", errors}] {
+            if data.is_empty() { continue; }
+            writer << "${channel}:\n";
+            bytes << data;
+            writer << "\n";
+        }
+        if problem is String { writer << problem << "\n"; }
+        IO.stderr() << report;
+    } ~> { cont holds (self, err) }
+
+    def compile(output : Writer[u8], errors : Writer[u8]) {
+        directory = @output.dirname();
+        FileSystem.create_dirs(directory);
+        taking work = TempDir{directory} {
+            staged = work.path() / @output.basename();
+            depfile = work.path() / "dependencies";
+            command = Command{@build.command()};
+            command.directory(@build.directory()).env("LC_ALL", "C");
+            command.args([@source, "-o", staged]);
+            command.args(["-MD", "-MF", depfile, "-MT", "paultalk"]);
+            command.run(output, errors).check();
+            regular = FileSystem.get_entry(staged) is FileEntry;
+            if not regular { err.raise("Compiler did not produce a regular file."); }
+            text = FileSystem.read(depfile);
+            record = work.path() / "record";
+            FileSystem.write(record, "${self.fingerprint(text, staged)}\n${text}");
+            FileSystem.rename(staged, @output);
+            FileSystem.rename(record, self.record_path());
+        }
+    } ~> { cont holds (self, output, errors, err) }
+}
+
+def run(args : Arguments) -> bool {
+    build = Build{args};
+    source = build.pending().iterator();
+    jobs = build.jobs();
+    count = 0;
+    taking loop = EventLoop{} {
+        while not build.failed() {
+            completed = loop.batch((target : Target) => { target.run(); }, source, jobs);
+            count = count + completed;
+            if completed < jobs { break; }
+        }
+    }
+    if build.failed() { return false; }
+    IO.print("Built ${count} target(s).");
+    return true;
+}
+
+def schema() -> Options {
+    return Options{}.value("source", 's', "src").value("output", 'o', "build")
+        .value("jobs", 'j', "2").value("pattern", "**/*.c").value("extension", "o")
+        .value("directory", 'C', ".").flag("help", 'h');
+}
+
+def main() {
+    options = schema();
+    args = options.parse(ProgramArgs{});
+    if args.has("help") {
+        IO.print("build [options] [-- compiler args...]");
+        IO.print(options.help());
+        IO.print("The compiler must accept -MD -MF -MT dependency options.");
+        return;
+    }
+    if not run(args) { exit(1); }
+}
+
+begin main() with err (e : Exception) => {
+    TextWriter{IO.stderr()} << e.message() << "\n";
+    exit(1);
+};

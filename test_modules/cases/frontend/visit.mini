@@ -1,0 +1,15 @@
+import statement, io;
+
+class Probe extends Expr {
+
+    def init() {}
+
+    def emit(code : Emitter) -> i32 {
+        IO.print(code.next_value());
+        return 42;
+    }
+}
+
+c = Emitter{IRWriter{ModuleText{0}, StaticTypes{}, nil}, 0};
+IO.print(visit(Evaluation{Probe{}}, c));
+IO.print(c.next_value());

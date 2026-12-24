@@ -1,0 +1,118 @@
+import http.client, io.tasks, io.broadcast, io.timed.Timeout;
+
+class Sensor extends Operation[f64], Resource {
+
+    def release() {}
+
+}
+
+class Remote extends Sensor {
+    @source : EventSource
+
+    def init(url : URL, client : Client) { @source = EventSource{url, client}; }
+    ~> { @source.url == url, @source.client == client }
+
+    def run() -> f64 {
+        // The watch covers connection setup and the first complete event.
+        event = @source.events(nil).next();
+        if event is Nil { err.raise("Feed closed."); }
+        return event.trim().to_f64();
+    } ~> { all_alias(@source) }
+
+    def release() { @source.close(); }
+
+}
+
+// Each feed has one producer, regardless of the number of HTTP and
+// WebSocket subscribers. A retry after a failure gets a new broadcast.
+class Feed {
+    @path : String?
+    @name : String
+    @label : String
+    @unit : String
+    @sensor : Sensor
+    @updates : Broadcast[f64]
+    @task : Task[f64]?
+    @slot : i32
+    getters @name, @label, @unit, @path
+
+    def init(@name : String, @label : String, @unit : String, @sensor : Sensor) {
+        @slot = 0;
+        @path = "/events/${@name}";
+        @updates = Broadcast[f64]{};
+    }
+    def init(@label : String, @sensor : Remote) {
+        @slot = 0;
+        (@name, @unit) = ("remote", "number");
+        @updates = Broadcast[f64]{};
+    }
+    def Self.remote(spec : String, tls : Encryption) -> Self {
+        parts = spec.split_once("=");
+        if parts is Nil { err.raise("Expected name=http://host/path."); }
+        label = parts.first().trim().to_string();
+        if label.is_empty() or label.byte_length() > 80 { err.raise("Invalid feed name."); }
+        if label.index_of_any("\r\n") is i32 { err.raise("Use one line for the feed name."); }
+        url = URL{parts.second().to_string()};
+        return Self{label, Remote{url, Client{tls}}};
+    }
+
+    def wanted() -> bool { return @updates.subscribers() > 0; }
+    def running() -> bool { return @task is not Nil; }
+    def subscribe() -> Subscription[f64] { return @updates.subscribe(); }
+    ~> { ret.source == @updates }
+
+    def service(events : Selection[Feed], timeout : i32) {
+        task = @task;
+        if task is Nil {
+            if not self.wanted() { return; }
+            start = Task[f64].watch(@sensor, timeout);
+            @task = start;
+            @slot = events.add(start, self);
+            return;
+        }
+        if task.done() or not self.wanted() {
+            events.remove(@slot);
+            @task = nil;
+            @sensor.release();
+            if task.expired() { self.fail("Feed timed out." into Timeout); }
+            failure = task.error();
+            if failure is Exception { self.fail(failure); }
+            return;
+        }
+        @updates.publish(task.result());
+    }
+    def fail(error : Exception) {
+        @updates.fail(error);
+        @updates = Broadcast[f64]{};
+    }
+}
+
+// Wake the producer on the first subscription and on the last departure.
+class Demand extends Signal {
+    @feed : Feed
+
+    def init(@feed : Feed) {}
+    def ready() -> bool { return @feed.wanted() != @feed.running(); }
+
+}
+
+class Feeds {
+    @items : Array[Feed]
+    @timeout : i32
+
+    def init(@items : Array[Feed], @timeout : i32) {}
+
+    def run() {
+        taking events = Selection[Feed]{2 * @items.size()} {
+            for (i, feed) in @items.enumerate() { events.on(i, Demand{feed}, feed); }
+            self.dispatch(events);
+        }
+    } ~> all_alias
+    def dispatch(events : Selection[Feed]) {
+        while true {
+            selected = events.next();
+            if selected is Nil { return; }
+            selected.service(events, @timeout);
+        }
+    }
+}

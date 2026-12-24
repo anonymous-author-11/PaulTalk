@@ -61,3 +61,17 @@ C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/standalone-opt/CMakeF
 C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/standalone-opt/CMakeFiles/install.dir
 C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/standalone-opt/CMakeFiles/install/local.dir
 C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/standalone-opt/CMakeFiles/install/strip.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/ptalk_mlir.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/edit_cache.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/rebuild_cache.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/list_install_components.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/install.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/install/local.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/capi/CMakeFiles/install/strip.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/ptalk-lto.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/edit_cache.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/rebuild_cache.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/list_install_components.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/install.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/install/local.dir
+C:/Users/PaulK/OneDrive/Documents/PL/PyPL/standalone/build/lto/CMakeFiles/install/strip.dir

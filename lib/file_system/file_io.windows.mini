@@ -1,0 +1,38 @@
+import error, unicode.wide.wide_c_string;
+
+no_export CreateFileW, CloseHandle, GetLastError, GetFileSizeEx;
+
+extern def CreateFileW(
+    name : Buffer[u8], access : u32, share : u32, security : i64,
+    creation : u32, flags : u32, template : i64
+) -> i64
+extern def CloseHandle(handle : i64) -> i32
+extern def GetLastError() -> i32
+extern def GetFileSizeEx(handle : i64, size : Buffer[i64]) -> i32
+
+def file_handle_open(name : String, mode : i32) -> i64 {
+    access = 0x80;
+    direction = mode bit_and 0b0000_11;
+    append = (mode bit_and 0b0100_00) != 0;
+    if direction != 1 { access = access bit_or 0x80000000; }
+    if direction != 0 and not append { access = access bit_or 0x40000000; }
+    if append { access = access bit_or 0x4; }
+    creation = 3;
+    if (mode bit_and 0b0001_00) != 0 { creation = 4; }
+    if (mode bit_and 0b0010_00) != 0 { creation = 2; }
+    if (mode bit_and 0b1000_00) != 0 { creation = 1; }
+    handle = CreateFileW(wide_c_string(name), access, 0b111, 0, creation as u32, 0x40000080, 0);
+    if handle == -1 { err.raise(FSErr{"open", name, GetLastError()}); }
+    return handle;
+}
+
+def file_handle_close(handle : i64) -> i32 {
+    if CloseHandle(handle) != 0 { return 0; }
+    return GetLastError();
+}
+
+def file_handle_length(handle : i64) -> i64 {
+    size = Buffer[i64]{1};
+    if GetFileSizeEx(handle, size) == 0 { err.raise(FSErr{"measure file", GetLastError()}); }
+    return size.[0];
+}

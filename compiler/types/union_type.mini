@@ -1,0 +1,298 @@
+import ir.expression;
+
+def nullable_scalar(typ : ValueType) -> bool {
+    return typ is NullableType and typ.element().width() > 0;
+}
+
+def scalar_result(typ : ValueType) -> bool {
+    return typ.is_void() or typ.is_value() or nullable_scalar(typ);
+}
+
+def object_payload(typ : ValueType) -> bool {
+    return typ is NamedType or (typ is UnionType and not typ.is_value());
+}
+
+def coroutine_result(typ : ValueType) -> CoroType? {
+    typ = typ.region_type();
+    if typ is CoroType { return typ; }
+    return nil;
+}
+
+def nullable_reference(typ : ValueType) -> bool {
+    return typ is NullableType and (object_payload(typ.element()) or typ.element() is CoroType);
+}
+
+def empty_reference(value : Expr) -> bool {
+    return value.typ() is NilType or value is NullableValue and value.is_empty();
+}
+
+def result_object(typ : ValueType) -> NamedType? {
+    typ = typ.region_type();
+    if typ is NamedType { return typ; }
+    return nil;
+}
+
+class UnionType extends ValueType {
+    @left : ValueType
+    @right : ValueType
+    getters @left, @right
+
+    def init(@left : ValueType, @right : ValueType) { @width = 0; }
+    def fixed_shape() -> bool { return @left.fixed_shape() and @right.fixed_shape(); }
+    def symbol() -> String { return "union_typ"; }
+    def is_value() -> bool { return @left.is_value() and @right.is_value(); }
+
+    def bits() -> i32 {
+        a = union_width(@left);
+        b = union_width(@right);
+        if a > b { return a; }
+        return b;
+    }
+
+    def payload_width() -> i32 { return self.bits() + 64; }
+
+    def widens_to(typ : ValueType) -> bool {
+        return typ.width() > 0 and (@left == typ or widens(@left, typ))
+            and (@right == typ or widens(@right, typ));
+    }
+
+    def dispatch_payload() -> String? { return "i${self.bits()}"; }
+    def name() -> String { return "${@left.name()} | ${@right.name()}"; }
+    def ir_type() -> String { return "!llvm.struct<(ptr, i${self.bits()})>"; }
+    def is_void() -> bool { return false; }
+    def descriptor_base() -> String { return self.symbol(); }
+    def child_count() -> i32 { return 2; }
+
+    def display(out : String) {
+        @left.display(out);
+        out.extend(" | ");
+        @right.display(out);
+    }
+
+    def visit_children(visitor : TypeVisitor) {
+        visitor.visit(@left);
+        visitor.visit(@right);
+    }
+
+    def ==(other : ValueType) -> bool {
+        if other is not UnionType { return false; }
+        if @left == other.left() { return @right == other.right(); }
+        return @left == other.right() and @right == other.left();
+    }
+
+    def other(member : ValueType) -> ValueType? {
+        if member.child_count() > 0 {
+            if member == @left { return @right; }
+            if member == @right { return @left; }
+            return nil;
+        }
+        if member.symbol() == @left.symbol() { return @right; }
+        if member.symbol() == @right.symbol() { return @left; }
+        return nil;
+    }
+}
+
+class UnionValue extends Expr {
+    @typ : UnionType
+    @value : Expr
+    getters @typ, @value
+
+    def init(@typ : UnionType, @value : Expr) {}
+    def width() -> i32 { return 0; }
+    def trace(inputs : ValueSources) { inputs.include(@value); }
+
+    def emit(code : Emitter) -> i32 {
+        return tagged_value(code, @value, @typ, @typ.bits());
+    }
+}
+
+class NilType extends ValueType {
+
+    def fixed_shape() -> bool { return true; }
+    def init() { @width = 0; }
+    def is_value() -> bool { return true; }
+    def name() -> String { return "Nil"; }
+    def symbol() -> String { return "nil_typ"; }
+    def ir_type() -> String { return "!llvm.array<0 x i8>"; }
+    def is_void() -> bool { return false; }
+
+}
+
+class NilLiteral extends Expr {
+
+    def init() {}
+    def typ() -> ValueType { return NilType{}; }
+    def width() -> i32 { return 0; }
+    def trace(inputs : ValueSources) {}
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        code.out() << "%v${id} = llvm.mlir.zero : !llvm.array<0 x i8>\n";
+        return id;
+    }
+}
+
+class NullableType extends ValueType {
+    @element : ValueType
+    getter @element
+
+    def init(@element : ValueType) { @width = 0; }
+    def fixed_shape() -> bool { return @element.fixed_shape(); }
+    def is_value() -> bool { return @element.is_value(); }
+    def region_type() -> ValueType { return @element; }
+    def payload_width() -> i32 { return 64 + self.bits(); }
+    def name() -> String { return "${@element.name()}?"; }
+    def symbol() -> String { return "union_typ"; }
+    def descriptor_base() -> String { return self.symbol(); }
+
+    def display(out : String) {
+        @element.display(out);
+        out.append('?');
+    }
+
+    def ==(other : ValueType) -> bool {
+        return other is NullableType and @element == other.element();
+    }
+
+    def child_count() -> i32 {
+        if @element is UnionType { return 3; }
+        return 2;
+    }
+
+    def visit_children(visitor : TypeVisitor) {
+        member = @element;
+        if member is UnionType { member.visit_children(visitor); }
+        else { visitor.visit(member); }
+        visitor.visit(NilType{});
+    }
+
+    def bits() -> i32 {
+        bits = union_width(@element);
+        if bits > 0 { return bits; }
+        return 192;
+    }
+    def payload_ir() -> String {
+        bits = self.bits();
+        if bits > 0 { return "i${bits}"; }
+        return "i192";
+    }
+
+    def ir_type() -> String { return "!llvm.struct<(ptr, ${self.payload_ir()})>"; }
+    def dispatch_payload() -> String? { return self.payload_ir(); }
+    def is_void() -> bool { return false; }
+
+}
+
+def union_width(typ : ValueType) -> i32 {
+    if typ is UnionType { return typ.bits(); }
+    return typ.payload_width();
+}
+
+def numeric_member(code : Emitter, raw : i32, storage : ValueType, typ : ValueType) -> i32 {
+    out = code.out();
+    bits = code.next_value();
+    out << "%v${bits} = llvm.extractvalue %v${raw}[1] : ${storage.ir_type()}\n";
+    if storage is UnionType and storage.bits() > typ.width() {
+        low = code.next_value();
+        out << "%v${low} = arith.trunci %v${bits} : i${storage.bits()} to i${typ.width()}\n";
+        bits = low;
+    }
+    if typ is not FloatType { return bits; }
+    result = code.next_value();
+    out << "%v${result} = arith.bitcast %v${bits} : i${typ.width()} to ${typ.ir_type()}\n";
+    return result;
+}
+
+class NullableValue extends Expr {
+    @typ : NullableType
+    @value : Expr?
+    getters @typ, @value
+
+    def init(@typ : NullableType, @value : Expr?) {}
+    def width() -> i32 { return 0; }
+    def is_empty() -> bool { return @value is Nil; }
+
+    def trace(inputs : ValueSources) {
+        value = @value;
+        if value is Expr { inputs.include(value); }
+    }
+
+    def region_path() -> String? {
+        value = @value;
+        if value is Expr { return value.region_path(); }
+        return nil;
+    }
+    def emit(code : Emitter) -> i32 {
+        return tagged_value(code, @value, @typ, @typ.bits());
+    }
+}
+
+def tagged_value(code : Emitter, value : Expr?, target : ValueType, bits_needed : i32) -> i32 {
+    shape = target.ir_type();
+    raw = 0;
+    if value is Expr { raw = value.emit(code); }
+    out = code.out();
+    if value is Expr and value.typ().ir_type() == shape { return raw; }
+    if value is Expr and (value.typ() is NamedType or value.typ() is CoroType) {
+        return union_bits(code, raw, shape);
+    }
+    empty = code.next_value();
+    tag = code.next_value();
+    tagged = code.next_value();
+    symbol = "nil_typ";
+    if value is Expr { symbol = value.typ().symbol(); }
+    out << "%v${empty} = llvm.mlir.zero : ${shape}\n";
+    out << "%v${tag} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+    out << "%v${tagged} = llvm.insertvalue %v${tag}, %v${empty}[0] : ${shape}\n";
+    if value is Nil { return tagged; }
+    if target is NullableType and value.width() == 0 {
+        return store_payload(code, tagged, shape, raw, value.typ());
+    }
+    if value.typ().payload_width() == 64 and value.width() == 0 {
+        ptr = code.next_value();
+        bits = code.next_value();
+        out << "%v${ptr} = llvm.extractvalue %v${raw}[0] : !llvm.struct<(ptr)>\n";
+        out << "%v${bits} = llvm.ptrtoint %v${ptr} : !ptr to i64\n";
+        raw = bits;
+    }
+    if value.typ() is FloatType {
+        bits = code.next_value();
+        out << "%v${bits} = arith.bitcast %v${raw} : f${value.width()} to i${value.width()}\n";
+        raw = bits;
+    }
+    source_width = value.typ().payload_width();
+    if bits_needed > source_width and source_width > 0 {
+        padded = code.next_value();
+        out << "%v${padded} = arith.extui %v${raw} : i${source_width} to i${bits_needed}\n";
+        raw = padded;
+    }
+    id = code.next_value();
+    out << "%v${id} = llvm.insertvalue %v${raw}, %v${tagged}[1] : ${shape}\n";
+    return id;
+}
+
+def store_payload(code : Emitter, tag : i32, shape : String, raw : i32, typ : ValueType) -> i32 {
+    out = code.out();
+    box = code.spill(tag, shape);
+    data = code.next_value();
+    out << "%v${data} = llvm.getelementptr %v${box}[0, 1] : (!ptr) -> !ptr, ${shape}\n";
+    out << "llvm.store %v${raw}, %v${data} {alignment = 1 : i64} : ${typ.ir_type()}, !ptr\n";
+    return code.load(box, shape);
+}
+
+// Widening a reference payload preserves both the runtime tag and the nil case.
+class NullableView extends Expr {
+    @typ : NullableType
+    @value : Expr
+    getter @typ
+
+    def init(@typ : NullableType, @value : Expr) {}
+    def width() -> i32 { return 0; }
+    def trace(inputs : ValueSources) { inputs.include(@value); }
+    def emit(code : Emitter) -> i32 { return @value.emit(code); }
+
+}
+
+def union_bits(code : Emitter, raw : i32, shape : String) -> i32 {
+    return code.load(code.spill(raw, receiver_type()), shape);
+}

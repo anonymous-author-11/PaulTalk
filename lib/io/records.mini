@@ -1,0 +1,58 @@
+import reader;
+
+// A frame may end in the middle of a record and vice versa. Refill only
+// when there is more work to do, leaving following delimiters untouched.
+class FramedReader[T] extends Reader[T], BulkIterator[T] {
+    @input : Reader[T]
+    @remaining : i64
+    regions { $nxt == @input$nxt, $elems == @input$elems }
+
+    abstract def available_frame() -> bool ~> no_alias
+
+    def next() -> T? {
+        if not self.available_frame() { return nil; }
+        value = @input.required();
+        @remaining = @remaining - 1;
+        return value;
+    }
+    def copy_to(output : Writer[T], limit : i32) -> i32 {
+        total = 0;
+        while total < limit and self.available_frame() {
+            size = limit - total;
+            if @remaining < size as i64 { size = @remaining as i32; }
+            count = @input.copy_to(output, size);
+            @remaining = @remaining - (count as i64);
+            if count != size { err.raise("Truncated record." into IOError); }
+            total = total + count;
+        }
+        return total;
+    }
+    def scan(out : Writer[T], stop : (T) -> bool, limit : ReadLimit) -> T? {
+        while limit.remaining() > 0 and self.available_frame() {
+            extra = limit.restrict(@remaining);
+            start = limit.remaining();
+            end = @input.scan(out, stop, limit);
+            @remaining = @remaining - (start - limit.remaining());
+            short = limit.remaining() != 0;
+            limit.restore(extra);
+            if end is not Nil { return end; }
+            if short { err.raise("Truncated record." into IOError); }
+        }
+        return nil;
+    }
+}
+
+// Borrow exactly one frame from the input.
+class LimitedReader[T] extends FramedReader[T] {
+    def Self.from(input : Iterator[T], size : i64) -> Self {
+        return Self{IteratorReader[T]{input}, size};
+    }
+    def init(@input : Reader[T], size : i64) {
+        if size < 0 { err.raise("Negative record length." into IOError); }
+        @remaining = size;
+    }
+
+    def remaining() -> i64 { return @remaining; }
+    def available_frame() -> bool { return @remaining > 0; }
+
+}

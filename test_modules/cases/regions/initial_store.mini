@@ -1,0 +1,21 @@
+class Item {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+
+class Bucket {
+    @items : Buffer[Item]
+
+    def init(value : Item) {
+        @items = Buffer{1};
+        @items.[0] = value;
+    } ~> { @items holds value }
+
+    def first() -> Item { return @items.[0]; } ~> { ret holds @items }
+
+}
+
+print(Bucket{Item{17}}.first().value());

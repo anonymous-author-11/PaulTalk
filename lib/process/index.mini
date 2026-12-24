@@ -1,33 +1,97 @@
-import array;
-import child;
-import types;
+import array, child.Process, env, io.loop, io.output;
+import io.nested.NestedLoop, io.timed.Timeout, resources, path, types;
+import time;
 
-no_export array;
+no_export check_deadline, env, path, Args, Env;
+no_export NestedLoop;
+
+def check_deadline(limit : Timer?) {
+    if limit is Timer and limit.ready() { err.raise("Command deadline expired." into Timeout); }
+}
 
 class Command {
     @program : String
     @arguments : Array[String]
-    @pipe_stdin : Bool
-    @capture_stdout : Bool
-    @capture_stderr : Bool
+    @directory : String
+    @environment : Array[Pair[String, String?]]
+    @inherit_env : bool
+    @pipe_stdin : bool
+    @capture_stdout : bool
+    @capture_stderr : bool
 
-    def init(@program : String) {
-        @arguments = Array[String]{};
-        @pipe_stdin = false;
-        @capture_stdout = false;
-        @capture_stderr = false;
-    }
+    def Self.new(command : String) -> Self {
+        return Self{command, [] of String};
+    } ~> { ret.program == command }
+
+    def Self.new(command : Collection[String]) -> Self {
+        words = command.iterator();
+        program = words.next();
+        if program is not String { err.raise("A command cannot be empty." into ProcErr); }
+        arguments = [] of String;
+        arguments.extend(words);
+        return Self{program, arguments};
+    } ~> { ret.program$bytes holds command$elems, ret.arguments$elems holds ret.program }
 
     def init(@program : String, @arguments : Array[String]) {
+        @directory = ".";
+        @environment = [];
+        @inherit_env = true;
         @pipe_stdin = false;
         @capture_stdout = false;
         @capture_stderr = false;
     }
+
+    // A snapshot stays valid if the caller reuses or extends the command.
+    def words() -> Array[String] {
+        words = Array[String]{@arguments.size() + 1};
+        words.append(@program.copy());
+        for arg in @arguments { words.append(arg.copy()); }
+        return words;
+    } ~> no_alias
+
+    def directory() -> String { return @directory.copy(); } ~> no_alias
 
     def arg(value : String) -> Self {
         @arguments.append(value);
         return self;
     } ~> { @arguments$elems holds value, ret == self }
+
+    def arg(value : Path) -> Self { return self.arg(value.to_string()); } ~> { ret == self }
+
+    def args[T](arguments : Collection[T]) -> Self where T <: String | Path {
+        for value in arguments { self.arg(value); }
+        return self;
+    } ~> { @arguments$elems holds arguments$elems, ret == self }
+
+    def directory(value : String) -> Self {
+        check_text(value);
+        @directory = value;
+        return self;
+    } ~> { @directory == value, ret == self }
+
+    def directory(value : Path) -> Self {
+        return self.directory(value.to_string());
+    } ~> { ret == self }
+
+    def env(name : String, value : String?) -> Self {
+        check_env(name, value);
+        for (index, entry) in @environment.enumerate() {
+            if env_compare(entry.first(), name) != 0 { continue; }
+            @environment.[index] = Pair{name, value};
+            return self;
+        }
+        @environment.append(Pair{name, value});
+        return self;
+    } ~> { @environment$elems holds (name, value), ret == self }
+
+    def unset_env(name : String) -> Self { return self.env(name, nil); }
+    ~> { @environment$elems holds name, ret == self }
+
+    def clear_env() -> Self {
+        @inherit_env = false;
+        @environment.clear();
+        return self;
+    } ~> { ret == self }
 
     def pipe_stdin() -> Self {
         @pipe_stdin = true;
@@ -45,8 +109,53 @@ class Command {
     } ~> { ret == self }
 
     def spawn() -> Process {
-        return Process{@program, @arguments, @pipe_stdin, @capture_stdout, @capture_stderr};
+        values = child_environment(@environment, @inherit_env);
+        return Process{
+            @program, @arguments, @directory, values, @pipe_stdin, @capture_stdout, @capture_stderr
+        };
     } ~> no_alias
 
-    def status() -> ExitStatus { return self.spawn().wait(); } ~> no_alias
+    def status() -> ExitStatus {
+        taking child = self.spawn() { return child.wait(); }
+    } ~> no_alias
+
+    def run(source : Iterator[u8], output : Sink[u8], errors : Sink[u8]) -> ExitStatus {
+        return self.run(source, output, errors, nil);
+    } ~> { cont holds (source, output, errors, err) }
+
+    // No input means EOF on the child's stdin, not inherited parent input.
+    def run(output : Sink[u8], errors : Sink[u8]) -> ExitStatus {
+        input = [] of u8;
+        return self.run(input.iterator(), output, errors);
+    } ~> { cont holds (output, errors, err) }
+
+    def run(input : Iterator[u8], out : Sink[u8], log : Sink[u8], time : i32) -> ExitStatus {
+        return self.run(input, out, log, time as i64);
+    } ~> { cont holds (input, out, log, err) }
+
+    def run(input : Iterator[u8], out : Sink[u8], log : Sink[u8], time : i64) -> ExitStatus {
+        return self.run(input, out, log, Timer{time});
+    } ~> { cont holds (input, out, log, err) }
+
+    def run(input : Iterator[u8], out : Sink[u8], log : Sink[u8], time : Timer?) -> ExitStatus {
+        check_deadline(time);
+        taking resources = Resources{} {
+            values = child_environment(@environment, @inherit_env);
+            child = Process{@program, @arguments, @directory, values, true, true, true};
+            resources.add(child);
+            loop = NestedLoop{};
+            resources.add(loop);
+            (stdin, stdout, stderr) = (child.stdin(), child.stdout(), child.stderr());
+            n = i32.max();
+            check_deadline(time);
+            begin { taking pipe = stdin { while pipe.write_from(input) == n {} } } with sched loop;
+            check_deadline(time);
+            begin out.drain(stdout) with sched loop;
+            check_deadline(time);
+            begin log.drain(stderr) with sched loop;
+            loop.join(time);
+            if time is Timer { return child.wait(time); }
+            return child.wait();
+        }
+    } ~> { cont holds (input, out, log, err, time) }
 }

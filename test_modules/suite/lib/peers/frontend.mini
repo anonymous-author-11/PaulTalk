@@ -1,0 +1,31 @@
+import program_args, environment, file_system, io;
+
+// A separately launched frontend can supply MLIR for any requested module.
+def external_module(words : ProgramArgs) -> bool {
+    directory = Environment.get("TEST_FRONTEND");
+    if directory is Nil { return false; }
+    (name, source) = (words.[0], Path{words.[1]});
+    FileSystem.write(Path{directory} / name, source.basename().to_string());
+    if name == "external.right" {
+        IO.print("module {func.func @external.right.increment() -> i32 {");
+        IO.print("%x = arith.constant 2 : i32 return %x : i32}}");
+        return true;
+    }
+    if name != "external.left" { err.raise("Unexpected module ${name}."); }
+    mode = Environment.get("TEST_DEFINITION");
+    if mode is Nil { mode = "identity"; }
+    if mode == "declaration" {
+        IO.print("module {func.func private @external.left.number(i32) -> i32}");
+        return true;
+    }
+    if mode == "wrong" {
+        IO.print("module {func.func @external.left.number() {return}}");
+        return true;
+    }
+    IO.print("module {func.func @external.left.number(%x: i32) -> i32 {");
+    if mode == "recursive" {
+        IO.print("%y = func.call @external.left.number(%x) : (i32) -> i32 return %y : i32}}");
+    }
+    else { IO.print("return %x : i32}}"); }
+    return true;
+}

@@ -1,0 +1,16 @@
+import error, info, path;
+
+no_export error, info, path;
+
+def entry_from_type(path : Path, typ : u8) -> Entry {
+    if typ == 8 { return FileEntry{path}; }
+    if typ == 4 { return DirEntry{path}; }
+    if typ == 10 { return LinkEntry{path}; }
+    return OtherEntry{path};
+} ~> { ret.path == path }
+
+def stat_ok(path : Path, result : i32, code : i32) -> bool {
+    if result == 0 { return true; }
+    if code == 2 or code == 20 { return false; }
+    err.raise(FSErr{"inspect", path.to_string(), code});
+}

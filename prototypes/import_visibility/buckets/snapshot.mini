@@ -1,0 +1,11 @@
+import production_rows;
+import io;
+
+entry = Pair[i32, i32]{1, 5};
+input = [entry, Pair[i32, i32]{0, 9}, Pair[i32, i32]{1, 3}, entry];
+rows = ProductionRows{3, input};
+entry.second() = 42;
+input.append(Pair[i32, i32]{1, 7});
+if rows.values(1) != [5, 3, 5] { err.raise("Snapshot changed or reordered a row."); }
+if rows.values(1).[-1] != 5 or not rows.values(2).is_empty() { err.raise("Wrong row bounds."); }
+IO.print("passed");

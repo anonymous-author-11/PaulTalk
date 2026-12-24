@@ -1,0 +1,155 @@
+import runner.cases;
+
+// Supply the same explicit import graph as a separately compiled client.
+class Facade extends Scenario {
+
+    def client(project : Project, diamond : bool, cached : bool) -> Command {
+        root = project.sources();
+        cmd = project.compiler().command().arg("probe.entry").arg(project.source());
+        cmd.arg("facade").arg("probe.facade").arg(root / "facade.mini");
+        if diamond { cmd.arg("other").arg("probe.other").arg(root / "other.mini"); }
+        cmd.arg("builtins").arg("lib.builtins").arg("lib/builtins.mini");
+        cmd.arg("--origin").arg("probe.dep").arg(root / "dep.mini");
+        self.edge(cmd, "entry", "facade");
+        self.edge(cmd, "facade", "dep");
+        if diamond {
+            self.edge(cmd, "entry", "other");
+            self.edge(cmd, "other", "dep");
+        }
+        if cached { return cmd.env("PTALK_DECL_CACHE", project.directory().to_string()); }
+        return cmd.unset_env("PTALK_DECL_CACHE");
+    }
+    def edge(cmd : Command, owner : String, module : String) {
+        cmd.arg("--binding").arg("probe.${owner}").arg(module).arg("probe.${module}");
+        cmd.arg("").arg("");
+    } ~> all_alias
+}
+
+class Visibility extends Facade {
+    @declaration : String
+
+    def init(@declaration : String)
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        for hidden in [false, true, false] {
+            self.edit(project, hidden);
+            expected = project.invoke(self.client(project, false, false));
+            self.status(test, expected, hidden);
+            first = project.invoke(self.client(project, false, true));
+            second = project.invoke(self.client(project, false, true));
+            self.compare(test, expected, first);
+            self.compare(test, expected, second);
+        }
+    }
+    def edit(project : Project, hidden : bool) {
+        prefix = "no_export Item;";
+        if not hidden { prefix = " ".repeat(prefix.byte_length()); }
+        project.write("dep.mini", "${prefix} ${@declaration}");
+    } ~> all_alias
+    def status(test : Test, actual : Capture, hidden : bool) {
+        if hidden {
+            test.equal(actual.code(), 1);
+            test.contains(actual.diagnostics(), "Unknown");
+            return;
+        }
+        test.equal(actual.code(), 0);
+        test.require(not actual.output().is_empty(), "No module after making Item visible.");
+    } ~> { all_alias(actual) }
+    def compare(test : Test, a : Capture, b : Capture) {
+        test.equal(a.code(), b.code());
+        test.equal(a.text(), b.text());
+        test.equal(a.diagnostics(), b.diagnostics());
+    } ~> { all_alias(a), all_alias(b) }
+}
+
+class Reexports extends Facade {
+    @helper : String
+    @body : String
+
+    def init() {
+        @helper = "def increment(n : i32) -> i32 { return n + 1; }";
+        @body = "def compute(n : i32) -> i32 { return increment(n); }";
+    }
+    def check(test : Test, project : Project) {
+        project.stage();
+        self.expose(project);
+        first = project.invoke(self.client(project, false, true));
+        first.success("Re-exported function");
+        test.contains(first.text(), "func.call @\"probe.dep.increment\"");
+        self.also(project);
+        both = project.invoke(self.client(project, true, true));
+        both.success("Diamond imports");
+        test.equal(both.text(), first.text());
+        self.hide(project);
+        hidden = project.invoke(self.client(project, true, true));
+        project.diagnostics(hidden).expect("Unknown function 'increment'");
+        self.shadow(project);
+        local = project.invoke(self.client(project, false, true));
+        local.success("Local function with the same name");
+        test.contains(local.text(), "func.call @\"probe.facade.increment\"");
+    }
+    def expose(project : Project) {
+        project.write("dep.mini", @helper);
+        project.write("entry.mini", "import facade; ${@body}");
+    } ~> all_alias
+    def also(project : Project) {
+        project.write("entry.mini", "import facade, other; ${@body}");
+    } ~> all_alias
+    def hide(project : Project) {
+        project.write("dep.mini", "no_export increment;\n${@helper}");
+    } ~> all_alias
+    def shadow(project : Project) {
+        self.expose(project);
+        project.write("facade.mini", "import dep; no_export dep.increment; ${@helper}");
+    } ~> all_alias
+}
+
+class ExportedTypes extends Facade {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        self.aliases(project);
+        first = project.invoke(self.client(project, false, true));
+        first.success("Re-exported alias with private definition");
+        self.conflict(project);
+        clash = project.invoke(self.client(project, true, true));
+        project.diagnostics(clash).expect("Ambiguous imported type 'Number'");
+        self.nested(project);
+        private = project.invoke(self.client(project, false, true));
+        test.contains(project.diagnostics(private).text(), "Hidden");
+        self.public_type(project);
+        project.invoke(self.client(project, false, true)).success("Exposed type parameter");
+        self.invalid(project);
+        arity = project.invoke(self.client(project, false, true));
+        project.diagnostics(arity).expect("Wrong number of type arguments");
+    }
+    def aliases(project : Project) {
+        project.write("dep.mini", "alias Width = i32; alias Number = Width; no_export Width;");
+        code = "alias Width = i64; def read(n : Number) -> i32 { return n; }";
+        project.write("entry.mini", "import facade; ${code}");
+    } ~> all_alias
+    def conflict(project : Project) {
+        project.write("facade.mini", "import dep; no_export dep.Number; alias Number = i64;");
+        code = "def read(n : Number) -> i32 { return 7; }";
+        project.write("entry.mini", "import facade, other; ${code}");
+    } ~> all_alias
+    def nested(project : Project) {
+        project.write("dep.mini", "class Box[T] { def init() {} } class Hidden {}");
+        use = "def read(a : Box[i32], b : Box[i32]) -> i32 { x = boxes(); return 1; }";
+        project.write("entry.mini", "import facade; ${use}");
+        factory = "def boxes() -> Box[Hidden] { return Box[Hidden]{}; }";
+        project.write("facade.mini", "import dep; no_export dep.Hidden; ${factory}");
+    } ~> all_alias
+    def public_type(project : Project) {
+        project.replace("facade.mini", "no_export dep.Hidden;", "");
+    } ~> all_alias
+    def invalid(project : Project) {
+        api = "def take(a : Box[i32], b : Box) -> i32 { return 7; }";
+        project.write("facade.mini", "import dep; ${api}");
+        client = "def read(a : Box[i32]) -> i32 { return take(a, a); }";
+        project.write("entry.mini", "import facade; ${client}");
+    } ~> all_alias
+}

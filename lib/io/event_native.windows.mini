@@ -1,0 +1,379 @@
+// Completion-port operations and asynchronous pipe transfers.
+import event_state, error, unicode.wide;
+
+no_export unicode.wide;
+no_export CreateNamedPipeW, CreateFileW, ConnectNamedPipe, ReadFile, WriteFile, GetOverlappedResult;
+no_export CreateEventW, CloseHandle, GetLastError, CancelIoEx, SetFileCompletionNotificationModes;
+no_export CreateIoCompletionPort, GetQueuedCompletionStatus, rand_s;
+no_export pipe_name, pipe_open_error, pipe_io_start, pipe_io_wait;
+no_export GetModuleHandleA, GetProcAddress, GetCurrentProcess, DuplicateHandle, event_wait_api;
+
+extern def CreateNamedPipeW(
+    name : Buffer[u8], access : u32, mode : u32, instances : u32,
+    out_size : u32, in_size : u32, timeout : u32, security : i64
+) -> i64
+extern def CreateFileW(
+    name : Buffer[u8], access : u32, share : u32, security : i64,
+    creation : u32, flags : u32, template : i64
+) -> i64
+extern def ConnectNamedPipe(handle : i64, overlap : Buffer[i64]) -> i32
+extern def ReadFile(
+    handle : i64, data : Buffer[u8], size : u32, count : Buffer[i64], overlap : i64
+) -> i32
+extern def WriteFile(
+    handle : i64, data : Buffer[u8], size : u32, count : Buffer[i64], overlap : i64
+) -> i32
+extern def GetOverlappedResult(
+    handle : i64, overlap : Buffer[i64], count : Buffer[i64], wait : i32
+) -> i32
+extern def CreateEventW(security : i64, manual : i32, signalled : i32, name : Buffer[u8]) -> i64
+extern def CloseHandle(handle : i64) -> i32
+extern def GetLastError() -> i32
+extern def CancelIoEx(handle : i64, overlap : Buffer[i64]) -> i32
+extern def SetFileCompletionNotificationModes(handle : i64, flags : u8) -> i32
+extern def CreateIoCompletionPort(file : i64, port : i64, key : i64, threads : u32) -> i64
+extern def GetQueuedCompletionStatus(
+    port : i64, count : Buffer[i64], key : Buffer[i64], overlap : Buffer[i64], timeout : u32
+) -> i32
+extern def rand_s(value : Buffer[u32]) -> i32
+extern def GetModuleHandleA(name : Buffer[u8]) -> i64
+extern def GetProcAddress(module : i64, name : Buffer[u8]) -> i64
+extern def GetCurrentProcess() -> i64
+extern def DuplicateHandle(
+    source_process : i64, source : i64, target_process : i64, target : Buffer[i64],
+    access : u32, inherit : i32, options : u32
+) -> i32
+
+def pipe_name() -> String {
+    name = "\\\\.\\pipe\\paultalk";
+    random = Buffer[u32]{1};
+    for i in 0..4 {
+        if rand_s(random) != 0 { err.raise("Could not name a pipe." into IOError); }
+        name = name.extend("-${random.[0]}");
+    }
+    return name;
+}
+
+def pipe_open_error(control : i64, writer : i64, code : i32) {
+    reader = native_words(control).[0];
+    if reader != -1 { CloseHandle(reader); }
+    if writer != -1 { CloseHandle(writer); }
+    native_free(control);
+    err.raise(IOError{"create asynchronous pipe", code});
+}
+
+def pipe_create(handles : Buffer[i64], reading : bool, writing : bool) {
+    name = wide_c_string(pipe_name());
+    control = event_control();
+    state = native_words(control);
+    access = 0x80001;
+    if reading { access = access bit_or 0x40000000; }
+    reader = CreateNamedPipeW(name, access, 8, 1,
+        0, 8192, 0, 0);
+    state.[0] = reader;
+    if reader == -1 { pipe_open_error(control, -1, GetLastError()); }
+    if reading and SetFileCompletionNotificationModes(reader, 1) == 0 {
+        pipe_open_error(control, -1, GetLastError());
+    }
+    flags = 0 as u32;
+    if writing { flags = 0x40000000; }
+    writer = CreateFileW(name, 0x40000000, 0, 0,
+        3, flags, 0);
+    if writer == -1 { pipe_open_error(control, writer, GetLastError()); }
+    if writing and SetFileCompletionNotificationModes(writer, 1) == 0 {
+        pipe_open_error(control, writer, GetLastError());
+    }
+    overlap = Buffer[i64]{4};
+    for i in 0..4 { overlap.[i] = 0; }
+    connected = 0;
+    if reading { connected = ConnectNamedPipe(reader, overlap); }
+    else { connected = ConnectNamedPipe(reader, nil); }
+    code = GetLastError();
+    if connected == 0 and code == 997 {
+        count = Buffer[i64]{1};
+        count.[0] = 0;
+        connected = GetOverlappedResult(reader, overlap, count, 1);
+        code = GetLastError();
+    }
+    if connected == 0 and code != 535 { pipe_open_error(control, writer, code); }
+    handles.[0] = reader;
+    handles.[1] = writer;
+    handles.[2] = 0;
+    handles.[3] = 0;
+    if reading { handles.[2] = control; }
+    if writing {
+        if reading { control = event_control(); }
+        native_words(control).[0] = writer;
+        handles.[3] = control;
+    }
+    if not reading and not writing { native_free(control); }
+}
+
+def event_port_open() -> i64 {
+    address = event_port_state();
+    handle = CreateIoCompletionPort(-1, 0, 0, 1);
+    if handle == 0 {
+        code = GetLastError();
+        native_free(address);
+        err.raise(IOError{"create pipe completion port", code});
+    }
+    native_words(address).[0] = handle;
+    return address;
+}
+
+def pipe_read_error(address : i64) -> i32 {
+    code = event_request_error(address);
+    if code == 109 { return 0; }
+    return code;
+}
+
+def pipe_read_ready(address : i64) -> bool { return event_request_ready(address); }
+
+def pipe_io_start(address : i64, port : i64, writing : bool) -> i32 {
+    state = native_words(address);
+    if state.[7] == 2 { return 0; }
+    if state.[7] == 1 {
+        if port != 0 and state.[5] != port { return 87; }
+        return 0;
+    }
+    owner = native_words(state.[4]);
+    if owner.[3] == 0 {
+        event_request_done(address, 0, 995);
+        return 0;
+    }
+    if port != 0 {
+        queue = native_words(port);
+        if queue.[2] == 0 { return 6; }
+        if owner.[4] != 0 and owner.[4] != port { return 87; }
+        if owner.[4] == 0 {
+            linked = CreateIoCompletionPort(owner.[0], queue.[0], 0, 0);
+            if linked == 0 { return GetLastError(); }
+            owner.[4] = port;
+            queue.[1] = queue.[1] + 1;
+        }
+    }
+    if writing and not pipe_write_claim(address, port) { return 0; }
+    event = CreateEventW(0, 1, 0, nil);
+    if event == 0 {
+        event_request_done(address, 0, GetLastError());
+        return 0;
+    }
+    state.[13] = event;
+    state.[3] = event;
+    // Suppress port notification for a blocking wait, even on an associated pipe.
+    if port == 0 { state.[3] = event bit_or (1); }
+    else { event_request_link(address, port); }
+    state.[7] = 1;
+    count = native_words(address + 112);
+    data = native_bytes(address + 128);
+    status = 0;
+    if writing { status = WriteFile(owner.[0], data, state.[8] as u32, count, address); }
+    else { status = ReadFile(owner.[0], data, 8192, count, address); }
+    code = GetLastError();
+    if status != 0 { event_request_done(address, count.[0] as i32, 0); }
+    else { if code != 997 { event_request_done(address, 0, code); } }
+    return 0;
+}
+
+def pipe_io_wait(address : i64) {
+    state = native_words(address);
+    if state.[7] == 2 { return; }
+    count = Buffer[i64]{1};
+    count.[0] = 0;
+    handle = native_words(state.[4]).[0];
+    status = GetOverlappedResult(handle, state, count, 1);
+    code = 0;
+    if status == 0 { code = GetLastError(); }
+    if state.[5] == 0 { event_request_done(address, count.[0] as i32, code); }
+    else {
+        port = state.[5];
+        while not event_request_ready(address) { event_port_poll(port, -1); }
+    }
+}
+
+def pipe_read_start(address : i64, port : i64) -> i32 {
+    return pipe_io_start(address, port, false);
+}
+
+def pipe_read_wait(address : i64) {
+    pipe_read_start(address, 0);
+    pipe_io_wait(address);
+}
+
+def pipe_write_start(address : i64, port : i64) -> i32 {
+    return pipe_io_start(address, port, true);
+}
+
+def pipe_write_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[7] == 4 { pipe_write_start(address, state.[10]); }
+    if state.[7] != 2 { return false; }
+    pipe_write_release(address);
+    return true;
+}
+
+def pipe_write_wait(address : i64) {
+    while not pipe_write_ready(address) {
+        pipe_write_start(address, 0);
+        target = address;
+        if native_words(address).[7] == 4 {
+            target = native_words(native_words(address).[4]).[1];
+        }
+        pipe_io_wait(target);
+    }
+}
+
+def pipe_write_drop(address : i64) {
+    state = native_words(address);
+    if state.[7] == 1 {
+        CancelIoEx(native_words(state.[4]).[0], state);
+        pipe_io_wait(address);
+    }
+    pipe_write_release(address);
+    event_request_drop(address);
+}
+
+def event_port_poll(address : i64, timeout : i32) -> i32 {
+    port = native_words(address);
+    if port.[3] == 0 and timeout <= 0 { return 0; }
+    count = Buffer[i64]{1};
+    key = Buffer[i64]{1};
+    overlap = Buffer[i64]{1};
+    completed = 0;
+    while true {
+        count.[0] = 0;
+        overlap.[0] = 0;
+        delay = u32.max();
+        if timeout >= 0 { delay = timeout as u32; }
+        status = GetQueuedCompletionStatus(port.[0], count, key, overlap, delay);
+        code = GetLastError();
+        request = overlap.[0];
+        if request == 0 {
+            if status == 0 and code != 258 { err.raise(IOError{"wait for pipe completion", code}); }
+            return completed;
+        }
+        if status != 0 { code = 0; }
+        event_signal(request);
+        event_request_done(request, count.[0] as i32, code);
+        completed = completed + 1;
+        timeout = 0;
+    }
+}
+
+def pipe_close(control : i64) {
+    owner = native_words(control);
+    request = owner.[1];
+    if request != 0 {
+        state = native_words(request);
+        if state.[7] == 1 {
+            CancelIoEx(owner.[0], state);
+            count = Buffer[i64]{1};
+            count.[0] = 0;
+            GetOverlappedResult(owner.[0], state, count, 1);
+        }
+    }
+    status = CloseHandle(owner.[0]);
+    code = GetLastError();
+    event_control_clear(control);
+    if status == 0 { err.raise(IOError{"close pipe", code}); }
+}
+
+def event_port_close(address : i64) {
+    port = native_words(address);
+    request = port.[3];
+    while request != 0 {
+        state = native_words(request);
+        next = state.[12];
+        if state.[15] != 0 { event_watch_cancel(request); }
+        else {
+            owner = native_words(state.[4]);
+            if owner.[3] != 0 { CancelIoEx(owner.[0], state); }
+        }
+        request = next;
+    }
+    while port.[3] != 0 { event_port_poll(address, -1); }
+    status = CloseHandle(port.[0]);
+    code = GetLastError();
+    port.[2] = 0;
+    event_port_drop(address);
+    if status == 0 { err.raise(IOError{"close pipe completion port", code}); }
+}
+
+def event_wait_api(port : i64) {
+    state = native_words(port);
+    if state.[6] != 0 { return; }
+    module = GetModuleHandleA("ntdll.dll".c_string());
+    create = GetProcAddress(module, "NtCreateWaitCompletionPacket".c_string());
+    associate = GetProcAddress(module, "NtAssociateWaitCompletionPacket".c_string());
+    cancel = GetProcAddress(module, "NtCancelWaitCompletionPacket".c_string());
+    if create == 0 or associate == 0 or cancel == 0 {
+        err.raise("This Windows version does not provide wait completion packets." into IOError);
+    }
+    state.[6] = create;
+    state.[7] = associate;
+    state.[8] = cancel;
+}
+
+// Each watch owns a duplicate: another waiter may close the original process/event handle.
+def event_watch_start(port : i64, target : i64, writing : bool) -> i64 {
+    event_wait_api(port);
+    queue = native_words(port);
+    if queue.[2] == 0 { err.raise("Event loop is closed." into IOError); }
+    duplicate = Buffer[i64]{1};
+    process = GetCurrentProcess();
+    if DuplicateHandle(process, target, process, duplicate, 0, 0, 2) == 0 {
+        err.raise(IOError{"duplicate wait handle", GetLastError()});
+    }
+    create = queue.[6] as (Buffer[i64], u32, i64) -> i32 uses ();
+    packet = Buffer[i64]{1};
+    code = create.call(packet, 0x1F0003, 0);
+    if code < 0 {
+        CloseHandle(duplicate.[0]);
+        err.raise(IOError{"create wait packet", code});
+    }
+    control = event_control();
+    owner = native_words(control);
+    owner.[0] = duplicate.[0];
+    owner.[4] = port;
+    queue.[1] = queue.[1] + 1;
+    address = event_request_new(control, 128);
+    state = native_words(address);
+    state.[15] = packet.[0];
+    state.[7] = 1;
+    event_request_link(address, port);
+    associate = queue.[7] as (i64, i64, i64, i64, i64, i32, i64, Buffer[u8]) -> i32 uses ();
+    ready = Buffer[u8]{1};
+    code = associate.call(packet.[0], queue.[0], owner.[0], 0, address, 0, 0, ready);
+    if code < 0 {
+        event_request_done(address, 0, code);
+        event_watch_close(address);
+        err.raise(IOError{"associate wait packet", code});
+    }
+    return address;
+}
+
+def event_watch_cancel(address : i64) {
+    state = native_words(address);
+    if state.[7] != 1 { return; }
+    port = state.[5];
+    cancel = native_words(port).[8] as (i64, u8) -> i32 uses ();
+    // Keep an already queued packet so that its address is drained before storage is freed.
+    code = cancel.call(state.[15], 0);
+    if code == 0 {
+        event_request_done(address, 0, 0);
+        return;
+    }
+    if code != 0x103 and code != 0xC0000120 as i32 {
+        err.raise(IOError{"cancel wait packet", code});
+    }
+    while not event_request_ready(address) { event_port_poll(port, -1); }
+}
+
+def event_watch_close(address : i64) {
+    control = native_words(address).[4];
+    event_unsubscribe(control);
+    event_watch_cancel(address);
+    CloseHandle(native_words(control).[0]);
+    event_control_drop(control);
+    event_request_drop(address);
+}

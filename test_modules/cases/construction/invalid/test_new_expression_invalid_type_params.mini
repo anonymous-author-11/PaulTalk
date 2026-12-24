@@ -1,0 +1,5 @@
+class Test {}
+class Pair[T, U] where T <: Test {}
+def test() {
+    p = Pair[i32, f64].new(); // Invalid type params
+}

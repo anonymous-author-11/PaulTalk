@@ -1,0 +1,327 @@
+import classes.layout.regions;
+import frames.access;
+import frames.path_index;
+
+alias SlotPairs = Array[Pair[i32, i32]];
+alias TypedSlots = Pair[ValueType, Array[i32]];
+
+// Equations between named result slots. Equal objects also have equal corresponding
+// child slots; only paths present in the public layout participate.
+class RegionGroups {
+    @paths : Indexed[String]
+    @parents : Buffer[i32]
+    @indices : PathIndex?
+    @subtrees : Map[String, Array[i32]]?
+    @results : Map[String, TypedSlots]?
+
+    def init(@paths : Indexed[String]) {
+        @parents = Buffer.new(@paths.size());
+        for i in 0..@paths.size() { @parents.[i] = i; }
+    }
+
+    def init(@paths : Indexed[String], @parents : Buffer[i32], @indices : PathIndex?) {}
+
+    def copy() -> RegionGroups {
+        count = @paths.size();
+        parents = Buffer[i32].new(count);
+        parents.copy_from(@parents, 0, 0, count);
+        return RegionGroups{@paths, parents, @indices};
+    }
+
+    def visible(index : i32, public : Indexed[String]) -> String? {
+        group = self.root(index);
+        for path in public {
+            slot = self.indices().get(path);
+            if slot is i32 and self.root(slot) == group { return path; }
+        }
+        return nil;
+    }
+
+    def uniform(path : String) -> Bool {
+        first = self.indices().get(path);
+        if first is Nil { return false; }
+        group = self.root(first);
+        prefix = "${path}.";
+        for (i, name) in @paths.enumerate() {
+            if name.starts_with(prefix) and self.root(i) != group { return false; }
+        }
+        return true;
+    }
+
+    def root(i : i32) -> i32 {
+        parents = @parents;
+        while parents.[i] != i {
+            next = parents.[parents.[i]];
+            parents.[i] = next;
+            i = next;
+        }
+        return i;
+    }
+    def subtree(path : String) -> Array[i32] {
+        cache = @subtrees;
+        if cache is Nil { cache = SwissMap[String, Array[i32]]{}; }
+        saved = cache.get(path);
+        if saved is Array[i32] { return saved; }
+        slots = self.select_subtree(path);
+        cache.[path] = slots;
+        @subtrees = cache;
+        return slots;
+    }
+    def select_subtree(path : String) -> Array[i32] {
+        selection = RegionSelection{self, @paths.size()};
+        if path.is_empty() { return selection.slots(); }
+        first = self.indices().get(path);
+        if first is Nil { err.raise("Unknown projected region '${path}'."); }
+        selection.bind(first, 0);
+        prefix = "${path}.";
+        for i in (first + 1)..@paths.size() {
+            if not @paths.get_unchecked(i).starts_with(prefix) { break; }
+            selection.bind(i, i - first);
+        }
+        return selection.slots();
+    }
+    def result_slots(root : String, typ : ValueType, children : Indexed[String]) -> Array[i32] {
+        cache = @results;
+        if cache is Nil { cache = SwissMap[String, TypedSlots]{}; }
+        saved = cache.get(root);
+        if saved is TypedSlots and saved.first() == typ { return saved.second(); }
+        selection = RegionSelection{self, @paths.size()};
+        indices = self.indices();
+        for (i, child) in children.enumerate() {
+            index = indices.get("${root}${child}");
+            if index is i32 { selection.bind(index, i); }
+        }
+        slots = selection.slots();
+        cache.[root] = TypedSlots{typ, slots};
+        @results = cache;
+        return slots;
+    }
+    def invalidate() {
+        @subtrees = nil;
+        @results = nil;
+    }
+    // a == b == c also equates a.x and c.x when the layout has no b.x.
+    def link_children() {
+        fields = SwissMap[String, SlotPairs]{};
+        empty = (name : String) => { [] of Pair[i32, i32]; };
+        indices = self.indices();
+        for (i, path) in @paths.enumerate() {
+            dot = path.last_index_of(".");
+            if dot is Nil { continue; }
+            parent = indices.get(path.slice_bytes(0, dot).to_string());
+            if parent is Nil { continue; }
+            name = path.slice_bytes_from(dot + 1).to_string();
+            children = fields.get_or_insert_with(name, empty);
+            children.append(Pair{parent, i});
+        }
+        changed = true;
+        while changed {
+            changed = false;
+            for children in fields.values() { changed = self.link_field(children) or changed; }
+        }
+    }
+    def link_field(children : SlotPairs) -> Bool {
+        if children.size() <= 1 { return false; }
+        seen = SwissMap[i32, i32]{};
+        changed = false;
+        for (parent, child) in children {
+            key = self.root(parent);
+            previous = seen.get_or_insert(key, child);
+            root = self.root(child);
+            other = self.root(previous);
+            if root == other { continue; }
+            self.invalidate();
+            @parents.[root] = other;
+            changed = true;
+        }
+        return changed;
+    }
+    def join(left : String, right : String) {
+        self.invalidate();
+        indices = self.indices();
+        direct = indices.get(left);
+        target = indices.get(right);
+        while direct is i32 and target is i32 {
+            if direct == @paths.size() or @paths.get_unchecked(direct) != left { break; }
+            @parents.[self.root(direct)] = self.root(target);
+            direct = direct + 1;
+        }
+        prefix = "${left}.";
+        start = indices.get(prefix);
+        if start is Nil { return; }
+        for i in start..@paths.size() {
+            path = @paths.get_unchecked(i);
+            if not path.starts_with(prefix) { break; }
+            suffix = path.slice_bytes_from(left.byte_length());
+            child = indices.get("${right}${suffix}");
+            if child is i32 { @parents.[self.root(i)] = self.root(child); }
+        }
+    }
+    def indices() -> PathIndex {
+        saved = @indices;
+        if saved is PathIndex { return saved; }
+        indices = PathIndex{@paths};
+        @indices = indices;
+        return indices;
+    }
+    def include(views : Map[String, ClassScope], prefix : String) {
+        for view in views.values() { self.read(view.module(), view.node().children().[7], prefix); }
+    }
+    def read(module : Declarations, node : Syntax, prefix : String) {
+        if node is not Tree { return; }
+        if node.label() == "equality" {
+            parts = node.children();
+            left = "${prefix}${slot_path(module, parts.[0])}";
+            self.chain(module, left, parts.[1], prefix);
+            return;
+        }
+        if node.label() == "all_alias" {
+            self.merge([prefix]);
+            return;
+        }
+        if node.label() == "alias_group" {
+            group = module.tree(node.children().[1], "region_group").children().[1];
+            self.merge(group_paths(module, group, prefix));
+            return;
+        }
+        for child in node.children() { self.read(module, child, prefix); }
+    }
+    def merge(roots : Array[String]) {
+        self.invalidate();
+        first : i32? = nil;
+        for (i, path) in @paths.enumerate() {
+            if not within_group(path, roots) { continue; }
+            if first is Nil { first = i; }
+            @parents.[self.root(i)] = self.root(first);
+        }
+    }
+    def chain(module : Declarations, left : String, node : Syntax, prefix : String) {
+        while node is Tree {
+            parts = node.children();
+            self.join(left, "${prefix}${slot_path(module, parts.[-1])}");
+            if node.label() == "equal_path" { return; }
+            node = module.tree(node, "more_equal_paths").children().[0];
+        }
+    }
+}
+
+def group_paths(module : Declarations, group : Syntax, prefix : String) -> Array[String] {
+    paths = module.comma_list(group, "region_path_list", "more_region_paths");
+    roots = Array[String]{paths.size()};
+    for path in paths { roots.append("${prefix}${slot_path(module, path)}"); }
+    return roots;
+}
+
+def within_group(path : String, roots : Array[String]) -> Bool {
+    for root in roots { if path == root or path.starts_with("${root}.") { return true; } }
+    return false;
+}
+
+// Exact root equalities also apply to corresponding fields present on both sides.
+def joined_regions(paths : Indexed[String], rules : RegionRules) -> RegionGroups {
+    names = SwissSet[String]{};
+    for path in paths { names.insert(region_name(path)); }
+    for rule in rules {
+        names.insert(region_name(rule.left()));
+        names.insert(region_name(rule.right()));
+    }
+    ordered = names into Array;
+    ordered.sort();
+    groups = RegionGroups{ordered};
+    for rule in rules {
+        left = region_name(rule.left());
+        right = region_name(rule.right());
+        if rule is Equality { groups.join(left, right); }
+        if rule is SharedStorage { groups.merge([left, right]); }
+    }
+    return groups;
+}
+
+def region_name(path : String) -> String {
+    if path.starts_with("@") { return "self.${path.remove_prefix("@")}"; }
+    if path.starts_with("$") { return "self.${path}"; }
+    return path;
+}
+
+def slot_path(module : Declarations, node : Syntax) -> String {
+    return region_path(module, node).replace(".@", ".");
+}
+
+def region_groups(views : Map[String, ClassScope], paths : Indexed[String]) -> RegionGroups {
+    groups = RegionGroups{paths};
+    groups.include(views, "");
+    return groups;
+}
+
+class StorageGroups {
+    @groups : RegionGroups
+    @owners : Array[String]
+    @sources : Array[StoredRegion?]
+    @preferred : Array[i32]?
+    getters @groups, @owners, @sources
+
+    def init(@groups : RegionGroups, @owners : Array[String], @sources : Array[StoredRegion?]) {}
+
+    // Among equal named regions, prefer the accessor reached through the fewest fields.
+    def preferred() -> Array[i32] {
+        saved = @preferred;
+        if saved is Array[i32] { return saved; }
+        groups = @groups.copy();
+        groups.link_children();
+        picks = Array[i32]{@sources.size()};
+        for i in 0..@sources.size() { picks.append(-1); }
+        for i in 0..@sources.size() {
+            field = @sources.get_unchecked(i);
+            if field is not StoredRegion or field.region() is Nil or field.guarded() { continue; }
+            root = groups.root(i);
+            old = picks.[root];
+            prior : StoredRegion? = nil;
+            if old >= 0 { prior = @sources.get_unchecked(old); }
+            if prior is StoredRegion and prior.steps().size() <= field.steps().size() { continue; }
+            picks.[root] = i;
+        }
+        slots = Array[i32]{@sources.size()};
+        for i in 0..@sources.size() { slots.append(picks.[groups.root(i)]); }
+        @preferred = slots;
+        return slots;
+    }
+
+    def backing(i : i32) -> StoredRegion? {
+        direct = @sources.get_unchecked(i);
+        if direct is StoredRegion { return direct; }
+        group = @groups.root(i);
+        for j in 0..@sources.size() {
+            if @groups.root(j) != group { continue; }
+            candidate = @sources.get_unchecked(j);
+            if candidate is StoredRegion { return candidate; }
+        }
+        return nil;
+    }
+
+}
+
+// A projected subtree can also be named by a field elsewhere in the layout.
+class RegionSelection {
+    @groups : RegionGroups
+    @slots : Array[i32]
+    @shared : Map[i32, i32]
+
+    def init(@groups : RegionGroups, count : i32) {
+        @slots = Array{count};
+        for i in 0..count { @slots.append(-1); }
+        @shared = SwissMap{};
+    }
+    def bind(index : i32, slot : i32) {
+        @slots.[index] = slot;
+        @shared.[@groups.root(index)] = slot;
+    }
+    def slots() -> Array[i32] {
+        if @shared.is_empty() { return @slots; }
+        for (i, slot) in @slots.enumerate() {
+            if slot >= 0 { continue; }
+            other = @shared.get(@groups.root(i));
+            if other is i32 { @slots.[i] = other; }
+        }
+        return @slots;
+    }
+}

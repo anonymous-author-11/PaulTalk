@@ -1,0 +1,268 @@
+import emission, machine, project.request, project.link_inputs, swiss.swiss_set, file_system;
+import backend.dispatch;
+
+class DebugOutput extends ModuleOutput {
+    @runtime : DebugRuntime
+    @combined : bool
+
+    def init(@options : LoweringOptions, @runtime : DebugRuntime, @combined : bool) {
+        @triple = @runtime.target().triple();
+    } ~> { @triple == @runtime.target.triple }
+
+    def extension() -> String {
+        if @combined { return ".bc"; }
+        return ".o";
+    }
+
+    def open() -> ModuleWriter { return NativeWriter{@runtime, false, @combined}; }
+    def share_calls() -> bool { return @runtime.target().architecture() == "x86_64"; }
+
+    def arguments() -> Array[String] {
+        sdk = @runtime.tools().home();
+        layout = @runtime.target().layout();
+        args = [sdk.to_string(), layout, @runtime.prepare().to_string()];
+        if @combined { args.append("--object"); }
+        return args;
+    }
+    def prepare(inputs : LinkInputs, work : Path, jobs : i32) {
+        if self.share_calls() { self.dispatch(inputs, work, jobs); }
+        if @combined { inputs.include(@runtime.prepare() / "runtime.bc"); }
+    }
+    def dispatch(inputs : LinkInputs, work : Path, jobs : i32) {
+        pending = DispatchBatch.pending(inputs, self.extension());
+        if pending.size() == 0 { return; }
+        count = Math.min(jobs, pending.size());
+        if count == 1 {
+            self.compile(pending, work);
+            return;
+        }
+        commands = Array[Command]{count};
+        for i in 0..count {
+            file = work / "dispatch-${i}";
+            pending.save(file, i, count);
+            program = Command{Process.current_executable().to_string()};
+            program.arg("--dispatch").arg(file).arg(@options.directory()).arg(@triple);
+            program.args(self.arguments());
+            if @options.heap() { program.arg("--heap"); }
+            commands.append(program);
+        }
+        run_commands(commands);
+    }
+    def compile(batch : DispatchBatch, work : Path) {
+        writer = NativeWriter{@runtime, true, @combined};
+        taking backend = Backend{@options, writer} { batch.compile(backend, work); }
+    }
+    def link(inputs : LinkInputs, request : BuildRequest, work : Path) {
+        files = Array[String]{inputs.files().size() + 1};
+        files.append((@runtime.prepare() / "runtime.o").to_string());
+        for input in inputs.files() { files.append(input.to_string()); }
+        response = work / "objects.rsp";
+        write_arguments(response, files);
+        (target, tools) = (@runtime.target(), @runtime.tools());
+        command = target.linker(tools, "@${response}", request.output(), request.allocator());
+        command.args(request.libraries()).status().check();
+    }
+}
+
+// Delay runtime compilation until a checked module needs code. The driver
+// publishes the wrappers and frame definitions before workers can open them.
+class DebugRuntime {
+    @tools : Toolchain
+    @target : Target
+    @directory : Path
+    @files : Array[Path]?
+    getters @tools, @target
+
+    def init(@tools : Toolchain, @target : Target, @directory : Path, @files : Array[Path]?)
+
+    def prepare() -> Path {
+        files = @files;
+        if files is Array[Path] {
+            self.build(files);
+            @files = nil;
+        }
+        return @directory;
+    }
+    def build(files : Array[Path]) {
+        FileSystem.create_dirs(@directory);
+        runtime = @directory / "runtime.o";
+        if FileSystem.exists(runtime) and self.has_helpers() { return; }
+        taking work = TempDir{@directory}, ctx = LLVMContext{} {
+            self.frames(ctx, work.path());
+            self.runtime(ctx, files, work.path());
+        }
+    }
+    def has_helpers() -> bool {
+        if not FileSystem.exists(@directory / "wrappers.bc") { return false; }
+        if not FileSystem.exists(@directory / "frames.bc") { return false; }
+        if not FileSystem.exists(@directory / "runtime.bc") { return false; }
+        return FileSystem.exists(@directory / "frames");
+    } ~> { all_alias(@directory) }
+    def frames(ctx : LLVMContext, work : Path) {
+        module = work / "runtime-functions.bc";
+        source = @tools.runtime() / "coro_runtime.ll";
+        taking program = ctx.open(source) {
+            self.inline(program);
+            program.save(module);
+            names = FrameRoutines.discover(program);
+            file = work / "frames.bc";
+            self.extract(module, names, file);
+            FileSystem.publish_if_absent(file, @directory / "frames.bc");
+            list = work / "frames";
+            FileSystem.write(list, "\0".join(names));
+            FileSystem.publish_if_absent(list, @directory / "frames");
+        }
+    }
+    def inline(program : LLVMModule) {
+        program.run("always-inline,function(sroa,early-cse,simplifycfg),globaldce");
+    }
+    def runtime(ctx : LLVMContext, files : Array[Path], work : Path) {
+        header = work / "target.ll";
+        FileSystem.write(header, @target.runtime_header());
+        taking program = ctx.open(header), writer = ObjectWriter{@tools, @target, 1} {
+            for file in files { self.include(ctx.open(file), program); }
+            writer.prepare(program);
+            self.inline(program);
+            self.wrappers(ctx, program, work);
+            program.run("default<O1>");
+            ptalkHoistAllocas(program.handle());
+            source = work / "runtime.bc";
+            program.save(source);
+            FileSystem.publish_if_absent(source, @directory / "runtime.bc");
+            file = work / "runtime.o";
+            writer.write_part(program, file);
+            FileSystem.publish_if_absent(file, @directory / "runtime.o");
+        }
+    }
+    def include(source : LLVMModule, program : LLVMModule) {
+        source.export_layout();
+        source.merge_into(program);
+    }
+    def extract(source : Path, names : Array[String], output : Path) {
+        args = [source.to_string()];
+        for name in names { args.append("--func=${name}"); }
+        @tools.run("llvm-extract", args.extend(["-o", output.to_string()]));
+    }
+    // Expand frame operations inside the shared helpers and when producing
+    // one combined object. Separate user objects call the runtime directly.
+    def wrappers(ctx : LLVMContext, runtime : LLVMModule, work : Path) {
+        path = work / "inline.bc";
+        runtime.save(path);
+        fields = work / "regions.bc";
+        names = ["RegionOf", "RegionId", "InputRegionGroup", "InputRegionCell"];
+        names.extend(["InitRegionCell", "EnterRegionFrame", "RestoreOutputRegionFrame"]);
+        self.extract(path, names, fields);
+        source = @tools.runtime() / "wrappers.ll";
+        taking wrap = ctx.open(source), regions = ctx.open(fields) {
+            wrap.target(@target.triple(), @target.layout());
+            regions.merge_into(wrap);
+            for name in names { LLVMSetLinkage(wrap.function(name), 1); }
+            output = work / "wrappers.bc";
+            wrap.save(output);
+            FileSystem.publish_if_absent(output, @directory / "wrappers.bc");
+        }
+    }
+}
+
+// Translate directly into the context that holds the runtime declarations.
+// Each worker owns the target machine and these definitions for its whole batch.
+class NativeWriter extends ModuleWriter {
+    @llvm : LLVMContext
+    @writer : ObjectWriter
+    @wrappers : LLVMModule
+    @definitions : LLVMModule
+    @frames : FrameRoutines
+    @shared : bool
+    @combined : bool
+
+    def init(runtime : DebugRuntime, @shared : bool, @combined : bool) {
+        directory = runtime.prepare();
+        @llvm = LLVMContext{};
+        level = 0;
+        if @shared { level = 1; }
+        @writer = ObjectWriter{runtime.tools(), runtime.target(), level};
+        @wrappers = @llvm.open(directory / "wrappers.bc");
+        text = FileSystem.read_text(directory / "frames");
+        names = text.split("\0").map((n : TextView) => { n.to_string(); }) into Array;
+        @definitions = @llvm.open(directory / "frames.bc");
+        @writer.prepare(@wrappers);
+        @writer.prepare(@definitions);
+        @frames = FrameRoutines{names, @definitions};
+    } ~> all_alias
+    def release() {
+        @definitions.release();
+        @wrappers.release();
+        @writer.release();
+        @llvm.release();
+    }
+    def write(unit : MLIRModule, output : Path) {
+        taking module = @llvm.translate(unit) {
+            @writer.prepare(module);
+            module.merge(@wrappers);
+            @frames.include(module);
+            self.reduce(module);
+            ptalkHoistAllocas(module.handle());
+            if @combined { module.save(output); }
+            else { @writer.write_part(module, output); }
+        }
+    }
+    def reduce(module : LLVMModule) {
+        if @shared {
+            module.run("default<O1>");
+            return;
+        }
+        if not @combined { module.runtime_layout(); }
+        passes = "sroa,early-cse,simplifycfg,instcombine<max-iterations=2;no-verify-fixpoint>";
+        module.run("always-inline,function(${passes}),globaldce");
+    }
+}
+
+// Stack operations must run in the frame that can be resumed. In particular,
+// unwind.init makes that frame save even the registers only its caller uses.
+class FrameRoutines {
+    @names : Array[String]
+    @bitcode : LLVMModule
+
+    def init(@names : Array[String], @bitcode : LLVMModule) {
+        for name in @names { LLVMSetLinkage(@bitcode.function(name), 1); }
+    }
+    def include(program : LLVMModule) {
+        for name in @names {
+            fn = program.function(name);
+            if fn == 0 or LLVMGetFirstUse(fn) == 0 { continue; }
+            program.merge(@bitcode);
+            return;
+        }
+    }
+    def Self.discover(module : LLVMModule) -> Array[String] {
+        names = SwissSet[String]{};
+        primitives = ["llvm.eh.sjlj.setjmp", "llvm.localaddress", "llvm.addressofreturnaddress.p0",
+            "llvm.stacksave.p0", "llvm.eh.unwind.init"];
+        for name in primitives {
+            fn = module.function(name);
+            if fn == 0 { continue; }
+            collect_frame_users(fn, names);
+        }
+        sorted = names into Array;
+        return sorted.sort();
+    }
+}
+
+def collect_frame_users(fn : i64, names : Set[String]) {
+    use = LLVMGetFirstUse(fn);
+    while use != 0 {
+        collect_frame_user(LLVMGetUser(use), names);
+        use = LLVMGetNextUse(use);
+    }
+}
+
+def collect_frame_user(user : i64, names : Set[String]) {
+    if LLVMIsACallInst(user) == 0 { return; }
+    owner = LLVMGetBasicBlockParent(LLVMGetInstructionParent(user));
+    if LLVMGetLinkage(owner) != 0 { return; }
+    inline = LLVMGetEnumAttributeKindForName("alwaysinline".c_string(), 12);
+    if LLVMGetEnumAttributeAtIndex(owner, -1, inline) == 0 { return; }
+    length = Buffer[i64]{1};
+    name = LLVMGetValueName2(owner, length);
+    names.insert(String.from_bytes(Span{name, length.[0] as i32}));
+}

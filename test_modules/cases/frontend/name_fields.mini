@@ -1,0 +1,6 @@
+import names, name_checks;
+
+def edit_name(names : Names) {
+    add_suffix(names.name());
+    display(names.symbol());
+}

@@ -1,0 +1,48 @@
+import array;
+
+class Position {
+    @line : i32
+    getter @line
+
+    def init(@line : i32)
+
+}
+
+class Document {
+    @text : Array[String]
+    regions { all_alias(@text) }
+    getter @text
+
+    def init(@text : Array[String])
+
+    def append(value : String, position : Position) {
+        if position.line() == 1 { @text.append(value); }
+    }
+}
+
+class Author {
+    @out : Document
+    regions { all_alias(@out) }
+
+    def init(@out : Document)
+
+    def write() {
+        @out.append("hello", Position{1});
+    }
+}
+
+class Editor {
+    @document : Document
+    regions { all_alias(@document) }
+
+    def init(@document : Document)
+
+    def fill() {
+        Author{@document}.write();
+    }
+}
+
+document = Document{[] of String};
+editor = Editor{document};
+editor.fill();
+print(document.text().[0]);

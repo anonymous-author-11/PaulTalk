@@ -1,0 +1,45 @@
+import reexports;
+
+// A frame holds the next edge to examine and the end of that file's imports.
+class ImportCursor extends Iterator[i32] {
+    @first : Buffer[i32]
+    @links : Buffer[i32]
+    @frames : Buffer[i32]
+    @depth : i32
+    @key : i32
+
+    def init(graph : Reexports, @frames : Buffer[i32]) {
+        (@first, @links) = (graph.first(), graph.links());
+        (@depth, @key) = (0, 0);
+    } ~> { @first == graph.first, @links == graph.links }
+    def reset(file : i32, key : i32, exported : Bool) {
+        (@depth, @key) = (2, key);
+        start = @first.[file];
+        @frames.[0] = start + 2;
+        @frames.[1] = @first.[file + 1];
+        if exported { @frames.[0] = start; }
+        if exported { @frames.[1] = start + 2; }
+    }
+    def descend(file : i32) {
+        (start, end) = (@first.[file] + 2, @first.[file + 1]);
+        if start == end { return; }
+        @frames.[@depth] = start;
+        @frames.[@depth + 1] = end;
+        @depth = @depth + 2;
+    }
+    def next() -> i32? {
+        frames = @frames;
+        while @depth > 0 {
+            while @depth > 0 and frames.[@depth - 2] == frames.[@depth - 1] { @depth = @depth - 2; }
+            if @depth == 0 { break; }
+            pos = frames.[@depth - 2];
+            frames.[@depth - 2] = pos + 2;
+            filter = @links.[pos + 1];
+            if filter >= 0 and filter != @key { continue; }
+            file = @links.[pos];
+            if file >= 0 { return file; }
+            if @depth == 2 { return -1 - file; }
+        }
+        return nil;
+    }
+}

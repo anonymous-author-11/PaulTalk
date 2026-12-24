@@ -1,0 +1,5 @@
+import std;
+
+line = "first=${1}";
+line = line.extend(" second=${2}");
+IO.print(line);

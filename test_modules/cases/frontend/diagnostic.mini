@@ -1,0 +1,11 @@
+import lr.parser;
+
+class Diagnostic {
+    @source : Source
+
+    def init(@source : Source) {}
+
+    def fail(node : Syntax, message : String) {
+        err.raise(@source.error(node.start(), node.end(), message));
+    } ~> no_alias
+}

@@ -1,0 +1,25 @@
+import classes.layout.names;
+import swiss;
+import io;
+
+def check_order(names : FrameNames, selected : Set[i32]) {
+    reference = Array[String]{selected.size()};
+    for id in selected { reference.append(names.name(id)); }
+    if names.ordered(selected) != reference.sort() { err.raise("Region slot order changed."); }
+}
+
+names = FrameNames{};
+selected = SwissSet[i32]{};
+field = names.child(0, "@x");
+property = names.child(0, "x");
+selected.insert([0, field, property, names.child(0, "x0"), names.child(0, "α")]);
+selected.insert(names.child(field, "@child"));
+selected.insert(names.child(property, "@child"));
+check_order(names, selected);
+for i in 0..160 { selected.insert(names.child(0, "prefix_${i}")); }
+check_order(names, selected);
+selected.clear();
+selected.insert(names.follow(0, ".@x.@child"));
+selected.insert(names.follow(0, ".x.@child"));
+check_order(names, selected);
+IO.print("ordered");

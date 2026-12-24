@@ -12,12 +12,12 @@ def table_two() -> String { return "SwissTableV5"; }
 
 extern def clock() -> i64
 
-def pass_label(passed : Bool) -> String {
+def pass_label(passed : bool) -> String {
     if passed { return "PASS"; }
     return "FAIL";
 }
 
-def print_result(case_name : String, order : String, name : String, n : i32, ms : i64, ok : Bool) {
+def print_result(case_name : String, order : String, name : String, n : i32, ms : i64, ok : bool) {
     IO.print("RESULT|${case_name}|${order}|${name}|${n}|${ms}|${pass_label(ok)}");
 }
 

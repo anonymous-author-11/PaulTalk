@@ -1,0 +1,6 @@
+def fail() { err.raise("stop"); }
+
+def f(ok : bool) -> i32 {
+    if ok { return 1; }
+    fail();
+}

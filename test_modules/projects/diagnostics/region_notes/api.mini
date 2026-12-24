@@ -1,0 +1,14 @@
+class Item {}
+class Base {
+    $item : Region
+
+    def inspect() -> i32 { return 1; } ~> all_alias
+
+}
+class Box extends Base {
+    @item : Item
+    regions { $item == @item }
+
+    def init(@item : Item) {}
+
+}

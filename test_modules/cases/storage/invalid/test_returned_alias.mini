@@ -1,0 +1,15 @@
+class Item {}
+
+class Entry {
+    @source : Item
+    @copy : Item
+
+    def init(@source : Item, @copy : Item) {}
+
+}
+
+def identity(item : Item) -> Item { return item; } ~> { ret == item }
+
+def snapshot(source : Item, item : Item) -> Entry {
+    return Entry{source, identity(item)};
+} ~> { ret.source == source }

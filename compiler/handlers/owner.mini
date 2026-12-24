@@ -1,0 +1,222 @@
+import frames.results.stored;
+
+class EnclosingRegion extends RegionSource {
+    @storage : Destination
+
+    def init(@storage : Destination) {}
+    def handle(code : Emitter, object : i32) -> i32 { return @storage.region(code); }
+
+}
+
+class ParentRegion extends RegionSource {
+    @channel : String
+
+    def init(@channel : String) {}
+    def handle(code : Emitter, object : i32) -> i32 { return capture_region(code, @channel); }
+
+}
+
+// A captured continuation has storage of its own. An explicit equality
+// with a handler field gives its allocation destination even before capture.
+class CaptureOwner {
+    @found : bool
+    @unknown : bool
+    @path : String?
+    @held : bool
+    @resolved : Methods
+    @implicit : Methods
+    @channel : String?
+    @parent : bool
+    @view : Selectors?
+    getters @parent, @unknown, @found
+    setters @channel, @view
+
+    def init() {
+        @found = false;
+        @unknown = false;
+        @held = false;
+        @parent = false;
+        @resolved = [];
+        @implicit = [];
+    }
+
+    def retains() -> bool { return @held or @unknown or @parent or @path is String; }
+
+    def method(view : ClassScope, method : MethodDecl) {
+        if method.is_static() or method.name(view) == "init" { return; }
+        params = view.parameter_nodes(method.params(), true);
+        if params.is_empty() { return; }
+        visible = @view;
+        if visible is Selectors and not visible.has(method.name(view), params.size()) { return; }
+        arg = params.[-1];
+        part = view.tree(view.inner(arg), "parameter").children();
+        if not continuation_parameter(view, method, part.[2]) { return; }
+        @found = true;
+        signature = view.method_signature(view.module().module(), view.typ().name(), method.node());
+        if self.resolved(signature) { return; }
+        method = complete_method(view, method);
+        contract = method.contract();
+        if contract is not Tree { err.raise("Missing method contract."); }
+        term = contract.children().[0];
+        if term is Tree and term.label() == "contract" { @resolved.append(signature); }
+        if is_independent(term) { return; }
+        if term is Tree and term.label() == "no_contract" {
+            @implicit.append(signature);
+            return;
+        }
+        if term is not Tree or term.label() != "contract" {
+            @unknown = true;
+            return;
+        }
+        rule = term.children().[1];
+        if rule is not Tree or rule.label() != "contract_relations" {
+            @unknown = true;
+            return;
+        }
+        tail = view.name(part.[0]);
+        channel = @channel;
+        parent = false;
+        if channel is String {
+            parent = handler_index(effective_handlers(signature.handlers()), channel) is i32;
+            for p in signature.params() { if p.name() == channel { parent = false; } }
+        }
+        for edge in region_relations(view, rule.children().[1]) {
+            self.relation(edge, tail, parent);
+        }
+    }
+    def relation(edge : RegionRelation, tail : String, parent : bool) {
+        path = edge.left();
+        if edge.right() != tail {
+            if edge.left() != tail or edge is Retention { return; }
+            path = edge.right();
+        }
+        if path == tail { return; }
+        channel = @channel;
+        if parent and channel is String and path == channel and edge is Retention {
+            @parent = true;
+            return;
+        }
+        if path == "self" and edge is Retention {
+            // A continuation in a receiver field already satisfies self holds next.
+            @held = true;
+            return;
+        }
+        if path != "self" and not path.starts_with("@") and not path.starts_with("$") {
+            @unknown = true;
+            return;
+        }
+        if path == "self" { path = ""; }
+        path = path.remove_prefix("@").to_string();
+        self.owner_path(path);
+    }
+    def resolved(sig : Signature) -> bool {
+        for seen in @resolved {
+            if seen.name() != sig.name() { continue; }
+            if seen.params().corresponds(sig.params(), same_type) { return true; }
+        }
+        return false;
+    }
+    def owner_path(path : String) {
+        old = @path;
+        if old is String and old != path { @unknown = true; }
+        @path = path;
+    }
+    def resumable(m : ModuleReader, typ : NamedType) -> bool {
+        order = m.selectors(typ).order(typ.symbol());
+        views = m.specialization(typ).views();
+        for symbol in order { self.methods(views.[symbol]); }
+        for sig in @implicit {
+            if self.resolved(sig) { continue; }
+            if sig.params().size() == 1 { self.owner_path(""); }
+            else { @unknown = true; }
+        }
+        return @found;
+    }
+    def storage(m : ModuleReader, typ : NamedType) -> RegionSource {
+        channel = @channel;
+        if @parent and not @unknown and not @held and @path is Nil and channel is String {
+            return ParentRegion{channel};
+        }
+        if @parent { err.raise("The continuation has separate parent and receiver owners."); }
+        if @unknown { err.raise("No common continuation region for handler '${typ.name()}'."); }
+        return stored_region(m, typ, self.path());
+    }
+    def path() -> String {
+        path = @path;
+        if path is String { return path; }
+        return "";
+    }
+    def methods(view : ClassScope) {
+        node = view.node().children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            current = node;
+            node = node.children().[0];
+            if current.label() == "method" { self.method(view, MethodDecl{current}); }
+        }
+    }
+}
+
+def continuation_parameter(view : ClassScope, method : MethodDecl, node : Syntax) -> bool {
+    root = view.inner(node);
+    if root is Tree and root.label() == "nullable" { root = view.inner(root.children().[0]); }
+    if root is Tree and root.label() == "generic_type" {
+        return view.name(root.children().[0]) == "Coro";
+    }
+    if root is not Token { return false; }
+    if root.text() == "Coro" { return true; }
+    types = method.node().children().[4];
+    if types is Tree and types.label() == "method_types" {
+        names = view.comma_list(types.children().[1], "identifier_list", "more_identifiers");
+        for item in names { if view.name(item) == root.text() { return false; } }
+    }
+    actual = view.value_type(root);
+    if actual is NullableType { actual = actual.element(); }
+    return actual is CoroType;
+}
+
+def capture_permissions(scope : ModuleReader, fn : Signature, rules : RegionRules) {
+    uses_cont = false;
+    for rule in rules { uses_cont = uses_cont or rule.involves("cont"); }
+    if not uses_cont { return; }
+    for effect in effective_handlers(fn.handlers()) {
+        typ = effect.typ();
+        if typ is not NamedType { continue; }
+        view = scope.specialization(typ).views().[typ.symbol()];
+        node = view.node().children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            member = node;
+            node = node.children().[0];
+            if member.label() != "method" { continue; }
+            capture_method(view, MethodDecl{member}, effect.name(), rules);
+        }
+    }
+}
+
+def capture_method(view : ClassScope, decl : MethodDecl, handler : String, rules : RegionRules) {
+    if decl.is_static() or decl.name(view) == "init" { return; }
+    params = view.parameter_nodes(decl.params(), true);
+    if params.is_empty() { return; }
+    tail = view.tree(view.inner(params.[-1]), "parameter").children();
+    if not continuation_parameter(view, decl, tail.[2]) { return; }
+    rules.append(Retention{"cont", handler});
+    clause = complete_method(view, decl).contract();
+    term = contract_term(view, clause);
+    if term is not Tree or term.label() != "contract" { return; }
+    relation = term.children().[1];
+    if relation is not Tree or relation.label() != "contract_relations" { return; }
+    continuation = view.name(tail.[0]);
+    for edge in region_relations(view, relation.children().[1]) {
+        left = capture_path(edge.left(), handler, continuation);
+        right = capture_path(edge.right(), handler, continuation);
+        if left is Nil or right is Nil { continue; }
+        rules.append(edge.with_paths(left, right));
+    }
+}
+
+def capture_path(path : String, handler : String, continuation : String) -> String? {
+    if path == continuation { return "cont"; }
+    if path == "self" { return handler; }
+    if path.starts_with("@") { return "${handler}.${path.remove_prefix("@")}"; }
+    if path.starts_with("$") { return "${handler}.${path}"; }
+    return nil;
+}

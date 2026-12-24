@@ -1,0 +1,939 @@
+import routines.body;
+import literals.numbers;
+import literals.vector;
+import ir.buffer.NullBuffer;
+import calls.method;
+import calls.printing;
+import calls.callback;
+import strings.value;
+import frames.results.stored;
+import frames.inputs.fields;
+import handlers.job.NewJob;
+import syntax.escapes;
+
+class ExpressionReader extends BodyReader {
+
+    abstract def range_value(node : Tree, dest : Destination) -> Expr
+
+    abstract def invoke(rec : Expr, target : Tree, args : Syntax, expected : ValueType?) -> Expr
+    abstract def class_call(member : Tree, nodes : Syntax) -> Result
+    abstract def operation(node : Tree) -> Expr
+    abstract def infer_literal(node : Tree) -> Expr
+    abstract def convert_to(at : Syntax, arg : Expr, head : NamedType, dest : Destination?) -> Expr
+    abstract def text_literal(at : Syntax, typ : NamedType, data : StringContents) -> StringLiteral
+    abstract def character_literal(token : Token) -> Result
+    abstract def argument(node : Syntax, pending : Expr, formal : ValueType) -> Argument
+
+    def expression(node : Syntax) -> Expr {
+        expr = self.inner(node);
+        if expr is Token { return self.leaf(expr); }
+        if expr is Tree {
+            if expr.label() == "function_literal" { return self.infer_literal(expr); }
+            if expr.label() == "tuple_literal" { return self.tuple_literal(expr); }
+            if expr.label() == "parenthesized" { return self.expression(expr.children().[1]); }
+            if expr.label() == "call" { return self.call(expr, nil); }
+            return self.operation(expr);
+        }
+        self.fail(node, "Unsupported scalar expression.");
+    }
+
+    def call(node : Tree, expected : ValueType?) -> Expr {
+        parts = node.children();
+        target = self.inner(parts.[0]);
+        if target is Token and target.text() == "blsr" { return self.clear_bit(node); }
+        if target is Token and target.text() == "cttz" {
+            args = self.argument_nodes(parts.[2]);
+            if args.size() != 1 { self.fail(node, "cttz expects one argument."); }
+            value = self.expression(args.[0]);
+            typ = value.typ();
+            bits = typ.width();
+            if typ is TupleType { bits = typ.bit_vector_width(); }
+            invalid = bits <= 0 or typ is FloatType;
+            if invalid { self.fail(node, "cttz expects an integer or bit vector."); }
+            return TrailingZeros{value, bits};
+        }
+        if target is Token and target.text() == "print" {
+            values = self.argument_nodes(parts.[2]);
+            if values.size() != 1 { self.fail(node, "print expects one argument."); }
+            return print_value(@module, values.[0], self.expression(values.[0]));
+        }
+        if target is Tree and target.label() == "member" {
+            head = self.inner(target.children().[0]);
+            intrinsic = head is Token and head.text() == "Intrinsic";
+            if intrinsic { return float_intrinsic(self, target, parts.[2]); }
+            limit = integer_limit(self, target, parts.[2]);
+            if limit is Expr { return limit; }
+        }
+        if target is Tree and self.class_member(target) {
+            call = self.class_call(target, parts.[2]);
+            result = call.typ();
+            placed = result is BufferType or result is CoroutineType or reference_result(result);
+            if placed { return self.place(node, call); }
+            return call;
+        }
+        if target is Tree and target.label() == "member" and self.qualifier(target) is Nil {
+            object = self.receiver(target.children().[0]);
+            native = object is Expr and object.typ() is NativeFunction;
+            if object is Expr and native { return native_call(self, object, target, parts.[2]); }
+            callback = object is Expr and object.typ() is FunctionType;
+            if object is Expr and callback { return self.callback_call(object, target, parts.[2]); }
+            if object is Expr { return self.invoke(object, target, parts.[2], expected); }
+        }
+        call = self.direct_call(node, @temporary);
+        if call.typ() is BufferType {
+            callee = self.resolve(parts.[0]);
+            if callee.allocates_buffer() { return self.place(node, call); }
+        }
+        if reference_result(call.typ()) {
+            return self.place(node, call);
+        }
+        return call;
+    }
+
+    def call(node : Syntax, fn : Signature, args : Nodes, dest : Destination?) -> DirectCall {
+        calls = self.calls();
+        if fn is AliasFreeFunction and calls is ResolvedCalls { calls.independent(node); }
+        if not fn.supports_result() { self.fail(node, "No output frame for this result."); }
+        binding = fn.result_binding();
+        field = binding is Projection and binding.source().is_empty();
+        forwarded = field and @returns.fields() is not Nil;
+        private = @temporary is TrackedRegion;
+        if field and (private or @temporary is ResultRoot) { forwarded = true; }
+        if fn is EffectFunction {
+            escaping = @isolated and not self.is_entry() and not scalar_result(@signature.result());
+            check = fn is not JobFactory or escaping;
+            local = dest is Nil and fn.allocates_buffer();
+            local = local and scalar_result(@signature.result());
+            if local { dest = self.private_storage(); }
+            check = check and not self.local_buffer(fn, args, dest);
+            if check { self.check_effects(node, fn, args); }
+            forwarded = true;
+        }
+        if args.size() != fn.params().size() { self.fail(node, "Wrong number of arguments."); }
+        borrowed = fn.borrowed_input();
+        if @isolated and borrowed is i32 and @signature.result() is BufferType {
+            backing = self.inner(args.[borrowed]);
+            null = backing is Token and backing.text() == "nil";
+            if not null { self.fail(node, "Borrowed buffer result."); }
+        }
+        values = Array[Expr]{args.size()};
+        for (i, arg) in args.enumerate() {
+            typ = fn.params().[i].typ();
+            value = self.function_input(arg, typ);
+            nullable = fn.accepts_null_buffer() and value is NilLiteral;
+            if nullable and typ is BufferType { value = NullBuffer{typ}; }
+            value = self.convert(arg, value, typ);
+            adjust = value.typ() != typ;
+            if typ is NamedType and adjust { value = ObjectView{value, typ}; }
+            values.append(value);
+        }
+        if fn is JobFactory { self.check_factory(node, fn.captures(), values); }
+        call = DirectCall{fn, values};
+        if binding is Projection { call = self.bound_call(node, fn, values, binding); }
+        if not forwarded and field and dest is CallerResult {
+            forwarded = self.forwarded_record(PlacedResult{call, dest});
+        }
+        if @isolated and not forwarded and not fn.independent_inputs() {
+            local = private and scalar_result(fn.result());
+            safe = local and private_arguments(values);
+            safe = safe or self.shared_inputs(fn.params(), values, dest);
+            if not safe and dest is TrackedRegion { safe = self.local_call(values, dest); }
+            if not safe { self.fail(node, "Cannot establish no_alias for this function call."); }
+        }
+        if borrowed is i32 and self.input_supplies_result(fn.result()) {
+            call = InputCall{fn, values};
+        }
+        // A native scalar result is returned in a register. The external
+        // function has no PaulTalk result table to populate.
+        if fn is ExternalFunction and scalar_result(fn.result()) { call = InputCall{fn, values}; }
+        for (i, value) in values.enumerate() {
+            table = self.argument_table(value, fn.params().[i].typ());
+            if table is InputCells { call.supply(i, table); }
+        }
+        return call;
+    }
+
+    def applied(site : Syntax, rec : Expr, name : String, args : Array[Expr]) -> Expr {
+        typ = nominal(self, site, rec.typ());
+        lookup = CallLookup{@module, typ, args};
+        lookup.under(@bindings.facts());
+        call = lookup.resolve(@module.selectors(typ), name, true);
+        slot = call.member().slot();
+        if slot.signature().reference_inputs() > 0 {
+            // These operands are private to the generated expression. A callee
+            // that keeps one could outlive the region that allocated it.
+            proof = CallRelations{"self", [] of RegionRelation};
+            methods = contracts(@module, call.feasible(@module.imports()));
+            for fn in methods { proof.check(@module, site, typ, fn); }
+        }
+        values = Array[Argument]{args.size()};
+        for (i, arg) in args.enumerate() {
+            values.append(self.argument(site, arg, slot.signature().params().[i].typ()));
+        }
+        if not scalar_result(slot.signature().result()) { self.fail(site, "Expected scalar."); }
+        return MethodCall{rec, slot, values, true};
+    }
+
+    def resolve(node : Syntax) -> Signature {
+        root = self.inner(node);
+        if root is Tree and root.label() == "member" {
+            module = self.qualifier(root);
+            name = self.name(root.children().[2]);
+            if module is Declarations { return @module.qualified_function(root, module, name); }
+        }
+        name = self.name(node);
+        if self.local(name) is Variable { self.fail(node, "Indirect calls are unsupported."); }
+        return @module.lookup(node, name);
+    }
+    def qualifier(member : Tree) -> Declarations? {
+        root = self.inner(member.children().[0]);
+        if root is not Token or @grammar.symbols().[root.symbol()] != "ID" { return nil; }
+        name = root.text().to_string();
+        if self.local(name) is Variable or name == "self" { return nil; }
+        return @module.imported_module(name);
+    }
+    def place(node : Syntax, value : Result) -> PlacedResult {
+        if value.typ() is ReceiverType and @signature.is_self_factory() {
+            calls = self.calls();
+            if calls is ResolvedCalls and value is ClassCall { calls.placement(node, "ret"); }
+            return PlacedResult{value, CallerResult{}};
+        }
+        dest = self.result_destination(node);
+        sig = @signature;
+        if value is NewJob and sig is EffectFunction and dest is TrackedRegion {
+            name = sig.continuation_owner();
+            if name is String and value.captures(name) { dest = self.job_owner(name); }
+        }
+        return PlacedResult{value, self.intermediate(node, value.typ(), dest)};
+    }
+    def job_owner(name : String) -> Destination {
+        ptr = PointerType{0};
+        @module.declare_external(runtime_function("EffectOwner", [ptr] of ValueType, ptr));
+        return @returns.job_region(name);
+    }
+    // A job copies the parent chain of each installed handler. A parent that can
+    // keep a suspension can keep the job's bound arguments after this scope exits.
+    def check_capture(site : Syntax, channel : HandlerType, input : Expr) {
+        if self.is_entry() or input.typ().is_value() or input is FunctionAddress { return; }
+        row = effective_handlers(@bindings.handlers());
+        handler = row.[required_slot(row, channel)];
+        while handler is LocalHandler {
+            parent = handler.parent();
+            if parent is Nil { return; }
+            self.check_parent(site, parent, input);
+            handler = parent;
+        }
+    }
+    def check_parent(site : Syntax, parent : HandlerType, input : Expr) {
+        typ = parent.typ();
+        owner = CaptureOwner{};
+        if typ is not NamedType or not owner.resumable(@module, typ) { return; }
+        if not owner.retains() { return; }
+        source = input.retained_path();
+        if source is not String { err.raise("Unknown lifetime of a captured argument."); }
+        path = parent.region_name();
+        field = owner.path();
+        if not field.is_empty() { path = projected_path(path, ".${field}"); }
+        allowed = @bindings.aliases(self, @signature);
+        if allowed is Permissions {
+            proof = CallRelations{"self", allowed.rules()};
+            if proof.permits(path, source, false) { return; }
+            if self.capture_local(parent, path, input, proof) { return; }
+        }
+        self.fail(site, "Missing region relationship: ${path} holds ${source}.");
+    }
+    def capture_local(h : HandlerType, path : String, arg : Expr, proof : CallRelations) -> Bool {
+        value = arg.underlying();
+        notes = @bindings.inputs();
+        if notes is Nil or value is not Variable or h is LocalHandler { return false; }
+        if @signature.has_context() or not @signature.result().is_void() { return false; }
+        storage = notes.region();
+        if not survives(value, storage) { return false; }
+        for channel in effective_handlers(@signature.handlers()) {
+            if channel.typ().is_value() { continue; }
+            if not proof.permits(path, channel.name(), false) { return false; }
+        }
+        foreign = SwissSet[String]{};
+        for param in @signature.params() {
+            if param.typ().is_value() or proof.permits(path, param.name(), false) { continue; }
+            foreign.insert(param.name());
+        }
+        notes.capture(path, foreign, value.name());
+        typ = h.typ();
+        if typ is not NamedType { return false; }
+        suffix = path.remove_prefix(h.region_name()).to_string();
+        storage.capture(ObjectStorage{HandlerValue{h}, stored_region(@module, typ, suffix)});
+        return true;
+    }
+    def check_factory(site : Syntax, fn : JobContract, args : Array[Expr]) {
+        owner = fn.owner();
+        if owner is Nil { return; }
+        proof = CallRelations{"", fn.effects()};
+        for (i, p) in fn.params().enumerate() {
+            if proof.permits("ret", p.name(), false) { self.check_capture(site, owner, args.[i]); }
+        }
+    }
+    def intermediate(node : Syntax, typ : ValueType, dest : Destination) -> Destination {
+        result = @signature.result();
+        if dest is not CallerResult or typ == result or typ == result.region_type() { return dest; }
+        // Unannotated free functions returning references group the return
+        // and its subregions. An intermediate needs a repeating root cell.
+        if not @signature.has_context() and reference_result(@signature.result()) {
+            explicit = @signature is AliasFreeFunction or @signature.result_binding() is not Nil;
+            if not explicit and @signature is not LiteralSignature { return ResultRoot{}; }
+        }
+        owner = @owner;
+        if owner is ClassDef and @signature.has_receiver() and @signature.name() != "init" {
+            if shared_result(@module, owner, @signature) { return ResultRoot{}; }
+        }
+        if typ is NamedType {
+            shape = @module.specialization(typ).shape();
+            if shape.fixed() and shape.paths().size() == 1 { return dest; }
+            if @temporary is Nil { return self.private_storage(); }
+            name = @signature.name();
+            msg = "The intermediate ${typ.name()} in '${name}' needs its own output frame.";
+            self.fail(node, msg);
+        }
+        if typ is CoroutineType and @module.stored_regions(typ) > 1 {
+            self.fail(node, "The intermediate coroutine requires a separate result region.");
+        }
+        return dest;
+    }
+    def private_storage() -> Destination {
+        scratch = @bindings.routine_region();
+        @temporary = scratch;
+        return scratch.select();
+    }
+    def clear_bit(node : Tree) -> Expr {
+        args = self.argument_nodes(node.children().[2]);
+        if args.size() != 1 { self.fail(node, "blsr expects one argument."); }
+        value = self.expression(args.[0]);
+        typ = value.typ();
+        if typ is TupleType and typ.bit_vector_width() > 0 { return ClearLowestBit{value, typ}; }
+        self.fail(node, "blsr expects a Boolean vector.");
+    }
+
+    def direct_call(node : Tree, dest : Destination?) -> DirectCall {
+        parts = node.children();
+        args = self.argument_nodes(parts.[2]);
+        callee = self.resolve(parts.[0]);
+        return self.call(node, callee, args, dest);
+    }
+
+    def argument_table(value : Expr, formal : ValueType) -> InputCells? {
+        if formal is TypeParameter and value.typ() == formal {
+            if value is Variable { value = value.binding(); }
+            slot = self.input_slot(value);
+            if slot is i32 { return CallerCells{slot}; }
+            return self.saved_cells(value, "");
+        }
+        if formal is not AppliedType { return nil; }
+        if value.typ() != formal { return nil; }
+        slot = self.input_slot(value);
+        shape = @module.specialization(formal).shape();
+        if slot is i32 and shape.receiver_inputs() { return CallerCells{slot}; }
+        if value is Field and @assigned is Nil and @signature.has_receiver() {
+            return field_inputs(@module, self.owner().typ(), value);
+        }
+        if not shape.typed_inputs() { return nil; }
+        if slot is i32 { return CallerCells{slot}; }
+        if value is MethodLocal { value = value.call(); }
+        if value is not MethodCall { return nil; }
+        frame = value.frame();
+        if frame is Nil { return nil; }
+        for path in shape.parts() {
+            if path.contains(".$") and not frame.supplies(path) { return nil; }
+        }
+        return self.saved_cells(value, "");
+    }
+    def saved_cells(value : Expr, path : String) -> InputCells? {
+        if value is MethodLocal { value = value.call(); }
+        if value is not MethodCall { return nil; }
+        saved = value.save_table(path);
+        if saved is SavedTable { return SavedCells{saved}; }
+        return nil;
+    }
+    def input_slot(value : Expr) -> i32? {
+        if value is Receiver { return 0; }
+        if value is not Variable or value.slot() >= @signature.params().size() { return nil; }
+        if @bindings.stable(self, value.name()) { return value.slot() + 1; }
+        return nil;
+    }
+    def input_region(value : Expr, member : SelectedMember, key : String) -> Destination? {
+        typ = member.owner();
+        if value.typ() != typ { return nil; }
+        base = typ;
+        root = ".${key}";
+        slot = self.input_slot(value);
+        if value is Field and @signature.has_receiver() {
+            slot = 0;
+            base = self.owner().typ();
+            root = ".${field_spelling(value.name())}${root}";
+        }
+        if slot is Nil { return nil; }
+        shape = @module.specialization(base).shape();
+        if not shape.fixed() { return nil; }
+        paths = shape.paths();
+        start = paths.index_of(root);
+        if start is Nil { return nil; }
+        result = member.slot().signature().result().region_type();
+        children = @module.output_paths(result);
+        for (i, child) in children.enumerate() {
+            path = paths.get(start + i);
+            if path is Nil or path != "${root}${child}" { return nil; }
+        }
+        region = @module.types().region(typ, key);
+        return InputProjection{value, slot, start, children.size(), region};
+    }
+    def local_call(args : Array[Expr], dest : Destination) -> Bool {
+        if not scalar_result(@signature.result()) { return false; }
+        for arg in args {
+            if arg.typ().is_value() or arg is FunctionAddress { continue; }
+            if arg.typ() is FunctionType and self.callback_input(arg) { continue; }
+            if arg is not PlacedResult or not dest.within(arg.destination()) { return false; }
+            made = arg.value();
+            if made is StringLiteral { continue; }
+            if made is not Construction { return false; }
+            if made.slot().signature().reference_inputs() != 0 { return false; }
+        }
+        return true;
+    }
+    def callback_input(arg : Expr) -> Bool {
+        path = arg.region_path();
+        if path is Nil or not @bindings.stable(self, path) { return false; }
+        var = self.local(path);
+        return var is Variable and var.slot() < @signature.params().size();
+    }
+    def local_buffer(fn : EffectFunction, args : Nodes, dest : Destination?) -> Bool {
+        if not fn.allocates_buffer() or dest is not TrackedRegion { return false; }
+        if not scalar_result(@signature.result()) { return false; }
+        if args.size() != fn.params().size() { return false; }
+        for (i, arg) in args.enumerate() {
+            if fn.params().[i].typ().is_value() { continue; }
+            node = self.inner(arg);
+            if node is not Token { return false; }
+            var = self.local(node.text().to_string());
+            if var is Nil { return false; }
+            if survives(var, dest) or self.original_input(var) { continue; }
+            incoming = var.slot() < @signature.params().size();
+            if not incoming or not @bindings.stable(self, var.name()) { return false; }
+        }
+        return true;
+    }
+    def shared_inputs(params : Locals, values : Array[Expr], dest : Destination?) -> Bool {
+        if dest is Nil { return false; }
+        region = "ret";
+        if dest.in_field() and @assigned is not Nil { region = "self"; }
+        else { if dest is not CallerResult and dest is not ResultRoot { return false; } }
+        allowed = @bindings.aliases(self, @signature);
+        if allowed is Nil { return false; }
+        proof = self.effect_context("self", allowed.rules());
+        if not proof.shares(region, region) { return false; }
+        for (i, p) in params.enumerate() {
+            if p.typ().is_value() { continue; }
+            value = values.[i];
+            placed = value is PlacedResult and value.destination() is ResultRoot;
+            if placed and region == "ret" { continue; }
+            path = value.region_path();
+            if path is Nil or not allowed.stable(path) { return false; }
+            if not proof.shares(region, path) { return false; }
+        }
+        return true;
+    }
+    def input_supplies_result(typ : ValueType) -> Bool {
+        if typ is BufferType { return true; }
+        if typ is not NamedType { return false; }
+        shape = @module.specialization(typ).shape();
+        if not shape.fixed() { return false; }
+        layout = @module.types().storage(typ, shape.paths());
+        sources = layout.sources();
+        for i in sources.indices() { if sources.get_unchecked(i) is Nil { return false; } }
+        return true;
+    }
+    def function_input(node : Syntax, typ : ValueType) -> Expr {
+        if typ is not FunctionType { return self.expression(node); }
+        root = self.inner(node);
+        if root is Tree and root.label() == "function_literal" {
+            return bind_callback(@module, self.literal_argument(root), typ);
+        }
+        if root is Token and self.local(root.text().to_string()) is Nil {
+            fn = self.resolve(root);
+            return bind_callback(@module, CallbackArgument{root, fn, @signature}, typ);
+        }
+        return self.expression(node);
+    }
+
+    def bound_call(at : Syntax, fn : Signature, args : Array[Expr], p : Projection) -> DirectCall {
+        backing : Variable? = nil;
+        for input in fn.params() { if input.name() == p.input() { backing = input; } }
+        if backing is Nil { err.raise("Unknown backing input."); }
+        source = nominal(self, at, backing.typ());
+        if p.source().is_empty() {
+            result = result_object(fn.result());
+            if result is Nil { err.raise("Missing projected result type."); }
+            view = ViewRegions{@module, result, source};
+            frame = view.frame(p.result(), "", CallerResult{});
+            return FieldCall{fn, args, backing.slot(), frame};
+        }
+        slots = view_slots(@module, nominal(self, at, fn.result()), p.result());
+        getter = @module.types().region(source, p.source());
+        return DirectCall{fn, args, BorrowedFrame{backing.slot(), getter, slots}};
+    }
+
+    def callback_call(fn : Expr, member : Tree, args : Syntax) -> Expr {
+        if self.name(member.children().[2]) != "call" { self.fail(member, "Expected .call()."); }
+        typ = fn.typ();
+        if typ is not FunctionType { err.raise("Expected a function."); }
+        nodes = self.argument_nodes(args);
+        if nodes.size() != typ.inputs().size() { self.fail(args, "Wrong callback arity."); }
+        target = fn.underlying();
+        if target is FunctionLocal and target.function() is JobFactory {
+            known = self.call(member, target.function(), nodes, @temporary);
+            return self.place(member, known);
+        }
+        sig = Signature{"", "call", typ.inputs(), typ.result()};
+        sig.require(typ.handlers());
+        values = Array[Expr]{nodes.size()};
+        for (i, node) in nodes.enumerate() {
+            value = self.convert(node, self.expression(node), typ.inputs().[i].typ());
+            values.append(value);
+        }
+        slot = GenericSlot{sig, 0, typ.erased(), typ.erased_result()};
+        call = CallbackCall{fn, slot, values};
+        if scalar_result(typ.result()) { return call; }
+        if typ.result() is TypeParameter and self.shared_callback(values) {
+            call.place(ReceiverResult{});
+            return call;
+        }
+        if typ.result() is TypeParameter {
+            dest = self.result_destination(member);
+            call.place(dest);
+            calls = self.calls();
+            if dest is CallerResult and calls is ResolvedCalls { calls.placement(member, "ret"); }
+            return call;
+        }
+        result = result_object(typ.result());
+        if result is Nil and typ.result() is not AnyType and typ.result() is not FunctionType {
+            self.fail(member, "Unsupported callback result representation.");
+        }
+        source : i32? = nil;
+        for (i, arg) in values.enumerate() {
+            if arg.typ().is_value() or typ.independent() { continue; }
+            object = arg.typ();
+            invalid = object is not NamedType or source is i32;
+            if invalid { self.fail(member, "Callback needs distinct input destinations."); }
+            nested = object is NamedType and not self.single_region(object);
+            if nested { self.fail(member, "Callback input has subregions."); }
+            source = i;
+        }
+        if source is i32 {
+            nested = result is NamedType and not self.single_region(result);
+            if nested { self.fail(member, "Callback result has subregions."); }
+            call.borrow(source);
+        }
+        else { call.place(self.result_destination(member)); }
+        return call;
+    }
+    def shared_callback(args : Array[Expr]) -> Bool {
+        if not @signature.has_receiver() or @assigned is not Nil { return false; }
+        allowed = @bindings.aliases(self, @signature);
+        if allowed is Nil { return false; }
+        proof = self.effect_context("self", allowed.rules());
+        if not proof.shares("self", "self") { return false; }
+        if not scalar_result(@signature.result()) and not proof.shares("self", "ret") {
+            return false;
+        }
+        for arg in args {
+            if arg.typ().is_value() { continue; }
+            path = arg.retained_path();
+            if path is Nil or not allowed.stable(path) { return false; }
+            if not proof.shares("self", path) { return false; }
+        }
+        return true;
+    }
+    def single_region(object : NamedType) -> Bool {
+        shape = @module.specialization(object).shape();
+        return shape.fixed() and shape.paths().size() == 1;
+    }
+    def receiver(node : Syntax) -> Expr? {
+        root = self.inner(node);
+        if root is Token and root.text() == "self" {
+            return self.read_self(node, true);
+        }
+        if root is Token and @grammar.symbols().[root.symbol()] != "TYPE" {
+            return self.leaf(root);
+        }
+        if root is Tree { return self.expression(root); }
+        return nil;
+    }
+
+    def read_self(node : Syntax, dynamic : Bool) -> Expr {
+        if not @signature.has_receiver() { self.fail(node, "Invalid self receiver."); }
+        self.check_initialized(node);
+        owner = self.owner().typ();
+        receiver = Receiver{owner};
+        origin = owner.qualified().module();
+        if origin is String and origin == "lib.builtins" {
+            value = @module.scalar_type(owner.name());
+            if value is ValueType and value.is_value() { return UnboxedValue{receiver, value}; }
+        }
+        if dynamic { return Receiver{ReceiverType{owner}}; }
+        return receiver;
+    }
+    def leaf(token : Token) -> Expr {
+        kind = @grammar.symbols().[token.symbol()];
+        if kind == "CHAR" { return self.place(token, self.character_literal(token)); }
+        if token.text() == "self" { return self.read_self(token, false); }
+        if token.text() == "nil" { return NilLiteral{}; }
+        if kind == "FIELD" {
+            field = self.field(token, self.field_token(token));
+            assigned = @assigned;
+            missing = assigned is Array[Bool] and not assigned.[field.slot()];
+            if missing { self.fail(token, "Read of an uninitialized field."); }
+            return field;
+        }
+        if kind == "FLOAT" { return ScalarConstant{FloatType{64}, token.text().replace("_", "")}; }
+        if kind == "TRUE" { return Truth{true}; }
+        if kind == "FALSE" { return Truth{false}; }
+        if kind == "ID" { return self.identifier(token); }
+        if kind != "INT" and kind != "HEX" { self.fail(token, "Expected an i32 value."); }
+        return self.integer(token, false);
+    }
+    def identifier(token : Token) -> Expr {
+        local = self.local(token.text().to_string());
+        if local is Variable { return local; }
+        effect = self.handler(token);
+        if effect is HandlerType {
+            for fn in abort_api() { @module.declare_external(fn); }
+            return HandlerValue{effect};
+        }
+        fn = @module.find_function(token, token.text().to_string());
+        if fn is Signature {
+            callback = CallbackArgument{token, fn, @signature};
+            return bind_callback(@module, callback, callback_type(fn));
+        }
+        self.fail(token, "Unknown local '${token.text()}'.");
+    }
+    def integer(token : Token, negative : Bool) -> Expr {
+        digits = token.text();
+        if @grammar.symbols().[token.symbol()] == "HEX" {
+            if negative { self.fail(token, "Cannot negate an unsigned literal."); }
+            n = digits.remove_prefix("0x").replace("_", "").parse_int[u32](16);
+            if n is u32 { return IntegerConstant{n as u64, UnsignedInteger{32}}; }
+            self.fail(token, "Hexadecimal literal outside u32.");
+        }
+        spelling = digits.replace("_", "");
+        if negative { spelling = "-${spelling}"; }
+        value = spelling.parse_int[i32](10);
+        if value is i32 { return IntegerLiteral{value}; }
+        self.fail(token, "Integer literal outside the scalar i32 subset.");
+    }
+    def negate(node : Syntax) -> Expr {
+        arg = self.inner(node);
+        if arg is Token {
+            kind = @grammar.symbols().[arg.symbol()];
+            if kind == "INT" or kind == "HEX" { return self.integer(arg, true); }
+            if kind == "FLOAT" { return negative_float(arg); }
+        }
+        value = self.expression(arg);
+        if value.typ() is FloatType { return FloatNegation{value}; }
+        if value.width() == 0 or value.typ().is_bool() { self.fail(node, "Expected a number."); }
+        if value.typ() is UnsignedInteger { self.fail(node, "Cannot negate an unsigned value."); }
+        return Binary{"arith.subi", Cast{IntegerLiteral{0}, value.typ()}, value};
+    }
+
+    def tuple_literal(expr : Tree) -> Expr {
+        items = self.tuple_items(expr);
+        values = Array[Expr]{items.size()};
+        types = Array[ValueType]{items.size()};
+        for item in items {
+            value = self.expression(item);
+            if value is Result { value = self.place(item, value); }
+            types.append(value.typ());
+            values.append(value);
+        }
+        return TupleLiteral{values, TupleType{types}};
+    }
+    def integer_operation(node : Tree, left : Expr) -> Expr {
+        return self.numeric_operation(node, left, self.expression(node.children().[2]));
+    }
+    def numeric_operation(node : Tree, left : Expr, right : Expr) -> Expr {
+        label = node.label();
+        rhs = node.children().[2];
+        lhs = left.typ();
+        other = right.typ();
+        if lhs is TupleType and other is TupleType {
+            tuple = self.tuple_operation(node, left, right);
+            if tuple is Expr { return tuple; }
+        }
+        if left.typ() is FloatType or right.typ() is FloatType {
+            return floating_operation(self, node, left, right);
+        }
+        right = self.fit_literal(rhs, right, left.typ());
+        left = self.fit_literal(node.children().[0], left, right.typ());
+        if left.width() > 0 and not left.typ().is_bool() and left.width() < right.width() {
+            left = Cast{left, right.typ()};
+        }
+        if right.width() > 0 and not right.typ().is_bool() and right.width() < left.width() {
+            right = Cast{right, left.typ()};
+        }
+        if left.typ() != right.typ() { self.fail(rhs, "Integer types differ."); }
+        element = left.typ();
+        if element is TupleType and element.vector() { element = element.elements().[0]; }
+        boolean = element.is_bool();
+        if boolean and label == "equal" { return Comparison{"arith.cmpi eq,", left, right}; }
+        if boolean and label == "not_equal" { return Comparison{"arith.cmpi ne,", left, right}; }
+        if element.width() == 0 or element is FloatType or boolean {
+            self.fail(node, "Expected integer operands.");
+        }
+        if label == "add" { return Binary{"arith.addi", left, right}; }
+        if label == "subtract" { return Binary{"arith.subi", left, right}; }
+        if label == "multiply" { return Binary{"arith.muli", left, right}; }
+        sign = "s";
+        if element is UnsignedInteger { sign = "u"; }
+        if label == "divide" { return Binary{"arith.div${sign}i", left, right}; }
+        if label == "modulo" { return Binary{"arith.rem${sign}i", left, right}; }
+        if label == "shift_left" { return Binary{"arith.shli", left, right}; }
+        if label == "shift_right" { return Binary{"arith.shr${sign}i", left, right}; }
+        if label == "bit_xor" { return Binary{"arith.xori", left, right}; }
+        if label == "less" { return Comparison{"arith.cmpi ${sign}lt,", left, right}; }
+        if label == "greater" { return Comparison{"arith.cmpi ${sign}gt,", left, right}; }
+        if label == "greater_equal" { return Comparison{"arith.cmpi ${sign}ge,", left, right}; }
+        if label == "less_equal" { return Comparison{"arith.cmpi ${sign}le,", left, right}; }
+        if label == "bit_and" { return Binary{"arith.andi", left, right}; }
+        if label == "bit_or" { return Binary{"arith.ori", left, right}; }
+        if label == "equal" { return Comparison{"arith.cmpi eq,", left, right}; }
+        if label == "not_equal" { return Comparison{"arith.cmpi ne,", left, right}; }
+        self.fail(node, "Unsupported expression: ${label}.");
+    }
+
+    def tuple_operation(node : Tree, x : Expr, y : Expr) -> Expr? {
+        a = x.typ();
+        b = y.typ();
+        if a is not TupleType or b is not TupleType { return nil; }
+        vector = a.vector() and a == b;
+        if vector and a.elements().[0] is not FloatType { return nil; }
+        count = a.elements().size();
+        if b.elements().size() != count { self.fail(node, "Tuple lengths differ."); }
+        left = SavedOperand{x};
+        right = SavedOperand{y};
+        values = Array[Expr]{count};
+        types = Array[ValueType]{count};
+        for i in 0..count {
+            lhs = TupleElement{left, a, i};
+            value = self.numeric_operation(node, lhs, TupleElement{right, b, i});
+            values.append(value);
+            types.append(value.typ());
+        }
+        return TupleOperation{left, right, TupleLiteral{values, TupleType{types}}};
+    }
+    def cast(node : Tree) -> Expr {
+        target = self.inner(node.children().[2]);
+        if target is Tree and target.label() == "function_type" {
+            value = self.expression(node.children().[0]);
+            valid = value.width() == 64 and value.typ() is not FloatType;
+            if not valid { self.fail(node, "Expected an integer address."); }
+            return NativeAddress{value, native_signature(self, target)};
+        }
+        typ = self.value_type(node.children().[2]);
+        if typ is FloatType {
+            source = self.expression(node.children().[0]);
+            if source.width() > 1 { return Cast{source, typ}; }
+            self.fail(node, "Expected a numeric source.");
+        }
+        operand = self.inner(node.children().[0]);
+        if typ is NamedType and operand is Tree and operand.label() == "array" {
+            return self.object_value(operand, typ, nil);
+        }
+        if typ is NamedType {
+            value = self.expression(operand);
+            source = value.typ();
+            fits = source is NamedType and conforms(@module.imports(), source, typ);
+            if fits { return ObjectView{value, typ}; }
+            self.fail(node, "Expected a subtype of '${typ.name()}'.");
+        }
+        if operand is Token and typ.width() > 1 {
+            value = self.constant(operand, typ);
+            if value is Expr { return value; }
+        }
+        integer = typ.width() > 1;
+        if operand is Token and integer and @grammar.symbols().[operand.symbol()] == "CHAR" {
+            return Cast{IntegerLiteral{EscapeReader{self, operand}.character()}, typ};
+        }
+        value = self.expression(operand);
+        if value.width() == 0 or typ.width() == 0 or value.typ().is_bool() or typ.is_bool() {
+            self.fail(node, "Expected an integer cast.");
+        }
+        return Cast{value, typ};
+    }
+    def constant(token : Token, typ : ValueType) -> Expr? {
+        kind = @grammar.symbols().[token.symbol()];
+        if kind != "HEX" and kind != "INT" { return nil; }
+        digits = token.text();
+        base = 10;
+        if kind == "HEX" {
+            base = 16;
+            digits = digits.remove_prefix("0x");
+        }
+        bits = digits.replace("_", "").parse_int[u64](base);
+        if bits is u64 { return IntegerConstant{bits, typ}; }
+        self.fail(token, "Explicit literal wider than 64 bits is unsupported.");
+    }
+
+}
+
+class Receiver extends Expr {
+    @typ : ValueType
+    getter @typ
+
+    def init(@typ : ValueType) {}
+    def width() -> i32 { return 0; }
+    def region_path() -> String? { return "self"; }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        code.out() << "%v${id} = \"mid.unwrap\"(%self) : (!ptr) -> ${receiver_type()}\n";
+        return id;
+    }
+}
+
+class FieldCall extends DirectCall {
+    @input : i32
+    @frame : ViewFrame
+
+    def init(@callee : Signature, @arguments : Array[Expr], @input : i32, @frame : ViewFrame) {}
+
+    def emit_at(code : Emitter, destination : Destination) -> i32 {
+        args = emit_arguments(code, @arguments);
+        inputs = self.input_table(code, args);
+        previous = @frame.install_at(code, args.[@input], destination);
+        id = self.invoke(code, args, inputs);
+        restore_output(code, previous);
+        return id;
+    }
+}
+
+// Each string literal is freshly constructed in the active expression region.
+// A callee may relate those arguments to each other without retaining an input
+// of the enclosing routine.
+def private_arguments(args : Array[Expr]) -> Bool {
+    for arg in args {
+        if arg.typ().is_value() { continue; }
+        if arg is not PlacedResult or arg.destination() is not TrackedRegion { return false; }
+        if arg.value() is not StringLiteral { return false; }
+    }
+    return true;
+}
+
+def integer_limit(reader : ExpressionReader, member : Tree, args : Syntax) -> Expr? {
+    node = reader.inner(member.children().[0]);
+    if node is not Token { return nil; }
+    word = node.text();
+    if word.byte_length() < 2 or word.byte_length() > 4 { return nil; }
+    first = word.byte_at(0);
+    if first != ('i' as u8) and first != ('u' as u8) and first != ('f' as u8) { return nil; }
+    digit = word.byte_at(1);
+    if digit < 48 or digit > 57 { return nil; }
+    name = word.to_string();
+    typ = reader.scalar_type(name);
+    if typ is Nil or typ.width() == 0 or typ.is_bool() { return nil; }
+    if reader.local(name) is Variable { return nil; }
+    op = reader.name(member.children().[2]);
+    if op != "min" and op != "max" { return nil; }
+    reader.tree(args, "no_expressions");
+    if typ is FloatType { return float_limit(typ, op); }
+    if typ.width() == 128 {
+        if typ is UnsignedInteger and op == "min" { return ScalarConstant{typ, "0"}; }
+        if typ is UnsignedInteger { return ScalarConstant{typ, "-1"}; }
+        if op == "min" { return ScalarConstant{typ, "-170141183460469231731687303715884105728"}; }
+        return ScalarConstant{typ, "170141183460469231731687303715884105727"};
+    }
+    sign = (1 as u64) << ((typ.width() - 1) as u64);
+    if typ is UnsignedInteger and op == "min" { return IntegerConstant{0, typ}; }
+    if typ is UnsignedInteger { return IntegerConstant{sign + (sign - 1), typ}; }
+    if op == "min" { return IntegerConstant{sign, typ}; }
+    return IntegerConstant{sign - 1, typ};
+}
+
+def native_signature(r : DeclarationReader, node : Tree) -> NativeFunction {
+    parts = node.children();
+    r.tree(parts.[4], "no_yields");
+    uses = r.tree(parts.[5], "uses").children();
+    r.tree(uses.[1], "no_addition");
+    r.tree(uses.[3], "no_parameters");
+    r.tree(parts.[6], "no_contract");
+    inputs = [] of ValueType;
+    list = parts.[1];
+    if list is Tree and list.label() == "types" {
+        args = r.comma_list(list.children().[0], "one_type", "more_types");
+        inputs.reserve(args.size());
+        for arg in args { inputs.append(native_type(r, arg)); }
+    }
+    result = ValueType{0};
+    ret = parts.[3];
+    if ret is Tree and ret.label() == "result" { result = native_type(r, ret.children().[1]); }
+    return NativeFunction{inputs, result};
+}
+
+def native_type(r : DeclarationReader, node : Syntax) -> ValueType {
+    typ = r.value_type(node);
+    if typ.width() > 0 or typ is BufferType { return typ; }
+    r.fail(node, "Expected a native scalar or buffer.");
+}
+
+def native_call(r : ExpressionReader, ptr : Expr, member : Tree, args : Syntax) -> Expr {
+    if r.name(member.children().[2]) != "call" { r.fail(member, "Expected a function call."); }
+    sig = ptr.typ();
+    if sig is not NativeFunction { err.raise("Expected a native function."); }
+    nodes = r.argument_nodes(args);
+    if nodes.size() != sig.inputs().size() { r.fail(args, "Wrong argument count."); }
+    values = Array[Expr]{nodes.size()};
+    for (i, arg) in nodes.enumerate() {
+        values.append(r.convert(arg, r.expression(arg), sig.inputs().[i]));
+    }
+    return NativeCall{ptr, sig, values};
+}
+
+def float_limit(typ : FloatType, op : String) -> Expr {
+    if typ.width() == 32 and op == "min" { return ScalarConstant{typ, "0xFF7FFFFF"}; }
+    if typ.width() == 32 { return ScalarConstant{typ, "0x7F7FFFFF"}; }
+    if op == "min" { return ScalarConstant{typ, "0xFFEFFFFFFFFFFFFF"}; }
+    return ScalarConstant{typ, "0x7FEFFFFFFFFFFFFF"};
+}
+
+def negative_float(arg : Token) -> Expr {
+    digits = arg.text().replace("_", "");
+    return ScalarConstant{FloatType{64}, "-${digits}"};
+}
+
+def float_intrinsic(r : ExpressionReader, member : Tree, args : Syntax) -> Expr {
+    nodes = r.argument_nodes(args);
+    if nodes.size() != 1 { r.fail(args, "Expected one intrinsic operand."); }
+    value = r.expression(nodes.[0]);
+    if value.typ() is not FloatType { r.fail(args, "Expected floating-point operand."); }
+    name = r.name(member.children().[2]);
+    for op in ["sqrt", "floor", "ceil", "round"] {
+        width = value.width();
+        if name == "${op}_f${width}" { return FloatIntrinsic{"${op}.f${width}", value}; }
+    }
+    r.fail(member, "Unsupported floating-point intrinsic.");
+}
+
+def floating_operation(r : SyntaxReader, at : Tree, left : Expr, right : Expr) -> Expr {
+    floats = left.typ() is FloatType and right.typ() is FloatType;
+    if not floats { r.fail(at, "Expected floats."); }
+    if left.width() < right.width() { left = Cast{left, right.typ()}; }
+    if right.width() < left.width() { right = Cast{right, left.typ()}; }
+    op = at.label();
+    if op == "add" { return Binary{"arith.addf", left, right}; }
+    if op == "subtract" { return Binary{"arith.subf", left, right}; }
+    if op == "multiply" { return Binary{"arith.mulf", left, right}; }
+    if op == "divide" { return Binary{"arith.divf", left, right}; }
+    if op == "equal" { return Comparison{"arith.cmpf oeq,", left, right}; }
+    if op == "not_equal" { return Comparison{"arith.cmpf one,", left, right}; }
+    if op == "less" { return Comparison{"arith.cmpf olt,", left, right}; }
+    if op == "less_equal" { return Comparison{"arith.cmpf ole,", left, right}; }
+    if op == "greater" { return Comparison{"arith.cmpf ogt,", left, right}; }
+    if op == "greater_equal" { return Comparison{"arith.cmpf oge,", left, right}; }
+    r.fail(at, "Unsupported floating-point operation.");
+}

@@ -1,0 +1,14 @@
+import array;
+
+class Index {
+    @names : Array[String]
+
+    def init(name : String, copies : Array[String]) {
+        @names = [];
+        for i in 0..2 {
+            item = name.copy();
+            copies.append(item);
+            @names.append(item);
+        }
+    } ~> no_alias
+}

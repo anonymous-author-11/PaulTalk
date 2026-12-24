@@ -1,0 +1,5 @@
+import io;
+
+x = 5;
+broadcast = 4.0 from x;
+IO.print(broadcast.[3]);

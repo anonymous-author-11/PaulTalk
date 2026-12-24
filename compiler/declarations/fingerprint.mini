@@ -1,0 +1,94 @@
+import declarations.outline_writer, declarations.ranges, text.codec;
+
+// The module key covers the name and directives. Each declaration
+// gets a separate signature so clients depend on the names they use.
+class InterfaceFingerprint {
+    @file : ParseFile
+    @rules : InterfaceRules
+    @retained : Bitmap
+    @definitions : Encoder
+    @groups : RoutineGroups
+    getter @groups
+
+    def init(@file : ParseFile, @rules : InterfaceRules, @retained : Bitmap) {
+        @definitions = Encoder{};
+        @groups = RoutineGroups{};
+    }
+
+    def definitions() -> String { return @definitions.data(); }
+
+    // Executable statements belong to the entry body. Keep their position
+    // relative to directives, since exports must precede the first statement.
+    def write(out : TextWriter, rules : TopLevel) {
+        structure = OutlineWriter{64};
+        tree = @file.tree();
+        nodes = tree.nodes();
+        (fn, cls) = (@rules.function(), @rules.class_decl());
+        (external, alias_rule) = (@rules.external(), @rules.alias());
+        body = false;
+        for index in tree.statements(rules) {
+            kind = nodes.[4 * index];
+            directive = rules.directive(kind);
+            if directive { self.tokens(structure, tree.child(index, 0), index); }
+            if not body and not directive { structure.number(0); }
+            body = not directive;
+            if kind == fn or kind == cls { self.declaration(tree.child(index, 0), false); }
+            if kind == external or kind == alias_rule { self.declaration(index, kind == external); }
+        }
+        self.tokens(structure, 0, tree.child(tree.count() - 1, 0) + 1);
+        out << structure.text();
+    }
+    def declaration(id : i32, external : bool) {
+        tree = @file.tree();
+        first = tree.child(id, 0);
+        position = 1;
+        if external { position = 2; }
+        @definitions.text(self.spelling(tree.child(id, position)));
+        (nodes, block) = (tree.nodes(), @rules.block());
+        typed = @rules.references().typed();
+        links = String{};
+        out = OutlineWriter{id - first};
+        end = id;
+        i = end;
+        while i > first {
+            i = i - 1;
+            kind = nodes.[4 * i];
+            if kind < 0 { continue; }
+            // Method and parameter names declare names. Only their types
+            // refer to other declarations, except in retained bodies.
+            if typed.[kind] { links.extend(self.spelling(tree.child(i, 0))).extend(" "); }
+            if kind != block { continue; }
+            @groups.body(nodes.[4 * i + 2]);
+            body = i;
+            i = tree.child(body, 0);
+            if self.include_body(body, links) { continue; }
+            self.tokens(out, body, end);
+            // Nonnegative markers distinguish empty and implemented methods.
+            // Terminals, including those in retained bodies, have negative tags.
+            if nodes.[tree.child(body, 1) * 4] == @rules.empty() { out.number(0); }
+            else { out.number(1); }
+            end = i;
+        }
+        self.tokens(out, first, end);
+        @definitions.text(out.text());
+        @definitions.text(links);
+    }
+    def include_body(body : i32, links : String) -> bool {
+        if not @retained.[body] { return false; }
+        links.extend(@rules.references().body(@file, body));
+        return true;
+    } ~> no_alias
+    def spelling(id : i32) -> StringView {
+        (nodes, source) = (@file.tree().nodes(), @file.source().text());
+        return source.slice_bytes(nodes.[4 * id + 1], nodes.[4 * id + 2]);
+    } ~> { ret.str == @file.source.text }
+    def tokens(out : OutlineWriter, first : i32, end : i32) {
+        (nodes, bytes) = (@file.tree().nodes(), @file.source().text().c_string());
+        while end > first {
+            end = end - 1;
+            pos = 4 * end;
+            kind = nodes.[pos];
+            if kind < 0 { out.token(kind, bytes, nodes.[pos + 1], nodes.[pos + 2]); }
+        }
+    } ~> no_alias
+}

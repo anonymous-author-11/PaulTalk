@@ -1,0 +1,46 @@
+import catalog, text.output, io;
+
+def number(value : i32, output : TextWriter) { output.number(value); }
+
+def words(text : Text) {
+    for word in text.words() { IO.print(word.to_string()); }
+}
+
+words(" \tone\r\n two \vthree\f ");
+words(" x y ".slice_bytes(1, 4));
+words(" \t");
+IO.print("ab\u03BB".remove_prefix("ab") == "\u03BB"
+    and "abc".remove_prefix("z") == "abc" and "\u03BB!".remove_prefix("\u03BB") == "!");
+source = "first last";
+parts = source.words() into Array;
+source.append('!');
+IO.print(parts.[0].to_string());
+catalog = Catalog[Text]{};
+IO.print(catalog.intern("same"));
+IO.print(catalog.intern("same".slice_bytes(0, 4)));
+IO.print(catalog.intern("next"));
+IO.print(catalog.size());
+IO.print(catalog.[0].to_string());
+set = SwissSet[i32]{};
+IO.print(set.insert(1));
+IO.print(set.insert(1));
+set.remove(1);
+IO.print(set.insert(1));
+text = "";
+output = TextWriter{text};
+output.number(i64.min()) << " ";
+output.number(i64.max()) << " ";
+output.number(-8 as i8) << " ";
+output.separated([] of i32, ",", number);
+output.separated([0, 17, -42], ",", number);
+IO.print(text);
+streamed = "";
+writer = TextWriter{streamed};
+writer.separated([] of String, "|");
+writer.separated(["", "β", ""], "|");
+IO.print(streamed);
+IO.print("headβ".remove_suffix("β") == "head" and "tail".remove_suffix("a") == "tail");
+for field in "\0λ\0\0😀\0".split("\0") {
+    copy = field.to_string();
+    IO.print("${copy.size()}:${copy}");
+}

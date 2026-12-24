@@ -1,0 +1,17 @@
+import array;
+import io;
+
+def fill_stack(stack : Stack[i32]) {
+    stack.push(10).push(20).push(30);
+}
+
+ary = [] of i32;
+fill_stack(ary);
+top = ary.peek();
+if top is i32 { IO.print(top); }
+else { IO.print("nil"); }
+IO.print(ary.pop());
+IO.print(ary.pop());
+IO.print(ary.pop());
+last_pop = ary.pop();
+if last_pop is Nil { IO.print("nil"); }

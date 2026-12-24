@@ -1,0 +1,19 @@
+class Types[T] {
+    def init() {}
+    def size() -> () -> i64 { return () => { sizeof(T); }; } ~> no_alias
+    def sizes[U](sample : U) -> () -> i64 {
+        return () => { sizeof(T) + sizeof(U); };
+    } ~> no_alias
+    def nested[U](sample : U) -> () -> () -> i64 {
+        return () => { () => { sizeof(T) + sizeof(U); }; };
+    } ~> no_alias
+}
+
+small = Types[i8]{}.size();
+large = Types[i64]{}.size();
+pair = Types[i16]{}.sizes(1);
+nested = Types[i16]{}.nested(1 as i64).call();
+print(small.call());
+print(large.call());
+print(pair.call());
+print(nested.call());

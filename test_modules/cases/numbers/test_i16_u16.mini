@@ -1,0 +1,12 @@
+import io;
+
+signed : i16 = -1234;
+unsigned : u16 = 65535;
+
+IO.print(signed);
+IO.print(unsigned);
+IO.print(i16.max());
+IO.print(i16.min());
+IO.print(u16.max());
+IO.print(u16.min());
+IO.print("${signed}:${unsigned}");

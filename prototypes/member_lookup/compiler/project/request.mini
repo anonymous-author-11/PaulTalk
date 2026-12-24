@@ -1,0 +1,49 @@
+import options;
+import file_system;
+import digest.sha256;
+
+extern def ptalkHardwareThreads() -> i32
+
+class BuildRequest {
+    @entry : Path
+    @output : Path
+    @directory : Path
+    @options : Arguments
+    getters @entry, @output, @directory
+
+    def init(@entry : Path, @output : Path, @directory : Path, @options : Arguments) {}
+    def debug() -> Bool { return @options.has("debug"); }
+    def native_release() -> Bool { return not self.debug() and not @options.has("target"); }
+    def triple() -> String { return @options.get_or("target", ""); }
+    def allocator() -> String { return @options.["backend"]; }
+    def intermediates() -> String? { return @options.get("save-temps"); }
+
+    def object() -> Bool {
+        name = @output.basename();
+        return name.ends_with(".o") or name.ends_with(".obj");
+    }
+    def jobs() -> i32 {
+        requested = @options.get("jobs");
+        if requested is Nil { return Math.max(1, Math.min(ptalkHardwareThreads(), 8)); }
+        count = requested into i32;
+        if count < 1 { err.raise("The job count must be positive."); }
+        return count;
+    }
+    def libraries() -> Indexed[String] {
+        inputs = @options.positionals();
+        return inputs.slice(1, inputs.size());
+    }
+    def Self.new(args : Arguments) -> Self {
+        here = FileSystem.current_dir();
+        inputs = args.positionals();
+        if inputs.is_empty() { err.raise("Expected an input source."); }
+        backend = args.["backend"];
+        if backend != "region" and backend != "bump" and backend != "gc" {
+            err.raise("Unknown allocator: ${backend}");
+        }
+        entry = here / inputs.[0];
+        output = here / args.get_or("output", entry.stem().to_string());
+        if entry == output { err.raise("Output would overwrite the input: ${entry}"); }
+        return Self{entry, output, here / args.["build-dir"], args};
+    }
+}

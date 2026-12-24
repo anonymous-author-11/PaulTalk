@@ -1,0 +1,11 @@
+import std;
+
+def next(n : i32) -> i32 yields i32 {
+    yield(n);
+    return n + 1;
+}
+
+co = Coroutine.new(next, 8);
+IO.print(co.call());
+co.call();
+IO.print(co.result());

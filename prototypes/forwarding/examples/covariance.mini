@@ -1,0 +1,41 @@
+class Animal {
+
+    def init()
+
+}
+
+class Dog extends Animal {
+
+    def bark() -> i32 { return 7; }
+
+}
+
+class Parent {
+
+    abstract def pet() -> Animal
+    abstract def sound() -> i32
+
+}
+
+class Kennel extends Parent {
+
+    def init()
+    def pet() -> Dog { return Dog{}; }
+    def sound() -> i32 { return self.pet().bark(); }
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+    def pet() -> Animal { return Animal{}; }
+
+}
+
+def listen(parent : Parent) -> i32 { return parent.sound(); }
+
+child = Child{Kennel{}};
+print(child.pet() is Dog);
+print(listen(child));

@@ -1,0 +1,172 @@
+import machine;
+import project.request;
+import backend.module_workers;
+import swiss.swiss_set;
+import text.output;
+
+class ObjectFiles {
+    @tools : Toolchain
+    @target : Target
+    @request : BuildRequest
+    @directory : Path
+
+    def init(@tools : Toolchain, @target : Target, @request : BuildRequest, @directory : Path) {}
+
+    def get(input : String) -> Path { return @directory.join("${Path{input}.stem()}.o"); }
+
+    def prepare(files : Array[Path]) {
+        runtime = @directory / "runtime.o";
+        if FileSystem.exists(runtime) { return; }
+        taking work = TempDir{@directory}, ctx = LLVMContext{},
+            writer = ObjectWriter{@tools, @target} {
+            self.frames(ctx, work.path());
+            args = [] of String;
+            header = work.path() / "target.ll";
+            FileSystem.write(header, @target.runtime_header());
+            args.append(header.to_string());
+            for file in files { args.append(file.to_string()); }
+            bc = work.path() / "runtime.bc";
+            @tools.run("llvm-link", args.extend(["-o", bc.to_string()]));
+            self.runtime(ctx, writer, bc, runtime);
+        }
+    }
+    def frames(ctx : LLVMContext, work : Path) {
+        module = work / "runtime-functions.bc";
+        source = @tools.home() / "data_files" / "coro_runtime.ll";
+        passes = "-passes=always-inline,function(sroa,early-cse,simplifycfg),globaldce";
+        @tools.run("opt", [passes, source.to_string(), "-o", module.to_string()]);
+        taking program = ctx.open(module) {
+            names = FrameRoutines.discover(program);
+            selected = [module.to_string()];
+            for name in names { selected.append("--func=${name}"); }
+            file = work / "frames.bc";
+            @tools.run("llvm-extract", selected.extend(["-o", file.to_string()]));
+            FileSystem.publish_if_absent(file, @directory / "frames.bc");
+            list = work / "frames";
+            FileSystem.write(list, "\0".join(names));
+            FileSystem.publish_if_absent(list, @directory / "frames");
+        }
+    }
+    def runtime(ctx : LLVMContext, writer : ObjectWriter, input : Path, output : Path) {
+        taking program = ctx.open(input) {
+            writer.prepare(program);
+            program.run("always-inline,function(sroa,early-cse,simplifycfg),globaldce");
+            ptalkHoistAllocas(program.handle());
+            file = input.dirname() / "runtime.o";
+            writer.write(program, file);
+            FileSystem.publish_if_absent(file, output);
+        }
+    }
+    def build(inputs : Indexed[String], runtime : Array[Path], work : Path) {
+        FileSystem.create_dirs(@directory);
+        self.prepare(runtime);
+        files = Array[String]{inputs.size() + 1};
+        files.append((@directory / "runtime.o").to_string());
+        pending = [] of String;
+        for input in inputs {
+            object = self.get(input);
+            files.append(object.to_string());
+            if not FileSystem.exists(object) { pending.append(input); }
+        }
+        workers = ModuleWorkers{@tools, @target, @directory};
+        workers.run("objects", pending, @request.jobs(), work);
+        response = work / "objects.rsp";
+        write_arguments(response, files);
+        output = @request.output();
+        command = @target.linker(@tools, "@${response}", output, @request.allocator());
+        command.args(@request.libraries()).status().check();
+    }
+}
+
+class ObjectCompiler {
+    @wrappers : LLVMModule
+    @frames : FrameRoutines
+    @writer : ObjectWriter
+
+    def init(@wrappers : LLVMModule, @frames : FrameRoutines, @writer : ObjectWriter) {}
+
+    def compile(ctx : LLVMContext, source : Path, output : Path) {
+        if FileSystem.exists(output) { return; }
+        taking work = TempDir{output.dirname()}, module = ctx.open(source) {
+            @writer.prepare(module);
+            module.merge(@wrappers);
+            @frames.include(module);
+            module.share("get_offset");
+            module.share("field_entry");
+            passes = "sroa,early-cse,simplifycfg,instcombine<max-iterations=2>";
+            module.run("always-inline,function(${passes}),globaldce");
+            ptalkHoistAllocas(module.handle());
+            file = work.path() / "module.o";
+            @writer.write(module, file);
+            FileSystem.publish_if_absent(file, output);
+        }
+    }
+}
+
+// These functions save or inspect their caller's stack. Inline their definitions
+// in each using module before compiling that module into a separate object.
+class FrameRoutines {
+    @names : Array[String]
+    @bitcode : LLVMModule
+
+    def init(@names : Array[String], @bitcode : LLVMModule) {
+        for name in @names { LLVMSetLinkage(@bitcode.function(name), 1); }
+    }
+    def include(program : LLVMModule) {
+        for name in @names {
+            fn = program.function(name);
+            if fn == 0 or LLVMGetFirstUse(fn) == 0 { continue; }
+            program.merge(@bitcode);
+            return;
+        }
+    }
+    def Self.discover(module : LLVMModule) -> Array[String] {
+        names = SwissSet[String]{};
+        primitives = ["capture_ip", "llvm.localaddress", "llvm.addressofreturnaddress.p0",
+            "llvm.stacksave.p0"];
+        for name in primitives {
+            fn = module.function(name);
+            if fn == 0 { continue; }
+            collect_frame_users(fn, names);
+        }
+        sorted = names into Array;
+        return sorted.sort();
+    }
+}
+
+def collect_frame_users(fn : i64, names : Set[String]) {
+    use = LLVMGetFirstUse(fn);
+    while use != 0 {
+        collect_frame_user(LLVMGetUser(use), names);
+        use = LLVMGetNextUse(use);
+    }
+}
+
+def collect_frame_user(user : i64, names : Set[String]) {
+    if LLVMIsACallInst(user) == 0 { return; }
+    owner = LLVMGetBasicBlockParent(LLVMGetInstructionParent(user));
+    if LLVMGetLinkage(owner) != 0 { return; }
+    inline = LLVMGetEnumAttributeKindForName("alwaysinline".c_string(), 12);
+    if LLVMGetEnumAttributeAtIndex(owner, -1, inline) == 0 { return; }
+    length = Buffer[i64].new(1);
+    name = LLVMGetValueName2(owner, length);
+    names.insert(String.from_bytes(Span{name, length.[0] as i32}));
+}
+
+def compile_objects(args : Array[String]) {
+    worker = ModuleWorkers.from_arguments(args);
+    (tools, target, directory) = (worker.tools(), worker.target(), worker.directory());
+    wrappers = tools.home() / "data_files" / "wrappers.ll";
+    taking ctx = LLVMContext{}, wrap = ctx.open(wrappers), defs = ctx.open(directory / "frames.bc"),
+        writer = ObjectWriter{tools, target} {
+        writer.prepare(wrap);
+        writer.prepare(defs);
+        lines = FileSystem.read(directory / "frames").split("\0");
+        names = lines.map((n : TextView) => { n.to_string(); }) into Array;
+        compiler = ObjectCompiler{wrap, FrameRoutines{names, defs}, writer};
+        for input in FileSystem.read(args.[6]).split("\0") {
+            path = Path{input.to_string()};
+            compiler.compile(ctx, path, directory.join("${path.stem()}.o"));
+        }
+    }
+}

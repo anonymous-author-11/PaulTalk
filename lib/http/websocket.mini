@@ -1,0 +1,108 @@
+import server, handshake, text.base64, endian;
+
+no_export handshake;
+
+// Server side, UTF-8 text messages up to 16 KiB.
+class WebSocket extends Iterator[String] {
+    @connection : Connection
+    @stream : Stream
+    regions { @connection.stream == @stream }
+
+    def init(@connection : Connection) { @stream = @connection.stream(); }
+    ~> { @stream == @connection.stream }
+
+    def accept(headers : Headers) {
+        if not headers.has("connection", "upgrade") or not headers.has("upgrade", "websocket") {
+            err.raise("Expected a WebSocket upgrade." into IOError);
+        }
+        key = headers.get("sec-websocket-key");
+        if headers.get("sec-websocket-version") != "13" or not self.valid_key(key) {
+            err.raise("Invalid WebSocket handshake." into IOError);
+        }
+        digest = websocket_digest("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        response = "HTTP/1.1 101 Switching Protocols\r\n";
+        response.extend("Connection: Upgrade\r\nUpgrade: websocket\r\n");
+        response.extend("Sec-WebSocket-Accept: ${Base64.encode(digest)}\r\n\r\n");
+        packet = @connection.message();
+        packet.write_from(response.bytes());
+        packet.flush();
+    }
+    def valid_key(key : String) -> bool {
+        if key.byte_length() != 24 or not key.ends_with("==") { return false; }
+        for i in 0..22 {
+            b = key.byte_at(i);
+            if not ASCII.is_alnum(b) and b != 43 and b != 47 { return false; }
+        }
+        return true;
+    } ~> no_alias
+
+    def send(message : Text) { self.frame(1, message.bytes()); } ~> no_alias
+
+    def frame(opcode : u8, bytes : Collection[u8]) {
+        count = bytes.size();
+        if count > 16384 { err.raise("WebSocket message too large." into IOError); }
+        packet = @connection.message();
+        packet.write(128 bit_or opcode);
+        if count < 126 { packet.write(count as u8); }
+        else {
+            packet.write(126);
+            ByteOrder.big().write(packet, count as u16);
+        }
+        packet.write_from(bytes);
+        packet.flush();
+    } ~> no_alias
+    def length(control : bool) -> i32 {
+        byte = @stream.required();
+        if byte < 128 { err.raise("Expected a masked frame." into IOError); }
+        length = (byte bit_and 127) as i32;
+        if length < 126 { return length; }
+        if control or length == 127 { err.raise("WebSocket frame too large." into IOError); }
+        size = ByteOrder.big().read[u16](@stream) as i32;
+        if size < 126 { err.raise("Noncanonical WebSocket length." into IOError); }
+        return size;
+    }
+    def read(bytes : Array[u8], length : i32) {
+        if length > 16384 - bytes.size() { err.raise("WebSocket message too large." into IOError); }
+        mask = ByteOrder.little().read[u32](@stream);
+        start = bytes.size();
+        if bytes.writer().write_from(@stream, length) != length {
+            err.raise("Truncated WebSocket message." into IOError);
+        }
+        for i in 0..length {
+            key = (mask >> ((8 * (i % 4)) as u32)) as u8;
+            bytes.[start + i] = bytes.[start + i] bit_xor key;
+        }
+    } ~> no_alias
+    def control(opcode : u8, count : i32, final : bool) -> bool {
+        if not final { err.raise("Fragmented control frame." into IOError); }
+        data = Array[u8]{count};
+        self.read(data, count);
+        if opcode == 8 {
+            if count == 1 { err.raise("Invalid WebSocket close." into IOError); }
+            self.frame(8, data);
+            return false;
+        }
+        if opcode == 9 { self.frame(10, data); }
+        if opcode != 9 and opcode != 10 { err.raise("Unknown WebSocket opcode." into IOError); }
+        return true;
+    }
+    def next() -> String? {
+        message = Array[u8]{64};
+        fragmented = false;
+        while true {
+            first = @stream.next();
+            if first is Nil { return nil; }
+            if (first bit_and 0x70) != 0 { err.raise("Unexpected frame flags." into IOError); }
+            final = first >= 128;
+            opcode = first bit_and 15;
+            count = self.length(opcode >= 8);
+            if opcode >= 8 and not self.control(opcode, count, final) { return nil; }
+            if opcode >= 8 { continue; }
+            valid = opcode <= 1 and fragmented == (opcode == 0);
+            if not valid { err.raise("Expected a WebSocket text message." into IOError); }
+            self.read(message, count);
+            if final { return String.from_bytes(message); }
+            fragmented = true;
+        }
+    } ~> no_alias
+}

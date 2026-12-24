@@ -1,0 +1,123 @@
+import classes.layout.regions, syntax.relations, swiss.swiss_map;
+
+class ContractProblem {
+    @message : String
+    getter @message
+
+    def init(@message : String) {}
+    def explain(advice : Advice, clause : RegionClause?) {}
+
+    def override(reader : SyntaxReader, term : Syntax, inherited : Location) {
+        advice = Advice{};
+        self.explain(advice, RegionClause{reader, term});
+        advice.add("Inherited contract declared here.", inherited);
+        reader.explain(term, "Incompatible override: ${@message}", advice);
+    }
+}
+
+class RegionConflict extends ContractProblem {
+    @effect : RegionRelation
+    @paths : Paths
+    @rules : RegionRules
+
+    def init(@effect : RegionRelation, @paths : Paths, @rules : RegionRules) {
+        @message = describe_relation(@effect);
+    }
+    def explain(advice : Advice, clause : RegionClause?) {
+        trace = RegionTrace{@effect, @paths};
+        trace.follow(@rules);
+        trace.explain(advice, clause);
+    }
+}
+
+def describe_relation(edge : RegionRelation) -> String {
+    (left, right) = (region_label(edge.left()), region_label(edge.right()));
+    if edge is Equality { return "${left} and ${right} share a region."; }
+    if edge is SharedStorage {
+        if left == right { return "${left} shares a region with its fields."; }
+        return "${left} and ${right} share storage with their fields.";
+    }
+    if edge.right().starts_with("${edge.left()}.") { return "${left} contains ${right}."; }
+    return "${left} can retain ${right}.";
+} ~> no_alias
+
+def region_label(path : String) -> String {
+    if path.is_empty() { return "the result"; }
+    if path.starts_with("#") { return "a temporary value"; }
+    if path.starts_with("self.$") { return "'${path.remove_prefix("self.")}'"; }
+    if path.starts_with("self.") { return "'@${path.remove_prefix("self.")}'"; }
+    return "'${path}'";
+} ~> no_alias
+
+// The checker collapses equal paths into a single node. On rejection only,
+// retrace the original rules so the steps still have their source names.
+class RegionTrace {
+    @effect : RegionRelation
+    @paths : Paths
+    @pending : Array[String]
+    @via : Map[String, RegionRelation]
+
+    def init(@effect : RegionRelation, @paths : Paths) {
+        @pending = Array[String]{@paths.size()};
+        @pending.append(@effect.left());
+        @via = SwissMap{};
+    }
+    def follow(rules : RegionRules) {
+        i = 0;
+        while i < @pending.size() {
+            path = @pending.[i];
+            i = i + 1;
+            for rule in rules { self.step(path, rule); }
+            if @effect is Retention { self.fields(path); }
+            if @via.has_key(@effect.right()) { return; }
+        }
+    }
+    def step(path : String, rule : RegionRelation) {
+        if rule is Retention {
+            if @effect is Retention and path == rule.left() { self.visit(rule); }
+            return;
+        }
+        if rule is SharedStorage and rule.covers(path) {
+            for next in @paths { if rule.covers(next) { self.visit(Equality{path, next}); } }
+            return;
+        }
+        if rule is not Equality { return; }
+        other = rule.other(path);
+        if other is String { self.visit(Equality{path, other}); }
+        if not path.starts_with("${rule.left()}.") and not path.starts_with("${rule.right()}.") {
+            return;
+        }
+        for next in @paths {
+            same = rule.projects(path, next) or rule.projects(next, path);
+            if same { self.visit(Equality{path, next}); }
+        }
+    }
+    def fields(path : String) {
+        prefix = "${path}.";
+        for next in @paths {
+            if next.starts_with(prefix) { self.visit(Retention{path, next}); }
+        }
+    }
+    def visit(edge : RegionRelation) {
+        name = edge.right();
+        if name == @effect.left() or @via.has_key(name) { return; }
+        @via.[name] = edge;
+        @pending.append(name);
+    }
+    def explain(advice : Advice, clause : RegionClause?) {
+        steps = [] of RegionRelation;
+        path = @effect.right();
+        while path != @effect.left() {
+            edge = @via.get(path);
+            if edge is Nil or path.starts_with("#") { return; }
+            steps.append(edge);
+            path = edge.left();
+        }
+        if steps.size() <= 1 { return; }
+        for edge in steps.reversed() {
+            site : Location? = nil;
+            if clause is RegionClause { site = clause.relation_site(edge); }
+            advice.add(describe_relation(edge), site);
+        }
+    }
+}

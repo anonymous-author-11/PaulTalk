@@ -1,0 +1,119 @@
+import calls.arguments, literals.numbers, strings.globals, declarations.module;
+
+class StringStorage {
+    @buffer : i32
+    @size : i32
+    @chars : i32
+    @capacity : i32
+    getters @buffer, @size, @chars, @capacity
+
+    def init(@buffer : i32, @size : i32, @chars : i32, @capacity : i32) {}
+
+}
+
+class StringContents {
+
+    abstract def storage(code : Emitter, bytes : i32) -> StringStorage
+
+}
+
+class LiteralText extends StringContents {
+    @text : String
+    @global : i32?
+    getter @text
+
+    def init(scope : ModuleReader, @text : String) {
+        if @text.byte_length() >= 4096 { @global = scope.strings().intern(@text); }
+    }
+
+    def storage(code : Emitter, bytes : i32) -> StringStorage {
+        n = @text.byte_length();
+        cap = code.next_value();
+        code.out() << "%v${cap} = arith.constant ${n + 1} : i64\n";
+        buf = allocate_bytes(code, bytes, cap);
+        if n > 0 { self.copy(code, byte_pointer(code, buf)); }
+        count = ScalarConstant{n}.emit(code);
+        chars = ScalarConstant{@text.char_length()}.emit(code);
+        capacity = ScalarConstant{n + 1}.emit(code);
+        return StringStorage{buf, count, chars, capacity};
+    }
+    def copy(code : Emitter, dest : i32) {
+        out = code.out();
+        n = @text.byte_length();
+        global = @global;
+        if global is i32 {
+            source = string_address(code, global);
+            out << "%len${dest} = arith.constant ${n} : i64\n";
+            out << "\"mid.buffer_copy\"(%v${source}, %v${dest}, %len${dest}) ";
+            out << ": (!ptr, !ptr, i64) -> ()\n";
+            return;
+        }
+        array = "!llvm.array<${n} x i8>";
+        out << "%str${dest} = llvm.mlir.constant(\"";
+        write_mlir_bytes(out, @text);
+        out << "\") : ${array}\n";
+        out << "%src${dest} = \"mid.wrap\"(%str${dest}) : (${array}) -> !ptr\n";
+        out << "\"mid.assign\"(%v${dest}, %src${dest}) {typ = ${array}} ";
+        out << ": (!ptr, !ptr) -> ()\n";
+    }
+}
+
+// The selected constructor receives these values after the contents have been evaluated.
+class LiteralInputs {
+    @values : Array[OperandSlot]
+    getter @values
+
+    def init() {
+        @values = Array{4};
+        @values.append(OperandSlot{BufferType{UnsignedInteger{8}}});
+        for i in 0..3 { @values.append(OperandSlot{ValueType{32}}); }
+    }
+    def supply(data : StringStorage) {
+        @values.[0].bind(data.buffer());
+        @values.[1].bind(data.size());
+        @values.[2].bind(data.chars());
+        @values.[3].bind(data.capacity());
+    }
+}
+
+class StringLiteral extends Result {
+    @contents : StringContents
+    @call : Result
+    @inputs : LiteralInputs
+    @backing : i32
+
+    def init(@contents : StringContents, @call : Result, @inputs : LiteralInputs, @backing : i32) {}
+    def typ() -> ValueType { return @call.typ(); }
+    def plain() -> bool { return @contents is LiteralText; }
+    def movable() -> bool { return true; }
+    def width() -> i32 { return 0; }
+    def trace(inputs : ValueSources) { inputs.allocate(); }
+
+    def emit_at(code : Emitter, dest : Destination) -> i32 {
+        @inputs.supply(@contents.storage(code, dest.region_at(code, @backing)));
+        return @call.emit_at(code, dest);
+    }
+}
+
+def allocate_bytes(code : Emitter, region : i32, cap : i32) -> i32 {
+    size = code.spill(cap, "i64");
+    buf = code.next_value();
+    out = code.out();
+    out << "%v${buf} = \"mid.create_buffer\"(%v${size}, %v${region}) ";
+    out << "<{operandSegmentSizes = array<i32: 1, 0, 1>}> {typ = i8, region_id = \"bytes\"} ";
+    out << ": (!ptr, !ptr) -> !ptr\n";
+    return code.load(buf, "!llvm.struct<(ptr)>");
+}
+
+def byte_pointer(code : Emitter, buffer : i32) -> i32 {
+    data = code.next_value();
+    code.out() << "%v${data} = llvm.extractvalue %v${buffer}[0] : !llvm.struct<(ptr)>\n";
+    return data;
+}
+
+def literal_text(value : Expr) -> StringLiteral? {
+    value = value.underlying();
+    if value is PlacedResult { value = value.value(); }
+    if value is StringLiteral { return value; }
+    return nil;
+}

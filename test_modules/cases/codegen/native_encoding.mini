@@ -1,0 +1,9 @@
+import array;
+chars = ['x', Character{955}] of Character;
+bytes = Buffer[u8]{4};
+total = 0;
+for i in 0..4096 {
+    width = chars.[i bit_and 1].write_into(bytes, 0);
+    total = total + width + (bytes.[0] as i32);
+}
+print(total);

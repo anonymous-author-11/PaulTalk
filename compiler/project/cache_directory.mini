@@ -1,0 +1,44 @@
+import file_system, spellings, math;
+
+// A worker can publish a file after the scan, or the directory can exceed
+// the scan limit. Confirm every miss against the filesystem.
+class CacheDirectory {
+    @path : Path
+    @files : Spellings
+    @prefix : String
+
+    def init(@path : Path, lookups : i32) {
+        @prefix = @path.to_string();
+        if not @prefix.ends_with("/") { @prefix.append('/'); }
+        // Listing dozens of names costs less than probing one path. Allow
+        // room for older builds, but bound the index even in a huge cache.
+        limit = Math.min(lookups, 2048) * 32;
+        @files = Spellings{};
+        if lookups < 32 { return; }
+        begin self.scan(limit) with err (e : Exception) => {
+            if e is not FSErr and e is not InvalidUnicodeError { err.raise(e); }
+        };
+    }
+    def scan(limit : i32) {
+        taking entries = FileSystem.names(@path) { self.remember(entries, limit); }
+    }
+    def remember(entries : DirNames, limit : i32) {
+        for item in entries {
+            @files.insert(item.name());
+            limit = limit - 1;
+            if limit == 0 { break; }
+        }
+    } ~> no_alias
+    def contains(name : Text) -> bool {
+        return @files.find(name) >= 0 or FileSystem.exists(@path / name);
+    }
+    def file(name : String) -> Path? {
+        file = @path / name;
+        if @files.find(name) >= 0 or FileSystem.exists(file) { return file; }
+        return nil;
+    }
+    def full_name(name : String) -> String? {
+        if self.contains(name) { return "${@prefix}${name}"; }
+        return nil;
+    }
+}

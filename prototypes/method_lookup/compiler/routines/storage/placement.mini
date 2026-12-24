@@ -1,0 +1,251 @@
+import calls.members;
+import routines.contracts.retention;
+
+// Subscript reads and writes do not pass the buffer itself to another routine.
+def buffer_call(r : SyntaxReader, node : Syntax, name : String) -> Tree? {
+    if node is not Tree or node.label() == "function_literal" { return nil; }
+    if node.label() == "call" and passes_buffer(r, node, name) { return node; }
+    for child in node.children() {
+        found = buffer_call(r, child, name);
+        if found is Tree { return found; }
+    }
+    return nil;
+}
+
+def passes_buffer(r : SyntaxReader, call : Tree, name : String) -> Bool {
+    parts = call.children();
+    head = r.inner(parts.[0]);
+    if head is not Tree or head.label() != "member" { return false; }
+    args = parts.[2];
+    if args is not Tree or args.label() != "expressions" { return false; }
+    for arg in r.comma_list(args.children().[0], "one_expression", "more_expressions") {
+        token = r.inner(arg);
+        if token is Token and token.text() == name { return true; }
+    }
+    return false;
+}
+
+def makes_buffer(r : SyntaxReader, node : Syntax) -> Bool {
+    call = r.inner(node);
+    if call is not Tree or call.label() != "call" { return false; }
+    target = r.inner(call.children().[0]);
+    if target is not Tree or target.label() != "member" { return false; }
+    if r.name(target.children().[2]) != "new" { return false; }
+    head = r.inner(target.children().[0]);
+    if head is Tree and head.label() == "generic_type" { head = r.inner(head.children().[0]); }
+    return head is Token and head.text() == "Buffer";
+}
+
+def returned_buffer(r : SyntaxReader, block : Syntax, stmts : Nodes) -> String? {
+    name = returned_local(r, block, stmts, true);
+    if name is Nil { return nil; }
+    for i in 0..(stmts.size() - 1) { if mentions(stmts.[i], "return") { return nil; } }
+    for stmt in stmts {
+        if stmt is not Tree or stmt.label() != "assignment" { continue; }
+        target = r.inner(stmt.children().[0]);
+        if target is Token and target.text() == name and makes_buffer(r, stmt.children().[2]) {
+            return name;
+        }
+    }
+    return nil;
+}
+
+def replaced_buffer(m : ModuleReader, cls : ClassDef, fn : Signature, name : String) -> String? {
+    block = method_block(m, cls, fn);
+    if writes_to(m, block, name) != 1 { return nil; }
+    shape = m.specialization(cls.typ());
+    paths = shape.paths();
+    groups = region_groups(shape.views(), paths);
+    stmts = m.statements(block);
+    for stmt in stmts {
+        if stmt is not Tree or stmt.label() != "assignment" { continue; }
+        rhs = m.inner(stmt.children().[2]);
+        lhs = m.inner(stmt.children().[0]);
+        if rhs is not Token or rhs.text() != name or lhs is not Token { continue; }
+        if m.grammar().symbols().[lhs.symbol()] != "FIELD" { continue; }
+        field = m.named_field(lhs, cls.fields());
+        if field.typ() is not BufferType { continue; }
+        slot = paths.index_of(".${field_spelling(field.name())}");
+        if slot is Nil { continue; }
+        for (i, path) in paths.enumerate() {
+            if not path.starts_with(".$") or groups.root(i) != groups.root(slot) { continue; }
+            if path.remove_prefix(".").contains(".") { continue; }
+            return path.remove_prefix(".").to_string();
+        }
+    }
+    return nil;
+}
+
+def method_block(scope : ModuleReader, cls : ClassDef, fn : Signature) -> Syntax {
+    for (i, member) in cls.methods().enumerate() {
+        if member.symbol() != fn.symbol() { continue; }
+        decl = MethodDecl{scope.tree(cls.members().[i], "method")};
+        return scope.tree(decl.body(), "body").children().[0];
+    }
+    err.raise("Missing constructor declaration.");
+}
+
+// The last two statements construct a local and return the result of its only call.
+def consumes_local(r : SyntaxReader, block : Syntax, name : String, site : Syntax) -> Bool {
+    statements = r.statements(block);
+    if statements.size() < 2 { return false; }
+    assign = statements.[-2];
+    last = statements.[-1];
+    if assign is not Tree or assign.label() != "assignment" { return false; }
+    target = r.inner(assign.children().[0]);
+    if target is not Token or target.text() != name { return false; }
+    made = r.inner(assign.children().[2]);
+    if made is not Tree or not constructs_object(made) { return false; }
+    if last is not Tree or last.label() != "return" { return false; }
+    call = r.inner(last.children().[1]);
+    if call is not Tree or call.label() != "call" { return false; }
+    args = call.children().[2];
+    return args.start() == site.start() and args.end() == site.end() and not mentions(args, name);
+}
+
+// A constructor can fill a local, then store it directly into a field. Accept
+// one construction, one field store, and discarded calls with value inputs.
+class StoredLocal {
+    @scope : ModuleReader
+    @name : String
+    @create : Tree
+
+    def init(@scope : ModuleReader, @name : String, @create : Tree) {}
+
+    def field(cls : ClassDef, fn : Signature) -> Field? {
+        node = @scope.inner(@create.children().[0]);
+        if node is Token and node.text() == "Self" { return nil; }
+        typ = @scope.value_type(node);
+        if typ is not NamedType { return nil; }
+        body = method_block(@scope, cls, fn);
+        block = @scope.tree(body, "block");
+        for stmt in @scope.statements(block) {
+            if stmt is not Tree or stmt.label() != "assignment" { continue; }
+            target = self.destination(stmt, cls);
+            if target is Nil { continue; }
+            payload = target.typ();
+            if payload is NullableType { payload = payload.element(); }
+            if typ == payload and self.valid(block, typ, stmt.start()) { return target; }
+        }
+        return nil;
+    }
+    def destination(stmt : Tree, cls : ClassDef) -> Field? {
+        parts = stmt.children();
+        source = @scope.inner(parts.[2]);
+        if source is not Token or source.text() != @name { return nil; }
+        target = @scope.inner(parts.[0]);
+        if target is not Token or not target.text().starts_with("@") { return nil; }
+        return @scope.named_field(target, cls.fields());
+    }
+    def valid(node : Syntax, typ : NamedType, store : i32) -> Bool {
+        if node is Token { return node.text() != @name; }
+        if node is not Tree { return false; }
+        if node.start() == store and node.label() == "assignment" { return true; }
+        if node.label() == "assignment" {
+            value = @scope.inner(node.children().[2]);
+            if value.start() == @create.start() { return self.valid(value, typ, store); }
+        }
+        if node.label() == "expression_statement" {
+            call = @scope.inner(node.children().[0]);
+            if call is Tree and self.consumer(call, typ, store) { return true; }
+        }
+        for child in node.children() { if not self.valid(child, typ, store) { return false; } }
+        return true;
+    }
+    def consumer(call : Tree, typ : NamedType, store : i32) -> Bool {
+        if call.label() != "call" { return false; }
+        member = @scope.inner(call.children().[0]);
+        if member is not Tree or member.label() != "member" { return false; }
+        receiver = @scope.inner(member.children().[0]);
+        if receiver is not Token or receiver.text() != @name { return false; }
+        args = call.children().[2];
+        if not self.valid(args, typ, store) { return false; }
+        arity = 0;
+        if args is Tree and args.label() == "expressions" {
+            list = args.children().[0];
+            arity = @scope.comma_list(list, "one_expression", "more_expressions").size();
+        }
+        name = @scope.name(member.children().[2]);
+        methods = MemberLookup{@scope, typ}.group(@scope.selectors(typ), name, arity);
+        for method in methods {
+            for param in method.params() { if param.typ().width() == 0 { return false; } }
+        }
+        return true;
+    }
+}
+
+class ResultFields {
+    @projection : Projection
+    @result : ValueType
+    @places : Map[String, Field]
+    @origins : Map[String, String]
+    getters @projection, @result, @places, @origins
+
+    def init(@projection : Projection, @result : ValueType) {
+        @places = SwissMap{};
+        @origins = SwissMap{};
+    }
+    // Place locals used by a final field-parameter constructor into their result cells.
+    def plan(m : ModuleReader, body : Array[Syntax]) {
+        if body.is_empty() { return; }
+        last = body.[-1];
+        if last is not Tree or last.label() != "return" { return; }
+        expr = m.tree(last.children().[1], "optional_expression").children().[0];
+        ctor = m.inner(expr);
+        if ctor is not Tree or ctor.label() != "construct" { return; }
+        base = result_object(@result);
+        if base is not NamedType { err.raise("Expected an object result."); }
+        if m.spelling(ctor.children().[0]) != base.name() { return; }
+        list = m.tree(ctor.children().[2], "expressions").children().[0];
+        args = m.comma_list(list, "one_expression", "more_expressions");
+        method = MemberLookup{m, base}.select(m.selectors(base), "init", args.size());
+        paths = m.output_paths(base);
+        for (i, param) in method.slot().signature().params().enumerate() {
+            name = m.inner(args.[i]);
+            if param.typ() is not NamedType or name is not Token { continue; }
+            if name.text() == @projection.input() or not param.name().starts_with("@") { continue; }
+            field = field_spelling(param.name());
+            index = paths.index_of(".${field}");
+            if index is Nil { err.raise("Missing result field."); }
+            key = name.text().to_string();
+            if @places.has_key(key) { m.fail(name, "Repeated result field source."); }
+            @places.[key] = Field{param.name(), index, param.typ()};
+        }
+    }
+
+    def record(r : ModuleReader, name : String, site : Syntax) {
+        term = r.inner(site);
+        if term is Tree and term.label() == "construct" {
+            owner = nominal(r, term, r.value_type(term.children().[0]));
+            list = r.tree(term.children().[2], "expressions").children().[0];
+            count = r.comma_list(list, "one_expression", "more_expressions").size();
+            layout = r.selectors(owner);
+            if layout.has("Self.new", count) { r.fail(term, "Unverified factory result."); }
+            init = MemberLookup{r, owner}.select(layout, "init", count).slot().signature();
+            for p in init.params() { if p.width() == 0 { r.fail(term, "Borrowed input."); } }
+            @origins.[name] = "";
+            return;
+        }
+        call = r.tree(term, "call");
+        base = r.inner(call.children().[0]);
+        target = r.lookup(base, r.name(base));
+        if target is not FieldFunction {
+            for arg in target.params() { if arg.width() == 0 { r.fail(site, "Borrowed input."); } }
+            @origins.[name] = "";
+            return;
+        }
+        p = target.projection();
+        list = r.tree(call.children().[2], "expressions").children().[0];
+        args = r.comma_list(list, "one_expression", "more_expressions");
+        for arg in target.params() {
+            if arg.name() != p.input() { continue; }
+            actual = r.spelling(args.[arg.slot()]);
+            if actual != @projection.input() { r.fail(site, "Different input."); }
+        }
+        @origins.[name] = p.result();
+    }
+    def local(r : SyntaxReader, node : Syntax, name : String) -> Field? {
+        if name == @projection.input() { r.fail(node, "Reassigned backing input."); }
+        return @places.get(name);
+    }
+}

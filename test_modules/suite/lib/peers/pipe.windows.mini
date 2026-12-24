@@ -1,0 +1,55 @@
+import runtime.readings, resource, unicode.wide, exception;
+
+no_export CreateNamedPipeW, CloseHandle, rand_s;
+
+class PendingRead extends Measured {
+    def check(test : Test, project : Project) {
+        project.compile();
+        taking pipe = IdlePipe{} {
+            child = project.run(pipe.reader(project));
+            child.success("File cancellation");
+            self.output(test, project, child);
+        }
+    }
+}
+
+extern def CreateNamedPipeW(
+    name : Buffer[u8], access : u32, mode : u32, instances : u32,
+    out_size : u32, in_size : u32, timeout : u32, security : i64
+) -> i64
+extern def CloseHandle(handle : i64) -> i32
+extern def rand_s(value : Buffer[u32]) -> i32
+
+// Own the idle write end. The fixture must cancel a pending overlapped read.
+class IdlePipe extends Resource {
+    @handle : i64
+    @name : String
+    getter @name
+
+    def init() {
+        @name = Self.unique_name();
+        wide = wide_c_string(@name);
+        @handle = CreateNamedPipeW(wide, 0x80002, 8, 1, 8192, 0, 0, 0);
+        if @handle == -1 { err.raise("Cannot create the test pipe."); }
+    }
+    def Self.unique_name() -> String {
+        name = "\\\\.\\pipe\\ptalk-test";
+        bits = Buffer[u32]{1};
+        for i in 0..4 {
+            if rand_s(bits) != 0 { err.raise("Could not name the test pipe."); }
+            name.append('-');
+            name.extend(bits.[0] into String);
+        }
+        return name;
+    }
+    def reader(project : Project) -> Command {
+        command = project.command();
+        return command.arg(@name);
+    } ~> all_alias
+    def release() {
+        if @handle == -1 { return; }
+        closed = CloseHandle(@handle);
+        @handle = -1;
+        if closed == 0 { err.raise("Could not close the test pipe."); }
+    }
+}

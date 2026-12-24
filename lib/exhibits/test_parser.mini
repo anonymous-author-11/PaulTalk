@@ -1,6 +1,6 @@
 import std;
 import paultalk_parser;
-src = BufferedFile{"lib/unicode_example.mini", "rb"}.read();
+src = FileSystem.read("lib/unicode_example.mini");
 result = parse_paultalk_resilient(src);
 formatted = result.formatted_errors(src);
 IO.print(formatted);

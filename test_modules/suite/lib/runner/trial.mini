@@ -1,0 +1,46 @@
+import cases;
+
+// One test owns its working directory across all its builds and executions.
+class Trial extends TestCase {
+    @example : Example
+    @project : Project
+    @setup : ErrorCapture
+    @setup_time : i64
+    @fixture : String?
+    regions { all_alias(@project, @example) }
+    getters @example, @project, @fixture
+
+    def init(@example : Example, compiler : Compiler, folder : Path, events : Path) {
+        @setup = ErrorCapture{};
+        @setup_time = 0;
+        log = Journal{events, @example.name(), @example.index(), @example.debug()};
+        @project = Project{compiler, @example.source(), folder, @example.debug(), log};
+    } ~> all_alias
+
+    def name() -> String { return @example.name(); }
+    def setup_failed() -> bool { return @setup.error() is Exception; }
+
+    def batchable() -> bool {
+        if self.setup_failed() or @example.host() or not @example.debug() { return false; }
+        return @project.options().is_empty() and @example.scenario().batchable();
+    }
+    def prepare() {
+        start = Clock.nanoseconds();
+        begin {
+            @example.scenario().prepare(@project);
+            @fixture = @example.scenario().fixture(@project.source());
+        } with err @setup;
+        @setup_time = Clock.nanoseconds() - start;
+    } ~> all_alias
+    def duration(result : Attempt) -> i64 {
+        return @setup_time + @project.preparation() + result.elapsed();
+    }
+
+    def check(test : Test) {
+        @project.journal().start();
+        FileSystem.create_dirs(@project.directory());
+        error = @setup.error();
+        if error is Exception { err.raise(error); }
+        @example.scenario().check(test, @project);
+    }
+}

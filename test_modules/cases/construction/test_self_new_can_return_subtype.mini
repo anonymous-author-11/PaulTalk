@@ -1,0 +1,22 @@
+import std;
+
+class Animal {
+    def Self.new(value : i32) -> Animal {
+        return Dog{value};
+    }
+
+    def init(value : i32) {}
+    def value() -> i32 { return 0; }
+
+}
+
+class Dog extends Animal {
+    @value : i32
+
+    def init(@value : i32) {}
+    def value() -> i32 { return @value; }
+
+}
+
+animal = Animal.new(23);
+IO.print(animal.value());

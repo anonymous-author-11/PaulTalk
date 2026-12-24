@@ -1,0 +1,26 @@
+class Value {
+    @n : i32
+    getter @n
+
+    def init(@n : i32)
+    def Self.empty() -> Self { return Self{0}; }
+    def copy() -> Self { return Self{@n}; }
+
+}
+
+class Price extends Value {
+    @value : Value
+    forwards @value
+
+    def init(n : i32) { @value = Value{n}; }
+    def copy() -> Self { return Self{@value.n()}; }
+
+}
+
+def copy(value : Value) -> Value { return value.copy(); }
+
+item = copy(Price{37});
+print(item is Price);
+print(item.n());
+zero = Price.empty();
+print(zero.n());

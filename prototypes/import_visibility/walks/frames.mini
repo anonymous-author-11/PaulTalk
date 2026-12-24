@@ -1,0 +1,58 @@
+import reexports;
+
+class ImportFrame {
+    @position : i32
+    @end : i32
+
+    def init(@position : i32, @end : i32) {}
+
+    def next() -> i32? {
+        if @position == @end { return nil; }
+        edge = @position;
+        @position = @position + 2;
+        return edge;
+    }
+}
+
+class ImportCursor extends Iterator[i32] {
+    @first : Buffer[i32]
+    @links : Buffer[i32]
+    @frames : Array[ImportFrame]
+    @key : i32
+
+    def init(graph : Reexports, size : i32) {
+        (@first, @links) = (graph.first(), graph.links());
+        @frames = Array{size + 1};
+        @key = 0;
+    } ~> { @first == graph.first, @links == graph.links }
+    def reset(file : i32, key : i32, exported : Bool) {
+        @key = key;
+        @frames.clear();
+        start = @first.[file];
+        if exported { @frames.append(ImportFrame{start, start + 2}); }
+        else { self.descend(file); }
+    }
+    def descend(file : i32) {
+        (start, end) = (@first.[file] + 2, @first.[file + 1]);
+        if start != end { @frames.append(ImportFrame{start, end}); }
+    }
+    def edge() -> i32? {
+        while not @frames.is_empty() {
+            pos = @frames.[-1].next();
+            if pos is i32 { return pos; }
+            @frames.pop();
+        }
+        return nil;
+    }
+    def next() -> i32? {
+        while true {
+            pos = self.edge();
+            if pos is Nil { return nil; }
+            filter = @links.[pos + 1];
+            if filter >= 0 and filter != @key { continue; }
+            file = @links.[pos];
+            if file >= 0 { return file; }
+            if @frames.size() == 1 { return -1 - file; }
+        }
+    }
+}

@@ -1,0 +1,1 @@
+class Sender[T, U] { def bad(value : U, c : Coro[T]) { c.call(value); } ~> no_alias }

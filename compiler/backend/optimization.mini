@@ -1,0 +1,221 @@
+import tools, branches, machine, release_passes;
+
+class Optimizer {
+    @tools : Toolchain
+    @target : Target
+    @work : Path
+    @save : bool
+    @flags : Array[String]
+    getters @work, @target, @save
+
+    def init(@tools : Toolchain, @target : Target, @work : Path, @save : bool) {
+        @flags = ["--disable-tail-calls", "--inline-threshold=1000",
+            "--inline-cold-callsite-threshold=1000",
+            "--max-devirt-iterations=200", "--abort-on-max-devirt-iterations-reached",
+            "--inline-enable-cost-benefit-analysis", "--compute-dead=false",
+            "--hotcoldsplit-max-params=100",
+            "--hotcoldsplit-threshold=-1", "--enable-cold-section", "--import-instr-limit=10000000",
+            "--attributor-simplify-all-loads", "--attributor-annotate-decl-cs=false",
+            "--attributor-enable-call-site-specific-deduction=true",
+            "--max-heap-to-stack-size=1024", "--attributor-manifest-internal",
+            "--attributor-assume-closed-world=false",
+            "--attributor-max-iterations=96", "--locally-hot-callsite-threshold=525"];
+        @flags.extend(Self.store_limits());
+    }
+
+    def dump(program : LLVMModule, name : String) {
+        if @save { program.save(@work / "${name}.bc"); }
+    }
+    def debug(ctx : LLVMContext, program : LLVMModule) -> LLVMModule {
+        self.dump(program, "program");
+        program.target(@target.triple(), @target.layout());
+        program.disable_tail_calls();
+        taking live = self.reachable(ctx, program) {
+            self.dump(live, "final");
+            return LLVMModule{live.take()};
+        }
+    }
+
+    def Self.store_limits() -> Array[String] {
+        // Follow a store through the inlined handler and region setup.
+        return ["--memssa-check-limit=512", "--dse-memoryssa-walklimit=768",
+            "--dse-memoryssa-scanlimit=512"];
+    }
+    // After Attributor has described the effects of allocations, discard dead
+    // stores of vtable pointers before they pull whole classes into the link.
+    def Self.discard_stores(program : LLVMModule) {
+        configure_llvm(Self.store_limits());
+        combine = "instcombine<no-verify-fixpoint>";
+        discard = "gvn<no-pre>,sccp,dse,loop(loop-deletion)";
+        program.run("function(${combine},${discard},${combine})");
+    }
+    def pipeline(source : Path, passes : String, infer : bool) -> String {
+        args = self.arguments(passes, infer);
+        args.extend([source.to_string(), "--print-pipeline-passes", "--disable-output"]);
+        return @tools.output("opt", args).trim().to_string();
+    }
+    // Searching farther for an earlier store can expose the target of a
+    // call while LLVM is deciding which bodies to import.
+    def import_flags() -> Array[String] {
+        return @flags.copy().append("--memdep-block-scan-limit=128");
+    }
+    def arguments(passes : String, infer : bool) -> Array[String] {
+        mode = "none";
+        if infer { mode = "module"; }
+        return self.import_flags().extend(["--passes=${passes}", "--attributor-enable=${mode}"]);
+    }
+    // The global definitions are needed again after importing callees.
+    def globals(input : Path) -> Path {
+        data = @work / "globals.bc";
+        args = [input.to_string(), "--rfunc=.*", "--delete", "-o", data.to_string()];
+        @tools.run("llvm-extract", args);
+        return data;
+    }
+    def import_calls(program : LLVMModule, plan : ReleasePipeline) -> Path {
+        definitions = @work / "definitions.bc";
+        program.save(definitions);
+        selected = @work / "selected.bc";
+        entry = @work / "roots.bc";
+        passes = PassGroup{self.pipeline(entry, "lto-pre-link<O3>", false), "cgscc"};
+        args = [definitions.to_string(), entry.to_string(), "-"];
+        args.extend(passes.parts()).extend(self.import_flags()).append("--attributor-enable=none");
+        args.extend(["-o", selected.to_string()]);
+        // Both tools only read the definitions. Extract globals during import.
+        taking importer = @tools.command("ptalk-lto").args(args).spawn() {
+            globals = self.globals(definitions);
+            importer.wait().check();
+            return self.import_globals(selected, globals, plan);
+        }
+    }
+    def import_globals(selected : Path, globals : Path, plan : ReleasePipeline) -> Path {
+        taking ctx = LLVMContext{}, entry = ctx.open(selected), definitions = ctx.open(globals) {
+            entry.strip_constant_invariants();
+            definitions.resolve_into(entry);
+            return self.attributes(entry, plan, nil);
+        }
+    }
+    def apply(path : Path, passes : String, name : String, infer : bool) -> Path {
+        return self.optimize(path, name, self.arguments(passes, infer));
+    }
+    def optimize(path : Path, name : String, args : Array[String]) -> Path {
+        output = @work / "${name}.bc";
+        @tools.run("opt", args.extend([path.to_string(), "-o", output.to_string()]));
+        return output;
+    }
+    def prelink(path : Path) -> Path {
+        // Runtime stack and heap paths ask whether a value is known after inlining.
+        // Leave unresolved queries in the IR until the linked program is optimized.
+        passes = self.pipeline(path, "lto-pre-link<O3>", false);
+        return self.apply(path, passes.replace("lower-constant-intrinsics,", ""), "prelink", false);
+    }
+    def branches(path : Path, switches : bool) -> Path {
+        name = "branches.bc";
+        if switches { name = "switches.bc"; }
+        destination = @work / name;
+        taking ctx = LLVMContext{}, program = ctx.open(path), branches = Branches{program} {
+            branches.convert(program, switches);
+            program.save(destination);
+        }
+        return destination;
+    }
+    def runtime(path : Path) -> Path {
+        restored = self.attributes(path, nil);
+        entry = @work / "entry-optimized.bc";
+        args = [restored.to_string(), "--thinlto-bc", "--unified-lto", "-o", entry.to_string()];
+        @tools.run("opt", args);
+        return entry;
+    }
+
+    def header() -> Path { return @work / "entry.ll"; }
+
+    def release_pipeline() -> ReleasePipeline {
+        return ReleasePipeline{self.pipeline(self.header(), "default<O3>", true)};
+    }
+    def attributes(path : Path, pipeline : ReleasePipeline?) -> Path {
+        taking ctx = LLVMContext{}, unit = ctx.open(path) {
+            return self.attributes(unit, pipeline, path);
+        }
+    }
+    def attributes(unit : LLVMModule, pipeline : ReleasePipeline?, path : Path?) -> Path {
+        name = "attributes";
+        if pipeline is Nil { name = "runtime-attributes"; }
+        taking machine = TargetMachine{@target, 2} {
+            if path is Nil { path = self.snapshot(unit, machine.handle() == 0); }
+            if machine.handle() == 0 { return self.external_attributes(path, pipeline, name); }
+            ptalkResetOptions();
+            configure_llvm(self.import_flags().append("--attributor-enable=module"));
+            output = self.infer(unit, pipeline, name, machine.handle());
+            ptalkResetOptions();
+            return output;
+        }
+    }
+    def snapshot(unit : LLVMModule, required : bool) -> Path {
+        path = @work / "imported.bc";
+        if required or @save { unit.save(path); }
+        return path;
+    }
+    def infer(unit : LLVMModule, pipeline : ReleasePipeline?, name : String, target : i64) -> Path {
+        restored = @work / "branches.bc";
+        taking branches = Branches{unit} {
+            unit.disable_tail_calls();
+            self.prepare(unit, pipeline, target);
+            branches.convert(unit, true);
+            self.dump(unit, "switches");
+            unit.run("attributor", target);
+            self.dump(unit, name);
+            branches.convert(unit, false);
+            unit.save(restored);
+        }
+        return restored;
+    }
+    def prepare(unit : LLVMModule, pipeline : ReleasePipeline?, target : i64) {
+        if pipeline is Nil { return; }
+        unit.run(pipeline.prefix(), target);
+        self.dump(unit, "prepared");
+    }
+    def external_attributes(path : Path, pipeline : ReleasePipeline?, name : String) -> Path {
+        if pipeline is ReleasePipeline {
+            path = self.apply(path, pipeline.prefix(), "prepared", true);
+        }
+        attributed = self.apply(self.branches(path, true), "attributor", name, true);
+        return self.branches(attributed, false);
+    }
+    // A short chain of calls can keep a vtable and its transitive dependencies
+    // alive. Inline small selections before resolving the remaining definitions.
+    def inline_selection(path : Path) -> Path {
+        // Cap this extra round at about a quarter second of optimizer work.
+        if FileSystem.info(path).byte_length() >= 1024 * 1024 { return path; }
+        early = "cgscc(devirt<200>(inline,function(${ReleasePipeline.simplify_calls()})))";
+        return self.optimize(path, "early", self.release_flags(early));
+    }
+    def program_flags() -> Array[String] {
+        return @flags.copy().extend(["--memdep-block-scan-limit=64", "--attributor-enable=none"]);
+    }
+    def release_flags(passes : String) -> Array[String] {
+        args = self.program_flags();
+        args.append("--preserve-bc-uselistorder=false");
+        return args.append("--passes=${passes}");
+    }
+    def roots() -> Path {
+        // LLVM follows references from main, including through globals and aliases.
+        roots = @work / "roots.ll";
+        root = "@llvm.compiler.used = appending global [1 x ptr] [ptr @main],";
+        text = "source_filename = \"llvm-link\"\n${root} section \"llvm.metadata\"\n";
+        FileSystem.write(roots, text.extend("declare i32 @main(i32, ptr)\n"));
+        return roots;
+    }
+    def reachable(ctx : LLVMContext, entry : LLVMModule) -> LLVMModule {
+        taking live = ctx.open(self.roots()) {
+            entry.strip_constant_invariants();
+            entry.resolve_into(live);
+            return LLVMModule{live.take()};
+        }
+    }
+    def reachable(input : Path) -> Path {
+        result = @work / "live.bc";
+        taking ctx = LLVMContext{}, entry = ctx.open(input), live = self.reachable(ctx, entry) {
+            live.save(result);
+        }
+        return result;
+    }
+}

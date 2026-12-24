@@ -1,0 +1,65 @@
+import net, io, time, program_args, peers.finish, text.output;
+
+// A separate process lets the client's scheduler block without preventing a
+// reply. Announce the kernel-assigned port after the listener is ready.
+class EchoServer {
+    @host : String
+    @clients : i32
+    @bytes : i32
+    @fragment : i32
+    @delay : i32
+
+    def init(args : ProgramArgs) {
+        @host = args.[1];
+        if @host != "127.0.0.1" and @host != "::1" { err.raise("Expected loopback host."); }
+        @clients = args.[2] into i32;
+        @bytes = args.[3] into i32;
+        @fragment = args.[4] into i32;
+        @delay = args.[5] into i32;
+    }
+    def serve() {
+        taking listener = TcpListener{@host, 0} {
+            TextWriter{IO.stdout()} << "${listener.local_port()}\n";
+            for i in 0..@clients { self.accept(listener); }
+        }
+    } ~> all_alias
+    def accept(listener : TcpListener) {
+        socket = listener.accept();
+        socket.nodelay(true);
+        taking stream = Stream{socket} {
+            stream.deadline(Timer{10000});
+            self.exchange(stream);
+            if @fragment == 0 { return; }
+            finish_writing(socket.native_handle());
+            check_byte(stream, 42);
+        }
+    } ~> all_alias
+    def exchange(stream : Stream) {
+        bytes = Array[u8]{@bytes};
+        for i in 0..@bytes {
+            expected = self.expected(i);
+            check_byte(stream, expected);
+            bytes.append(expected);
+        }
+        if @delay > 0 { Clock.sleep(@delay); }
+        width = @fragment;
+        if width == 0 { width = @bytes; }
+        first = 0;
+        while first < @bytes {
+            last = Math.min(@bytes, first + width);
+            sent = stream.write_from(bytes.slice(first, last));
+            if sent != last - first { err.raise("Short echo reply."); }
+            first = last;
+        }
+    } ~> all_alias
+    def expected(index : i32) -> u8 {
+        if @fragment == 0 { return 42; }
+        if index == 0 { return 127; }
+        return ((index - 1) % 127 + 1) as u8;
+    }
+}
+
+def check_byte(input : Stream, expected : u8) {
+    value = input.next();
+    if value is Nil or value != expected { err.raise("Wrong reply byte."); }
+}

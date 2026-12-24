@@ -1,0 +1,185 @@
+import frames.results.stored;
+
+class RegionProjection extends IRFunction {
+    @name : String
+    @sources : Slots[StoredRegion]
+    @groups : RegionGroups
+
+    def init(@name : String, @sources : Slots[StoredRegion], @groups : RegionGroups) {}
+
+    def emit(out : IRWriter) {
+        count = @sources.size();
+        map = "@\"_projection_slots_${@name}\"";
+        out << "llvm.mlir.global private constant " << map << "(dense<[";
+        for i in 0..count {
+            if i > 0 { out << ", "; }
+            out.number(@groups.root(i));
+        }
+        out << "]> : tensor<${count}xi32>) : !llvm.array<${count} x i32>\n";
+        out << "func.func @\"_project_${@name}\"(%desc: !ptr, %v0: !ptr, ";
+        out << "%table: !ptr, %storage: !ptr) {\n";
+        out << "%map = llvm.mlir.addressof " << map << " : !ptr\n";
+        out << "%count = arith.constant ${count} : i64\n";
+        out << "llvm.call @InitProjection(%table, %storage, %map, %count)";
+        out << " : (!ptr, !ptr, !ptr, i64) -> ()\n";
+        reads = self.reads();
+        reads.emit(Emitter{out, 0, 1}, 0, reads.size(), 0, 0, true);
+        out << "func.return\n}\n";
+    }
+    def reads() -> ProjectionReads {
+        definite = SwissMap[i32, i32]{};
+        for i in @sources.indices() {
+            src = @sources.get(i);
+            if src is Nil or src.guarded() { continue; }
+            if not src.steps().is_empty() and src.steps().[-1].nullable() { continue; }
+            definite.get_or_insert(@groups.root(i), i);
+        }
+        reads = ProjectionReads{};
+        for i in @sources.indices() {
+            src = @sources.get(i);
+            first = definite.get(@groups.root(i));
+            if src is Nil or first is i32 and first != i { continue; }
+            reads.add(src, i);
+        }
+        return reads;
+    }
+}
+
+
+class ProjectionReads {
+    @sources : Array[StoredRegion]
+    @slots : Array[i32]
+
+    def init() {
+        @sources = [];
+        @slots = [];
+    }
+    def add(source : StoredRegion, slot : i32) {
+        @sources.append(source);
+        @slots.append(slot);
+    }
+
+    def size() -> i32 { return @sources.size(); }
+
+    def emit(e : Emitter, start : i32, end : i32, depth : i32, ptr : i32, nullable : Bool) {
+        if nullable {
+            if self.bind_object(e, start, end, depth, ptr) == end - start { return; }
+            absent = nil_value(e, ptr);
+            e.out() << "scf.if %v${absent} {\n} else {\n";
+        }
+        i = start;
+        while i < end {
+            if nullable and self.at_object(i, depth) { i = i + 1; }
+            else { i = self.child(e, i, end, depth, ptr); }
+        }
+        if nullable { e.out() << "}\n"; }
+    }
+    def at_object(i : i32, depth : i32) -> Bool {
+        src = @sources.[i];
+        return src.steps().size() == depth and src.region() is Nil;
+    }
+    def bind_object(e : Emitter, start : i32, end : i32, depth : i32, ptr : i32) -> i32 {
+        bound = 0;
+        for i in start..end {
+            if not self.at_object(i, depth) { continue; }
+            self.bind(e, i, ptr);
+            bound = bound + 1;
+        }
+        return bound;
+    }
+    def child(e : Emitter, i : i32, end : i32, depth : i32, ptr : i32) -> i32 {
+        steps = @sources.[i].steps();
+        if steps.size() == depth {
+            self.bind(e, i, ptr);
+            return i + 1;
+        }
+        field = steps.[depth];
+        stop = i + 1;
+        while stop < end {
+            next = @sources.[stop].steps();
+            if next.size() <= depth or next.[depth].name() != field.name() { break; }
+            stop = stop + 1;
+        }
+        self.emit(e, i, stop, depth + 1, field.load(e, ptr), field.nullable());
+        return stop;
+    }
+    def bind(e : Emitter, i : i32, ptr : i32) {
+        src = @sources.[i];
+        handle = src.handle(e, ptr, src.steps().size());
+        self.store(e, @slots.[i], handle);
+    }
+    def store(e : Emitter, slot : i32, handle : i32) {
+        index = e.next_value();
+        e.out() << "%v${index} = arith.constant ${slot} : i32\n";
+        e.out() << "llvm.call @BindProjected(%table, %v${index}, %v${handle})";
+        e.out() << " : (!ptr, i32, !ptr) -> ()\n";
+    }
+}
+
+// A missing nullable ancestor leaves a null handle for each of its descendants.
+// Each result slot still gets its own cell, including when two handles are null.
+class ResultReads extends ProjectionReads {
+    @array : i32
+
+    def init(code : Emitter, count : i32) {
+        @sources = Array{count};
+        @slots = Array{count};
+        @array = code.next_value();
+        typ = "!llvm.array<${count} x struct<(ptr, ptr)>>";
+        out = code.out();
+        out << "%v${@array} = \"mid.alloc\"() {typ = ${typ}} : () -> !ptr\n";
+        out << "%empty${@array} = llvm.mlir.zero : ${typ}\n";
+        out << "llvm.store %empty${@array}, %v${@array} : ${typ}, !ptr\n";
+    }
+    def address(e : Emitter, slot : i32) -> i32 {
+        id = e.next_value();
+        e.out() << "%v${id} = llvm.getelementptr %v${@array}[${slot}]";
+        e.out() << " : (!ptr) -> !ptr, !llvm.struct<(ptr, ptr)>\n";
+        return id;
+    }
+    def store(e : Emitter, slot : i32, handle : i32) {
+        at = self.address(e, slot);
+        e.out() << "llvm.store %v${handle}, %v${at} : !ptr, !ptr\n";
+    }
+    def append_cells(e : Emitter, root : i32, result : RegionTable) {
+        self.emit(e, 0, self.size(), 0, root, false);
+        count = result.constant(self.size());
+        cells = region_table(e, count);
+        out = e.out();
+        out << "%lo${cells} = arith.constant 0 : i64\n%step${cells} = arith.constant 1 : i64\n";
+        out << "scf.for %i${cells} = %lo${cells} to %v${count} step %step${cells} : i64 {\n";
+        out << "%cell${cells} = llvm.getelementptr %v${@array}[%i${cells}]";
+        out << " : (!ptr, i64) -> !ptr, !llvm.struct<(ptr, ptr)>\n";
+        out << "%handle${cells} = llvm.load %cell${cells} : !ptr -> !ptr\n";
+        out << "llvm.call @InitRegionCell(%cell${cells}, %handle${cells}) : (!ptr, !ptr) -> ()\n";
+        out << "\"mid.region_store\"(%v${cells}, %i${cells}, %cell${cells})";
+        out << " : (!ptr, i64, !ptr) -> ()\n}\n";
+        for i in 0..self.size() { result.copy(cells, i); }
+    }
+}
+
+def projectable(scope : ModuleReader, typ : NamedType) -> Bool {
+    if typ is AppliedType or typ is ReceiverType { return false; }
+    shape = scope.specialization(typ).shape();
+    known = shape.projectable();
+    if known is Bool { return known; }
+    paths = shape.paths();
+    if paths.size() == 1 { return true; }
+    layout = scope.types().storage(typ, paths);
+    groups = layout.groups();
+    found = SwissSet[i32]{};
+    for i in 0..paths.size() {
+        source = layout.sources().get(i);
+        if source is StoredRegion { found.insert(groups.root(i)); }
+    }
+    complete = true;
+    for i in 0..paths.size() { complete = complete and found.contains(groups.root(i)); }
+    shape.projectable() = complete;
+    return complete;
+}
+
+def region_projection(scope : ModuleReader, typ : NamedType) -> RegionProjection {
+    layout = scope.types().storage(typ, scope.output_paths(typ));
+    scope.require_vtable("nil_typ");
+    return RegionProjection{typ.symbol(), layout.sources(), layout.groups()};
+}

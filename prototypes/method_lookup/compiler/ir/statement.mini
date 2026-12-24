@@ -1,0 +1,35 @@
+import emitter;
+import expression;
+
+class Statement {
+
+    def needs_handlers() -> Bool { return true; }
+
+    abstract def emit(code : Emitter) -> Bool
+
+}
+
+class Evaluation extends Statement {
+    @call : Expr
+    getter @call
+
+    def init(@call : Expr) {}
+    def needs_handlers() -> Bool { return @call.needs_handlers(); }
+
+    def emit(code : Emitter) -> Bool {
+        @call.emit(code);
+        return false;
+    }
+}
+
+class Store extends Statement {
+    @value : Expr
+    getter @value
+
+    abstract def write(code : Emitter, id : i32)
+
+    def emit(code : Emitter) -> Bool {
+        self.write(code, @value.emit(code));
+        return false;
+    }
+}

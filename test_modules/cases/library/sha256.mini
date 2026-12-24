@@ -1,0 +1,33 @@
+import digest.sha256, program_args, io;
+
+args = ProgramArgs{};
+path = Path{args.[0]};
+taking file = File{path, "rb"} {
+    whole = SHA256{file};
+    IO.print(whole.hex());
+    original = whole.digest();
+    IO.print(original.size());
+    IO.print(whole.hex().size());
+    source = file.iterator();
+    chunked = SHA256{};
+    while chunked.write_from(source, 7) == 7 {}
+    IO.print(chunked.hex());
+    snapshot = chunked.digest();
+    chunked.write(0);
+    IO.print(chunked.hex());
+    unchanged = true;
+    for i in 0..32 {
+        if snapshot.[i] != original.[i] { unchanged = false; }
+    }
+    direct = SHA256.digest(file) == original and SHA256.digest(path) == original;
+    bytes = Buffer[u8]{file.size()};
+    file.read_exact(0, bytes, file.size());
+    IO.print(unchanged and direct and SHA256.digest(bytes, file.size()) == original);
+}
+source = "abcdef".bytes().iterator();
+partial = SHA256{};
+IO.print(partial.write_from(source, 3));
+if Hex.encode(SHA256.digest("abc")) != partial.hex() { err.raise("Text digest mismatch."); }
+IO.print(partial.hex());
+IO.print(source.next());
+IO.print(SHA256{source}.hex());

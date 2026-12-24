@@ -1,0 +1,5 @@
+alias Num = i32;
+
+def entry() { print(999); }
+
+entry();

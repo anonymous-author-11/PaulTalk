@@ -19,28 +19,36 @@ from xdsl.printer import Printer
 import hi
 import math
 
+class RegionStorage:
+    pointer = llvm.LLVMPointerType.opaque()
+    boundary = llvm.LLVMStructType.from_type_list([pointer, pointer])
+    # Handle and destination boundary. Output frames point to these cells.
+    cell = llvm.LLVMStructType.from_type_list([pointer, pointer])
+    # Private cells add the untagged destination and an allocator-maintained cleanup handle.
+    tracked_cell = llvm.LLVMStructType.from_type_list([pointer, pointer, pointer, pointer])
+    guard = llvm.LLVMStructType.from_type_list([pointer, pointer, IntegerType(64), IntegerType(64)])
+
 class CoroLayout:
     pointer = llvm.LLVMPointerType.opaque()
     core = llvm.LLVMStructType.from_type_list([pointer, pointer, IntegerType(8), IntegerType(8), pointer])
     copy = llvm.LLVMStructType.from_type_list([pointer, IntegerType(64), IntegerType(64)])
     handle = llvm.LLVMStructType.from_type_list([pointer, pointer])
     context = llvm.LLVMArrayType.from_size_and_type(3, pointer)
-    # Contexts, snapshot/displacement, original caller SP, state size, and same-SP retention token.
-    fields = [context, context, copy, pointer, copy, pointer, pointer, IntegerType(64), IntegerType(64)]
-    saved = llvm.LLVMStructType.from_type_list(fields)
-    active = llvm.LLVMStructType.from_type_list([saved, pointer])
+    checkpoint = llvm.LLVMStructType.from_type_list([context, copy])
+    active = llvm.LLVMStructType.from_type_list([checkpoint, llvm.LLVMArrayType.from_size_and_type(12, pointer)])
 
     def __init__(self, typ):
         self.typ = typ
 
     @classmethod
     def make(cls, exchange_type, result_type, arg_types=(), output_count=0):
-        outputs = llvm.LLVMArrayType.from_size_and_type(output_count, cls.pointer)
+        cells = llvm.LLVMArrayType.from_size_and_type(output_count, RegionStorage.cell)
+        outputs = llvm.LLVMStructType.from_type_list([cells])
         return cls(llvm.LLVMStructType.from_type_list([cls.core, exchange_type, result_type, outputs, *arg_types]))
 
     @property
     def output_count(self):
-        return self.typ.types.data[3].size.data
+        return self.typ.types.data[3].types.data[0].size.data
 
     @property
     def arg_types(self):
@@ -50,11 +58,132 @@ class CoroLayout:
 class PreludeOp(IRDLOperation):
     name = "mid.prelude"
 
+class EffectLayout:
+    pointer = llvm.LLVMPointerType.opaque()
+    input_type = hi.TypeParameter.make("input", "Coro")
+    environment = llvm.LLVMStructType.from_type_list([pointer, pointer, pointer])
+    capture = pointer
+    binding = llvm.LLVMStructType.from_type_list([pointer] * 6)
+    installation = llvm.LLVMStructType.from_type_list([IntegerType(1), pointer, pointer, environment])
+    boundary = llvm.LLVMStructType.from_type_list([pointer, pointer, pointer])
+    entry = llvm.LLVMStructType.from_type_list([IntegerType(1), pointer, pointer, pointer, IntegerType(64), environment])
+    tail = llvm.LLVMStructType.from_type_list([pointer, pointer])
+
+@irdl_op_definition
+class TailEntryOp(IRDLOperation):
+    name = "mid.tail_entry"
+    value: Operand = operand_def()
+    method: SymbolRefAttr = attr_def(SymbolRefAttr)
+    result: OpResult = result_def()
+
+@irdl_op_definition
+class TailResumeOp(IRDLOperation):
+    name = "mid.tail_resume"
+    body: Operand = operand_def()
+    token: Operand = operand_def()
+
+@irdl_op_definition
+class CreateCoroOp(IRDLOperation):
+    name = "mid.create_coro"
+    state: Operand = operand_def()
+    region: Operand = operand_def()
+    inputs: VarOperand = var_operand_def()
+    result: OpResult = result_def(hi.Coro)
+
+    @classmethod
+    def make(cls, state, region, typ, inputs):
+        return cls.build(operands=[state, region, inputs], result_types=[typ])
+
+@irdl_op_definition
+class CoroStartOp(IRDLOperation):
+    name = "mid.coro_start"
+    func_name: StringAttr = attr_def(StringAttr)
+    count: IntegerAttr = attr_def(IntegerAttr)
+    scoped = opt_attr_def(UnitAttr)
+
+@irdl_op_definition
+class CoroEntryOp(IRDLOperation):
+    name = "mid.coro_entry"
+    func_name: StringAttr = attr_def(StringAttr)
+    arg_types: ArrayAttr = attr_def(ArrayAttr)
+    region_frame: UnitAttr | None = opt_attr_def(UnitAttr)
+    uses: UnitAttr | None = opt_attr_def(UnitAttr)
+
+    @property
+    def schema(self):
+        frame = [EffectLayout.pointer] if self.region_frame else []
+        return llvm.LLVMStructType.from_type_list([EffectLayout.pointer, *self.arg_types.data, *frame])
+
+@irdl_op_definition
+class CoroInputRegionOp(IRDLOperation):
+    name = "mid.coro_input_region"
+    value: Operand = operand_def()
+    index: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+    @classmethod
+    def make(cls, value, index):
+        attrs = {"index":IntegerAttr.from_int_and_width(index, 64)}
+        return cls.create(operands=[value], attributes=attrs, result_types=[RegionStorage.pointer])
+
+@irdl_op_definition
+class EffectsApiOp(IRDLOperation):
+    name = "mid.effects_api"
+
+@irdl_op_definition
+class EffectInvokeOp(IRDLOperation):
+    name = "mid.effect_invoke"
+    binding: Operand = operand_def()
+    func_name: StringAttr = attr_def(StringAttr)
+    cold: UnitAttr | None = opt_attr_def(UnitAttr)
+    retained: UnitAttr | None = opt_attr_def(UnitAttr)
+    body: Region = region_def()
+
+@irdl_op_definition
+class ResourceOp(IRDLOperation):
+    name = "mid.resource"
+    frame: Operand = operand_def()
+    resource: Operand = operand_def()
+    func_name: StringAttr = attr_def(StringAttr)
+    outputs: IntegerAttr = attr_def(IntegerAttr)
+    continuation: IntegerAttr = attr_def(IntegerAttr)
+    body: Region = region_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+    capture: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class CopyHandlerOp(IRDLOperation):
+    name = "mid.copy_handler"
+    source: Operand = operand_def()
+    target: Operand = operand_def()
+    typ: Attribute = attr_def(Attribute)
+
+@irdl_op_definition
+class EffectFenceOp(IRDLOperation):
+    name = "mid.effect_fence"
+    value: Operand = operand_def()
+    offset: IntegerAttr | None = opt_attr_def(IntegerAttr)
+    empty_type: StringAttr | None = opt_attr_def(StringAttr)
+    stable_type: UnitAttr | None = opt_attr_def(UnitAttr)
+    publish: UnitAttr | None = opt_attr_def(UnitAttr)
+    address: OptResultDef = opt_result_def(llvm.LLVMPointerType)
+
+    @classmethod
+    def make(cls, value, typ, empty_type=None, stable=False, publish=False):
+        offset = 1 if isinstance(typ, (hi.FatPtr, hi.Coro)) else 0 if isinstance(typ, hi.Buffer) else None
+        attrs = {} if offset is None else {"offset":IntegerAttr.from_int_and_width(offset, 32)}
+        if empty_type is not None: attrs["empty_type"] = empty_type
+        if stable and empty_type is not None: attrs["stable_type"] = UnitAttr()
+        if publish: attrs["publish"] = UnitAttr()
+        results = [llvm.LLVMPointerType.opaque()] if publish else []
+        return cls.create(operands=[value], attributes=attrs, result_types=results)
+
 @irdl_op_definition
 class MainOp(IRDLOperation):
     name = "mid.main"
     main_name: StringAttr = attr_def(StringAttr)
     body : Region = region_def()
+    borrowing: UnitAttr | None = opt_attr_def(UnitAttr)
 
 @irdl_op_definition
 class IdentifierOp(IRDLOperation):
@@ -81,19 +210,45 @@ class TypeDefOp(IRDLOperation):
     size_fn: StringAttr = attr_def(StringAttr)
     box_fn: StringAttr = attr_def(StringAttr)
     unbox_fn: StringAttr = attr_def(StringAttr)
+    match_fn: StringAttr = attr_def(StringAttr)
+    project_fn: ArrayAttr = attr_def(ArrayAttr)
+
+@irdl_op_definition
+class TypeCompareDefOp(IRDLOperation):
+    name = "mid.type_compare_def"
+    sym_name: StringAttr = attr_def(StringAttr)
+    views: ArrayAttr = attr_def(ArrayAttr)
+    storage: DenseArrayBase = attr_def(DenseArrayBase)
+
+@irdl_op_definition
+class TypeMatchOp(IRDLOperation):
+    name = "mid.type_match"
+    source: Operand = operand_def()
+    target: Operand = operand_def()
+    exact: Operand = operand_def()
+    result: OpResult = result_def()
+
+@irdl_op_definition
+class TypeValueMatchOp(IRDLOperation):
+    name = "mid.type_value_match"
+    source: Operand = operand_def()
+    target: Operand = operand_def()
+    result: OpResult = result_def()
+
+@irdl_op_definition
+class TypeRankOp(IRDLOperation):
+    name = "mid.type_rank"
+    vptr: Operand = operand_def()
+    source: Operand = operand_def()
+    declared: Operand = operand_def()
+    target: Operand = operand_def()
+    result: OpResult = result_def()
 
 @irdl_op_definition
 class ExternalTypeDefOp(IRDLOperation):
     name = "mid.external_typedef"
     class_name: StringAttr = attr_def(StringAttr)
 
-@irdl_op_definition
-class TypeIntegersTableOp(IRDLOperation):
-    name = "mid.type_integers"
-    hash_id: IntegerAttr = attr_def(IntegerAttr)
-    prime: IntegerAttr = attr_def(IntegerAttr)
-    tbl_size: IntegerAttr = attr_def(IntegerAttr)
-    result: OpResult = result_def()
 
 @irdl_op_definition
 class MemCpyOp(IRDLOperation):
@@ -109,36 +264,9 @@ class MemCpyOp(IRDLOperation):
         if no_pad: attr_dict["no_pad"] = UnitAttr()
         return MemCpyOp.create(operands=[source, dest], attributes=attr_dict)
 
-@irdl_op_definition
-class TypePtrsTableOp(IRDLOperation):
-    name = "mid.type_ptrs"
-    subtype_test: StringAttr = attr_def(StringAttr)
-    hash_tbl: StringAttr = attr_def(StringAttr)
-    offset_tbl: StringAttr = attr_def(StringAttr)
-    base_typ: TypeAttribute = attr_def(TypeAttribute)
-    data_size_fn: StringAttr = attr_def(StringAttr)
-    size_fn: StringAttr = attr_def(StringAttr)
-    box_fn: StringAttr = attr_def(StringAttr)
-    unbox_fn: StringAttr = attr_def(StringAttr)
-    result: OpResult = result_def()
 
-@irdl_op_definition
-class VtableOp(IRDLOperation):
-    name = "mid.vtable"
-    methods: ArrayAttr = attr_def(ArrayAttr)
-    result: OpResult = result_def()
 
-@irdl_op_definition
-class HashTableOp(IRDLOperation):
-    name = "mid.hash_tbl"
-    class_name: StringAttr = attr_def(StringAttr)
-    tbl: ArrayAttr = attr_def(ArrayAttr)
 
-@irdl_op_definition
-class OffsetTableOp(IRDLOperation):
-    name = "mid.offset_tbl"
-    class_name: StringAttr = attr_def(StringAttr)
-    tbl: ArrayAttr = attr_def(ArrayAttr)
 
 @irdl_op_definition
 class PlaceIntoBufferOp(IRDLOperation):
@@ -299,6 +427,24 @@ class BufferSetOp(IRDLOperation):
     typ: TypeAttribute = attr_def(TypeAttribute)
 
 @irdl_op_definition
+class BufferCopyOp(IRDLOperation):
+    name = "mid.buffer_copy"
+    source: Operand = operand_def()
+    destination: Operand = operand_def()
+    size: Operand = operand_def()
+
+@irdl_op_definition
+class BufferCopyRangeOp(IRDLOperation):
+    name = "mid.buffer_copy_range"
+    destination: Operand = operand_def()
+    source: Operand = operand_def()
+    source_index: Operand = operand_def()
+    destination_index: Operand = operand_def()
+    count: Operand = operand_def()
+    parameterization: OptOperandDef = opt_operand_def()
+    typ: TypeAttribute = attr_def(TypeAttribute)
+
+@irdl_op_definition
 class TupleGetOp(IRDLOperation):
     name = "mid.tuple_get"
     receiver: Operand = operand_def()
@@ -366,7 +512,6 @@ class BitVectorSetOp(IRDLOperation):
     value: Operand = operand_def()
     byte_index: IntegerAttr = attr_def(IntegerAttr)
     bit_index: IntegerAttr = attr_def(IntegerAttr)
-    result: OpResult = result_def()
 
     @classmethod
     def make(cls, receiver, value, index, tup_typ):
@@ -388,8 +533,9 @@ class CttzOp(IRDLOperation):
 
     @classmethod
     def make(cls, operand, typ):
-        attr_dict = {"tupl_type":typ.base_typ(), "int_type":IntegerType(len(typ.types.data))}
-        return CttzOp.create(operands=[operand], attributes=attr_dict, result_types=[hi.Integer(32)])
+        width = typ.bitwidth if isinstance(typ, hi.Integer) else len(typ.types.data)
+        attr_dict = {"tupl_type":typ.base_typ(), "int_type":IntegerType(width)}
+        return CttzOp.create(operands=[operand], attributes=attr_dict, result_types=[hi.Integer.unsigned(width)])
 
 @irdl_op_definition
 class CtlzOp(IRDLOperation):
@@ -458,7 +604,7 @@ class CreateRegionOp(IRDLOperation):
 
     @classmethod
     def make(cls, name):
-        return CreateRegionOp.create(attributes={"reg_name":StringAttr(name)}, result_types=[llvm.LLVMPointerType.opaque()])
+        return cls.create(attributes={"reg_name":StringAttr(name)}, result_types=[llvm.LLVMPointerType.opaque()])
 
 @irdl_op_definition
 class RemoveRegionOp(IRDLOperation):
@@ -468,7 +614,7 @@ class RemoveRegionOp(IRDLOperation):
 
     @classmethod
     def make(cls, name, operand):
-        return RemoveRegionOp.create(operands=[operand], attributes={"reg_name":StringAttr(name)})
+        return cls.create(operands=[operand], attributes={"reg_name":StringAttr(name)})
 
 @irdl_op_definition
 class RegionOfOp(IRDLOperation):
@@ -479,6 +625,17 @@ class RegionOfOp(IRDLOperation):
     @classmethod
     def make(cls, fat_ptr):
         return RegionOfOp.create(operands=[fat_ptr], result_types=[llvm.LLVMPointerType.opaque()])
+
+@irdl_op_definition
+class WithRegionOp(IRDLOperation):
+    name = "mid.with_region"
+    value: Operand = operand_def()
+    region: Operand = operand_def(llvm.LLVMPointerType.opaque())
+    result: OpResult = result_def()
+
+    @classmethod
+    def make(cls, value, region):
+        return cls.create(operands=[value, region], result_types=[value.type])
 
 @irdl_op_definition
 class RegionOfBufferOp(IRDLOperation):
@@ -516,16 +673,214 @@ class CoroutineRegionSlotOp(IRDLOperation):
         return CoroutineRegionSlotOp.create(operands=[coroutine], attributes=attrs, result_types=[result_type])
 
 @irdl_op_definition
+class RegionInputOp(IRDLOperation):
+    name = "mid.region_input"
+    index: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionOutputOp(IRDLOperation):
+    name = "mid.region_output"
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionInputCellOp(IRDLOperation):
+    name = "mid.region_input_cell"
+    group: Operand = operand_def()
+    index: Operand = operand_def()
+    fallback: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionInputsOp(IRDLOperation):
+    name = "mid.region_inputs"
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionContinuationOp(IRDLOperation):
+    name = "mid.region_continuation"
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionEmptyOp(IRDLOperation):
+    name = "mid.region_empty"
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionSliceOp(IRDLOperation):
+    name = "mid.region_slice"
+    group: Operand = operand_def()
+    index: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionLoadOp(IRDLOperation):
+    name = "mid.region_load"
+    group: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionViewOp(IRDLOperation):
+    name = "mid.region_view"
+    group: Operand = operand_def()
+    count: Operand = operand_def()
+    fallback: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionUniformOp(IRDLOperation):
+    name = "mid.region_uniform"
+    cell: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionScalarOp(IRDLOperation):
+    name = "mid.region_scalar"
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionTableOp(IRDLOperation):
+    name = "mid.region_table"
+    cells: VarOperand = var_operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionGroupOp(IRDLOperation):
+    name = "mid.region_group"
+    count: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionInstallOp(IRDLOperation):
+    name = "mid.region_install"
+    outputs: Operand = operand_def()
+    inputs: Operand = operand_def()
+    continuation: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionResumeOp(IRDLOperation):
+    name = "mid.region_resume"
+    saved: Operand = operand_def()
+    continuation: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionCaptureOp(IRDLOperation):
+    name = "mid.region_capture"
+    owner: Operand = operand_def()
+    size: Operand = operand_def()
+    count: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionCaptureGroupOp(IRDLOperation):
+    name = "mid.region_capture_group"
+    frame: Operand = operand_def()
+    source: Operand = operand_def()
+    count: Operand = operand_def()
+    offset: Operand = operand_def()
+    inputs: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class RegionSizeOp(IRDLOperation):
+    name = "mid.region_size"
+    parameters: VarOperand = var_operand_def()
+    base: IntegerAttr = attr_def(IntegerAttr)
+    minimum: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(IntegerType(64))
+
+@irdl_op_definition
+class RegionSumOp(IRDLOperation):
+    name = "mid.region_sum"
+    values: VarOperand = var_operand_def()
+    base: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(IntegerType(64))
+
+@irdl_op_definition
+class RegionPresentOp(IRDLOperation):
+    name = "mid.region_present"
+    group: Operand = operand_def()
+    count: Operand = operand_def()
+    result: OpResult = result_def(IntegerType(64))
+
+@irdl_op_definition
+class RegionStoreOp(IRDLOperation):
+    name = "mid.region_store"
+    target: Operand = operand_def()
+    index: Operand = operand_def()
+    cell: Operand = operand_def()
+
+@irdl_op_definition
+class RegionCopyOp(IRDLOperation):
+    name = "mid.region_copy"
+    target: Operand = operand_def()
+    index: Operand = operand_def()
+    source: Operand = operand_def()
+    count: Operand = operand_def()
+
+@irdl_op_definition
+class RegionFillOp(IRDLOperation):
+    name = "mid.region_fill"
+    target: Operand = operand_def()
+    index: Operand = operand_def()
+    cell: Operand = operand_def()
+    count: Operand = operand_def()
+
+@irdl_op_definition
+class RegionCaptureStoreOp(IRDLOperation):
+    name = "mid.region_capture_store"
+    frame: Operand = operand_def()
+    group: Operand = operand_def()
+    index: IntegerAttr = attr_def(IntegerAttr)
+
+@irdl_op_definition
+class RegionAdapterOp(IRDLOperation):
+    name = "mid.region_adapter"
+    sym_name: StringAttr = attr_def(StringAttr)
+    function_type: FunctionType = attr_def(FunctionType)
+    body: Region = region_def()
+
+@irdl_op_definition
+class CoroBindOp(IRDLOperation):
+    name = "mid.coro_bind"
+    factory: SymbolRefAttr = attr_def(SymbolRefAttr)
+    owner: Operand = operand_def()
+    start: Operand = operand_def()
+    function: Operand = operand_def()
+    values: VarOperand = var_operand_def()
+    entry: SymbolRefAttr = attr_def(SymbolRefAttr)
+    schema: TypeAttribute = attr_def(TypeAttribute)
+    function_type: TypeAttribute = attr_def(TypeAttribute)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class CoroNewOp(IRDLOperation):
+    name = "mid.coro_new"
+    factory: SymbolRefAttr = attr_def(SymbolRefAttr)
+    owner: Operand = operand_def()
+    function: Operand = operand_def()
+    start: Operand = operand_def()
+    function_type: TypeAttribute = attr_def(TypeAttribute)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class CoroBindHandlerOp(IRDLOperation):
+    name = "mid.coro_bind_handler"
+    state: Operand = operand_def()
+    binding: Operand = operand_def()
+    index: IntegerAttr = attr_def(IntegerAttr)
+
+@irdl_op_definition
 class SetOutputRegionFrameOp(IRDLOperation):
     name = "mid.set_output_region_frame"
-    handles: VarOperand = var_operand_def()
+    entries: VarOperand = var_operand_def()
     previous: OpResult = result_def(llvm.LLVMPointerType.opaque())
-    frame: OpResult = result_def(llvm.LLVMPointerType.opaque())
 
     @classmethod
     def make(cls, regions):
-        result_types = [llvm.LLVMPointerType.opaque(), llvm.LLVMPointerType.opaque()]
-        return SetOutputRegionFrameOp.create(operands=regions, result_types=result_types)
+        return cls.create(operands=regions, result_types=[llvm.LLVMPointerType.opaque()])
 
 @irdl_op_definition
 class RestoreOutputRegionFrameOp(IRDLOperation):
@@ -588,10 +943,13 @@ class CoroCreateOp(IRDLOperation):
     name = "mid.coro_create"
     func: Operand = operand_def()
     region: Operand = operand_def()
+    inputs: Operand = operand_def()
     args: VarOperand = var_operand_def()
     result: OpResult = result_def()
     trampoline: SymbolRefAttr = attr_def(SymbolRefAttr)
     state_type: TypeAttribute = attr_def(TypeAttribute)
+    continuation_slot: IntegerAttr | None = opt_attr_def(IntegerAttr)
+    scoped: UnitAttr | None = opt_attr_def(UnitAttr)
 
 @irdl_op_definition
 class CoroCallOp(IRDLOperation):
@@ -630,7 +988,10 @@ class CoroTrampolineOp(IRDLOperation):
     func_name: StringAttr = attr_def(StringAttr)
     state_type: TypeAttribute = attr_def(TypeAttribute)
     ret_type: TypeAttribute = attr_def(TypeAttribute)
+    return_regions: IntegerAttr = attr_def(IntegerAttr)
     ret_flag: OptAttributeDef = opt_attr_def(StringAttr)
+    region_inputs: UnitAttr | None = opt_attr_def(UnitAttr)
+    local_cell: UnitAttr | None = opt_attr_def(UnitAttr)
 
 @irdl_op_definition
 class SubtypeOp(IRDLOperation):
@@ -646,6 +1007,7 @@ class SubtypeOp(IRDLOperation):
 @irdl_op_definition
 class TypeSizeOp(IRDLOperation):
     name = "mid.type_size"
+    parameterization: OptOperandDef = opt_operand_def()
     typ: TypeAttribute = attr_def(TypeAttribute)
     result: OpResult = result_def()
 
@@ -739,6 +1101,8 @@ class MethodCallLike(IRDLOperation):
     vptrs: ArrayAttr = attr_def(ArrayAttr)
     ret_type: TypeAttribute = attr_def(TypeAttribute)
     ret_type_unq: TypeAttribute = attr_def(TypeAttribute)
+    handler_call: UnitAttr | None = opt_attr_def(UnitAttr)
+    cold: UnitAttr | None = opt_attr_def(UnitAttr)
 
 @irdl_op_definition
 class MethodCallOp(MethodCallLike, IRDLOperation):
@@ -791,6 +1155,67 @@ class ClassMethodCallOp(MethodCallLike, IRDLOperation):
 
     def wrapper_name(self):
         return "class_behavior_wrapper"
+
+@irdl_op_definition
+class SelfCallOp(IRDLOperation):
+    name = "mid.self_call"
+    vptr: Operand = operand_def()
+    argument: Operand = operand_def()
+    bound: StringAttr = attr_def(StringAttr)
+    offset: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def()
+
+
+@irdl_op_definition
+class TypeMethodCallOp(ClassMethodCallOp):
+    name = "mid.type_method_call"
+    descriptor: Operand = operand_def()
+    traits = frozenset()
+
+    def vptr(self):
+        return llvm.LoadOp(self.descriptor, llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class ClassParametersOp(IRDLOperation):
+    name = "mid.class_parameters"
+    descriptor: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+    bound: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class ClassParametersArrayOp(IRDLOperation):
+    name = "mid.class_parameters_array"
+    parameters: VarOperand = var_operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+    bound: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class ClassContextOp(IRDLOperation):
+    # Separate class arguments from value-argument descriptors; bound is the stack list's end, or null for a descriptor-backed list.
+    name = "mid.class_context"
+    arguments: Operand = operand_def()
+    parameters: Operand = operand_def()
+    bound: Operand = operand_def()
+    called_type: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class TypeLoadOp(IRDLOperation):
+    name = "mid.type_load"
+    address: Operand = operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
+class ContextPartOp(IRDLOperation):
+    name = "mid.context_part"
+    context: Operand = operand_def()
+    index: IntegerAttr = attr_def(IntegerAttr)
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+    @classmethod
+    def make(cls, context, index):
+        attributes = {"index":IntegerAttr(index, IntegerType(32))}
+        return cls.create(operands=[context], attributes=attributes, result_types=[llvm.LLVMPointerType.opaque()])
 
 @irdl_op_definition
 class FieldAccessOp(IRDLOperation):
@@ -857,6 +1282,14 @@ class ParameterizationsArrayOp(IRDLOperation):
     result: OpResult = result_def()
 
 @irdl_op_definition
+class CaptureTypesOp(IRDLOperation):
+    name = "mid.capture_types"
+    region: OptOperandDef = opt_operand_def()
+    values: VarOperand = var_operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+    irdl_options = [AttrSizedOperandSegments(as_property=True)]
+
+@irdl_op_definition
 class ParameterizationIndexationOp(IRDLOperation):
     name = "mid.parameterization_indexation"
     parameterization: Operand = operand_def()
@@ -877,6 +1310,7 @@ class TypeAccessorDefOp(IRDLOperation):
     offset: IntegerAttr = attr_def(IntegerAttr)
     id_hierarchy: OptAttributeDef = opt_attr_def(ArrayAttr)
     name_hierarchy: OptAttributeDef = opt_attr_def(ArrayAttr)
+    region_counts: OptAttributeDef = opt_attr_def(ArrayAttr)
 
 @irdl_op_definition
 class GetterDefOp(IRDLOperation):
@@ -973,14 +1407,22 @@ class ParameterizationOp(IRDLOperation):
     args: VarOperand = var_operand_def()
     name_hierarchy: ArrayAttr = attr_def(ArrayAttr)
     id_hierarchy: ArrayAttr = attr_def(ArrayAttr)
+    region_counts: ArrayAttr = attr_def(ArrayAttr)
     result: OpResult = result_def()
 
     @classmethod
-    def make(cls, operands, id_hierarchy, name_hierarchy):
+    def make(cls, operands, id_hierarchy, name_hierarchy, region_counts):
         if not isinstance(id_hierarchy, ArrayAttr):
             raise Exception(id_hierarchy)
-        attr_dict = {"id_hierarchy":id_hierarchy, "name_hierarchy":name_hierarchy}
+        attr_dict = {"id_hierarchy":id_hierarchy, "name_hierarchy":name_hierarchy, "region_counts":region_counts}
         return ParameterizationOp.create(operands=operands, attributes=attr_dict, result_types=[llvm.LLVMPointerType.opaque()])
+
+@irdl_op_definition
+class TypeCacheOp(IRDLOperation):
+    name = "mid.type_cache"
+    values: VarOperand = var_operand_def()
+    cache: StringAttr = attr_def(StringAttr)
+    result: OpResult = result_def()
 
 @irdl_op_definition
 class NewOp(IRDLOperation):
@@ -1007,10 +1449,12 @@ class NewOp(IRDLOperation):
 class BoxDefOp(IRDLOperation):
     name = "mid.box_def"
     meth_name: StringAttr = attr_def(StringAttr)
+    typ: TypeAttribute = attr_def(TypeAttribute)
 
     @classmethod
-    def make(cls, meth_name):
-        return BoxDefOp.create(attributes={"meth_name":StringAttr(meth_name)})
+    def make(cls, meth_name, typ):
+        attrs = {"meth_name":StringAttr(meth_name), "typ":typ.base_typ()}
+        return BoxDefOp.create(attributes=attrs)
 
 @irdl_op_definition
 class BoxUnionDefOp(IRDLOperation):
@@ -1049,6 +1493,14 @@ class AnointTrampolineOp(IRDLOperation):
     tramp: Operand = operand_def()
 
 @irdl_op_definition
+class TrampolineOp(IRDLOperation):
+    name = "mid.trampoline"
+    function: Operand = operand_def()
+    context: Operand = operand_def()
+    region: OptOperandDef = opt_operand_def()
+    result: OpResult = result_def(llvm.LLVMPointerType.opaque())
+
+@irdl_op_definition
 class TypIDOp(IRDLOperation):
     name = "mid.typid"
     result: OpResult = result_def()
@@ -1077,14 +1529,21 @@ class CheckFlagOp(IRDLOperation):
     typ_name: Attribute = attr_def(StringAttr)
     result: OpResult = result_def()
     neg: OptAttributeDef = opt_attr_def(UnitAttr)
+    may_be_nil: OptAttributeDef = opt_attr_def(UnitAttr)
 
     @classmethod
-    def make(cls, ptr, lhs_type, rhs_type, parameterization=None, simplify=True):
+    def present(cls, ptr):
+        attrs = {"typ_name": StringAttr("nil_typ"), "neg": UnitAttr()}
+        return cls.create(operands=[ptr], attributes=attrs, result_types=[hi.Integer(1)])
+
+    @classmethod
+    def make(cls, ptr, lhs_type, rhs_type, parameterization=None):
+        # A concrete Buffer contains the native address. Its null value is the
+        # FFI failure sentinel; the address of a live buffer is never a type tag.
+        if isinstance(lhs_type, hi.Buffer) and lhs_type == rhs_type: return cls.present(ptr)
         attr_dict = {"typ_name":rhs_type.symbol()}
-        if simplify and isinstance(lhs_type, hi.Union) and len(lhs_type.types.data) == 2 and hi.Nil() in lhs_type.types.data and rhs_type != hi.Nil():
-            attr_dict["typ_name"] = StringAttr("nil_typ")
-            attr_dict["neg"] = UnitAttr()
-            parameterization = None
+        if isinstance(lhs_type, (hi.Union, hi.TypeParameter, hi.Any)):
+            attr_dict["may_be_nil"] = UnitAttr()
         operands = [ptr, parameterization] if parameterization else [ptr]
         return CheckFlagOp.create(operands=operands, attributes=attr_dict, result_types=[hi.Integer(1)])
 
@@ -1122,23 +1581,6 @@ class PrintFOp(IRDLOperation):
     name = "mid.printf"
     fmt_ptr: Operand = operand_def()
     msg: Operand = operand_def()
-    result: OpResult = result_def(IntegerType)
-
-@irdl_op_definition
-class SnprintFOp(IRDLOperation):
-    name = "mid.snprintf"
-    buf: Operand = operand_def()
-    size: Operand = operand_def()
-    fmt_ptr: Operand = operand_def()
-    args: VarOperand = var_operand_def()
-    result: OpResult = result_def(IntegerType)
-
-@irdl_op_definition
-class FormatOp(IRDLOperation):
-    name = "mid.format"
-    buf: Operand = operand_def()
-    msg: Operand = operand_def()
-    typ: Attribute = attr_def(TypeAttribute)
     result: OpResult = result_def(IntegerType)
 
 @irdl_op_definition
@@ -1202,6 +1644,7 @@ class FunctionDefOp(IRDLOperation):
     result_type: TypeAttribute = attr_def(TypeAttribute)
     yield_type: TypeAttribute = attr_def(TypeAttribute)
     func_name: StringAttr = attr_def(StringAttr)
+    type_context: UnitAttr = opt_attr_def(UnitAttr)
     body: Region = region_def()
 
 @irdl_op_definition
@@ -1241,6 +1684,7 @@ class GlobalFptrOp(IRDLOperation):
 class BoxOp(IRDLOperation):
     name = "mid.box"
     operand: Operand = operand_def()
+    region: OptOperandDef = opt_operand_def()
     result: OpResult = result_def()
     from_typ: TypeAttribute = attr_def(TypeAttribute)
     to_typ: TypeAttribute = attr_def(TypeAttribute)
@@ -1248,6 +1692,15 @@ class BoxOp(IRDLOperation):
     to_typ_name: StringAttr = attr_def(StringAttr)
     from_typ_size: IntegerAttr = attr_def(IntegerAttr)
     traits = frozenset()
+
+    @classmethod
+    def receiver(cls, value, typ):
+        attributes = {
+            "from_typ":typ.base_typ(), "to_typ":hi.Any().base_typ(),
+            "from_typ_name":typ.symbol(), "to_typ_name":typ.symbol(),
+            "from_typ_size":IntegerAttr.from_int_and_width(hi.type_size(typ), 32),
+        }
+        return cls.build(operands=[value, None], attributes=attributes, result_types=[hi.Any()])
 
 @irdl_op_definition
 class UnboxOp(IRDLOperation):
@@ -1260,6 +1713,24 @@ class UnboxOp(IRDLOperation):
     to_typ_name: StringAttr = attr_def(StringAttr)
     to_typ_size: IntegerAttr = attr_def(IntegerAttr)
     traits = frozenset()
+
+    @classmethod
+    def exact(cls, value, typ):
+        attrs = {
+            "from_typ":hi.Any().base_typ(), "to_typ":typ.base_typ(),
+            "from_typ_name":hi.Any().symbol(), "to_typ_name":typ.symbol(),
+            "to_typ_size":IntegerAttr.from_int_and_width(hi.type_size(typ), 32),
+        }
+        return cls.create(operands=[value], attributes=attrs, result_types=[typ])
+
+
+@irdl_op_definition
+class BoundUnionOp(IRDLOperation):
+    name = "mid.bound_union"
+    value: Operand = operand_def()
+    parameterization: Operand = operand_def()
+    result: OpResult = result_def()
+    typ: TypeAttribute = attr_def(TypeAttribute)
 
 @irdl_op_definition
 class ToFatPtrOp(IRDLOperation):
@@ -1390,6 +1861,15 @@ MID_OPERATIONS = [
     FunctionCallOp,
     FunctionDefOp,
     PreludeOp,
+    EffectsApiOp,
+    EffectInvokeOp,
+    ResourceOp,
+    CopyHandlerOp,
+    EffectFenceOp,
+    CreateCoroOp,
+    CoroStartOp,
+    CoroEntryOp,
+    CoroInputRegionOp,
     AllocateOp,
     MallocOp,
     SetFlagOp,
@@ -1397,8 +1877,21 @@ MID_OPERATIONS = [
     GetFlagOp,
     NewOp,
     TypeDefOp,
+    TypeCompareDefOp,
+    TypeMatchOp,
+    TypeValueMatchOp,
+    TypeRankOp,
     MethodCallOp,
+    TailEntryOp,
+    TailResumeOp,
     ClassMethodCallOp,
+    TypeMethodCallOp,
+    SelfCallOp,
+    ClassParametersOp,
+    ClassParametersArrayOp,
+    ClassContextOp,
+    TypeLoadOp,
+    ContextPartOp,
     FieldAccessOp,
     GetFieldOp,
     GetRegionOp,
@@ -1409,16 +1902,46 @@ MID_OPERATIONS = [
     UnwrapOp,
     BoxOp,
     UnboxOp,
+    BoundUnionOp,
     UnionizeOp,
     NarrowOp,
     ToFatPtrOp,
     ReferOp,
     UtilsAPIOp,
     RegionOfOp,
+    WithRegionOp,
     RegionOfBufferOp,
     RegionOfCoroutineOp,
     CoroutineRegionSlotOp,
     SetOutputRegionFrameOp,
+    RegionInputOp,
+    RegionOutputOp,
+    RegionInputCellOp,
+    RegionInputsOp,
+    RegionContinuationOp,
+    RegionEmptyOp,
+    RegionSliceOp,
+    RegionLoadOp,
+    RegionViewOp,
+    RegionUniformOp,
+    RegionScalarOp,
+    RegionTableOp,
+    RegionGroupOp,
+    RegionInstallOp,
+    RegionResumeOp,
+    RegionCaptureOp,
+    RegionCaptureGroupOp,
+    RegionSizeOp,
+    RegionSumOp,
+    RegionPresentOp,
+    RegionStoreOp,
+    RegionCopyOp,
+    RegionFillOp,
+    RegionCaptureStoreOp,
+    RegionAdapterOp,
+    CoroBindOp,
+    CoroNewOp,
+    CoroBindHandlerOp,
     RestoreOutputRegionFrameOp,
     OutputRegionOp,
     OutputRegionSlotOp,
@@ -1435,6 +1958,9 @@ MID_OPERATIONS = [
     CreateTupleOp,
     CreateVectorOp,
     BufferIndexationOp,
+    BufferSetOp,
+    BufferCopyOp,
+    BufferCopyRangeOp,
     TupleGetOp,
     TupleSetOp,
     InvariantOp,
@@ -1442,12 +1968,8 @@ MID_OPERATIONS = [
     PDLOps,
     GlobalOp,
     AddressOfOp,
-    HashTableOp,
-    TypeIntegersTableOp,
-    TypePtrsTableOp,
-    VtableOp,
+    TypeAccessorDefOp,
     GetterDefOp,
-    OffsetTableOp,
     SetOffsetOp,
     FPtrCallOp,
     ExternalTypeDefOp,
@@ -1456,6 +1978,9 @@ MID_OPERATIONS = [
     MemCpyOp,
     GlobalFptrOp,
     SubtypeOp,
-    ParameterizationOp
+    ParameterizationOp,
+    TypeCacheOp,
+    CaptureTypesOp,
+    TrampolineOp,
 ]
 Mid = Dialect("mid", MID_OPERATIONS, [])

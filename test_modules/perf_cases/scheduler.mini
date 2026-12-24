@@ -1,0 +1,45 @@
+import circle_queue;
+
+class RoundScheduler {
+    @ready : CircleQueue[Coro]
+    @rounds : i32
+    @depth : i32
+    @checksum : i64
+    getters @rounds, @depth, @checksum
+
+    def init(@rounds : i32, @depth : i32) {
+        @ready = CircleQueue{};
+        @checksum = 0 as i64;
+    }
+
+    def add(job : Coro) { @ready.enqueue(job); }
+    def pause(continuation : Coro) { self.add(continuation); }
+    def record(value : i64) { @checksum = @checksum + value; }
+
+    def run() {
+        while not @ready.is_empty() {
+            // A job that pauses enqueues its continuation for the next round.
+            batch = @ready;
+            @ready = CircleQueue{};
+            for job in batch { job.call(); }
+        }
+    }
+}
+
+def descend(depth : i32, seed : i64) -> i64 uses also (scheduler : RoundScheduler) {
+    if depth == 0 {
+        scheduler.pause();
+        return seed;
+    }
+    next = descend(depth - 1, seed + (depth as i64));
+    return (next * 3 + seed) bit_xor (seed + 17);
+} ~> { cont == scheduler == scheduler.ready == scheduler.ready$elems }
+
+def work() uses also (scheduler : RoundScheduler) {
+    state = scheduler;
+    (rounds, depth) = (state.rounds(), state.depth());
+    for i in 0..rounds {
+        value = descend(depth, (i as i64) + 1);
+        state.record(value);
+    }
+} ~> { cont == scheduler == scheduler.ready == scheduler.ready$elems }

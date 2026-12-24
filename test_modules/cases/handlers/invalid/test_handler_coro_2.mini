@@ -1,0 +1,1 @@
+def bad(continuation : Coro) { continuation.call(1); } ~> no_alias

@@ -1,0 +1,20 @@
+class Entry[A, B] {
+    @key : A
+    @value : B
+    getters @key, @value
+
+    def init(@key : A, @value : B) {}
+
+    def read_key() -> A {
+        key : A = @key;
+        return key;
+    }
+}
+
+class Tagged[T, U] extends Entry[T, U] {
+    @version : i32
+    getter @version
+
+    def init(@version : i32, @key : T, @value : U) {}
+
+}

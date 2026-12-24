@@ -1,64 +1,112 @@
-import array;
-import io.pipe;
-import native;
-import types;
+import array, io.pipe, io.event_native.pipe_create, io.timed, native;
+import resources, types, path, executable.executable_path, watcher;
+import time;
 
-no_export array, io.pipe, native, types;
+no_export pipe_create, executable_path;
 
-class Process {
+class Process extends Resource {
     @native : NativeProcess
-    @done : Bool
-    @exit_code : i32
     @in : Pipe?
     @out : Pipe?
     @err : Pipe?
 
-    def init(program : String, args : Array[String], stdin : Bool, stdout : Bool, stderr : Bool) {
-        @done = false;
-        @exit_code = 0;
+    def Self.current_executable() -> Path { return Path{executable_path()}; } ~> all_alias
+
+    // The child gets a blocking endpoint; PaulTalk keeps the scheduler-aware endpoint.
+    def Self.pipe(child_reads : bool) -> Pipe {
+        handles = Buffer[i64]{4};
+        pipe_create(handles, not child_reads, child_reads);
+        if child_reads { return Pipe{Input{handles.[0]}, PipeOutput{handles.[3]}}; }
+        return Pipe{PipeInput{handles.[2]}, Output{handles.[1]}};
+    }
+
+    def init(program:String, args:Args, dir:String, env:Env, stdin:bool, stdout:bool, stderr:bool) {
         @in = nil;
         @out = nil;
         @err = nil;
-        if stdin { @in = Pipe{}; }
-        if stdout { @out = Pipe{}; }
-        if stderr { @err = Pipe{}; }
-        @native = NativeProcess{program, args, @in, @out, @err};
-        input = @in;
-        output = @out;
-        errors = @err;
-        if input is Pipe {
-            input.input().close();
-        }
-        if output is Pipe {
-            output.output().close();
-        }
-        if errors is Pipe {
-            errors.output().close();
+        taking handles = Resources{} {
+            if stdin { @in = Self.pipe(true); }
+            if stdout { @out = Self.pipe(false); }
+            if stderr { @err = Self.pipe(false); }
+            (input, output, errors) = (@in, @out, @err);
+            if input is Pipe { handles.add(input); }
+            if output is Pipe { handles.add(output); }
+            if errors is Pipe { handles.add(errors); }
+            @native = NativeProcess{program, args, dir, env, @in, @out, @err};
+            handles.add(@native);
+            if input is Pipe { input.input().close(); }
+            if output is Pipe { output.output().close(); }
+            if errors is Pipe { errors.output().close(); }
+            handles.clear();
         }
     }
 
-    def stdin() -> PipeOutput? {
+    def release() {
+        taking handles = Resources{} {
+            handles.add(@native);
+            (input, output, errors) = (@in, @out, @err);
+            if input is Pipe { handles.add(input); }
+            if output is Pipe { handles.add(output); }
+            if errors is Pipe { handles.add(errors); }
+        }
+    }
+
+    def get_stdin() -> Output? {
         input = @in;
         if input is Pipe { return input.output(); }
         return nil;
     } ~> { ret == @in.output }
 
-    def stdout() -> ClosableIterator[i8]? {
+    def get_stdout() -> ClosableIterator[u8]? {
         output = @out;
         if output is Pipe { return output.input(); }
         return nil;
     } ~> { ret == @out.input }
 
-    def stderr() -> ClosableIterator[i8]? {
+    def get_stderr() -> ClosableIterator[u8]? {
         errors = @err;
         if errors is Pipe { return errors.input(); }
         return nil;
     } ~> { ret == @err.input }
 
+    def stdin() -> Output {
+        input = self.get_stdin();
+        if input is Output { return input; }
+        err.raise("Child stdin was not piped." into ProcErr);
+    } ~> { ret == @in.output }
+
+    def stdout() -> ClosableIterator[u8] {
+        output = self.get_stdout();
+        if output is ClosableIterator[u8] { return output; }
+        err.raise("Child stdout was not captured." into ProcErr);
+    } ~> { ret == @out.input }
+
+    def stderr() -> ClosableIterator[u8] {
+        errors = self.get_stderr();
+        if errors is ClosableIterator[u8] { return errors; }
+        err.raise("Child stderr was not captured." into ProcErr);
+    } ~> { ret == @err.input }
+
     def wait() -> ExitStatus {
-        if @done { return ExitStatus{@exit_code}; }
-        @exit_code = @native.wait();
-        @done = true;
-        return ExitStatus{@exit_code};
+        if not @native.done() {
+            taking request = ProcWatcher{@native.wait_handle()} { request.await(); }
+        }
+        return ExitStatus{@native.wait()};
     } ~> no_alias
+
+    def wait(limit : i32) -> ExitStatus { return self.wait(limit as i64); } ~> no_alias
+
+    def wait(limit : i64) -> ExitStatus {
+        if @native.done() { return ExitStatus{@native.wait()}; }
+        return self.wait(Timer{limit});
+    } ~> no_alias
+
+    def wait(limit : Timer) -> ExitStatus {
+        if @native.done() { return ExitStatus{@native.wait()}; }
+        taking request = ProcWatcher{@native.wait_handle()} {
+            TimedWatcher{request, limit}.await();
+        }
+        if limit.ready() { err.raise("Process wait deadline expired." into Timeout); }
+        return ExitStatus{@native.wait()};
+    } ~> { cont holds limit }
 }

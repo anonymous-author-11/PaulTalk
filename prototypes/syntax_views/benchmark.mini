@@ -1,0 +1,31 @@
+import pages;
+import accesses;
+import scalar_tables;
+import program_args;
+
+def measure(job : Accesses, id : String) {
+    expected = job.packed();
+    start = Clock.nanoseconds();
+    doc = PagedDocument{job.source(), job.table(), job.tree()};
+    actual = job.read(doc);
+    finish = Clock.nanoseconds();
+    warm = job.read(doc);
+    end = Clock.nanoseconds();
+    if actual != expected or warm != expected { err.raise("Different syntax spans."); }
+    IO.print("${id} ${finish-start} ${end-finish} ${actual}");
+}
+
+args = ProgramArgs{} into Array;
+language = Language{make_parser()};
+i = 0;
+while i < args.size() {
+    id = args.[i];
+    path = args.[i + 1];
+    source = Source{path, FileSystem.read(path)};
+    file = ParseFile{source, language};
+    file.read();
+    trace = Decoder{FileSystem.read(args.[i + 2])};
+    job = Accesses{source, language.tables(), file.tree(), trace};
+    for trial in 0..3 { measure(job, id); }
+    i = i + 3;
+}

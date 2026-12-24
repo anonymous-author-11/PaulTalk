@@ -1,0 +1,33 @@
+import builtins;
+
+class Waitable {
+
+    abstract def wait()
+
+    def await() { sched.wait(self); } ~> { sched holds self }
+
+}
+
+class Scheduler {
+
+    abstract def wait(condition : Waitable, next : Coro) ~> { self holds (condition, next) }
+    abstract def yield(next : Coro) ~> { self holds next }
+
+    // May an IO operation finish synchronously without handing us a continuation?
+
+    def allows_blocking() -> bool uses () { return false; }
+
+}
+
+class BlockingScheduler extends Scheduler {
+
+    def init() uses () {}
+
+    def allows_blocking() -> bool uses () { return true; }
+    def yield(next : Coro) { next.call(); } ~> no_alias
+
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        next.call();
+    } ~> no_alias
+}

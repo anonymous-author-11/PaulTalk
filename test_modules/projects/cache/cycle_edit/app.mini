@@ -1,0 +1,5 @@
+import provider;
+
+def declared() -> i32 { return 42; }
+
+print(consume());

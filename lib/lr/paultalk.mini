@@ -1,0 +1,421 @@
+import parser, ascii, swiss;
+
+no_export blank;
+
+def blank(byte : u8) -> bool {
+    return ASCII.is_whitespace(byte) and byte != 11;
+}
+
+def literal_digit(byte : u8, base : i32) -> bool {
+    if base == 10 { return ASCII.is_digit(byte); }
+    return ASCII.digit_value(byte as i32, base) >= 0;
+}
+
+class NameTokens {
+    @self_type : i32
+    @qualified_type : i32
+    @setter : i32
+    @identifier : i32
+    @type_name : i32
+    @field : i32
+    @region : i32
+    @compact : i32
+    getters @self_type, @qualified_type, @setter, @identifier, @type_name, @field, @region, @compact
+
+    def init(grammar : Grammar) {
+        @self_type = grammar.symbol("SELF");
+        @qualified_type = grammar.symbol("QTYPE");
+        @setter = grammar.symbol("SETNAME");
+        @identifier = grammar.symbol("ID");
+        @type_name = grammar.symbol("TYPE");
+        @field = grammar.symbol("FIELD");
+        @region = grammar.symbol("REGION");
+        @compact = grammar.symbol("COMPACT");
+    }
+}
+
+class Lexicon {
+    @tokens : SwissMap[Text, i32]
+    @names : NameTokens
+    @quote : i32
+    @text : i32
+    @interpolation : i32
+    @hex : i32
+    @binary : i32
+    @float : i32
+    @integer : i32
+    @character : i32
+    getters @names, @quote, @text, @interpolation, @hex, @binary, @float, @integer, @character
+
+    def Self.new(grammar : Grammar) -> Self {
+        lexicon = Self{grammar};
+        lexicon.spellings(grammar, "import IMPORT export EXPORT no_export NO_EXPORT");
+        lexicon.spellings(grammar, "module MODULE alias ALIAS");
+        lexicon.spellings(grammar, "class CLASS extends EXTENDS where WHERE def DEF extern EXTERN");
+        lexicon.spellings(grammar, "abstract ABSTRACT getter GETTER getters GETTERS setter SETTER");
+        lexicon.spellings(grammar, "setters SETTERS regions REGIONS uses USES also ALSO");
+        lexicon.spellings(grammar, "yields YIELDS if IF else ELSE while WHILE");
+        lexicon.spellings(grammar, "for FOR in IN return RETURN break BREAK continue CONTINUE");
+        lexicon.spellings(grammar, "compact COMPACT");
+        lexicon.spellings(grammar, "begin BEGIN with WITH taking TAKING true TRUE false FALSE");
+        lexicon.spellings(grammar, "nil NIL and AND or OR not NOT is IS as AS into INTO of OF");
+        lexicon.spellings(grammar, "from FROM holds HOLDS no_alias NO_ALIAS all_alias ALL_ALIAS");
+        lexicon.spellings(grammar, "sizeof SIZEOF yield YIELD Self SELF x X");
+        lexicon.spellings(grammar, "bit_and BIT_AND bit_or BIT_OR bit_xor BIT_XOR");
+        lexicon.spellings(grammar, "( LPAREN ) RPAREN [ LBRACKET ] RBRACKET { LBRACE } RBRACE");
+        lexicon.spellings(grammar, ". DOT , COMMA : COLON ; SEMI");
+        lexicon.spellings(grammar, "= ASSIGN => ARROW -> RESULT ~> CONTRACT <: BOUND");
+        lexicon.spellings(grammar, "+ PLUS - MINUS * TIMES / DIVIDE % MODULO ^ POWER");
+        lexicon.spellings(grammar, "<< LSHIFT >> RSHIFT");
+        lexicon.spellings(grammar, "== EQ != NEQ < LT > GT <= LE >= GE | PIPE ? QUESTION");
+        lexicon.spellings(grammar, ".. RANGE ... INCLUSIVE [] INDEX []= INDEX_SET");
+        return lexicon;
+    }
+
+    def init(grammar : Grammar) {
+        @tokens = SwissMap{};
+        @names = NameTokens{grammar};
+        @quote = grammar.symbol("QUOTE");
+        @text = grammar.symbol("TEXT");
+        @interpolation = grammar.symbol("INTERP");
+        @hex = grammar.symbol("HEX");
+        @binary = grammar.symbol("BIN");
+        @float = grammar.symbol("FLOAT");
+        @integer = grammar.symbol("INT");
+        @character = grammar.symbol("CHAR");
+    }
+
+    def spellings(grammar : Grammar, text : String) {
+        words = text.words() into Array;
+        i = 0;
+        while i < words.size() {
+            @tokens.[words.[i]] = grammar.symbol(words.[i + 1]);
+            i = i + 2;
+        }
+    }
+
+    // A word can follow zero without a space, as in 0bit_or 1.
+    def number_prefix(marker : u8, next : u8) -> i32 {
+        if marker == ('x' as u8) { return @hex; }
+        if marker == ('b' as u8) and not ASCII.is_alpha(next) { return @binary; }
+        return -1;
+    }
+
+    def find(text : Text) -> i32? { return @tokens.get(text); } ~> no_alias
+
+}
+
+class PaulTalkLexer extends Tokenizer {
+    @source : Source
+    @text : String
+    @lexicon : Lexicon
+    @length : i32
+    @position : i32
+    @done : bool
+    @quoted : bool
+    @braces : Array[i32]
+    regions {
+        $elems == @text, $nxt.text$bytes == @text$bytes, $nxt.text holds @text,
+        @text == @source.text, $source == @source
+    }
+
+    def Self.new(text : String, lexicon : Lexicon) -> Self { return Self{Source{text}, lexicon}; }
+
+    def init(@source : Source, @lexicon : Lexicon) {
+        @text = @source.text();
+        @length = @text.byte_length();
+        @position = 0;
+        @done = false;
+        @quoted = false;
+        @braces = [];
+    }
+
+    def source() -> Source? { return @source; }
+
+    def next(context : TokenContext) -> Token? {
+        if @done { return nil; }
+        if @quoted { return self.string_part(); }
+        self.skip_space();
+        start = @position;
+        if start == @length {
+            unfinished = not @braces.is_empty();
+            if unfinished { err.raise(@source.error(start, "unclosed interpolation.")); }
+            @done = true;
+            return Token{0, "EOF", start, start};
+        }
+        byte = self.peek(0);
+        @position = @position + 1;
+        if ASCII.is_alpha(byte) or byte == ('_' as u8) {
+            return self.word(start, byte, context);
+        }
+        if byte == ('@' as u8) or byte == ('$' as u8) { return self.marked(start, byte); }
+        if ASCII.is_digit(byte) { return self.number(start, context); }
+        if byte == ('\'' as u8) { return self.character(start); }
+        if byte == ('\"' as u8) {
+            @quoted = true;
+            return self.token(@lexicon.quote(), start);
+        }
+        self.brace(byte);
+        return self.punctuation(start, context);
+    }
+
+    def peek(offset : i32) -> u8 {
+        index = @position + offset;
+        if index >= @length { return 0; }
+        return @text.byte_at(index);
+    }
+
+    def token(symbol : i32, start : i32) -> Token {
+        text = @text.slice_bytes(start, @position);
+        return Token{symbol, text, start, @position};
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def skip_space() {
+        while @position < @length {
+            while blank(self.peek(0)) { @position = @position + 1; }
+            if self.peek(0) != ('/' as u8) { break; }
+            if self.peek(1) != ('/' as u8) and self.peek(1) != ('*' as u8) { break; }
+            if self.peek(1) == ('/' as u8) { self.line_comment(); }
+            else { self.comment(); }
+        }
+    }
+
+    def line_comment() {
+        while @position < @length and self.peek(0) != ('\n' as u8) {
+            @position = @position + 1;
+        }
+    }
+
+    def comment() {
+        start = @position;
+        @position = @position + 2;
+        while @position < @length {
+            if self.peek(0) == ('*' as u8) and self.peek(1) == ('/' as u8) { break; }
+            @position = @position + 1;
+        }
+        if @position == @length { err.raise(@source.error(start, start + 2, "unclosed comment.")); }
+        @position = @position + 2;
+    }
+
+    def letters() {
+        while ASCII.is_alnum(self.peek(0)) or self.peek(0) == ('_' as u8) {
+            @position = @position + 1;
+        }
+    }
+
+    def word(start : i32, first : u8, context : TokenContext) -> Token {
+        names = @lexicon.names();
+        self.letters();
+        is_self = first == ('S' as u8) and @position >= start + 4;
+        is_self = is_self and context.allows(names.self_type());
+        if is_self { is_self = StringView{@text, start, start + 4, 4} == "Self"; }
+        if is_self {
+            @position = start + 4;
+            return self.token(names.self_type(), start);
+        }
+        qualified = context.allows(names.qualified_type()) and self.scan_qualified(first);
+        // Identifier bytes are ASCII, so their byte and character counts are equal.
+        text = StringView{@text, start, @position, @position - start};
+        if qualified { return Token{names.qualified_type(), text, start, @position}; }
+        is_setter = context.allows(names.setter());
+        if is_setter and ASCII.is_alpha(first) and self.peek(0) == ('=' as u8) {
+            @position = @position + 1;
+            return self.token(names.setter(), start);
+        }
+        known = @lexicon.find(text);
+        if known is i32 and context.allows(known) {
+            compact = known == names.compact();
+            if compact and not self.compact_target() { known = names.identifier(); }
+            return Token{known, text, start, @position};
+        }
+        symbol = names.identifier();
+        if first >= ('A' as u8) and first <= ('Z' as u8) { symbol = names.type_name(); }
+        if context.allows(symbol) { return Token{symbol, text, start, @position}; }
+        return self.keyword_prefix(start, symbol, context);
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def compact_target() -> bool {
+        end = @position;
+        self.skip_space();
+        first = self.peek(0);
+        self.letters();
+        self.skip_space();
+        terminated = self.peek(0) == (';' as u8);
+        @position = end;
+        return terminated and (ASCII.is_alpha(first) or first == ('_' as u8));
+    }
+    def keyword_prefix(start : i32, symbol : i32, context : TokenContext) -> Token {
+        finish = @position;
+        while finish > start + 1 {
+            finish = finish - 1;
+            prefix = StringView{@text, start, finish, finish - start};
+            known = @lexicon.find(prefix);
+            if known is Nil { continue; }
+            if not context.allows(known) { continue; }
+            @position = finish;
+            return Token{known, prefix, start, finish};
+        }
+        text = StringView{@text, start, @position, @position - start};
+        return Token{symbol, text, start, @position};
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def scan_qualified(first : u8) -> bool {
+        if first >= ('A' as u8) and first <= ('Z' as u8) { return false; }
+        end = @position;
+        while self.peek(0) == ('.' as u8) {
+            initial = self.peek(1);
+            if not ASCII.is_alpha(initial) and initial != ('_' as u8) { break; }
+            @position = @position + 2;
+            self.letters();
+            if initial >= ('A' as u8) and initial <= ('Z' as u8) { return true; }
+        }
+        @position = end;
+        return false;
+    }
+
+    def marked(start : i32, marker : u8) -> Token {
+        if not ASCII.is_alpha(self.peek(0)) { err.raise(@source.error(start, "expected a name.")); }
+        self.letters();
+        if marker == ('@' as u8) { return self.token(@lexicon.names().field(), start); }
+        return self.token(@lexicon.names().region(), start);
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def digits(base : i32) {
+        while literal_digit(self.peek(0), base) or self.peek(0) == ('_' as u8) {
+            bad = self.peek(0) == ('_' as u8) and not literal_digit(self.peek(1), base);
+            if bad { err.raise(@source.error(@position, "expected a digit after '_'.")); }
+            @position = @position + 1;
+        }
+    }
+
+    def number(start : i32, context : TokenContext) -> Token {
+        if @text.byte_at(start) == ('0' as u8) {
+            symbol = @lexicon.number_prefix(self.peek(0), self.peek(1));
+            allowed = symbol >= 0 and context.allows(symbol);
+            count = symbol == @lexicon.hex() and not context.allows(@lexicon.float());
+            if allowed and (not count or self.hex_count()) { return self.prefixed(start, symbol); }
+        }
+        self.digits(10);
+        decimal = self.peek(0) == ('.' as u8) and ASCII.is_digit(self.peek(1));
+        if decimal and context.allows(@lexicon.float()) {
+            @position = @position + 1;
+            self.digits(10);
+            return self.token(@lexicon.float(), start);
+        }
+        return self.token(@lexicon.integer(), start);
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    // Tuple[0xf32] has zero lanes. A hex count has its own x, as in Tuple[0x4 x f32].
+    def hex_count() -> bool {
+        saved = @position;
+        @position = saved + 1;
+        self.digits(16);
+        self.skip_space();
+        found = self.peek(0) == ('x' as u8);
+        @position = saved;
+        return found;
+    }
+    def prefixed(start : i32, symbol : i32) -> Token {
+        @position = @position + 1;
+        if symbol == @lexicon.binary() {
+            missing = not ASCII.is_digit(self.peek(0));
+            if missing { err.raise(@source.error(start, "missing binary digit.")); }
+            self.digits(2);
+            bad = ASCII.is_digit(self.peek(0));
+            if bad { err.raise(@source.error(@position, "expected 0 or 1 in a binary literal.")); }
+            return self.token(symbol, start);
+        }
+        if not ASCII.is_hex(self.peek(0)) { err.raise(@source.error(start, "missing hex digit.")); }
+        self.digits(16);
+        return self.token(symbol, start);
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def character(start : i32) -> Token {
+        if self.peek(0) == ('\\' as u8) and self.peek(1) == ('\n' as u8) {
+            err.raise(@source.error(start, "newline in character escape."));
+        }
+        if self.peek(0) == ('\\' as u8) { @position = @position + 1; }
+        else {
+            if self.peek(0) == ('\'' as u8) { err.raise(@source.error(start, "empty character.")); }
+        }
+        if @position == @length { err.raise(@source.error(start, "missing character.")); }
+        @position = @position + 1;
+        while self.peek(0) >= 128 and self.peek(0) < 192 {
+            @position = @position + 1;
+        }
+        if self.peek(0) != ('\'' as u8) {
+            err.raise(@source.error(start, "expected closing quote."));
+        }
+        @position = @position + 1;
+        return self.token(@lexicon.character(), start);
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def string_part() -> Token {
+        start = @position;
+        while @position < @length {
+            byte = self.peek(0);
+            if byte == ('\"' as u8) { break; }
+            if byte == ('$' as u8) and self.peek(1) == ('{' as u8) { break; }
+            if byte == ('\n' as u8) { err.raise(@source.error(@position, "newline in string.")); }
+            escaped_line = byte == ('\\' as u8) and self.peek(1) == ('\n' as u8);
+            if escaped_line { err.raise(@source.error(@position, "newline in string escape.")); }
+            if byte == ('\\' as u8) { @position = @position + 1; }
+            @position = @position + 1;
+        }
+        if @position >= @length { err.raise(@source.error(start, @length, "unclosed string.")); }
+        if @position != start { return self.token(@lexicon.text(), start); }
+        return self.string_boundary(start, self.peek(0));
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def string_boundary(start : i32, byte : u8) -> Token {
+        @quoted = false;
+        @position = @position + 1;
+        if byte == ('\"' as u8) { return self.token(@lexicon.quote(), start); }
+        @position = @position + 1;
+        @braces.append(0);
+        return self.token(@lexicon.interpolation(), start);
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+
+    def brace(byte : u8) {
+        if @braces.is_empty() { return; }
+        if byte == ('{' as u8) { @braces.[-1] = @braces.[-1] + 1; }
+        if byte != ('}' as u8) { return; }
+        if @braces.[-1] != 0 {
+            @braces.[-1] = @braces.[-1] - 1;
+            return;
+        }
+        @braces.pop();
+        @quoted = true;
+    }
+
+    def punctuation(start : i32, context : TokenContext) -> Token {
+        limit = start + 3;
+        if limit > @length { limit = @length; }
+        end = start;
+        // Every punctuation spelling is ASCII; a non-ASCII byte ends all candidates.
+        while end < limit {
+            if @text.byte_at(end) >= 128 { break; }
+            end = end + 1;
+        }
+        raw_symbol = -1;
+        raw_end = start;
+        while end > start {
+            finish = end;
+            end = end - 1;
+            text = StringView{@text, start, finish, finish - start};
+            known = @lexicon.find(text);
+            if known is Nil { continue; }
+            if raw_symbol < 0 { raw_end = finish; }
+            if raw_symbol < 0 { raw_symbol = known; }
+            if not context.allows(known) { continue; }
+            @position = finish;
+            return Token{known, text, start, finish};
+        }
+        if raw_symbol >= 0 {
+            @position = raw_end;
+            text = StringView{@text, start, raw_end, raw_end - start};
+            return Token{raw_symbol, text, start, raw_end};
+        }
+        err.raise(@source.error(start, "unexpected character."));
+    } ~> { ret.text$bytes == @text$bytes, ret.text holds @text }
+}

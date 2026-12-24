@@ -1,0 +1,16 @@
+import io;
+class Note {
+    @body : String
+    getter @body
+
+    def init(@body : String) {}
+
+}
+def save(text : String) -> Note {
+    copy = text.copy();
+    return Note{copy};
+} ~> no_alias
+text = "hi";
+item = save(text);
+text.extend("!");
+IO.print(item.body());

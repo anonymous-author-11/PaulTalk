@@ -1,0 +1,80 @@
+import io;
+class Key[T] where T <: Hashable {
+    @value : T
+
+    def init(@value : T) {}
+    def hash() -> i32 { return @value.hash(); }
+
+}
+class Number[T] where T <: i32 {
+    @value : T
+
+    def init(@value : T) {}
+    def hash() -> i32 { return @value.hash(); }
+    def value() -> i32 { return @value; }
+
+}
+class Value[T] { abstract def get() -> T }
+class Small extends Value[i32] {
+
+    def init() {}
+    def get() -> i32 { return -42 as i8; }
+
+}
+def maybe(present : bool) -> i8? {
+    if present { return -42 as i8; }
+    return nil;
+}
+
+def forward(present : bool) -> i128? { return maybe(present); }
+
+def mixed(first : bool) -> i8 | i16 {
+    if first { return -42 as i8; }
+    return 300 as i16;
+}
+
+def wide(first : bool) -> i32 { return mixed(first); }
+
+def increment(value : i64) -> i64 {
+    sched.yield();
+    return value + 1;
+}
+
+def apply(action : (i8) -> i64, value : i8) -> i64 { return action.call(value); }
+
+def widen(value : Any) -> i32 {
+    if value is i32 { return value; }
+    return 17;
+}
+def unsigned(value : Any) -> i64 {
+    if value is u32 { return value as i64; }
+    return -1;
+}
+IO.print(Number[i32]{-42 as i8}.hash() == (-42).hash());
+IO.print(Number[i32]{-42 as i8}.value());
+IO.print(widen(-42 as i8));
+IO.print(unsigned(255 as u8));
+IO.print(Key{-1 as i1}.hash() == Key{-1 as i128}.hash());
+IO.print(Key{1 as u1}.hash() == Key{1 as u128}.hash());
+IO.print(Key{1 as u128 << 96}.hash() != Key{0 as u128}.hash());
+IO.print(Small{}.get());
+IO.print(-42 as i8);
+IO.print(255 as u8);
+value = forward(true);
+if value is i128 { IO.print(value as i32); }
+IO.print(forward(false) is Nil);
+IO.print(wide(true));
+IO.print(wide(false));
+IO.print(apply(increment, -42 as i8));
+IO.print(Key{0 as i1}.hash() == 0);
+IO.print(Key{0 as i8}.hash() == 0);
+IO.print(Key{0 as i16}.hash() == 0);
+IO.print(Key{0 as i32}.hash() == 0);
+IO.print(Key{0 as i64}.hash() == 0);
+IO.print(Key{0 as i128}.hash() == 0);
+IO.print(Key{0 as u1}.hash() == 0);
+IO.print(Key{0 as u8}.hash() == 0);
+IO.print(Key{0 as u16}.hash() == 0);
+IO.print(Key{0 as u32}.hash() == 0);
+IO.print(Key{0 as u64}.hash() == 0);
+IO.print(Key{0 as u128}.hash() == 0);

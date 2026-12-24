@@ -1,0 +1,13 @@
+import array, queue_scheduler;
+
+def work(item : String) { print(item.byte_length()); }
+def format(value : i32) -> String { return value into String; }
+
+items = ["a", "bb", "ccc"];
+generated = [300, 20, 1].map(format);
+queue = QueueScheduler{};
+begin {
+    for item in items { queue.add(Coro{work, item}); }
+    for item in generated { queue.add(Coro{work, item}); }
+} with sched queue;
+queue.run();

@@ -1,0 +1,59 @@
+import core;
+import collection;
+
+// Relevant parts of Indexed. Integer indexing does not imply contiguous storage.
+class Indexed[T] extends Collection[T] {
+    abstract def get_unchecked(index : i32) -> T
+
+    def iterator() -> IndexedIterator[T] { return IndexedIterator{self}; }
+
+    // Array and other storage-specific implementations can offer a bulk representation.
+    def transfer_to(output : Writer[T], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, self.size() - start);
+        if count <= 0 { return 0; }
+        for i in 0..count { output.write(self.get_unchecked(start + i)); }
+        return count;
+    }
+}
+
+class IndexedIterator[T] extends Iterator[T] {
+    @indexed : Indexed[T]
+    @cursor : i32
+
+    def init(@indexed : Indexed[T]) { @cursor = 0; }
+
+    def next() -> T? {
+        if @cursor >= @indexed.size() { return nil; }
+        value = @indexed.get_unchecked(@cursor);
+        @cursor = @cursor + 1;
+        return value;
+    }
+
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        count = @indexed.transfer_to(output, @cursor, limit);
+        @cursor = @cursor + count;
+        return count;
+    }
+}
+
+class IndexedStore[T] extends Indexed[T] {
+    abstract def put_unchecked(index : i32, value : T)
+
+    // An explicit position means overwriting. List.writer() without a position appends.
+    def writer(start : i32) -> IndexedWriter[T] { return IndexedWriter{self, start}; }
+}
+
+class IndexedWriter[T] extends Writer[T] {
+    @indexed : IndexedStore[T]
+    @cursor : i32
+
+    def init(@indexed : IndexedStore[T], @cursor : i32) {
+        if @cursor < 0 or @cursor > @indexed.size() { err.raise("Invalid write position."); }
+    }
+
+    def write(value : T) {
+        if @cursor >= @indexed.size() { err.raise("Indexed destination is full."); }
+        @indexed.put_unchecked(@cursor, value);
+        @cursor = @cursor + 1;
+    }
+}

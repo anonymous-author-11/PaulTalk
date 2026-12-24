@@ -1,0 +1,4 @@
+import io.nested, time;
+def f(t : Timer?) {
+    taking loop = NestedLoop{} { loop.join(t); }
+} ~> no_alias

@@ -1,0 +1,25 @@
+import array;
+import exception;
+import span;
+
+// Dense, nonnegative IDs. The first insertion creates any intervening rows.
+class Buckets[V] {
+    @rows : Array[Array[V]]
+    @empty : Span[V]
+
+    def init() {
+        @rows = [];
+        @empty = Span{Buffer[V].new(0), 0};
+    }
+    def add(id : i32, value : V) {
+        if id < 0 { err.raise("Negative bucket ID."); }
+        while @rows.size() <= id { @rows.append([] of V); }
+        @rows.get_unchecked(id).append(value);
+    }
+    def values(id : i32) -> Indexed[V] {
+        if id < 0 or id >= @rows.size() { return @empty; }
+        row = @rows.get_unchecked(id);
+        if row.is_empty() { return @empty; }
+        return row;
+    }
+}

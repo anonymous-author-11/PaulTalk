@@ -1,0 +1,3 @@
+class Item {}
+
+def bad(c : Coro[Item], item : Item) { c.call(item); } ~> no_alias

@@ -1,0 +1,50 @@
+import object, backend.partitions;
+
+// Compile the already selected program in parallel. Keep private symbols
+// local. LLVM groups each helper with all its users in a single piece.
+class CoffWriter {
+    @tools : Toolchain
+    @target : Target
+    @jobs : i32
+
+    def init(@tools : Toolchain, @target : Target, @jobs : i32)
+
+    def write(program : LLVMModule, output : Path) -> bool {
+        count = self.partitions(program);
+        if count == 1 { return false; }
+        plan = PartitionPlan{};
+        if not plan.group_frames(program) { return false; }
+        work = output.dirname();
+        taking parts = Partitions{program, count} { parts.write(work, plan); }
+        plan.restore(program);
+        inputs = Array[String]{count};
+        for i in 0..count { inputs.append((work / "${i}.bc").to_string()); }
+        flags = @target.codegen_flags(true).extend(["-O=0", "-filetype=obj"]);
+        flags.extend(["--optimize-regalloc", "--enable-misched=false", "--regalloc=basic"]);
+        files = ObjectParts{@tools, @jobs, work}.compile(inputs, flags);
+        return combine_parts(files, output);
+    }
+    def partitions(program : LLVMModule) -> i32 {
+        count = 0;
+        fn = LLVMGetFirstFunction(program.handle());
+        while fn != 0 {
+            if LLVMIsDeclaration(fn) == 0 { count = count + 1; }
+            if count == 16384 { return 8; }
+            fn = LLVMGetNextFunction(fn);
+        }
+        if count >= 8192 { return 4; }
+        return 1;
+    }
+}
+
+// New CodeView record kinds and other unsupported formats get the ordinary
+// single-module writer. IO errors are independent of the format.
+def combine_parts(files : Array[Path], output : Path) -> bool {
+    begin {
+        ObjectBuilder.combine(files, output);
+        return true;
+    } with err (e : Exception) => {
+        if e is not UnknownLayout { err.raise(e); }
+    };
+    return false;
+}

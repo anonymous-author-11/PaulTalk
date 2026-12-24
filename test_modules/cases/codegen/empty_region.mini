@@ -1,0 +1,19 @@
+import io;
+import scheduler;
+import circle_queue;
+class Ready extends Waitable {
+
+    def init() {}
+    def wait() {}
+
+}
+def work() {
+    for i in 0..1 {
+        sched.wait(Ready{});
+        IO.print(i + 43);
+    }
+}
+jobs = CircleQueue[Coro]{};
+jobs.enqueue(Coro{work});
+job = jobs.dequeue();
+if job is Coro { job.call(); }

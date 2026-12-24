@@ -1,0 +1,193 @@
+import classes.dispatch.views, classes.member_signature, classes.contracts;
+import classes.forwarding.targets;
+import classes.method_variables;
+
+// Infer a generic method's own parameters in its original declaration.
+// The enclosing class arguments come from the wrapper at the call site.
+class GenericOrigin {
+    @scope : ClassScope
+    @node : Tree
+    getter @node
+
+    def init(@scope : ClassScope, @node : Tree)
+
+    def bind(view : ClassScope) -> ClassScope {
+        typ = ClassArguments{view, @node}.apply(@scope.typ());
+        return ClassScope{@scope.module(), @scope.node(), nominal(view, @node, typ)};
+    }
+    def declaration(header : Tree) -> MethodDecl {
+        parts = header.children() into Array;
+        parts.[11] = @node.children().[11];
+        return MethodDecl{syntax_at(header, "method", parts)};
+    }
+    def reader(fn : GenericMethod) -> MethodDeclaration {
+        params = fn.formals();
+        return MethodDeclaration{@scope, params.[0].owner(), params};
+    }
+}
+
+// Bounds and inherited parent conditions are resolved in the field's
+// declaring scope. The wrapper may use different names or compound types.
+class InterfaceMethod {
+    @signature : MethodSignature
+    @contract : Syntax?
+    @storage : String?
+    @conditions : ParentBound?
+    @generic : GenericOrigin?
+    getters @signature, @contract, @storage, @conditions, @generic
+    setters @conditions, @generic
+
+    def init(@signature : MethodSignature, @contract : Syntax?, @storage : String?)
+
+    def specialize(view : ClassScope, node : Tree) { @generic = GenericOrigin{view, node}; }
+
+    def under(view : ClassScope, path : ParentBound?) -> InterfaceMethod {
+        clause = @signature.bounds();
+        if clause is Tree and @signature is not GenericMethod {
+            path = view.constraints(clause.children().[1], path);
+        }
+        result = InterfaceMethod{@signature, @contract, @storage};
+        result.conditions() = path;
+        result.generic() = @generic;
+        return result;
+    }
+    def through(target : String, fn : MethodSignature, origin : Syntax?) -> InterfaceMethod {
+        path = @storage;
+        if path is String { path = "${field_spelling(target)}.${path}"; }
+        result = InterfaceMethod{fn, origin, path};
+        result.conditions() = @conditions;
+        result.generic() = @generic;
+        return result;
+    }
+    def parameters(other : Signature) -> Locals? {
+        if not @signature.same_family(other) { return nil; }
+        fn = @signature;
+        if fn is GenericMethod and other is GenericMethod {
+            if fn.formals().size() != other.formals().size() { return nil; }
+            return MethodVariables{other, fn}.parameters(other.params());
+        }
+        return other.params();
+    }
+    def same_domain(other : Signature) -> bool {
+        params = self.parameters(other);
+        return params is Locals and @signature.params().corresponds(params, same_type);
+    }
+    // A narrower overload can inherit an annotation even when both
+    // signatures remain visible. Resolve it before changing the receiver.
+    def refines(other : InterfaceMethod, views : ClassScopes) -> bool {
+        if @contract is Syntax or other.contract() is Nil { return false; }
+        base = other.signature();
+        params = self.parameters(base);
+        if params is Nil or @signature.owner_symbol() == base.owner_symbol() { return false; }
+        owner = views.get(@signature.owner_symbol());
+        if owner is Nil { return false; }
+        facts = TypeBounds{};
+        facts.assume(@conditions);
+        if not holds_path(views.imports(), other.conditions(), facts) { return false; }
+        parent = views.[base.owner_symbol()].typ();
+        if not facts.proves(views.imports(), owner.typ(), parent) { return false; }
+        for (i, p) in @signature.params().enumerate() {
+            if not facts.proves(views.imports(), p.typ(), params.[i].typ()) { return false; }
+        }
+        return true;
+    }
+    def same_conditions(other : InterfaceMethod) -> bool {
+        (a, b) = (@conditions, other.conditions());
+        while a is ParentBound and b is ParentBound {
+            if a.actual() != b.actual() or a.upper() != b.upper() { return false; }
+            (a, b) = (a.prior(), b.prior());
+        }
+        return a is Nil and b is Nil;
+    }
+    def inherit(other : InterfaceMethod) {
+        if @contract is Nil { @contract = other.contract(); }
+    } ~> { @contract == other.contract }
+}
+
+class Interface {
+    @members : Array[InterfaceMethod]
+    getter @members
+
+    def init() { @members = []; }
+
+    def find(fn : Signature) -> InterfaceMethod? {
+        for item in @members { if item.same_domain(fn) { return item; } }
+        return nil;
+    }
+    def covering(item : InterfaceMethod) -> InterfaceMethod? {
+        for prior in @members {
+            if not prior.same_domain(item.signature()) { continue; }
+            if prior.conditions() is Nil or prior.same_conditions(item) { return prior; }
+        }
+        return nil;
+    }
+    def inherit(item : InterfaceMethod, views : ClassScopes) {
+        for prior in @members {
+            if prior.refines(item, views) { prior.inherit(item); }
+        }
+        self.include(item);
+    }
+    def include(item : InterfaceMethod) {
+        for prior in @members {
+            if not prior.same_domain(item.signature()) { continue; }
+            if not prior.same_conditions(item) { continue; }
+            prior.inherit(item);
+            return;
+        }
+        @members.append(item);
+    }
+    def read(view : ClassScope, fields : Fields) {
+        typ = view.typ();
+        owner = MethodOwner{view.module().module(), typ.name()};
+        for node in view.members(view.node(), fields) {
+            if node is Tree and MethodDecl{node}.is_static() { continue; }
+            sig = view.member(owner, node, fields);
+            if sig is not MethodSignature or sig.name() == "init" { continue; }
+            path : String? = nil;
+            if node is SetterName { path = field_spelling(node.text().to_string()).to_string(); }
+            item = InterfaceMethod{sig, self.contract(view, node), path};
+            if sig is GenericMethod and node is Tree { item.specialize(view, node); }
+            self.declare(view, item);
+        }
+    }
+    def declare(view : ClassScope, method : InterfaceMethod) {
+        paths = view.paths();
+        if paths is Nil { self.include(method.under(view, nil)); }
+        else { for path in paths { self.include(method.under(view, path)); } }
+    }
+    def contract(view : ClassScope, node : Syntax) -> Syntax? {
+        if node is SetterName { return nil; }
+        if node is Token { return node; }
+        decl = complete_method(view, MethodDecl{view.tree(node, "method")});
+        term = decl.term(view);
+        if term is Tree and term.label() == "no_contract" { return nil; }
+        return decl.contract();
+    }
+}
+
+// Generated methods share the location of their clause. Preserve their typed
+// signatures directly, since one byte offset can now denote many declarations.
+class ForwardHeader extends Tree {
+    @member : InterfaceMethod
+    @published : bool
+    getters @member, @published
+
+    def init(node : Tree, @member : InterfaceMethod, @published : bool) {
+        (@label, @children) = (node.label(), node.children());
+        (@start, @end) = (node.start(), node.end());
+    } ~> { @label == node.label, @children == node.children }
+
+    def method() -> MethodSignature { return @member.signature(); }
+
+    def signature() -> MemberSignature {
+        fn = self.method();
+        params = fn.params();
+        erased = Array[bool]{params.size()};
+        for p in params { erased.append(p.typ().region_type() is ClassParameter); }
+        result = fn.result();
+        sig = MemberSignature{self, params, result, erased};
+        sig.require(fn.handlers());
+        if result.region_type() is ClassParameter { sig.erase_result(); }
+        return sig;
+    }
+}

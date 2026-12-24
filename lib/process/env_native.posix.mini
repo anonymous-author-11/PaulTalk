@@ -1,0 +1,46 @@
+import array, types;
+
+no_export array, types, ptalk_environ, strncmp, name_size;
+
+extern def ptalk_environ() -> Buffer[Buffer[u8]]
+extern def strncmp(left : Buffer[u8], right : Buffer[u8], count : i64) -> i32
+
+def env_snapshot() -> Env {
+    entries = [] of Buffer[u8];
+    values = ptalk_environ();
+    if values is Nil { return entries; }
+    index = 0;
+    while values.[index] is not Nil {
+        value = values.[index];
+        size = env_size(value);
+        entry = Buffer[u8]{size};
+        for i in 0..size { entry.[i] = value.[i]; }
+        entries.append(entry);
+        index = index + 1;
+    }
+    return entries;
+} ~> no_alias
+
+def env_encode(value : String) -> Buffer[u8] { return value.c_string(); } ~> no_alias
+
+def env_size(entry : Buffer[u8]) -> i32 {
+    size = 0;
+    while entry.[size] != 0 { size = size + 1; }
+    return size + 1;
+}
+
+def name_size(entry : Buffer[u8]) -> i32 {
+    size = 0;
+    while entry.[size] != 0 and entry.[size] != ('=' as u8) { size = size + 1; }
+    return size;
+}
+
+def env_order(left : Buffer[u8], right : Buffer[u8]) -> i32 {
+    left_size = name_size(left);
+    right_size = name_size(right);
+    count = left_size;
+    if right_size < count { count = right_size; }
+    order = strncmp(left, right, count as i64);
+    if order != 0 { return order; }
+    return left_size - right_size;
+} ~> no_alias

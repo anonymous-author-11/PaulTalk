@@ -1,0 +1,11 @@
+import string_results, string, text.output;
+
+def forwarded(n : i32) -> String { return width_name(n); }
+def show(out : TextWriter, n : i32) { out << width_name(n); }
+
+def show_pair(edit : TextWriter, out : TextWriter, width : Width) {
+    first = width.name();
+    second = width.name();
+    edit << second;
+    out << first << second;
+}

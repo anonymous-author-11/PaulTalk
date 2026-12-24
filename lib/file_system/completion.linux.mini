@@ -1,0 +1,251 @@
+import file_io, posix, transfer_state;
+
+no_export file_io, posix;
+no_export syscall, mmap, munmap, ptalk_errno, native_address, atomic_load32, atomic_store32;
+no_export ring_error, ring_complete, ring_drain, ring_prepare, ring_enqueue, ring_flush, ring_pump;
+
+extern def syscall(n : i64, a : i64, b : i64, c : i64, d : i64, e : i64, f : i64) -> i64
+extern def mmap(
+    address : Buffer[u8], size : i64, protection : i32, flags : i32, handle : i32, offset : i64
+) -> Buffer[u8]
+extern def munmap(address : Buffer[u8], size : i64) -> i32
+extern def ptalk_errno() -> i32
+extern def native_address(memory : Buffer[u8]) -> i64
+extern def atomic_load32(address : i64) -> i64
+extern def atomic_store32(address : i64, value : i64)
+
+// Ring: fd, mapping, mapping size, SQEs, SQE size, SQ head/tail/mask,
+//       CQ head/tail/mask/entries, SQ array/flags. io_uring_params starts at byte 128.
+def file_setup(control : i64) -> i32 {
+    if native_words(control).[5] != 0 { return 0; }
+    address = native_alloc(256);
+    if address == 0 { return 12; }
+    native_words(control).[5] = address;
+    ring = native_words(address);
+    parameters = address + 128;
+    handle = syscall(425, 64, parameters, 0, 0, 0, 0);
+    ring.[0] = handle;
+    if handle < 0 { return ring_error(control, ptalk_errno()); }
+    features = atomic_load32(parameters + 20);
+    if (features bit_and 0b11) != 0b11 { return ring_error(control, 95); }
+    entries = atomic_load32(parameters);
+    completions = atomic_load32(parameters + 4);
+    array = atomic_load32(parameters + 64);
+    cqes = atomic_load32(parameters + 100);
+    size = array + entries * 4;
+    if cqes + completions * 16 > size { size = cqes + completions * 16; }
+    mapping = native_address(mmap(nil, size, 3, 1, handle as i32, 0));
+    if mapping == -1 { return ring_error(control, ptalk_errno()); }
+    ring.[1] = mapping;
+    ring.[2] = size;
+    sqes = native_address(mmap(nil, entries * 64, 3, 1, handle as i32, 0x10000000));
+    if sqes == -1 { return ring_error(control, ptalk_errno()); }
+    ring.[3] = sqes;
+    ring.[4] = entries * 64;
+    ring.[5] = mapping + atomic_load32(parameters + 40);
+    ring.[6] = mapping + atomic_load32(parameters + 44);
+    ring.[7] = entries - 1;
+    ring.[8] = mapping + atomic_load32(parameters + 80);
+    ring.[9] = mapping + atomic_load32(parameters + 84);
+    ring.[10] = completions - 1;
+    ring.[11] = mapping + cqes;
+    ring.[12] = mapping + array;
+    ring.[13] = mapping + atomic_load32(parameters + 56);
+    return 0;
+}
+
+def ring_error(control : i64, code : i32) -> i32 {
+    file_dispose(control);
+    return code;
+}
+
+def file_dispose(control : i64) -> i32 {
+    address = native_words(control).[5];
+    if address == 0 { return 0; }
+    ring = native_words(address);
+    code = 0;
+    if ring.[0] >= 0 { code = file_handle_close(ring.[0]); }
+    if ring.[4] != 0 and munmap(native_bytes(ring.[3]), ring.[4]) != 0 { code = ptalk_errno(); }
+    if ring.[2] != 0 and munmap(native_bytes(ring.[1]), ring.[2]) != 0 { code = ptalk_errno(); }
+    native_free(address);
+    native_words(control).[5] = 0;
+    return code;
+}
+
+def transfer_create(control : i64, offset : i64, count : i32, writing : bool) -> i64 {
+    address = transfer_storage(control, count, 24, writing);
+    state = native_words(address);
+    // Private words: file offset, SQ entry published, cancellation requested/published.
+    native_words(state.[6]).[0] = offset;
+    return address;
+}
+
+def ring_complete(token : i64, count : i64, code : i32) {
+    // The low bit distinguishes the cancellation acknowledgement from its target IO.
+    if (token bit_and 1) != 0 {
+        native_words(native_words(token - 1).[6]).[2] = 3;
+        return;
+    }
+    transfer_done(token, count, code);
+}
+
+def ring_drain(control : i64) {
+    ring = native_words(native_words(control).[5]);
+    while true {
+        head = atomic_load32(ring.[8]);
+        tail = atomic_load32(ring.[9]);
+        while head != tail {
+            entry = ring.[11] + (head bit_and ring.[10]) * 16;
+            address = native_words(entry).[0];
+            head = (head + 1) bit_and (0xFFFFFFFF);
+            result = atomic_load32(entry + 8) as i32;
+            code = 0;
+            if result < 0 { code = -result; }
+            if result < 0 { result = 0; }
+            ring_complete(address, result as i64, code);
+        }
+        atomic_store32(ring.[8], head);
+        if (atomic_load32(ring.[13]) bit_and 0b10) == 0 { return; }
+        // Drain overflow into the space just released; min_complete=0 cannot block.
+        if syscall(426, ring.[0], 0, 0, 1, 0, 0) >= 0 { continue; }
+        code = ptalk_errno();
+        if code == 4 or code == 16 { continue; }
+        err.raise(FSErr{"drain file completions", code});
+    }
+}
+
+def ring_prepare(address : i64, cancel : bool) -> bool {
+    state = native_words(address);
+    owner = native_words(state.[0]);
+    ring = native_words(owner.[5]);
+    head = atomic_load32(ring.[5]);
+    tail = atomic_load32(ring.[6]);
+    used = (tail - head) bit_and (0xFFFFFFFF);
+    if used > ring.[7] { return false; }
+    index = tail bit_and ring.[7];
+    slot = ring.[3] + index * 64;
+    entry = native_words(slot);
+    for i in 0..8 { entry.[i] = 0; }
+    bytes = native_bytes(slot);
+    if cancel {
+        bytes.[0] = 14;
+        atomic_store32(slot + 4, -1);
+        entry.[2] = address;
+        entry.[4] = address bit_or 1;
+    } else {
+        bytes.[0] = 22;
+        if state.[4] != 0 { bytes.[0] = 23; }
+        bytes.[1] = 16; // IOSQE_ASYNC keeps submission off the blocking IO path.
+        atomic_store32(slot + 4, owner.[0]);
+        entry.[1] = native_words(state.[6]).[0];
+        entry.[2] = state.[7];
+        atomic_store32(slot + 24, state.[1]);
+        entry.[4] = address;
+    }
+    atomic_store32(ring.[12] + index * 4, index);
+    atomic_store32(ring.[6], (tail + 1) bit_and (0xFFFFFFFF));
+    return true;
+}
+
+def ring_enqueue(address : i64) {
+    state = native_words(address);
+    if state.[3] != 0 { return; }
+    block = native_words(state.[6]);
+    if block.[1] == 0 and native_words(state.[0]).[2] == 0 {
+        transfer_done(address, 0, 125);
+        return;
+    }
+    if block.[1] == 0 and ring_prepare(address, false) { block.[1] = 1; }
+    if block.[2] == 1 and ring_prepare(address, true) { block.[2] = 2; }
+}
+
+def ring_flush(control : i64) {
+    ring = native_words(native_words(control).[5]);
+    while true {
+        head = atomic_load32(ring.[5]);
+        tail = atomic_load32(ring.[6]);
+        count = (tail - head) bit_and (0xFFFFFFFF);
+        if count == 0 { return; }
+        submitted = syscall(426, ring.[0], count, 0, 0, 0, 0);
+        if submitted > 0 { continue; }
+        if submitted == 0 { return; }
+        code = ptalk_errno();
+        if code == 4 { continue; }
+        if code == 16 { return; }
+        // SQPOLL is disabled: after enter returns, unconsumed entries are ours to withdraw.
+        head = atomic_load32(ring.[5]);
+        while head != tail {
+            entry = native_words(ring.[3] + (head bit_and ring.[7]) * 64);
+            address = entry.[4];
+            ring_complete(address, 0, code);
+            head = (head + 1) bit_and (0xFFFFFFFF);
+        }
+        atomic_store32(ring.[6], atomic_load32(ring.[5]));
+        return;
+    }
+}
+
+def ring_pump(control : i64) {
+    ring_drain(control);
+    request = native_words(control).[6];
+    while request != 0 {
+        ring_enqueue(request);
+        request = native_words(request).[9];
+    }
+    ring_flush(control);
+    ring_drain(control);
+}
+
+def transfer_submit(address : i64) {
+    state = native_words(address);
+    state.[5] = native_words(native_words(state.[0]).[5]).[0];
+    ring_pump(state.[0]);
+}
+
+def direct_io(file : i64, offset : i64, data : Buffer[u8], size : i32, writing : bool) -> i32 {
+    return posix_direct(file, offset, data, size, writing);
+} ~> no_alias
+
+def transfer_block(address : i64) {
+    state = native_words(address);
+    offset = native_words(state.[6]).[0];
+    file_transfer(address, offset);
+}
+
+def transfer_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[3] == -1 { return false; }
+    block = native_words(state.[6]);
+    if state.[3] == 0 or block.[2] == 2 { ring_pump(state.[0]); }
+    return state.[3] != 0 and block.[2] != 2;
+}
+
+def transfer_wait(address : i64) {
+    state = native_words(address);
+    block = native_words(state.[6]);
+    while state.[3] == 0 or block.[2] == 2 {
+        ring_pump(state.[0]);
+        if state.[3] != 0 and block.[2] != 2 { return; }
+        if syscall(426, state.[5], 0, 1, 1, 0, 0) >= 0 { continue; }
+        code = ptalk_errno();
+        if code == 4 or code == 16 { continue; }
+        err.raise(FSErr{"wait for file completion", code});
+    }
+}
+
+def transfer_cancel(address : i64) {
+    state = native_words(address);
+    if state.[3] != 0 { return; }
+    block = native_words(state.[6]);
+    if block.[1] == 0 {
+        transfer_done(address, 0, 125);
+        return;
+    }
+    if block.[2] == 0 { block.[2] = 1; }
+    ring_pump(state.[0]);
+}
+
+def transfer_dispose(address : i64) -> i32 {
+    native_free(address);
+    return 0;
+}

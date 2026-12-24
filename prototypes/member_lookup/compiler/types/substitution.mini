@@ -1,0 +1,36 @@
+import types.function;
+
+// Substitute the declared type variables while preserving the shape of the enclosing type.
+class TypeSubstitution {
+
+    abstract def parameter(typ : TypeParameter) -> TypeParameter
+
+    def apply(typ : ValueType) -> ValueType {
+        if typ is UnionType { return UnionType{self.apply(typ.left()), self.apply(typ.right())}; }
+        if typ is TypeParameter { return self.parameter(typ); }
+        if typ is AppliedType {
+            return bound_application(typ, self.list(typ.arguments()));
+        }
+        if typ is BufferType { return BufferType{self.apply(typ.element())}; }
+        if typ is NullableType { return NullableType{self.apply(typ.element())}; }
+        if typ is TupleType { return TupleType{self.list(typ.elements())}; }
+        if typ is FunctionType {
+            args = self.parameters(typ.inputs());
+            fn = FunctionType{args, self.apply(typ.result()), typ.erased(), typ.erased_result()};
+            if typ.independent() { fn.isolate(); }
+            fn.require(typ.handlers());
+            return fn;
+        }
+        return typ;
+    }
+    def list(types : Indexed[ValueType]) -> Array[ValueType] {
+        result = Array[ValueType]{types.size()};
+        for typ in types { result.append(self.apply(typ)); }
+        return result;
+    }
+    def parameters(original : Locals) -> Locals {
+        args = Array[Variable]{original.size()};
+        for p in original { args.append(Variable{p.name(), p.slot(), self.apply(p.typ())}); }
+        return args;
+    }
+}

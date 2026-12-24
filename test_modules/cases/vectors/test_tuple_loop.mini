@@ -1,0 +1,8 @@
+import array;
+
+values = [(1, 2, 4), (8, 16, 32)];
+for (first, middle, last) in values {
+    print(first);
+    print(middle);
+    print(last);
+}

@@ -1,0 +1,20 @@
+import array;
+
+class Sizes[T] {
+
+    def init() {}
+
+    def count(items : Collection[T]) -> i32 {
+        size = (xs : Collection[T]) => { xs.size(); };
+        return size.call(items);
+    }
+    def width[U](items : Collection[T]) -> i64 {
+        measure = (xs : Collection[T]) => { sizeof(U) + xs.size(); };
+        return measure.call(items);
+    }
+}
+
+values = [7, 11, 13];
+sizes = Sizes[i32]{};
+print(sizes.count(values));
+print(sizes.width[i64](values));

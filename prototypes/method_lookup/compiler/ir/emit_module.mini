@@ -1,0 +1,68 @@
+import handlers.program;
+import classes.primitives;
+import calls.callback;
+import calls.handler;
+import frames.projection;
+import strings.format;
+
+alias Routines = Array[Routine];
+
+def write_ir(reader : ModuleReader, routines : Routines, out : IRWriter, entry : ProgramEntry?) {
+    externals = reader.types();
+    for fn in reader.functions() { if fn.handlers() is Handlers { externals.use_handlers(); } }
+    for cls in reader.classes() {
+        if cls.shape().paths().size() > 1 and projectable(reader, cls.typ()) {
+            out.functions().append(region_projection(reader, cls.typ()));
+        }
+        for fn in cls.methods() { if fn.handlers() is Handlers { externals.use_handlers(); } }
+    }
+    if externals.uses_handlers() {
+        for fn in abort_api() { reader.declare_external(fn); }
+    }
+    uses_classes = not reader.classes().is_empty() or not externals.vtables().is_empty();
+    if uses_classes { require_root(reader.imports()); }
+    out << "!ptr = !llvm.ptr\n!object = !llvm.struct<(ptr, ptr, i64, i32, i32)>\n";
+    if reader.module() == "lib.builtins" { out << "!erased = !llvm.struct<(ptr, i192)>\n"; }
+    out << "module {\n";
+    emit_strings(out, reader.strings());
+    if uses_classes or not routines.is_empty() { out << "\"mid.utils_api\"() : () -> ()\n"; }
+    declared = SwissSet[String]{};
+    if reader.module() == "lib.builtins" { builtin_tables(out, declared); }
+    for cls in reader.classes() { declared.insert(cls.typ().symbol()); }
+    if not reader.classes().is_empty() {
+        out.declare_type("Object", declared);
+        out.declare_type("any_typ", declared);
+    }
+    for symbol in externals.vtables() { out.declare_type(symbol, declared); }
+    for callee in reader.calls() {
+        if callee is LiteralSignature { continue; }
+        callee.header(out, true);
+        out << "\n";
+    }
+    for cls in reader.classes() {
+        order : Array[String]? = nil;
+        if cls.has_secondary() { order = reader.selectors(cls.typ()).order(cls.typ().symbol()); }
+        cls.emit(out, order, reader.imports());
+    }
+    if not reader.jobs().is_empty() { job_api(out); }
+    for job in reader.jobs() { job.emit(out); }
+    for routine in routines { routine.emit(out, "", 0, nil); }
+    if entry is ProgramEntry { entry.emit(out); }
+    // Emitting a release can register cleanup for its own discarded result.
+    functions = out.functions();
+    i = 0;
+    while i < functions.size() {
+        functions.[i].emit(out);
+        i = i + 1;
+    }
+    for symbol in out.runtime_types() { out.declare_type(symbol, declared); }
+    if out.uses_nil() { out.declare_type("nil_typ", declared); }
+    out.constants().write_to(out);
+    out << "}\n";
+}
+
+def require_root(modules : Imports) {
+    module = modules.ids().get("lib.builtins");
+    if module is Declarations and module.root() is Tree { return; }
+    err.raise("Missing builtin Object layout.");
+}

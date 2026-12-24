@@ -1,0 +1,11 @@
+import parent;
+
+class Child extends Parent {
+    @n : i32
+    getter @n
+
+    def init(@n : i32)
+
+}
+
+print(Child{17}.copy().n());

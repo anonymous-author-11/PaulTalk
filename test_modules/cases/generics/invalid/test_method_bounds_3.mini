@@ -1,0 +1,10 @@
+class Parent {
+
+    abstract def take[T](value : T)
+
+}
+class Child extends Parent {
+
+    def take[T](value : T) where T <: Hashable {}
+
+}

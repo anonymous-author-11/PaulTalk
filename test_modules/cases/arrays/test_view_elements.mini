@@ -1,0 +1,34 @@
+import array;
+
+class Element {
+    @number : i32
+    getter @number
+
+    def init(@number : i32) {}
+
+}
+
+class Sample {
+    @items : Array[Element]?
+
+    def init() { @items = [Element{17}, Element{42}]; }
+
+    def last() -> Element? {
+        items = @items;
+        if items is Nil { return nil; }
+        for value in items.reversed() { return value; }
+        return nil;
+    }
+    def first() -> Element? {
+        items = @items;
+        if items is Nil { return nil; }
+        for value in items.slice(0, 1) { return value; }
+        return nil;
+    }
+}
+
+sample = Sample{};
+a = sample.last();
+b = sample.first();
+if a is Element { print(a.number()); }
+if b is Element { print(b.number()); }

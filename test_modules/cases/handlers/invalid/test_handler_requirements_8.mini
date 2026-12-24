@@ -1,0 +1,1 @@
+def bad() uses (stop : i32) { cont = 1; } ~> no_alias

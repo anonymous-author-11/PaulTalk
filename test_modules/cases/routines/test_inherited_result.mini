@@ -1,0 +1,21 @@
+import io;
+
+class Source[T] { abstract def value() -> T? }
+class ByteSource extends Source[u8] {
+    def require() -> u8 {
+        value = self.value();
+        if value is Nil { err.raise("Missing value."); }
+        return value;
+    }
+}
+class Constant extends ByteSource {
+    @number : u8
+
+    def init(@number : u8) {}
+    def value() -> u8? { return @number; }
+
+}
+c = Constant{51};
+IO.print(c.require() == 51);
+value = c.value();
+IO.print(value is u8 and value == 51);

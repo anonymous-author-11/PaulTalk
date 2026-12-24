@@ -1,0 +1,74 @@
+import std;
+
+def check(set : Set[i32]) {
+    IO.print(set.is_empty() and not set.contains(0));
+    for i in 0..160 { set.insert(i); }
+    set.insert(7);
+    valid = set.size() == 160;
+    for i in 0..160 { valid = valid and set.contains(i); }
+    total = 0;
+    for value in set { total = total + value; }
+    IO.print(valid and total == 12720);
+    for i in 0..80 { set.remove(i); }
+    IO.print(set.size() == 80 and not set.contains(7) and set.contains(159));
+    for i in 0..80 { set.insert(i); }
+    IO.print(set.size() == 160 and set.contains(7));
+    set.clear();
+    set.insert(999);
+    IO.print(set.size() == 1 and set.contains(999) and not set.contains(7));
+}
+
+class Key extends Hashable, Equatable[Self] {
+    @id : i32
+    getter @id
+
+    def init(@id : i32) {}
+    def hash() -> i32 { return -1; }
+    def ==(other : Key) -> bool { return @id == other.id(); }
+
+}
+
+class Plain {
+    @id : i32
+    getter @id
+
+    def init(@id : i32) {}
+
+}
+
+def hash(value : Plain) -> i32 { return value.id().hash(); }
+def equal(left : Plain, right : Plain) -> bool { return left.id() == right.id(); }
+
+def names() -> Set[TextView] {
+    return "first\nsecond\nfirst\n".lines() into SwissSet;
+}
+
+IO.print("protocol");
+check(SwissSet[i32]{});
+IO.print("callbacks");
+check(SwissSet[i32]{i32_hasher, i32_eq});
+IO.print("collisions");
+keys = SwissSet[Key]{};
+for i in 0..96 { keys.insert(Key{i}); }
+keys.insert(Key{7});
+valid = keys.size() == 96;
+for i in 0..96 { valid = valid and keys.contains(Key{i}); }
+IO.print(valid);
+keys.remove(Key{7});
+IO.print(keys.size() == 95 and not keys.contains(Key{7}));
+keys.insert(Key{7});
+IO.print(keys.size() == 96 and keys.contains(Key{7}));
+
+IO.print("plain");
+plain = SwissSet[Plain]{hash, equal};
+plain.insert(Plain{4});
+plain.insert(Plain{4});
+IO.print(plain.size() == 1 and plain.contains(Plain{4}));
+
+IO.print("text");
+strings = ["first", "first".copy(), "second"] into SwissSet;
+IO.print(strings.size() == 2 and strings.contains("first".copy()));
+views = names();
+IO.print(views.size() == 2 and views.contains("second".to_view()));
+IO.print(not views.contains("missing".to_view()));
+IO.print(([] of i32 into SwissSet).is_empty());

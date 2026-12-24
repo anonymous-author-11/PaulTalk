@@ -1,0 +1,16 @@
+import ir.expression, ir.emitter;
+
+class PlainExpr extends Expr {
+
+    def init() {}
+    def emit(code : Emitter) -> i32 { return self.width(); }
+
+}
+
+class BitExpr extends Expr {
+
+    def init() {}
+    def width() -> i32 { return 1; }
+    def emit(code : Emitter) -> i32 { return 7; }
+
+}

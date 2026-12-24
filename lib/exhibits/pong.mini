@@ -1,50 +1,15 @@
-import std;
+import std, terminal;
 
-extern def _write(fd : i32, bytes : Buffer[i8], n_bytes : i32) -> i32
 extern def clock() -> i64
 extern def _kbhit() -> i32
 extern def _getch() -> i32
-extern def system(command : Buffer[i8]) -> i32
-extern def GetStdHandle(handle_id : i32) -> Buffer[i32]
-extern def GetConsoleMode(handle : Buffer[i32], out_mode : Buffer[i32]) -> i32
-extern def SetConsoleMode(handle : Buffer[i32], mode : i32) -> i32
+extern def system(command : Buffer[u8]) -> i32
 extern def srand(seed : i32)
 extern def rand() -> i32
 extern def time(seconds : i64) -> i64
 
-class Terminal {
-
-    def Self.write(text : String) {
-        _write(1, text.c_string(), text.byte_length());
-    }
-
-    def Self.clear() { Self.write("\x1b[2J"); }
-
-    def Self.home() { Self.write("\x1b[H"); }
-
-    def Self.hide_cursor() { Self.write("\x1b[?25l"); }
-
-    def Self.show_cursor() { Self.write("\x1b[?25h"); }
-
-    def Self.enter_alt_screen() { Self.write("\x1b[?1049h\x1b[H"); }
-
-    def Self.leave_alt_screen() { Self.write("\x1b[?1049l"); }
-
-    def Self.try_enable_ansi() -> Bool {
-        stdout_handle = GetStdHandle(-11);
-        if stdout_handle is Nil { return false; }
-
-        mode_buf = Buffer[i32].new(1);
-        ok = GetConsoleMode(stdout_handle, mode_buf);
-        if ok == 0 { return false; }
-
-        vt_mode = mode_buf.[0] bit_or 4;
-        ok = SetConsoleMode(stdout_handle, vt_mode);
-        return ok != 0;
-    }
-}
-
 class PongConfig {
+
     def Self.width() -> i32 { return 64; }
     def Self.height() -> i32 { return 22; }
     def Self.paddle_height() -> i32 { return 4; }
@@ -52,6 +17,7 @@ class PongConfig {
     def Self.right_x() -> i32 { return Self.width() - 3; }
     def Self.frame_ticks() -> i64 { return 50 as i64; }
     def Self.winning_score() -> i32 { return 9; }
+
 }
 
 class Ball {
@@ -81,7 +47,7 @@ class Ball {
         @speed_tick = 0;
     }
 
-    def reset(to_right : Bool) {
+    def reset(to_right : bool) {
         @x = PongConfig.width() / 2;
         @y = PongConfig.height() / 2;
         @vx = Ball.random_sign();
@@ -92,12 +58,34 @@ class Ball {
         @speed_tick = 0;
     }
 
-    def tick_ready() -> Bool {
+    def tick_ready() -> bool {
         @speed_tick = @speed_tick + 1;
         if @speed_tick < @speed_div { return false; }
         @speed_tick = 0;
         return true;
     }
+
+    def bounce_on_walls(next_y : i32) -> i32 {
+        if next_y <= 1 {
+            @vy = 1;
+            return 1;
+        }
+        if next_y >= PongConfig.height() - 2 {
+            @vy = -1;
+            return PongConfig.height() - 2;
+        }
+        return next_y;
+    }
+
+    def bounce(nx : i32, ny : i32, paddle : Paddle, out_vx : i32) -> i32 {
+        if nx != paddle.x() or not paddle.contains(ny) { return nx; }
+        @vx = out_vx;
+        motion = paddle.motion();
+        if motion == 0 { motion = ny - paddle.center(); }
+        if motion < 0 { @vy = -1; }
+        if motion > 0 { @vy = 1; }
+        return @x + @vx;
+    } ~> no_alias
 
     def set_position(x : i32, y : i32) {
         @x = x;
@@ -123,7 +111,7 @@ class Paddle {
         return top;
     }
 
-    def apply(up : Bool, down : Bool) {
+    def apply(up : bool, down : bool) {
         @motion = 0;
         if up and not down {
             @motion = -1;
@@ -135,7 +123,7 @@ class Paddle {
         }
     }
 
-    def contains(y : i32) -> Bool {
+    def contains(y : i32) -> bool {
         return y >= @top and y < (@top + PongConfig.paddle_height());
     }
 
@@ -160,71 +148,28 @@ class PongState {
         @ball = Ball.from_center();
     }
 
-    def reset_ball(to_right : Bool) {
+    def reset_ball(to_right : bool) {
         @ball.reset(to_right);
     }
 
-    def apply_controls(lu : Bool, ld : Bool, ru : Bool, rd : Bool) {
+    def apply_controls(lu : bool, ld : bool, ru : bool, rd : bool) {
         @left.apply(lu, ld);
         @right.apply(ru, rd);
     }
 
-    def left_won() -> Bool {
+    def left_won() -> bool {
         return @left_score >= PongConfig.winning_score();
     }
 
-    def right_won() -> Bool {
+    def right_won() -> bool {
         return @right_score >= PongConfig.winning_score();
     }
 
-    def finished() -> Bool {
+    def finished() -> bool {
         return self.left_won() or self.right_won();
     }
 
-    def bump_vertical_from_paddle(paddle : Paddle, y : i32) {
-        motion = paddle.motion();
-        if motion < 0 {
-            @ball.vy() = -1;
-            return;
-        }
-        if motion > 0 {
-            @ball.vy() = 1;
-            return;
-        }
-
-        center = paddle.center();
-        if y < center {
-            @ball.vy() = -1;
-            return;
-        }
-        if y > center {
-            @ball.vy() = 1;
-            return;
-        }
-    }
-
-    def bounce_on_walls(next_y : i32) -> i32 {
-        if next_y <= 1 {
-            @ball.vy() = 1;
-            return 1;
-        }
-        if next_y >= (PongConfig.height() - 2) {
-            @ball.vy() = -1;
-            return PongConfig.height() - 2;
-        }
-        return next_y;
-    }
-
-    def maybe_bounce(nx : i32, ny : i32, paddle : Paddle, out_vx : i32) -> i32 {
-        if nx != paddle.x() { return nx; }
-        if not paddle.contains(ny) { return nx; }
-
-        @ball.vx() = out_vx;
-        self.bump_vertical_from_paddle(paddle, ny);
-        return @ball.x() + @ball.vx();
-    }
-
-    def score_if_needed(next_x : i32) -> Bool {
+    def score_if_needed(next_x : i32) -> bool {
         if next_x <= 0 {
             @right_score = @right_score + 1;
             self.reset_ball(true);
@@ -244,22 +189,22 @@ class PongState {
         if not @ball.tick_ready() { return; }
 
         next_y = @ball.y() + @ball.vy();
-        next_y = self.bounce_on_walls(next_y);
+        next_y = @ball.bounce_on_walls(next_y);
 
         next_x = @ball.x() + @ball.vx();
-        next_x = self.maybe_bounce(next_x, next_y, @left, 1);
-        next_x = self.maybe_bounce(next_x, next_y, @right, -1);
+        next_x = @ball.bounce(next_x, next_y, @left, 1);
+        next_x = @ball.bounce(next_x, next_y, @right, -1);
         if self.score_if_needed(next_x) { return; }
 
         @ball.set_position(next_x, next_y);
     }
 
-    def is_paddle(x : i32, y : i32, paddle : Paddle) -> Bool {
+    def is_paddle(x : i32, y : i32, paddle : Paddle) -> bool {
         if x != paddle.x() { return false; }
         return paddle.contains(y);
     }
 
-    def is_border(x : i32, y : i32) -> Bool {
+    def is_border(x : i32, y : i32) -> bool {
         if y == 0 or y == (PongConfig.height() - 1) { return true; }
         if x == 0 or x == (PongConfig.width() - 1) { return true; }
         return false;
@@ -293,7 +238,7 @@ class PongState {
         return "";
     }
 
-    def append_row(frame : String, y : i32, is_last : Bool) {
+    def append_row(frame : String, y : i32, is_last : bool) {
         x = 0;
         while x < PongConfig.width() {
             frame.append(self.cell_char(x, y));
@@ -303,7 +248,7 @@ class PongState {
         frame.append('\n');
     }
 
-    def render(ansi_enabled : Bool) {
+    def render(terminal : Terminal, ansi_enabled : bool) {
         frame_capacity = (PongConfig.width() + 2) * (PongConfig.height() + 3);
         frame = String{frame_capacity};
         if ansi_enabled {
@@ -322,14 +267,14 @@ class PongState {
         }
 
         frame.extend(self.winner_text());
-        Terminal.write(frame);
+        terminal.write(frame);
     }
 }
 
 class InputAxis {
     @dir : i32
-    @confirmed : Bool
-    @primed : Bool
+    @confirmed : bool
+    @primed : bool
     @hold_until : i64
 
     def init() {
@@ -339,17 +284,17 @@ class InputAxis {
         @hold_until = 0 as i64;
     }
 
-    def arm(dir : i32, now : i64, hold : i64, initial : i64) {
+    def arm(dir : i32, now : i64) {
         if @dir == dir and now <= @hold_until {
             @confirmed = true;
             @primed = false;
-            @hold_until = now + hold;
+            @hold_until = now + 80;
             return;
         }
         @dir = dir;
         @confirmed = false;
         @primed = true;
-        @hold_until = now + initial;
+        @hold_until = now + 100;
     }
 
     def set_confirmed_dir(dir : i32) {
@@ -381,34 +326,20 @@ class InputAxis {
 
 class Pong {
     @state : PongState
-    @ansi_enabled : Bool
     @left_axis : InputAxis
     @right_axis : InputAxis
-    @quit_requested : Bool
-    @right_ai : Bool
+    @quit_requested : bool
+    @right_ai : bool
 
     def init() {
         seed = time(0 as i64) as i32;
         if seed == 0 { seed = clock() as i32; }
         srand(seed);
         @state = PongState{};
-        @ansi_enabled = Terminal.try_enable_ansi();
         @left_axis = InputAxis{};
         @right_axis = InputAxis{};
         @quit_requested = false;
         @right_ai = true;
-    }
-
-    def hold_window() -> i64 {
-        return 80 as i64;
-    }
-
-    def initial_hold_window() -> i64 {
-        return 100 as i64;
-    }
-
-    def arm_axis(axis : InputAxis, dir : i32, now : i64) {
-        axis.arm(dir, now, self.hold_window(), self.initial_hold_window());
     }
 
     def apply_key(key : i32, now : i64) {
@@ -422,26 +353,26 @@ class Pong {
             return;
         }
         if key == 119 or key == 87 {
-            self.arm_axis(@left_axis, -1, now);
+            @left_axis.arm(-1, now);
             return;
         }
         if key == 115 or key == 83 {
-            self.arm_axis(@left_axis, 1, now);
+            @left_axis.arm(1, now);
             return;
         }
         if key == 111 or key == 79 {
             if @right_ai { return; }
-            self.arm_axis(@right_axis, -1, now);
+            @right_axis.arm(-1, now);
             return;
         }
         if key == 108 or key == 76 {
             if @right_ai { return; }
-            self.arm_axis(@right_axis, 1, now);
+            @right_axis.arm(1, now);
             return;
         }
     }
 
-    def consume_extended_key(key : i32) -> Bool {
+    def consume_extended_key(key : i32) -> bool {
         if key != 0 and key != 224 { return false; }
         _getch();
         return true;
@@ -488,7 +419,7 @@ class Pong {
         );
     }
 
-    def apply_input(now : i64) -> Bool {
+    def apply_input(now : i64) -> bool {
         self.poll_keys(now);
         self.expire_axes(now);
         if @right_ai {
@@ -502,12 +433,9 @@ class Pong {
         return current_tick + PongConfig.frame_ticks();
     }
 
-    def run() {
-        if @ansi_enabled {
-            Terminal.enter_alt_screen();
-            Terminal.clear();
-            Terminal.hide_cursor();
-        }
+    def run(terminal : Terminal) {
+        ansi = terminal.enable_ansi();
+        if ansi { terminal.write("\x1b[?1049h\x1b[H\x1b[2J\x1b[?25l"); }
 
         tick = clock();
         should_quit = false;
@@ -522,15 +450,11 @@ class Pong {
 
             self.move_paddles();
             @state.step();
-            @state.render(@ansi_enabled);
+            @state.render(terminal, ansi);
         }
 
-        if @ansi_enabled {
-            Terminal.show_cursor();
-            Terminal.leave_alt_screen();
-        }
+        if ansi { terminal.write("\x1b[?25h\x1b[?1049l"); }
     }
 }
 
-pong = Pong{};
-pong.run();
+taking terminal = Terminal.stdout() { Pong{}.run(terminal); }

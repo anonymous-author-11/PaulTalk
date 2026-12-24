@@ -1,0 +1,9 @@
+handlers	test_borrow_mutation	both	borrow_mutation.mini	"43\n45\n47\n49\n42"
+regression	test_borrowed_name	debug	test_borrowed_name.mini	"saved"
+frontend	test_mask_borrows	reject	invalid/test_mask_borrows.mini	"tuple result must retain"	native
+frontend	test_mask_borrows	reject	invalid/test_mask_borrows_2.mini	"tuple result must retain"	native
+frontend	test_borrowed_field	reject	invalid/test_borrowed_field.mini	"@word == source.text"	native
+frontend	test_borrowed_return	reject	invalid/test_borrowed_return.mini	"Cannot prove that 'value' has independent storage"	native
+frontend	test_borrowed_buffer	reject	invalid/test_borrowed_buffer.mini	"@result == @origin.data"	native
+frontend	test_borrowed_row	reject	invalid/borrowed_row.mini	"temporary value lives as long as"	native
+regression	test_temporary_receiver	both	borrowed_field.mini	"hello"	native

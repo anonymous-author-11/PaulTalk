@@ -1,0 +1,3 @@
+no_export secret;
+
+def secret() -> i32 { return 1; }

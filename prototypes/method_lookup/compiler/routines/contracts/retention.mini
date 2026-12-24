@@ -1,0 +1,853 @@
+import calls.members;
+import syntax.relations;
+import frames.class_regions;
+import routines.contracts.projections;
+import calls.method.MethodCall;
+
+// The empty path denotes the result itself. A named path places the receiver
+// in a particular result field. All applicable contracts must agree on it.
+def held_receiver(reader : SyntaxReader, methods : Signatures) -> String? {
+    path : String? = nil;
+    for method in methods {
+        decl = method.source();
+        if decl is not Tree { return nil; }
+        clause = MethodDecl{decl}.regions(reader);
+        rules = clause.rules();
+        if rules is Nil { return nil; }
+        next = clause.result().receiver_field();
+        if next is Nil and CallRelations{"self", rules}.permits("ret", "self", false) { next = ""; }
+        if next is Nil or (path is String and path != next) { return nil; }
+        path = next;
+    }
+    return path;
+}
+
+// Chained calls share their first token, and nested arguments can share their last.
+def origin_key(site : Syntax) -> String {
+    return "#${site.start()}:${site.end()}";
+}
+
+class BindingOrigin {
+    @path : String
+    @typ : ValueType?
+    getters @path, @typ
+
+    def init(@path : String, @typ : ValueType?) {}
+
+    def scalar() -> Bool {
+        typ = @typ;
+        return typ is Nil or typ.is_value();
+    }
+
+    def narrowed(typ : ValueType) -> BindingOrigin { return BindingOrigin{@path, typ}; }
+
+    def getter(r : SyntaxReader, member : SelectedMember) -> BindingOrigin? {
+        path = member.slot().signature().name();
+        if member.source() is not Token {
+            decl = MethodDecl{r.tree(member.source(), "method")};
+            source = decl.regions(r).source();
+            if source is Nil { return nil; }
+            path = source;
+        }
+        typ = member.slot().signature().result();
+        if path.is_empty() { return BindingOrigin{@path, typ}; }
+        return BindingOrigin{projected_path(@path, ".${path}"), typ};
+    }
+
+    def nullable() -> BindingOrigin? {
+        typ = @typ;
+        if typ is Nil or typ is NilType { return nil; }
+        if typ is NullableType { return self; }
+        return self.narrowed(NullableType{typ});
+    }
+    def join(other : BindingOrigin, path : String) -> BindingOrigin? {
+        if @typ is NilType { return other.nullable(); }
+        if other.typ() is NilType { return self.nullable(); }
+        if self.scalar() and other.scalar() { return BindingOrigin{"", nil}; }
+        // The type survives the branch even when the allocation's origin differs.
+        left = @typ;
+        right = other.typ();
+        if left is Nil or right is Nil { return nil; }
+        if left == right { return BindingOrigin{path, left}; }
+        if left is NullableType and left.element() == right { return BindingOrigin{path, left}; }
+        if right is NullableType and right.element() == left { return BindingOrigin{path, right}; }
+        return nil;
+    }
+}
+
+class HandlerOrigin extends BindingOrigin {
+    @continuation : String
+    getter @continuation
+
+    def init(@path : String, @typ : ValueType, @continuation : String) {}
+
+    def Self.new(effect : HandlerType) -> Self {
+        return Self{effect.region_name(), effect.typ(), effect.continuation_path()};
+    }
+}
+
+def retained_owner(rules : RegionRules, source : String) -> String? {
+    owner : String? = nil;
+    for edge in rules {
+        if edge is not Retention { continue; }
+        input = edge.right();
+        name = edge.left();
+        nested = name.starts_with("ret.") and source.starts_with("@") and input == "self";
+        if input != source and not nested { continue; }
+        if owner is String and owner != name { return nil; }
+        owner = name;
+    }
+    return owner;
+}
+
+// An argument constructed at a call can go directly into its receiver's
+// named destination if every effect on that input is retention there.
+def receiver_destination(rules : RegionRules, param : String, suffix : String) -> String? {
+    name = "";
+    source = param;
+    if not suffix.is_empty() { source = "${param}${suffix}"; }
+    for edge in rules {
+        if not edge.involves(param) { continue; }
+        path = edge.left();
+        if edge is Equality {
+            other = edge.other(source);
+            if other is Nil { return nil; }
+            path = other;
+        }
+        else { if edge is not Retention or edge.right() != source { return nil; } }
+        if not receiver_path(path) { return nil; }
+        if not name.is_empty() and name != path { return nil; }
+        name = path;
+    }
+    return name;
+}
+
+def retains_argument(m : ModuleReader, group : Signatures, i : i32) -> Bool {
+    for fn in contracts(m, group) {
+        rules = fn.region_rules(m);
+        if rules is Nil { continue; }
+        holder = receiver_destination(rules, fn.params().[i].name(), "");
+        if holder is String and holder == "self" { return true; }
+    }
+    return false;
+}
+
+def flat_backing(m : ModuleReader, owner : NamedType, name : String) -> Bool {
+    shape = m.specialization(owner).shape();
+    path = ".${name.remove_prefix("@")}";
+    params = shape.parameters();
+    if params is RegionParameters and params.has_key(path) { return false; }
+    for slot in shape.paths() { if slot.starts_with("${path}.") { return false; } }
+    return shape.paths().contains(path);
+}
+
+def argument_backing(m : ModuleReader, typ : NamedType, group : Signatures, i : i32) -> String? {
+    owner = retained_by(m, group, i, "");
+    if owner is Nil or not flat_backing(m, typ, owner) { return nil; }
+    return owner;
+}
+
+def retained_argument(rules : RegionRules, name : String) -> String? {
+    for edge in rules { if edge is Retention and edge.right() == name { return edge.left(); } }
+    return nil;
+}
+
+def retained_by(m : ModuleReader, group : Signatures, i : i32, suffix : String) -> String? {
+    owner : String? = nil;
+    for method in group {
+        rules = method.region_rules(m);
+        if rules is Nil { return nil; }
+        name = receiver_destination(rules, method.params().[i].name(), suffix);
+        if name is Nil { return nil; }
+        if name.is_empty() { continue; }
+        if owner is String and name != owner { return nil; }
+        owner = name;
+    }
+    return owner;
+}
+
+class RetainedInput {
+    @value : Expr
+    @region : String?
+    getters @value, @region
+
+    def init(@value : Expr, @region : String?) {}
+
+}
+
+// A plain literal has no subexpressions to run before the receiver. Save the
+// receiver once so its storage can be used for both construction and dispatch.
+class LiteralArgument extends PlacedResult {
+    @receiver : SavedOperand
+    getter @receiver
+
+    def init(@value : Result, @destination : Destination, @receiver : SavedOperand) {}
+
+    def emit(code : Emitter) -> i32 {
+        @receiver.evaluate(code);
+        return @value.emit_at(code, @destination);
+    }
+}
+
+alias Placements = Map[i32, String];
+
+def permits_placement(m : ModuleReader, t : NamedType, fns : Signatures, at : Placements) -> Bool {
+    for fn in contracts(m, fns) {
+        proof = CallRelations{"self", [] of RegionRelation};
+        proof.bind("ret", "");
+        for (i, p) in fn.params().enumerate() {
+            region = at.get(i);
+            if p.typ().is_value() { region = ""; }
+            if region is Nil { return false; }
+            proof.bind(p.name(), region);
+        }
+        if not proof.accepts(m, t, fn) { return false; }
+    }
+    return true;
+}
+
+// A method may produce a new view and retain its receiver or a named part of
+// an argument. Keep this distinct from returning that existing object itself.
+class ProducedValue extends BindingOrigin {
+    @links : RegionRules
+    getter @links
+
+    def init(@path : String, @typ : ValueType, @links : RegionRules) {}
+
+    def narrowed(typ : ValueType) -> ProducedValue { return ProducedValue{@path, typ, @links}; }
+
+    def at(path : String) -> ProducedValue {
+        typ = @typ;
+        if typ is Nil { err.raise("Missing type of produced value."); }
+        return ProducedValue{path, typ, @links};
+    }
+    def placed(at : String) -> RegionRules {
+        return self.substitute(at, at);
+    }
+    def nested(field : String) -> RegionRules {
+        return self.substitute(field, "!result${field.remove_prefix("ret")}");
+    }
+    def substitute(at : String, internal : String) -> RegionRules {
+        rules = RegionRules{@links.size()};
+        for edge in @links {
+            left = "${at}${edge.left().remove_prefix("ret")}";
+            right = edge.right();
+            nested = right == "!result" or right.starts_with("!result.");
+            if nested { right = "${internal}${right.remove_prefix("!result")}"; }
+            if edge is SharedStorage and right == edge.left() { right = left; }
+            rules.append(edge.with_paths(left, right));
+        }
+        return rules;
+    }
+}
+
+// Each trip can produce a different token or object. Facts about the previous
+// object survive only if the next producer promises the same relationships.
+class LoopOrigin extends ProducedValue {
+
+    def init(@path : String, @typ : ValueType, @links : RegionRules) {}
+
+    def accepts(value : BindingOrigin) -> Bool {
+        if value.typ() is NilType { return @typ is NullableType; }
+        if value is not ProducedValue { return false; }
+        (left_type, right_type) = (self.typ(), value.typ());
+        if left_type is Nil or right_type is Nil or left_type != right_type { return false; }
+        left = CallRelations{"self", @links};
+        right = CallRelations{"self", value.links()};
+        for edge in value.links() { if not left.allows(edge) { return false; } }
+        for edge in @links { if not right.allows(edge) { return false; } }
+        return true;
+    }
+}
+
+// A method use as seen by the caller's region checker.
+class RegionCall {
+    @site : Tree
+    @receiver : BindingOrigin
+    @name : String
+    @args : Nodes
+    @selection : ResolvedCall?
+    getters @site, @receiver, @name, @args, @selection
+    setters @selection, @receiver
+
+    def init(@site : Tree, @receiver : BindingOrigin, @name : String, @args : Nodes) {}
+
+    def placement(i : i32) -> String? {
+        call = @selection;
+        if call is ResolvedCall { return call.placement(i); }
+        return nil;
+    }
+    def arguments_site() -> Syntax {
+        if @site.label() == "call" or constructs_object(@site) { return @site.children().[2]; }
+        if @site.label() == "index" { return @site.children().[3]; }
+        return @site;
+    }
+    def arity(layout : Selectors) -> i32 {
+        count = @args.size();
+        if @receiver is HandlerOrigin and layout.has(@name, count + 1) { return count + 1; }
+        return count;
+    }
+    def local_receiver(r : SyntaxReader) -> Token? {
+        if @site.label() != "call" { return nil; }
+        member = r.inner(@site.children().[0]);
+        if member is not Tree or member.label() != "member" { return nil; }
+        source = r.inner(member.children().[0]);
+        if source is Token { return source; }
+        return nil;
+    }
+}
+
+// A conversion factory is selected at its operand, including inside interpolation.
+class ConversionCall extends RegionCall {
+
+    def arguments_site() -> Syntax { return @args.[0]; }
+
+}
+
+// Substitute arguments into the callee's declared relations before comparing them
+// with the caller's permissions. A discarded return cannot retain an input.
+class CallRelations {
+    @inputs : Map[String, String]
+    @receiver : String
+    @allowed : RegionRules
+    @continuation : String?
+    getter @receiver
+
+    def init(@receiver : String, @allowed : RegionRules) {
+        @inputs = SwissMap{};
+    }
+
+    def bind(name : String, origin : String) { @inputs.[name] = origin; }
+
+    def retained(origin : String, holder : String) {
+        @allowed = @allowed.copy().append(Retention{holder, origin});
+    }
+    def capture(name : String, dest : String) {
+        @continuation = name;
+        self.bind(name, dest);
+    }
+    def bind_continuation(handlers : Handlers?, rules : RegionRules) {
+        for edge in rules {
+            if edge is not Equality { continue; }
+            path = edge.other("cont");
+            if path is Nil { continue; }
+            self.bind_capture(handlers, path);
+        }
+    }
+    def bind_capture(handlers : Handlers?, path : String) {
+        for effect in effective_handlers(handlers) {
+            if effect is not LocalHandler or not effect.retains() { continue; }
+            name = effect.name();
+            if path != name and not path.starts_with("${name}.") { continue; }
+            owner = effect.continuation_path();
+            if self.path(path) == owner { self.bind("cont", owner); }
+        }
+    }
+    def path(name : String) -> String {
+        explicit = @inputs.get(name);
+        if explicit is String { return explicit; }
+        if name.starts_with("@") { return self.member(name.remove_prefix("@").to_string()); }
+        if name.starts_with("$") { return self.member(name); }
+        dot = name.index_of(".");
+        head = name;
+        tail = "";
+        if dot is i32 {
+            head = name.slice_bytes(0, dot).to_string();
+            tail = name.slice_bytes_from(dot).to_string();
+        }
+        if head == "self" { return projected_path(@receiver, tail); }
+        value = @inputs.get(head);
+        if value is Nil { return name; }
+        if value.is_empty() { return ""; }
+        return projected_path(value, tail);
+    }
+    def member(name : String) -> String {
+        if @receiver != "self" { return "${@receiver}.${name}"; }
+        if name.starts_with("$") { return name; }
+        return "@${name}";
+    }
+    def accepts(m : ModuleReader, owner : NamedType, fn : MemberSignature) -> Bool {
+        site = fn.source();
+        if site is SetterName {
+            field = self.member(field_spelling(site.text().to_string()).to_string());
+            if fn.params().[0].typ().is_value() { return true; }
+            return self.permits(field, self.path("value"), true);
+        }
+        if site is Token { return true; }
+        decl = MethodDecl{m.tree(site, "method")};
+        term = decl.term(m);
+        if is_independent(term) { return true; }
+        clause = RegionClause{m, term};
+        rules = clause.rules();
+        receiver = not decl.is_static();
+        if clause.all_alias() or clause.omitted() {
+            rules = shared_regions(fn.params(), fn.result(), receiver);
+        }
+        if rules is Nil { return false; }
+        types = RegionUse{m, owner, fn.params(), fn.result()};
+        for edge in rules {
+            if types.active(edge) and not self.allows(m, types, edge) { return false; }
+        }
+        return true;
+    }
+    def permits(left : String, right : String, equal : Bool) -> Bool {
+        if left == right or left.is_empty() or right.is_empty() { return true; }
+        pending = [left];
+        seen = SwissSet[String]{};
+        while not pending.is_empty() {
+            here = pending.pop();
+            if here is not String { continue; }
+            if not seen.insert(here) { continue; }
+            if not equal and contains_path(here, right) { return true; }
+            if here == right { return true; }
+            if self.follow(here, right, equal, pending) { return true; }
+        }
+        if @allowed.is_empty() { return false; }
+        return regions_permit(@allowed, left, right, equal);
+    }
+    def follow(here : String, right : String, equal : Bool, pending : Array[String]) -> Bool {
+        for edge in @allowed {
+            if edge is SharedStorage and edge.covers(here) and edge.covers(right) { return true; }
+            if edge is SharedStorage and edge.covers(here) { self.members(edge, pending); }
+            if equal and edge is not Equality { continue; }
+            if edge.left() == here { pending.append(edge.right()); }
+            if edge is Equality and edge.right() == here { pending.append(edge.left()); }
+        }
+        return false;
+    }
+    def members(group : SharedStorage, pending : Array[String]) {
+        for edge in @allowed {
+            if group.covers(edge.left()) { pending.append(edge.left()); }
+            if group.covers(edge.right()) { pending.append(edge.right()); }
+        }
+    }
+    def shares(left : String, right : String) -> Bool {
+        if left.is_empty() and right.is_empty() { return true; }
+        for edge in @allowed {
+            if edge is not SharedStorage { continue; }
+            covers_left = left.is_empty() or edge.covers(left);
+            covers_right = right.is_empty() or edge.covers(right);
+            if covers_left and covers_right { return true; }
+            if (covers_left or covers_right) and self.permits(left, right, true) { return true; }
+            root = edge.left();
+            if self.permits(left, root, true) and self.permits(right, root, true) { return true; }
+        }
+        return false;
+    }
+    def check(r : ModuleReader, site : Syntax, owner : NamedType, method : MemberSignature) {
+        source = method.source();
+        if source is Token { return; }
+        decl = MethodDecl{r.tree(source, "method")};
+        term = decl.term(r);
+        if term is Tree and term.label() == "no_contract" {
+            self.check_default(r, site, method);
+            return;
+        }
+        if is_independent(term) { return; }
+        clause = RegionClause{r, term};
+        rules = clause.rules();
+        if clause.all_alias() {
+            rules = shared_regions(method.params(), method.result(), not decl.is_static());
+        }
+        if rules is Nil { err.raise("Expected a region contract."); }
+        use = RegionUse{r, owner, method.params(), method.result()};
+        for edge in rules {
+            if not use.active(edge) or self.allows(r, use, edge) { continue; }
+            self.require(r, site, [edge]);
+        }
+    }
+    def allows(m : ModuleReader, use : RegionUse, edge : RegionRelation) -> Bool {
+        if self.allows(edge) { return true; }
+        if edge is not SharedStorage { return false; }
+        anchor = self.path(edge.left());
+        if anchor.is_empty() or self.path(edge.right()).is_empty() { return false; }
+        if not self.covers(m, use, edge.left(), anchor) { return false; }
+        return self.covers(m, use, edge.right(), anchor);
+    }
+    // all_alias names every region in the declared type. Equalities on the
+    // individual fields can already establish that same guarantee.
+    def covers(m : ModuleReader, use : RegionUse, root : String, anchor : String) -> Bool {
+        typ = use.operand(root);
+        name = self.path(root);
+        if typ is CoroType and typ.input_type() is Nil { return self.permits(name, anchor, true); }
+        if typ is not NamedType { return false; }
+        shape = m.specialization(typ).shape();
+        if not shape.fixed() or shape.ambiguous() { return false; }
+        paths = shape.paths();
+        groups = stored_groups(m, typ, paths);
+        proven = SwissSet[i32]{};
+        for (i, path) in paths.enumerate() {
+            if self.permits("${name}${path}", anchor, true) { proven.insert(groups.root(i)); }
+        }
+        for i in 0..paths.size() { if not proven.contains(groups.root(i)) { return false; } }
+        return true;
+    }
+    def check_default(r : SyntaxReader, source : Syntax, method : MemberSignature) {
+        first = @receiver;
+        for p in method.params() {
+            if p.typ().is_value() { continue; }
+            value = self.path(p.name());
+            if first.is_empty() { first = value; }
+            if self.permits(first, value, true) { continue; }
+            r.fail(source, "The default contract may equate '${first}' and '${value}'.");
+        }
+        if method.result().is_void() or method.result().is_value() { return; }
+        if self.permits(first, self.path("ret"), true) { return; }
+        r.fail(source, "Call may return an input.");
+    }
+    def require(r : SyntaxReader, source : Syntax, rules : RegionRules) {
+        for edge in rules {
+            if self.allows(edge) { continue; }
+            left = self.path(edge.left());
+            right = self.path(edge.right());
+            if edge is Retention and self.retains(left, right) { continue; }
+            r.fail(source, "Undeclared region relationship between '${left}' and '${right}'.");
+        }
+    }
+
+    def retains(left : String, right : String) -> Bool { return false; }
+
+    def allows(edge : RegionRelation) -> Bool {
+        // The handler can retain the continuation allocated for this invocation.
+        // Other inputs and equality with a particular field still require proof.
+        tail = @continuation;
+        hidden = tail is String and edge.right() == tail;
+        if hidden and edge is Retention and edge.left() == "self" { return true; }
+        left = self.path(edge.left());
+        right = self.path(edge.right());
+        if left.is_empty() and right.is_empty() and edge.left() == "ret" and edge.right() == "ret" {
+            return true;
+        }
+        if edge is SharedStorage { return self.shares(left, right); }
+        result = edge.right() == "ret" or edge.right().starts_with("ret.");
+        if edge is Retention and right.is_empty() and result { return false; }
+        return self.permits(left, right, edge is Equality);
+    }
+    def retains_field(rules : RegionRules, field : String) -> Bool {
+        for edge in rules {
+            if edge is not Retention or edge.left() != "ret.${field}" { return false; }
+            if not self.permits("ret", self.path(edge.right()), false) { return false; }
+        }
+        return true;
+    }
+}
+
+// An input's own region declarations also hold inside the called method.
+def input_relations(m : ModuleReader, typ : NamedType, name : String, out : RegionRules) {
+    receiver = CallRelations{name, out};
+    use = RegionUse{m, typ, [] of Variable, ValueType{0}};
+    for view in m.specialization(typ).views().values() {
+        clause = view.node().children().[7];
+        if clause is not Tree or clause.label() != "class_regions" { continue; }
+        block = view.tree(view.inner(clause.children().[1]), "relations").children().[1];
+        list = view.tree(block, "some_relations").children().[0];
+        for edge in region_relations(view, list) {
+            if not use.active(edge) { continue; }
+            left = receiver.path(edge.left());
+            right = receiver.path(edge.right());
+            out.append(edge.with_paths(left, right));
+        }
+    }
+}
+
+class Permissions {
+    @rules : RegionRules
+    @changed : Set[String]
+    getter @rules
+
+    def init(@rules : RegionRules, @changed : Set[String]) {}
+
+    def stable(path : String) -> Bool {
+        if @changed.contains(path) { return false; }
+        dot = path.last_index_of(".");
+        if dot is Nil { return true; }
+        return self.stable(path.slice_bytes(0, dot).to_string());
+    }
+
+    def returns(path : String) -> Bool {
+        return self.equates("ret", path);
+    }
+    def equates(field : String, path : String) -> Bool {
+        return self.stable(path) and CallRelations{"self", @rules}.permits(field, path, true);
+    }
+}
+
+def assigned_names(r : SyntaxReader, node : Syntax, names : Set[String]) {
+    if node is not Tree { return; }
+    if node.label() == "assignment" {
+        name = r.inner(node.children().[0]);
+        if name is Token { names.insert(name.text().to_string()); }
+        if name is Tree and name.label() == "tuple_literal" {
+            for target in r.tuple_items(name) { names.insert(r.target_name(target)); }
+        }
+    }
+    for child in node.children() { assigned_names(r, child, names); }
+}
+
+def returned_local(r : SyntaxReader, block : Syntax, stmts : Nodes, calls : Bool) -> String? {
+    results = [] of Syntax;
+    collect_returns(r, block, results);
+    bindings = ReturnOrigins{r, block, stmts};
+    producer : String? = nil;
+    for term in results {
+        // A direct literal receives its own destination at the return statement.
+        if fresh_literal(term) { continue; }
+        if term is not Token or r.grammar().symbols().[term.symbol()] != "ID" { return nil; }
+        name = bindings.allocation(term, calls);
+        if name is Nil { return nil; }
+        if producer is String and producer != name { return nil; }
+        producer = name;
+    }
+    return producer;
+}
+
+def collect_returns(r : SyntaxReader, node : Syntax, found : Nodes) {
+    if node is not Tree or node.label() == "function_literal" { return; }
+    if node.label() == "return" {
+        value = r.inner(node.children().[1]);
+        if value is not Token or value.text() != "nil" { found.append(value); }
+        return;
+    }
+    for part in node.children() { collect_returns(r, part, found); }
+}
+
+class ReturnOrigins {
+    @reader : SyntaxReader
+    @body : Syntax
+    @statements : Nodes
+
+    def init(@reader : SyntaxReader, @body : Syntax, @statements : Nodes) {}
+
+    def allocation(name : Token, calls : Bool) -> String? {
+        key = name.text().to_string();
+        for stmt in @statements.reversed() {
+            if stmt is not Tree or stmt.label() != "assignment" { continue; }
+            var = @reader.inner(stmt.children().[0]);
+            if var is not Token or var.text() != key { continue; }
+            if writes_to(@reader, @body, key) != 1 { return nil; }
+            init = @reader.inner(stmt.children().[2]);
+            fresh = init is Tree and constructs_object(init) or fresh_literal(init);
+            call = init is Tree and init.label() == "call";
+            if fresh or (calls and call) { return var.text().to_string(); }
+            if init is not Token { return nil; }
+            if @reader.grammar().symbols().[init.symbol()] != "ID" { return nil; }
+            key = init.text().to_string();
+        }
+        return nil;
+    }
+}
+
+// Forwarding a nullable reference through a local still uses the inherited
+// return contract. A constructor or class factory creates a fresh result.
+def forwards_local(r : SyntaxReader, decl : MethodDecl) -> Bool {
+    body = decl.body();
+    if body is not Tree or body.label() != "body" { return false; }
+    block = r.tree(body.children().[0], "block");
+    stmts = r.statements(block);
+    name = returned_local(r, block, stmts, true);
+    if name is Nil { return false; }
+    for stmt in stmts {
+        if stmt is not Tree or stmt.label() != "assignment" { continue; }
+        target = r.inner(stmt.children().[0]);
+        if target is not Token or target.text() != name { continue; }
+        call = r.inner(stmt.children().[2]);
+        if call is not Tree or call.label() != "call" { return false; }
+        method = r.inner(call.children().[0]);
+        if method is not Tree or method.label() != "member" { return false; }
+        receiver = r.inner(method.children().[0]);
+        if receiver is not Token { return false; }
+        kind = r.grammar().symbols().[receiver.symbol()];
+        return kind == "FIELD" or kind == "ID" or receiver.text() == "self";
+    }
+    return false;
+}
+
+def writes_to(r : SyntaxReader, node : Syntax, name : String) -> i32 {
+    if node is not Tree { return 0; }
+    if node.label() == "assignment" or node.label() == "declared_assignment" {
+        dest = r.inner(node.children().[0]);
+        if dest is Token and dest.text() == name { return 1; }
+        if dest is Tree and dest.label() == "tuple_literal" and mentions(dest, name) {
+            return 1;
+        }
+    }
+    count = 0;
+    for child in node.children() { count = count + writes_to(r, child, name); }
+    return count;
+}
+
+def contains_path(owner : String, path : String) -> Bool {
+    if owner == "self" and (path.starts_with("@") or path.starts_with("$")) { return true; }
+    return path.starts_with("${owner}.");
+}
+
+def caller_holds(fn : Signature, proof : CallRelations, path : String) -> Bool {
+    if fn.has_receiver() and proof.permits("self", path, false) { return true; }
+    for p in fn.params() {
+        if not p.typ().is_value() and proof.permits(p.name(), path, false) { return true; }
+    }
+    return false;
+}
+
+def retaining_handler(m : ModuleReader, group : Signatures) -> String? {
+    fn = effective_method(m, group);
+    if not fn.params().is_empty() or not scalar_result(fn.result()) { return nil; }
+    source = fn.source();
+    if source is not Tree { return nil; }
+    raw = MethodDecl{source}.contract();
+    term = contract_term(m, raw);
+    rules = RegionClause{m, term}.rules();
+    if rules is Nil or rules.size() != 1 { return nil; }
+    rule = rules.[0];
+    if rule is not Retention or rule.right() != "self" { return nil; }
+    available = effective_handlers(fn.handlers());
+    if handler_index(available, rule.left()) is Nil { return nil; }
+    return rule.left();
+}
+
+def retaining_member(m : ModuleReader, group : Signatures) -> String? {
+    name : String? = nil;
+    for fn in contracts(m, group) {
+        site = fn.source();
+        if site is not Tree { return nil; }
+        rules = MethodDecl{site}.regions(m).rules();
+        if rules is Nil { return nil; }
+        for edge in rules {
+            if edge is not Retention or edge.right() != "self" { continue; }
+            path = edge.left();
+            if not path.starts_with("@") { return nil; }
+            if name is String and name != path { return nil; }
+            name = path;
+        }
+    }
+    if name is String { return name.copy(); }
+    return nil;
+}
+
+// The initializer's receiver is the result of the construction expression.
+def constructor_relations(rules : RegionRules, call : CallRelations) -> RegionRules {
+    result = RegionRules{rules.size()};
+    for edge in rules {
+        (left, right) = (edge.left(), edge.right());
+        if receiver_path(left) { left = call.path(left); }
+        if receiver_path(right) { right = call.path(right); }
+        result.append(edge.with_paths(left, right));
+    }
+    return result;
+}
+
+def produced_links(rules : RegionRules, call : CallRelations, links : RegionRules) -> Bool {
+    for edge in rules {
+        (left, right) = (edge.left(), edge.right());
+        if edge is not Retention and (right == "ret" or right.starts_with("ret.")) {
+            left = edge.right();
+            right = edge.left();
+        }
+        if left != "ret" and not left.starts_with("ret.") {
+            if not call.allows(edge) { return false; }
+            continue;
+        }
+        if edge is SharedStorage and left == right {
+            links.append(SharedStorage{left, left});
+            continue;
+        }
+        if right == "ret" or right.starts_with("ret.") {
+            links.append(edge.with_paths(left, "!result${right.remove_prefix("ret")}"));
+            continue;
+        }
+        right = call.path(right);
+        if right.is_empty() { continue; }
+        if edge is SharedStorage and left == right { return false; }
+        links.append(edge.with_paths(left, right));
+    }
+    return true;
+}
+
+def receiver_path(name : String) -> Bool {
+    if name == "self" or name.starts_with("self.") { return true; }
+    return name.starts_with("@") or name.starts_with("$");
+}
+
+def local_result(m : ModuleReader, group : Signatures) -> Bool {
+    for method in contracts(m, group) {
+        source = method.source();
+        if source is not Tree or not MethodDecl{source}.regions(m).result_only() { return false; }
+    }
+    return not group.is_empty();
+}
+
+// All references returned by this call are fresh or come from its receiver.
+def receiver_only(m : ModuleReader, call : MethodCall) -> Bool {
+    typ = call.receiver().typ();
+    if typ is not NamedType or not call.args().is_empty() { return false; }
+    key = call.slot().signature().name();
+    group = MemberLookup{m, typ}.group(m.selectors(typ), key, 0);
+    for method in contracts(m, group) {
+        if not receiver_method(m, method) { return false; }
+    }
+    return not group.is_empty();
+}
+
+def receiver_method(r : SyntaxReader, method : MemberSignature) -> Bool {
+    site = method.source();
+    if site is Token { return true; }
+    if site is not Tree { return false; }
+    clause = MethodDecl{site}.regions(r);
+    if clause.omitted() or clause.independent() { return true; }
+    rules = clause.rules();
+    if rules is Nil { return false; }
+    for rule in rules {
+        if not receiver_path(rule.right()) and not rule.right().starts_with("ret.") {
+            return false;
+        }
+        if rule.left() != "ret" and not rule.left().starts_with("ret.") { return false; }
+    }
+    return true;
+}
+
+// A receiver that keeps a newly produced result supplies its storage when
+// every possible override must retain the result in the same place.
+def result_owner(m : ModuleReader, methods : Signatures) -> String? {
+    arms = contracts(m, methods);
+    site = arms.[0].source();
+    if site is not Tree { return nil; }
+    owner = MethodDecl{site}.regions(m).result_owner();
+    if owner is Nil or not receiver_path(owner) or owner == "self" { return nil; }
+    for i in 1..arms.size() {
+        other = arms.[i].source();
+        if other is not Tree { return nil; }
+        path = MethodDecl{other}.regions(m).result_owner();
+        if path is Nil or path != owner { return nil; }
+    }
+    return owner;
+}
+
+class ConstructorBindings {
+    @visible : Indexed[String]
+    @class : CallRelations
+    @caller : CallRelations
+
+    def init(@visible : Indexed[String], @class : CallRelations, @caller : CallRelations) {}
+
+    def stores(field : String, source : String) -> Bool {
+        target = "${@class.receiver()}.${field_spelling(field)}";
+        return self.stores_at(target, source, true);
+    }
+    def stores(field : String, source : ProducedValue) -> Bool {
+        target = "${@class.receiver()}.${field_spelling(field)}";
+        for edge in source.placed(target) {
+            if not self.stores_at(edge.left(), edge.right(), edge is Equality) { return false; }
+        }
+        return true;
+    }
+    def stores_at(target : String, source : String, equal : Bool) -> Bool {
+        exposed = false;
+        for path in @visible {
+            name = "${@class.receiver()}${path}";
+            if not @class.permits(name, target, true) { continue; }
+            if not @caller.permits(name, source, equal) { return false; }
+            exposed = true;
+        }
+        return exposed or @caller.permits(@class.receiver(), source, false);
+    }
+}

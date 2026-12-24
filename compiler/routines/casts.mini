@@ -1,0 +1,85 @@
+import strings.interpolation, syntax.escapes, routines.expressions;
+
+class CastReader {
+    @reader : ExpressionReader
+
+    def init(@reader : ExpressionReader) {}
+
+    def read(node : Tree) -> Expr {
+        target = @reader.inner(node.children().[2]);
+        if target is Tree and target.label() == "function_type" {
+            value = @reader.expression(node.children().[0]);
+            valid = value.width() == 64 and value.typ() is not FloatType;
+            if not valid { @reader.fail(node, "Expected an integer address."); }
+            return NativeAddress{value, native_signature(@reader, target)};
+        }
+        typ = @reader.value_type(node.children().[2]);
+        if target is Token and target.text() == "String" and typ is NamedType {
+            if standard_string(typ) { return self.format(node, typ); }
+        }
+        if typ is FloatType { return self.floating(node.children().[0], typ); }
+        operand = @reader.ungroup(node.children().[0]);
+        if typ is NamedType and operand is Tree and operand.label() == "array" {
+            return @reader.object_value(operand, typ, nil);
+        }
+        if typ is NamedType {
+            value = @reader.expression(operand);
+            source = value.typ();
+            scalar = source.width() > 0 and satisfies(@reader.module().imports(), source, typ);
+            if scalar { return @reader.coerce(node, value, typ); }
+            fits = source is NamedType and conforms(@reader.module().imports(), source, typ);
+            if fits { return ObjectView{value, typ}; }
+            title = "Cannot cast ${source.display()} to ${typ.display()}.";
+            @reader.fail(node, title);
+        }
+        if operand is Token and typ.width() > 1 and @reader.words().is_character(operand) {
+            cp = EscapeReader{@reader, operand}.character();
+            return Cast{ScalarConstant{cp}, typ};
+        }
+        value = @reader.pending(operand);
+        if value is IntegerLiteral and integer_parameter(typ) {
+            return value.cast(typ);
+        }
+        if typ is TupleType { return self.numeric(node, value, typ); }
+        if value.width() == 0 or typ.width() == 0 or value.typ().is_bool() or typ.is_bool() {
+            @reader.fail(node, "Cannot cast ${value.typ().display()} to ${typ.display()}.");
+        }
+        return Cast{value, typ};
+    }
+    def tuple(node : Syntax, source : TupleOperand, target : TupleType) -> Expr {
+        items = Array[Expr]{target.elements().size()};
+        for (i, typ) in target.elements().enumerate() {
+            items.append(self.numeric(node, source.at(i), typ));
+        }
+        return ConvertedValue{source, TupleLiteral{items, target}};
+    }
+    def numeric(node : Syntax, value : Expr, target : ValueType) -> Expr {
+        if value.typ() == target { return value; }
+        src = value.typ();
+        if src is TupleType and target is TupleType {
+            same = src.elements().size() == target.elements().size();
+            if not same { @reader.fail(node, "Tuple lengths differ."); }
+            components = not src.vector() or not target.vector();
+            if components { return self.tuple(node, TupleOperand{value}, target); }
+        }
+        else {
+            if src is TupleType or target is TupleType { @reader.fail(node, "Expected a tuple."); }
+        }
+        if lane_type(src).width() <= 1 or lane_type(target).width() <= 1 {
+            @reader.fail(node, "A numeric tuple cast requires numeric elements.");
+        }
+        return Cast{value, target};
+    }
+    def floating(node : Syntax, typ : FloatType) -> Expr {
+        value = @reader.expression(node);
+        if value.width() <= 1 { @reader.fail(node, "Expected a numeric source."); }
+        if value.typ() == typ { return value; }
+        return Cast{value, typ};
+    }
+    def format(node : Tree, typ : NamedType) -> Expr {
+        value = @reader.expression(node.children().[0]);
+        if value.typ() == typ { return value; }
+        if value.width() == 0 { @reader.fail(node, "Expected a scalar value."); }
+        return @reader.place(node, formatted_scalar(@reader, node, value));
+    }
+}

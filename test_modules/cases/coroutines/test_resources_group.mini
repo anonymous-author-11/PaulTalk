@@ -1,0 +1,72 @@
+import io;
+import resources;
+import scheduler;
+class Item extends Resource {
+    @tag : i32
+    @fail : bool
+
+    def init(@tag : i32, @fail : bool) {}
+
+    def release() {
+        IO.print(@tag);
+        if @fail { err.raise("release"); }
+    }
+}
+begin {
+    taking group = Resources{} {
+        group.add(Item{1, false});
+        group.add(Item{2, true});
+        group.add(Item{3, true});
+    }
+    IO.print(999);
+} with err (e : Exception) => { IO.print(e.message()); };
+taking group = Resources{} {
+    group.add(Item{4, false});
+    group.add(Item{5, false});
+}
+taking group = Resources{} {
+    group.add(Item{999, false});
+    group.clear();
+}
+IO.print(6);
+class Pending extends Scheduler {
+    @next : Coro?
+    getter @next
+
+    def init() { @next = nil; }
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        @next = next;
+    } ~> { @next == next }
+}
+class Pausing extends Resource {
+
+    def init() {}
+
+    def release() {
+        IO.print(10);
+        sched.yield();
+        IO.print(11);
+    }
+}
+def clean() {
+    taking group = Resources{} {
+        group.add(Item{7, false});
+        group.add(Pausing{});
+    }
+    IO.print(12);
+}
+first = Pending{};
+begin clean() with sched first;
+IO.print(8);
+next = first.next();
+if next is Coro { next.cancel(); }
+IO.print(9);
+second = Pending{};
+begin clean() with sched second;
+IO.print(20);
+next = second.next();
+if next is Coro { next.call(); }
+IO.print(21);

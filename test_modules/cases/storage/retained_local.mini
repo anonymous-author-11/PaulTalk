@@ -1,0 +1,46 @@
+import io, array;
+
+class Item {
+    @name : String
+    getter @name
+
+    def init(@name : String)
+
+}
+
+class Names {
+    @list : Array[Item]
+
+    def init() { @list = []; }
+
+    def add(name : String) { @list.append(Item{name}); }
+
+    def current() -> Names { return self; }
+
+    def show() {
+        for item in @list { IO.print(item.name()); }
+    }
+
+}
+
+class Populator {
+    @names : Names
+    regions { all_alias(@names) }
+
+    def init(@names : Names)
+
+    def fill() {
+        text = "local";
+        target = @names;
+        target.add(text);
+        copy = "copy".copy();
+        @names.add(copy);
+        item = Item{"getter"};
+        @names.add(item.name());
+        @names.current().add("via call");
+    }
+}
+
+names = Names{};
+Populator{names}.fill();
+names.show();

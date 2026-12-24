@@ -1,0 +1,69 @@
+import declarations.module, frames.results.frame;
+
+// A result binding describes ownership. Lowering translates it into the
+// concrete cells, transfers and descriptors required by the selected ABI.
+class ResultBinding {
+
+    def uses_receiver_storage() -> bool { return false; }
+    def supplies(path : String) -> bool { return false; }
+    def supplies_root() -> bool { return false; }
+    def root_destination() -> Destination? { return nil; }
+
+    abstract def lower(module : ModuleReader) -> ResultFrame
+
+}
+
+// The caller chooses the result's storage. A later use can constrain it.
+class CallerOutput extends ResultBinding {
+    @destination : Destination
+    getter @destination
+
+    def init(@destination : Destination) {}
+    def supplies_root() -> bool { return true; }
+    def root_destination() -> Destination? { return @destination; }
+    def lower(module : ModuleReader) -> ResultFrame { return OutputFrame{@destination}; }
+
+}
+
+// A no_alias result can move as a whole, including its nested references.
+class IndependentOutput extends CallerOutput {
+
+    def supplies(path : String) -> bool { return true; }
+
+}
+
+class ReceiverOutput extends ResultBinding {
+
+    def init() {}
+    def uses_receiver_storage() -> bool { return true; }
+    def supplies(path : String) -> bool { return true; }
+    def lower(module : ModuleReader) -> ResultFrame { return ReceiverFrame{}; }
+
+}
+
+class ErasedScalar extends ResultBinding {
+
+    def init() {}
+
+    def lower(module : ModuleReader) -> ResultFrame {
+        ptr = NativeType{"ptr", "ptr", "!ptr"};
+        remove = runtime_function("TryRemoveRegion", [ptr] of ValueType, ValueType{0});
+        module.declare_external(remove);
+        return ScalarResultFrame{};
+    }
+
+}
+
+// The dispatch arm determines which result layout applies.
+class FamilyOutput extends ResultBinding {
+    @arms : Array[ResultBinding]
+    @dest : Destination
+
+    def init(@arms : Array[ResultBinding], @dest : Destination) {}
+
+    def lower(module : ModuleReader) -> ResultFrame {
+        frames = Array[ResultFrame]{@arms.size()};
+        for arm in @arms { frames.append(arm.lower(module)); }
+        return OverloadOutputs{frames, @dest};
+    }
+}

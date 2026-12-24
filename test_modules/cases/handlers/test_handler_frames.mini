@@ -1,0 +1,27 @@
+import io;
+class Stepper {
+
+    def init() {}
+
+    def step(value : i32, data : Buffer[i32], continuation : Coro) {
+        kept = Buffer[i32]{2};
+        kept.[0] = value * 3;
+        kept.[1] = value + 1;
+        data.[0] = data.[0] + 7;
+        continuation.call();
+        IO.print(kept.[0]);
+        IO.print(kept.[1]);
+    } ~> no_alias
+}
+def work(count : i32) uses also (step : Stepper) {
+    data = Buffer[i32]{1};
+    data.[0] = 0;
+    for i in 0..count {
+        step.step(i, data);
+        IO.print(data.[0]);
+    }
+    IO.print(99);
+} ~> no_alias
+stepper = Stepper{};
+begin work(3) with step stepper;
+IO.print(17);

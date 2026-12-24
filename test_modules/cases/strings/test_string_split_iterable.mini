@@ -1,0 +1,21 @@
+import core;
+import io;
+
+text = "a,b,,c,";
+for part in text.split(",") {
+    IO.print(part.byte_length());
+    IO.print(part);
+}
+
+text2 = "猫::狗::鸟";
+for part in text2.split("::") {
+    IO.print(part);
+}
+
+for part in "abc".split("|") {
+    IO.print(part);
+}
+
+for part in "xyz".split("") {
+    IO.print(part);
+}

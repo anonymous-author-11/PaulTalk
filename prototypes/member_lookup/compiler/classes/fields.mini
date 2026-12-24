@@ -1,0 +1,222 @@
+import ir.statement;
+import declarations.signature;
+import classes.descriptor;
+
+alias Fields = Array[Field];
+
+class PointerType extends ValueType {
+
+    def ir_type() -> String { return "!ptr"; }
+    def is_void() -> Bool { return false; }
+
+}
+
+class Field extends Expr {
+    @name : String
+    @slot : i32
+    @typ : ValueType
+    getters @name, @slot, @typ
+
+    def init(@name : String, @slot : i32, @typ : ValueType) {}
+    def width() -> i32 { return @typ.width(); }
+    def number(slot : i32) { @slot = slot; }
+    def region_path() -> String? { return @name; }
+
+    def attributes(code : Emitter) -> String {
+        prefix = "{offset = ${@slot} : i64, vtable_bytes = ${code.table_bytes()} : i32";
+        return "${prefix}, original_type = ${@typ.ir_type()}}";
+    }
+    def emit(code : Emitter) -> i32 {
+        raw = code.next_value();
+        id = code.next_value();
+        attrs = self.attributes(code);
+        code.out() << "%v${raw} = \"mid.get_field\"(%self) " << attrs;
+        code.out() << " : (!ptr) -> !ptr\n";
+        self.adjust(code.out(), raw);
+        code.out() << "%v${id} = \"mid.unwrap\"(%v${raw}) : (!ptr) -> ${@typ.ir_type()}\n";
+        return id;
+    }
+    def store(code : Emitter, id : i32, preserve_region : Bool) {
+        raw = code.next_value();
+        code.out() << "%v${raw} = \"mid.wrap\"(%v${id}) : (${@typ.ir_type()}) -> !ptr\n";
+        if preserve_region { raw = self.retain_region(code, raw); }
+        self.adjust(code.out(), raw);
+        code.out() << "\"mid.set_field\"(%self, %v${raw}) " << self.attributes(code);
+        code.out() << " : (!ptr, !ptr) -> ()\n";
+    }
+    def retain_region(code : Emitter, raw : i32) -> i32 {
+        old = code.next_value();
+        region = code.next_value();
+        bound = code.next_value();
+        out = code.out();
+        out << "%v${old} = \"mid.get_field\"(%self) " << self.attributes(code);
+        out << " : (!ptr) -> !ptr\n";
+        out << "%v${region} = \"mid.region_of\"(%v${old}) : (!ptr) -> !ptr\n";
+        out << "%v${bound} = \"mid.with_region\"(%v${raw}, %v${region}) : ";
+        out << "(!ptr, !ptr) -> !ptr\n";
+        return bound;
+    }
+    def adjust(out : TextWriter, raw : i32) {
+        if @typ is not NamedType { return; }
+        out << "\"mid.set_offset\"(%v${raw}) {to_typ = \"${@typ.symbol()}\"} : (!ptr) -> ()\n";
+    }
+    def accessors(out : IRWriter, owner : String, types : String, offset : i32) -> String {
+        name = field_spelling(@name);
+        getter_name = "${owner}_getter_${name}";
+        setter_name = "${owner}_setter_${name}";
+        pair = "${owner}_field_${name}";
+        typ = @typ.ir_type();
+        shape = "types = [${types}], offset = ${offset} : i64, original_type = ${typ}";
+        symbol = @typ.symbol();
+        shape = "${shape}, specialized_name = \"${symbol}\"";
+        if @typ is NamedType {
+            shape = "${shape}, parameterization = \"_parameterization_${descriptor_name(@typ)}\"";
+        }
+        read = shape;
+        write = shape;
+        if @typ is ClassParameter { read = "${shape}, box"; }
+        if @typ is ClassParameter { write = "${shape}, unbox"; }
+        out << "\"mid.getter_def\"() {meth_name = \"${getter_name}\", ${read}} : () -> ()\n";
+        out << "\"mid.setter_def\"() {meth_name = \"${setter_name}\", ${write}} : () -> ()\n";
+        out << "\"mid.accessor_def\"() {meth_name = \"${pair}\", ";
+        out << "getter_name = \"${getter_name}\", setter_name = \"${setter_name}\"} : () -> ()\n";
+        return "@\"${pair}\"";
+    }
+}
+
+class TypeSlot extends Field {
+    @index : i32?
+    @info : Descriptor
+    @variance : i32
+    getters @index, @info, @variance
+
+    def init(@name : String, @typ : ValueType, @index : i32?, @info : Descriptor, @variance : i32) {
+        @slot = 0;
+    }
+
+    def accessors(out : IRWriter, owner : String, types : String, offset : i32) -> String {
+        name = "${owner}_field_${@name}";
+        out << "func.func @\"${name}\"(%data: !ptr) -> !ptr {\n";
+        out << "%slot = llvm.getelementptr %data[${offset}] ";
+        out << ": (!ptr) -> !ptr, !ptr\n";
+        out << "%type = llvm.call @invariant_load(%slot) : (!ptr) -> !ptr\n";
+        out << "func.return %type : !ptr\n}\n";
+        return "@\"${name}\"";
+    }
+}
+
+def formal_fields(fields : Fields) -> Array[TypeSlot] {
+    formals = [] of TypeSlot;
+    for field in fields {
+        if field is TypeSlot and field.index() is i32 { formals.append(field); }
+    }
+    ordered = Array[TypeSlot]{formals.size()};
+    for i in 0..formals.size() {
+        for field in formals {
+            index = field.index();
+            if index is i32 and index == i { ordered.append(field); }
+        }
+    }
+    if ordered.size() != formals.size() { err.raise("Invalid class parameter indices."); }
+    return ordered;
+}
+
+def parameter_slots(fields : Fields) -> Array[i32]? {
+    formals = formal_fields(fields);
+    remap = false;
+    for (i, f) in formals.enumerate() { remap = remap or i != f.slot(); }
+    if not remap { return nil; }
+    slots = Array[i32]{formals.size()};
+    for field in formals { slots.append(field.slot()); }
+    return slots;
+}
+
+def stored_type_slot(fields : Fields, typ : ValueType) -> i32 {
+    for f in fields {
+        if f is TypeSlot and f is not FixedSlot and f.typ() == typ { return f.slot(); }
+    }
+    err.raise("Missing stored type descriptor for '${typ.name()}'.");
+}
+
+class FixedSlot extends TypeSlot {
+    def accessors(out : IRWriter, owner : String, types : String, offset : i32) -> String {
+        constant = @info;
+        if constant is not ConstantDescriptor { err.raise("Expected a fixed type descriptor."); }
+        name = "${owner}_field_${@name}";
+        out << "func.func @\"${name}\"(%data: !ptr) -> !ptr {\n";
+        id = constant.emit(Emitter{out, 0});
+        out << "func.return %v${id} : !ptr\n}\n";
+        return "@\"${name}\"";
+    }
+}
+
+class RegionSource {
+
+    abstract def handle(code : Emitter, object : i32) -> i32
+
+}
+
+class RegionField extends Field {
+    @source : RegionSource?
+    @parameter : i32?
+    getter @parameter
+
+    def bind(source : RegionSource) { @source = source; }
+    def project(index : i32) { @parameter = index; }
+    def hidden() -> Bool { return @source is Nil; }
+
+    def accessors(out : IRWriter, owner : String, types : String, offset : i32) -> String {
+        name = "${owner}_region_${@name.slice_bytes_from(1)}";
+        fat = receiver_type();
+        out << "func.func @\"${name}\"(%receiver: ${fat}) -> !ptr {\n";
+        source = @source;
+        if source is RegionSource {
+            out << "%v0 = \"mid.wrap\"(%receiver) : (${fat}) -> !ptr\n";
+            out << "\"mid.set_offset\"(%v0) {to_typ = \"${owner}\"} : (!ptr) -> ()\n";
+            code = Emitter{out, 0};
+            id = source.handle(code, code.next_value());
+            out << "func.return %v${id} : !ptr\n}\n";
+        }
+        else {
+            out << "%r = \"mid.get_hidden_region\"(%receiver) {types = [${types}], ";
+            out << "offset = ${offset} : i64} : (${fat}) -> !ptr\n";
+            out << "func.return %r : !ptr\n}\n";
+        }
+        return "@\"${name}\"";
+    }
+}
+
+def record_regions(fixed : i32, fields : Fields) -> RegionCount {
+    layout = RegionCount{fixed, parameter_fields(fields)};
+    for field in fields {
+        if field is not RegionField { continue; }
+        i = field.parameter();
+        if i is i32 { layout.rooted(i); }
+    }
+    return layout;
+}
+
+def parameter_fields(fields : Fields) -> Array[i32] {
+    slots = [] of i32;
+    for field in fields {
+        typ = field.typ();
+        if field is not TypeSlot and typ is ClassParameter { slots.append(typ.index()); }
+    }
+    return slots;
+}
+
+def has_field(fields : Fields, name : String) -> Bool {
+    for field in fields { if field.name() == name { return true; } }
+    return false;
+}
+
+class FieldStore extends Store {
+    @field : Field
+    @preserve_region : Bool
+
+    def init(@field : Field, @value : Expr, @preserve_region : Bool) {}
+
+    def write(code : Emitter, id : i32) {
+        @field.store(code, id, @preserve_region);
+    }
+}

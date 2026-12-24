@@ -1,0 +1,4 @@
+class Item {} class Holder {
+
+def step(item : Item, continuation : Coro) uses() {} ~> { self holds (item, continuation) } }
+def work(item : Item) uses (step : Holder) { step.step(item); } ~> no_alias

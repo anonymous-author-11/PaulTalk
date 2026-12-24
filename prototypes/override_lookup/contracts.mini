@@ -1,0 +1,96 @@
+import frontend;
+import scalar_tables;
+import time;
+import program_args;
+
+def scan_contract(scope : ModuleReader, cls : ClassDef, sig : Signature) -> Tree? {
+    if not cls.overrides(sig) { return nil; }
+    views = scope.specialization(cls.typ()).views();
+    key = sig.name();
+    if not sig.has_receiver() { key = "Self.${key}"; }
+    key = "${key}/${sig.params().size()}";
+    for base in cls.bases() {
+        view = views.[base.symbol()];
+        contract = scan_declarations(view, key, sig);
+        if contract is Tree { return contract; }
+    }
+    return nil;
+}
+
+def scan_declarations(view : ClassScope, key : String, sig : Signature) -> Tree? {
+    node = view.node().children().[8];
+    while node is Tree and node.label() != "no_methods" {
+        member = node;
+        node = member.children().[0];
+        if member.label() != "method" { continue; }
+        if member_keys(view.module(), member).[0] != key { continue; }
+        method = complete_method(view, MethodDecl{member});
+        term = method.term(view);
+        if term is not Tree or term.label() == "no_contract" { continue; }
+        if sig is not InitSignature { return term; }
+        other = view.method_signature(view.module().module(), view.typ().name(), member);
+        if sig.same_selector(other) { return term; }
+    }
+    return nil;
+}
+
+class ContractTrial extends Frontend {
+    @calls : i64
+    @scanned : i64
+    @first : i64
+    @repeat : i64
+
+    def init(@parser : FileParser) {
+        @args = [];
+        (@calls, @scanned, @first, @repeat) = (0, 0, 0, 0);
+    }
+    def module(id : String, path : String) {
+        project = @project;
+        if project is Nil { err.raise("Missing import graph."); }
+        source = self.source(path);
+        reader = ModuleReader{source, @parser.grammar(), id, ModuleTypes{project}};
+        reader.declare(@parser.parse(source));
+        for cls in reader.classes() {
+            for sig in cls.methods() { self.check(reader, cls, sig); }
+        }
+    }
+    def check(reader : ModuleReader, cls : ClassDef, sig : Signature) {
+        start = Clock.nanoseconds();
+        expected = scan_contract(reader, cls, sig);
+        baseline = Clock.nanoseconds();
+        actual = inherited_contract(reader, cls, sig);
+        first = Clock.nanoseconds();
+        again = inherited_contract(reader, cls, sig);
+        end = Clock.nanoseconds();
+        @scanned = @scanned + baseline - start;
+        @first = @first + first - baseline;
+        @repeat = @repeat + end - first;
+        @calls = @calls + 1;
+        if not self.equal(expected, actual) or not self.equal(expected, again) {
+            err.raise("Different inherited contract on ${sig.symbol()}.");
+        }
+    }
+    def equal(left : Tree?, right : Tree?) -> Bool {
+        if left is Nil { return right is Nil; }
+        if right is Nil { return false; }
+        if left.start() != right.start() or left.end() != right.end() { return false; }
+        return same_declarations(left, right);
+    }
+    def run(jobs : Array[String]) {
+        i = 0;
+        while i < jobs.size() {
+            self.module(jobs.[i], jobs.[i + 1]);
+            i = i + 4;
+        }
+        IO.print("${@calls} ${@scanned} ${@first} ${@repeat}");
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+parser = make_parser();
+reader = FileParser{parser, DeclarationCache{Path{args.[1]}, sources.[0]}};
+trial = ContractTrial{reader};
+trial.open_project(packet((stage / "imports").to_string()));
+trial.run(packet(args.[2]));

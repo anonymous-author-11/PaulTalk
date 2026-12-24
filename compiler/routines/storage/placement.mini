@@ -1,0 +1,75 @@
+import calls.members, routines.contracts.retention, routines.storage.references;
+
+def makes_buffer(r : SyntaxReader, node : Syntax) -> bool {
+    root = r.inner(node);
+    return root is Tree and constructs_buffer(root);
+}
+
+def returned_buffer(r : SyntaxReader, refs : References, stmts : Nodes) -> String? {
+    name = refs.returned_local(true);
+    if name is Nil or stmts.is_empty() { return nil; }
+    for term in refs.returns() { if term.start() < stmts.[-1].start() { return nil; } }
+    source = refs.definition(name);
+    if source is Definition and makes_buffer(r, source.value()) { return name; }
+    return nil;
+}
+
+def replaced_buffer(m : ModuleReader, cls : ClassDef, refs : References, name : String) -> String? {
+    if refs.writes(name) != 1 { return nil; }
+    lhs = refs.stored_field(name);
+    if lhs is Nil { return nil; }
+    field = m.named_field(lhs, cls.fields());
+    if field.typ() is not BufferType { return nil; }
+    shape = m.specialization(cls.typ());
+    paths = shape.paths();
+    slot = paths.index_of(".${field_spelling(field.name())}");
+    if slot is Nil { return nil; }
+    groups = region_groups(shape.views(), paths);
+    for (i, path) in paths.enumerate() {
+        if not path.starts_with(".$") or groups.root(i) != groups.root(slot) { continue; }
+        if path.remove_prefix(".").contains(".") { continue; }
+        return path.remove_prefix(".").to_string();
+    }
+    return nil;
+}
+
+class ResultFields {
+    @projection : Projection
+    @result : ValueType
+    @places : Map[String, Variable]
+    @origins : Map[String, String]
+    getters @projection, @result, @places, @origins
+
+    def init(@projection : Projection, @result : ValueType) {
+        @places = SwissMap{};
+        @origins = SwissMap{};
+    }
+    // Place locals used by a final field-parameter constructor into their result cells.
+    def plan(m : ModuleReader, body : Array[Syntax]) {
+        if body.is_empty() { return; }
+        last = body.[-1];
+        if last is not Tree or last.label() != "return" { return; }
+        expr = m.tree(last.children().[1], "optional_expression").children().[0];
+        ctor = m.inner(expr);
+        if ctor is not Tree or ctor.label() != "construct" { return; }
+        base = result_object(@result);
+        if base is not NamedType { err.raise("Expected an object result."); }
+        if m.spelling(ctor.children().[0]) != base.name() { return; }
+        list = m.tree(ctor.children().[2], "expressions").children().[0];
+        args = m.comma_list(list, "one_expression", "more_expressions");
+        method = MemberLookup{m, base}.select(m.selectors(base), "init", args.size());
+        for (i, param) in method.slot().signature().params().enumerate() {
+            name = m.inner(args.[i]);
+            if param.typ() is not NamedType or name is not Token { continue; }
+            if name.text() == @projection.input() or not param.name().starts_with("@") { continue; }
+            key = name.text().to_string();
+            if @places.has_key(key) { m.fail(name, "Repeated result field source."); }
+            @places.[key] = param;
+        }
+    }
+
+    def local(r : SyntaxReader, node : Syntax, name : String) -> Variable? {
+        if name == @projection.input() { r.fail(node, "Reassigned backing input."); }
+        return @places.get(name);
+    }
+}

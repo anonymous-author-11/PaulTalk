@@ -1,0 +1,3 @@
+import common, facade;
+
+def use(box : facade.Box) {}

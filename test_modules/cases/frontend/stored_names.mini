@@ -1,0 +1,17 @@
+import name_fields, io;
+
+class MarkedNames extends Names {
+
+    def symbol() -> String { return "overridden"; }
+
+}
+
+def report(first : String, second : String) {
+    edit_name(Names{first, second});
+    IO.print("${first}|${second}");
+} ~> no_alias
+
+report("name", "symbol");
+shared = "same";
+report(shared, shared);
+edit_name(MarkedNames{"first", "second"});

@@ -1,0 +1,116 @@
+import types.module_types;
+import frames.transfer;
+import frames.results.return_frame;
+
+def input_backing(types : ModuleTypes, owner : NamedType, path : String) -> InputBacking? {
+    end = path.index_of(".$");
+    if end is Nil { return nil; }
+    steps = [] of FieldAccess;
+    for part in path.slice_bytes(0, end).split(".") {
+        if part.is_empty() { continue; }
+        slot = types.field(owner, "@${part}");
+        steps.append(slot);
+        typ = slot.payload();
+        if typ is not NamedType { return nil; }
+        owner = typ;
+    }
+    name = path.slice_bytes_from(end + 1).to_string();
+    dot = name.index_of(".");
+    if dot is i32 { name = name.slice_bytes(0, dot).to_string(); }
+    layout = types.selectors(owner);
+    if not layout.has_field(name) { return nil; }
+    storage = StoredRegion{steps, types.region(owner, name), false};
+    return InputBacking{path.slice_bytes(0, end + 1 + name.byte_length()).to_string(), storage};
+}
+
+// One part transfers a fixed cell or all cells of a type parameter. Source
+// and destination offsets use the respective class's specialized layout.
+class FrameMapping {
+    @types : ModuleTypes
+    @source : RegionShape
+    @target : RegionShape
+
+    def init(@types : ModuleTypes, @source : RegionShape, @target : RegionShape) {}
+
+    def compatible(key : String, from : String?) -> Bool {
+        if from is Nil { return true; }
+        supplied = @source.parameter(from);
+        needed = @target.parameter(key);
+        return needed is Nil or supplied is Nil or supplied == needed;
+    }
+    def part(key : String, from : String?, backing : InputBacking?) -> CellTransfer {
+        offset : RegionWidth? = nil;
+        copy = false;
+        if from is String { offset = @types.region_width(@source, from); }
+        if from is String { copy = @source.parameter(from) is ValueType; }
+        part = CellTransfer{@types.region_width(@target, key), offset, backing};
+        element = @target.parameter(key);
+        if element is Nil { return part; }
+        if not self.compatible(key, from) { err.raise("Incompatible region widths."); }
+        part.expand(describe(@types, element), @target.paths().contains(key), copy);
+        return part;
+    }
+
+    def output(target : Specialization) -> OutputMap {
+        source = @source;
+        shape = @target;
+        if source.fixed() and shape.fixed() { return result_slots(source, target); }
+        keys = shape.parts();
+        public = source.parts();
+        groups = region_groups(target.views(), keys);
+        spans = Array[CellTransfer]{keys.size()};
+        for (i, key) in keys.enumerate() {
+            visible = groups.visible(i, public);
+            path = "";
+            if visible is String { path = visible; }
+            if public.contains(key) { path = key; }
+            spans.append(self.part(key, path, nil));
+        }
+        return ExpandedOutputs{@types.region_width(shape, nil), spans};
+    }
+}
+
+class ExpandedOutputs extends OutputMap {
+    @width : RegionWidth
+    @parts : Array[CellTransfer]
+
+    def init(@width : RegionWidth, @parts : Array[CellTransfer]) {}
+    def symbolic() -> Bool { return true; }
+
+    def output(code : Emitter, name : String) -> String {
+        size = @width.emit(code);
+        table = region_table(code, size);
+        source = caller_group(code, 0);
+        zero = null_binding(code);
+        cells = FrameCells{code, table, zero, source, output_cell(code, source, 0)};
+        for part in @parts { part.write(cells); }
+        return "%v${table}";
+    }
+}
+
+
+def result_slots(source : RegionShape, target : Specialization) -> SlotMap {
+    shape = target.shape();
+    if not source.fixed() or not shape.fixed() { err.raise("Dynamic covariant result regions."); }
+    paths = shape.paths();
+    slots = Array[i32]{paths.size()};
+    for (i, path) in paths.enumerate() {
+        slot = source.paths().index_of(path);
+        if slot is i32 { slots.append(slot); }
+        else { slots.append(shared_slot(target, i, source.paths())); }
+    }
+    return SlotMap{slots};
+}
+
+def shared_slot(target : Specialization, index : i32, exposed : Indexed[String]) -> i32 {
+    paths = target.shape().paths();
+    if not paths.[index].contains(".$") { return 0; }
+    groups = target.groups();
+    root = groups.root(index);
+    for (i, path) in exposed.enumerate() {
+        if not path.contains(".$") { continue; }
+        slot = paths.index_of(path);
+        if slot is i32 and groups.root(slot) == root { return i; }
+    }
+    return 0;
+}

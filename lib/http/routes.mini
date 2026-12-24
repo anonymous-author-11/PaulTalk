@@ -1,0 +1,35 @@
+import server, swiss;
+
+class Handler {
+
+    abstract def serve(request : Request, output : Connection)
+
+}
+
+class Asset extends Handler {
+    @media : String
+    @body : Text
+
+    def init(@media : String, @body : Text) {}
+
+    def serve(request : Request, output : Connection) {
+        output.send("200 OK", @media, @body);
+    }
+}
+
+class Routes extends Handler {
+    @paths : SwissMap[String, Handler]
+
+    def init() { @paths = SwissMap{}; }
+
+    def add(path : String, handler : Handler) {
+        if @paths.has_key(path) { err.raise("Duplicate HTTP route '${path}'."); }
+        @paths.[path] = handler;
+    }
+    def serve(request : Request, output : Connection) {
+        path = request.target().slice_bytes_until(0, "?").to_string();
+        handler = @paths.get(path);
+        if handler is Nil { output.send("404 Not Found", "text/plain", "No such resource."); }
+        else { handler.serve(request, output); }
+    }
+}

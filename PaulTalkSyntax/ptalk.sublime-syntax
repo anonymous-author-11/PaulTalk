@@ -60,7 +60,7 @@ contexts:
         2: entity.name.function.mini
 
   cf-keywords:
-    - match: '\b(return|if|else|while|break|continue|for|in|yield)\b'
+    - match: '\b(return|if|else|while|break|continue|for|in|yield|begin|with|taking)\b'
       scope: keyword.control.mini
 
   word-operators:
@@ -72,6 +72,8 @@ contexts:
       scope: storage.modifier.mini
 
   keywords:
+    - match: '\bforwards(?=\s+@)'
+      scope: keyword.other.mini
     - match: '\b(where|getter|getters|setter|setters|extends|yields|import|alias|regions|holds)\b'
       scope: keyword.other.mini
 

@@ -1,0 +1,76 @@
+import runtime.probes, runtime.audit, performance.records;
+
+// Time from the end of runtime startup to the exit handler. Reading the two
+// clocks in the same run makes startup overhead visible without estimating it.
+class ProgramTimes {
+    @elapsed : Benchmark
+    @process : Benchmark
+    getters @elapsed, @process
+
+    def init(log : BenchmarkLog) {
+        @elapsed = Benchmark{log.warmups(), log.runs()};
+        @process = Benchmark{log.warmups(), log.runs()};
+    }
+    def record(test : Test, child : Capture, expected : String, warmup : bool) {
+        child.success("Benchmark");
+        output = child.text().replace("\r\n", "\n");
+        parts = output.rsplit_once("\nPTALK_US ");
+        if parts is Nil { err.raise("Missing in-program elapsed time."); }
+        test.equal(parts.first().replace("\r", "\n").trim(), expected);
+        if warmup { return; }
+        micros = parts.second().trim() into i64;
+        @elapsed.record(micros * 1000);
+        @process.record(child.elapsed());
+    } ~> { all_alias(child) }
+}
+
+class Timing extends Scenario {
+    @name : String
+    @expected : String
+    @log : BenchmarkLog
+    @debug : ProgramTimes
+    @release : ProgramTimes
+
+    def init(@name : String, @expected : String, @log : BenchmarkLog) {
+        @debug = ProgramTimes{@log};
+        @release = ProgramTimes{@log};
+    } ~> all_alias
+
+    def prepare(project : Project) {
+        dir = project.compiler().runtime() / "benchmark";
+        project.options().append("--runtime-dir").append(dir.to_string());
+        if FileSystem.exists(dir) { return; }
+        FileSystem.create_dirs(dir);
+        taking files = FileSystem.glob(Path{"data_files"}, "*.ll") { copy_files(files, dir); }
+        timer = "profile_posix.ll";
+        if host_system() == "windows" { timer = "profile_windows.ll"; }
+        source = FileSystem.read_text(dir / timer).split_once("\n");
+        if source is Nil { err.raise("Missing runtime clock."); }
+        file = RuntimeFile{dir / "utils.ll"};
+        file.insert("startup", "  call void @start_benchmark()\n");
+        file.extra().extend(source.second()).extend("\n").extend(probe_source("clock"));
+        file.save();
+    }
+    def check(test : Test, project : Project) {
+        project.compile();
+        times = @release;
+        if project.debug() { times = @debug; }
+        for i in 0..(@log.warmups() + @log.runs()) {
+            times.record(test, project.run(), @expected, i < @log.warmups());
+        }
+        self.compare(project.debug());
+    }
+    def compare(debug : bool) {
+        if debug {
+            @log.record(@name, "debug", @debug.elapsed(), @debug.process());
+            return;
+        }
+        current = @log.record(@name, "release", @release.elapsed(), @release.process());
+        if @debug.elapsed().samples().size() < @log.runs() { return; }
+        before = @debug.elapsed().median_ns() / 1_000_000_000.0;
+        limit = @log.limit();
+        if @log.regression(current, before) {
+            err.raise("${@name}: release ${current}s exceeds ${limit}x debug (${before}s).");
+        }
+    } ~> all_alias
+}

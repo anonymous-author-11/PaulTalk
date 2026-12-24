@@ -1,0 +1,11 @@
+import std;
+
+stringmap = {"foo":"bar", "baz":"qux", "hello":"world"};
+seen = [] of String;
+
+for (key, value) in stringmap { seen.append("${key}:${value}"); }
+
+IO.print(seen.size());
+IO.print(seen.contains("foo:bar", string_eq));
+IO.print(seen.contains("baz:qux", string_eq));
+IO.print(seen.contains("hello:world", string_eq));

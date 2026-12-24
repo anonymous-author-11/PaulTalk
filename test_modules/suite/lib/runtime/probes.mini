@@ -1,0 +1,107 @@
+import runner.project, text.output;
+
+// The runtime owns the measurement sites and the SSA operands they expose.
+// A missing or duplicate site invalidates the measurement.
+class RuntimeFile {
+    @path : Path
+    @text : String
+    @extra : String
+    regions { all_alias(@path, @text, @extra) }
+    getter @extra
+
+    def init(@path : Path) {
+        @text = FileSystem.read_text(@path).replace("\r\n", "\n");
+        @extra = "\n";
+    }
+    def save() {
+        @text.extend(@extra);
+        FileSystem.write(@path, @text);
+    }
+    // Some measurements require a value that is absent in the normal build.
+    def measurements() {
+        @text = @text.replace("\n  ; measure ", "\n  ");
+    }
+    def site(name : String) -> TextView {
+        tag = "; probe ${name}";
+        parts = @text.split_once(tag);
+        if parts is Nil or parts.second().contains(tag) {
+            err.raise("Expected one '${tag}' in ${@path}.");
+        }
+        return parts.second().slice_bytes_until(0, "\n");
+    }
+    def insert(name : String, code : String) {
+        fields = self.site(name);
+        for (i, word) in fields.words().enumerate() {
+            code = code.replace("%arg${i}", word);
+        }
+        if code.contains("%arg") { err.raise("Missing operand on '${name}' in ${@path}."); }
+        @text = @text.replace("; probe ${name}${fields}", "\n${code}");
+    }
+    // For a forced stack copy, the runtime supplies the alternate instruction.
+    def alternative(name : String) {
+        replacement = self.site(name);
+        tag = "; probe ${name}";
+        pair = @text.split_once(tag);
+        if pair is Nil { err.raise("Missing '${tag}'."); }
+        line = pair.first().rsplit_once("\n");
+        if line is Nil { err.raise("Missing instruction before '${tag}'."); }
+        old = "${line.second()}${tag}${replacement}";
+        @text = @text.replace(old, " ${replacement}");
+    }
+    def declare(name : String) {
+        @extra.extend("@probe_${name} = external global i64\n");
+    }
+    // The test version of the allocator updates counters visible at exit.
+    // Widen the two restricted allocator effects on definitions and calls.
+    def instrument_allocators() {
+        for mode in ["argmem: readwrite", "none, argmem: readwrite"] {
+            effect = " memory(${mode}, inaccessiblemem: readwrite)";
+            @text = @text.replace(effect, "");
+        }
+    }
+}
+
+// Emit the counter and its output format together. The runner checks named
+// measurements, so reordering the probes cannot silently change a test.
+class Counters {
+    @variables : String
+    @values : String
+    @format : String
+    @args : String
+
+    def init() {
+        @variables = "";
+        @values = "";
+        @format = "\nPTALK_STATS";
+        @args = "";
+    }
+    def add(file : RuntimeFile, name : String, amount : String) -> String {
+        file.declare(name);
+        return self.increment(name, amount);
+    }
+    def increment(name : String, amount : String) -> String {
+        global = "@probe_${name}";
+        @variables.extend("${global} = hidden global i64 0\n");
+        @format.extend(" ${name}=%lld");
+        @args.extend(", i64 %${name}");
+        @values.extend("  %${name} = load volatile i64, ptr ${global}\n");
+        old = "%old_${name}";
+        next = "%next_${name}";
+        code = "  ${old} = load volatile i64, ptr ${global}\n";
+        code.extend("  ${next} = add i64 ${old}, ${amount}\n");
+        return code.extend("  store volatile i64 ${next}, ptr ${global}\n");
+    }
+    def report(file : RuntimeFile, regions : bool) {
+        target = file.extra();
+        target.extend(@variables);
+        fmt = @format.replace("\n", "\\0A");
+        size = @format.byte_length() + 1;
+        target.extend("@stats = private constant [${size} x i8] c\"${fmt}\\00\"\n");
+        target.extend("define internal void @print_counters() {\n");
+        target.extend(@values);
+        target.extend("  call i32 (ptr, ...) @printf(ptr @stats${@args})\n");
+        if regions { target.extend("  call void @report_audit()\n"); }
+        target.extend("  ret void\n}\n");
+        target.extend(FileSystem.read_text("test_modules/suite/probes/report.ll"));
+    }
+}

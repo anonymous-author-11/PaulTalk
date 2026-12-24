@@ -1,0 +1,12 @@
+import array, io;
+
+// Both public symbols must survive sharing, even with identical bodies.
+
+def enter() {}
+def leave() {}
+
+def lengths(a : Indexed[String], b : Indexed[String]) -> i32 {
+    return a.[0].byte_length() + b.[1].byte_length() + a.[2].byte_length();
+}
+
+IO.print(lengths(["a", "", "zz"], ["", "four"]));

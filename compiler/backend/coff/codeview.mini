@@ -1,0 +1,144 @@
+import data;
+
+// Line tables refer to file checksums by byte offset. A checksum names
+// its file by an offset in a separate string table. Combine both just once.
+class CodeView {
+    @symbols : BinaryWriter
+    @relocations : BinaryWriter
+    @types : BinaryWriter
+    @files : BinaryWriter
+    @names : BinaryWriter
+    @count : i32
+    @base : i32
+    getters @symbols, @relocations, @types
+
+    def init(size : i32) {
+        @symbols = BinaryWriter{size};
+        @types = BinaryWriter{size / 4};
+        @relocations = BinaryWriter{size / 8};
+        @files = BinaryWriter{256};
+        @names = BinaryWriter{4096};
+        (@count, @base) = (0, 0);
+        @symbols.emit(4);
+        @types.emit(4);
+    }
+
+    def begin_part() { @base = @count; }
+
+    // Indices below 0x1000 name built-in types.
+    def rebase(data : BinaryWriter, at : i32) {
+        if data.field32(at) >= 0x1000 { data.adjust(at, @base); }
+    } ~> no_alias
+    def type_records(data : BinaryWriter, first : i32, count : i32) {
+        if data.field32(first) != 4 { err.raise(UnknownLayout{}); }
+        pos = first + 4;
+        while pos < first + count {
+            size = data.field16(pos) + 2;
+            self.remap_type(data, pos);
+            pos = pos + size;
+            @count = @count + 1;
+        }
+        if pos != first + count { err.raise(UnknownLayout{}); }
+        @types.append(data, first + 4, count - 4);
+    } ~> no_alias
+    def remap_type(data : BinaryWriter, pos : i32) {
+        leaf = data.field16(pos + 2);
+        if leaf == 0x1201 and data.field32(pos + 4) == 0 { return; } // Empty argument list.
+        if leaf == 0x1008 { // Procedure.
+            self.rebase(data, pos + 4);
+            self.rebase(data, pos + 12);
+            return;
+        }
+        if leaf == 0x1601 { // Function ID.
+            self.rebase(data, pos + 4);
+            self.rebase(data, pos + 8);
+            return;
+        }
+        if leaf == 0x1603 { // Build information.
+            for i in 0..data.field16(pos + 4) { self.rebase(data, pos + 6 + 4 * i); }
+            return;
+        }
+        if leaf == 0x1605 { // String ID.
+            self.rebase(data, pos + 4);
+            return;
+        }
+        err.raise(UnknownLayout{});
+    } ~> no_alias
+    def subsections(data : BinaryWriter, first : i32, count : i32) -> i32 {
+        if data.field32(first) != 4 { err.raise(UnknownLayout{}); }
+        pos = first + 4;
+        limit = first + count;
+        names = false;
+        while pos < first + count {
+            tag = data.field32(pos);
+            size = data.field32(pos + 4);
+            start = pos + 8;
+            data.range(start, size);
+            end = start + ((size + 3) bit_and -4);
+            if tag < 0xf1 or tag > 0xf4 { err.raise(UnknownLayout{}); }
+            if tag == 0xf1 { self.records(data, start, size); }
+            if tag == 0xf2 and pos >= limit { err.raise(UnknownLayout{}); }
+            if tag == 0xf2 { self.lines(data, start, size); }
+            if tag <= 0xf2 { @symbols.append(data, pos, end - pos); }
+            // The file checksums precede their string table. A build
+            // record can follow both, but relocated records cannot.
+            if tag >= 0xf3 and names { err.raise(UnknownLayout{}); }
+            if tag == 0xf3 { @names.append(data, start, size); }
+            if tag == 0xf4 and pos >= limit { err.raise(UnknownLayout{}); }
+            if tag == 0xf4 { self.checksums(data, start, size); }
+            names = names or tag == 0xf3;
+            if tag >= 0xf3 and pos < limit { limit = pos; }
+            pos = end;
+        }
+        if pos != first + count { err.raise(UnknownLayout{}); }
+        if limit < pos and not names { err.raise(UnknownLayout{}); }
+        return limit - first;
+    } ~> no_alias
+    def records(data : BinaryWriter, pos : i32, size : i32) {
+        end = pos + size;
+        while pos < end {
+            kind = data.field16(pos + 2);
+            if kind == 0x1147 or kind == 0x1146 { self.rebase(data, pos + 28); }
+            if kind == 0x114c { self.rebase(data, pos + 4); }
+            if not plain_record(kind) { err.raise(UnknownLayout{}); }
+            pos = pos + data.field16(pos) + 2;
+        }
+        if pos != end { err.raise(UnknownLayout{}); }
+    } ~> no_alias
+    def lines(data : BinaryWriter, pos : i32, size : i32) {
+        end = pos + size;
+        pos = pos + 12;
+        while pos < end {
+            data.adjust(pos, @files.size());
+            step = data.field32(pos + 8);
+            if step < 12 { err.raise(UnknownLayout{}); }
+            pos = pos + step;
+        }
+        if pos != end { err.raise(UnknownLayout{}); }
+    } ~> no_alias
+    def checksums(data : BinaryWriter, start : i32, size : i32) {
+        if size % 8 != 0 { err.raise(UnknownLayout{}); }
+        for pos in (start..(start + size)).step(8) {
+            if data.field16(pos + 4) != 0 { err.raise(UnknownLayout{}); }
+            data.adjust(pos, @names.size());
+        }
+        @files.append(data, start, size);
+    } ~> no_alias
+    def finish() {
+        self.emit(0xf4, @files);
+        self.emit(0xf3, @names);
+    }
+    def emit(tag : i32, records : BinaryWriter) {
+        @symbols.emit(tag);
+        @symbols.emit(records.size());
+        @symbols.append(records);
+        while @symbols.size() % 4 != 0 { @symbols.write(0); }
+    } ~> no_alias
+}
+
+// The subset emitted for PaulTalk's line-tables-only debug info.
+def plain_record(kind : i32) -> bool {
+    if kind == 0x1147 or kind == 0x1146 or kind == 0x114c { return true; }
+    if kind == 0x1101 or kind == 0x113c or kind == 0x1012 { return true; }
+    return kind == 0x114f or kind == 0x1159;
+}

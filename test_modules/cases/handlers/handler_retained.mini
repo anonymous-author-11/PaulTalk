@@ -1,0 +1,49 @@
+import io;
+
+class Stepper {
+    @pending : Coro?
+    @total : i32
+    getters @total
+
+    def init() {
+        @pending = nil;
+        @total = 0;
+    }
+
+    def step(value : i32, continuation : Coro) {
+        @total = @total + value;
+        @pending = continuation;
+    } ~> { @pending == continuation }
+
+    def take() -> Coro? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+def helper(value : i32) uses also (step : Stepper) {
+    step.step(value);
+} ~> { step.pending == cont }
+
+def work() uses also (step : Stepper) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 41;
+    helper(7);
+    temporary = Buffer[i32]{1};
+    temporary.[0] = 99;
+    IO.print(temporary.[0]);
+    IO.print(buffer.[0]);
+    buffer.[0] = buffer.[0] + 1;
+    helper(11);
+    IO.print(buffer.[0]);
+} ~> { step.pending == cont }
+
+stepper = Stepper{};
+begin work() with step stepper;
+pending = stepper.take();
+if pending is Coro { pending.call(); }
+pending = stepper.take();
+if pending is Coro { pending.call(); }
+IO.print(stepper.total());
+IO.print(17);

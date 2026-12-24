@@ -1,0 +1,196 @@
+import declarations.module;
+import classes.member_cache;
+
+class MemberTypes {
+    @reader : DeclarationReader
+    @base : ClassScope
+    @names : Array[String]?
+    getters @reader, @base
+
+    def init(@reader : DeclarationReader, @base : ClassScope, @names : Array[String]?) {}
+
+    def bind(template : MemberTemplate) -> BoundMember {
+        owner = @base.typ();
+        source = complete_method(@base, MethodDecl{template.node()}).node();
+        params = self.bind_parameters(template, owner);
+        result = template.result().resolve(@base);
+        if template.result().receiver() { result = owner; }
+        if not template.result().fixed() { result = self.specialized(template.site(), result); }
+        sig = MemberSignature{source, params, result, template.erased()};
+        if template.result().erased() { sig.erase_result(); }
+        sig.require(@reader.handlers(source.children().[10]));
+        return BoundMember{sig, template.self_params(), template.result().receiver()};
+    }
+    def bind_parameters(template : MemberTemplate, owner : NamedType) -> Locals {
+        saved = template.constants();
+        if saved is Locals { return saved; }
+        parts = template.parameters();
+        params = Locals{parts.size()};
+        for (i, part) in parts.enumerate() { params.append(self.bind_parameter(part, i, owner)); }
+        return params;
+    }
+    def bind_parameter(part : ParameterTemplate, i : i32, owner : NamedType) -> Variable {
+        constant = part.constant(i);
+        if constant is Variable { return constant; }
+        if part.type().receiver() { return Variable{part.name(), i, owner}; }
+        typ = part.type().resolve(@base);
+        typ = self.specialized(part.site(), typ);
+        if typ is TupleType { return Variable{part.name(), i, typ}; }
+        return Parameter{part.name(), i, typ, part.abi()};
+    }
+    def receiver(node : Syntax) -> Bool {
+        root = @reader.inner(node);
+        return root is Token and root.text() == "Self";
+    }
+
+    def specialized(node : Syntax, typ : ValueType) -> ValueType {
+        if typ is not TupleType { return typ; }
+        owner = @base.typ();
+        names = @names;
+        if owner is not AppliedType and names is Nil { return typ; }
+        cls = @base.node();
+        open = declared_class(@base, cls, owner);
+        view = ClassScope{@base.module(), cls, open};
+        reader : DeclarationReader = view;
+        if names is Array[String] {
+            formals = Array[MethodParameter]{names.size()};
+            symbol = owner.symbol();
+            origin = BoundSpelling{symbol};
+            for (i, name) in names.enumerate() { formals.append(MethodParameter{name, origin, i}); }
+            reader = MethodDeclaration{view, symbol, formals};
+        }
+        native = reader.value_type(node);
+        if native is TupleType and native.ir_type() != typ.ir_type() {
+            return SpecializedTuple{typ, native};
+        }
+        return typ;
+    }
+
+    def erased(node : Syntax) -> Bool {
+        names = @names;
+        root = @reader.inner(node);
+        if root is Tree and root.label() == "nullable" {
+            return self.erased(root.children().[0]);
+        }
+        if names is Array[String] and root is Token and names.contains(root.text().to_string()) {
+            return true;
+        }
+        return @base.erased(node);
+    }
+    def read(method : MethodDecl, self_type : NamedType) -> MemberSignature {
+        signature = self.signature(method, self_type);
+        signature.require(@reader.handlers(method.node().children().[10]));
+        if @names is Array[String] { signature.declared_in(@base); }
+        return signature;
+    }
+    def signature(method : MethodDecl, self_type : NamedType) -> MemberSignature {
+        nodes = @reader.parameter_nodes(method.params(), true);
+        params = Array[Variable]{nodes.size()};
+        erased = Array[Bool]{nodes.size()};
+        for (i, node) in nodes.enumerate() {
+            param = @reader.read_parameter(node, i);
+            decl = @reader.inner(node);
+            if decl is not Tree { err.raise("Missing parameter declaration."); }
+            annotation = decl.children().[2];
+            root = @reader.inner(annotation);
+            receiver = root is Token and root.text() == "Self";
+            if receiver { param = Variable{param.name(), i, self_type}; }
+            typ = param.typ();
+            applied = self.specialized(annotation, typ);
+            if typ is TupleType { param = Variable{param.name(), i, applied}; }
+            params.append(param);
+            erased.append(self.erased(annotation));
+        }
+        result = method.result();
+        if result is Tree and result.label() == "no_result" {
+            return MemberSignature{method.node(), params, ValueType{0}, erased};
+        }
+        node = @reader.tree(result, "result").children().[1];
+        root = @reader.inner(node);
+        if root is Token and root.text() == "Self" {
+            return MemberSignature{method.node(), params, self_type, erased};
+        }
+        result_type = self.specialized(node, @reader.value_type(node));
+        sig = MemberSignature{method.node(), params, result_type, erased};
+        if self.erased(node) { sig.erase_result(); }
+        return sig;
+    }
+}
+
+class CheckedBinding {
+    @types : MemberTypes
+    @checked : CheckedMember
+    @params : Locals
+    @erased : Array[Bool]
+    @boxed : Bool
+    @self_params : Array[i32]
+    @self_result : Bool
+
+    def init(@types : MemberTypes, @checked : CheckedMember) {
+        size = @checked.params().size();
+        @params = Locals{size};
+        @erased = Array[Bool]{size};
+        @boxed = false;
+        @self_params = [];
+        @self_result = false;
+    }
+    def read() -> BoundMember {
+        method = MethodDecl{@checked.source()};
+        source = complete_method(@types.base(), method).node();
+        result = @checked.result();
+        if @types.base().typ() is AppliedType { result = self.applied(method); }
+        else { result = self.declared(); }
+        sig = MemberSignature{source, @params, result, @erased};
+        if @boxed { sig.erase_result(); }
+        sig.require(@checked.handlers());
+        return BoundMember{sig, @self_params, @self_result};
+    }
+    def declared() -> ValueType {
+        for (i, param) in @checked.params().enumerate() {
+            @params.append(self.declared_parameter(param, i));
+            @erased.append(false);
+        }
+        result = @checked.result();
+        @self_result = result is ReceiverType;
+        if @self_result { return @types.base().typ(); }
+        return result;
+    }
+    def declared_parameter(param : Variable, index : i32) -> Variable {
+        typ = param.typ();
+        if typ is ReceiverType {
+            @self_params.append(index);
+            return Variable{param.name(), index, @types.base().typ()};
+        }
+        if typ is TupleType { return Variable{param.name(), index, typ}; }
+        return param;
+    }
+    def applied(method : MethodDecl) -> ValueType {
+        nodes = @types.reader().parameter_nodes(method.params(), true);
+        for (i, param) in @checked.params().enumerate() { self.parameter(nodes.[i], param, i); }
+        return self.result(method.result());
+    }
+    def parameter(node : Syntax, param : Variable, index : i32) {
+        site = @types.reader().inner(node);
+        if site is not Tree { err.raise("Missing parameter declaration."); }
+        annotation = site.children().[2];
+        typ = @types.specialized(annotation, param.typ());
+        if typ is TupleType { param = Variable{param.name(), index, typ}; }
+        if @types.receiver(annotation) {
+            param = Variable{param.name(), index, @types.base().typ()};
+            @self_params.append(index);
+        }
+        @params.append(param);
+        @erased.append(@types.erased(annotation));
+    }
+    def result(spec : Syntax) -> ValueType {
+        result = @checked.result();
+        if spec is not Tree or spec.label() != "result" { return result; }
+        site = spec.children().[1];
+        @boxed = @types.erased(site);
+        if @types.receiver(site) {
+            @self_result = true;
+            return @types.base().typ();
+        }
+        return @types.specialized(site, result);
+    }
+}

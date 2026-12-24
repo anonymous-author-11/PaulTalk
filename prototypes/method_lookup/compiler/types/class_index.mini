@@ -1,0 +1,138 @@
+import declarations.scope;
+import slots;
+
+no_export native_address;
+extern def native_address(cell : Buffer[u8]) -> i64 ~> no_alias
+
+// Equal fixed types can share a row and its token. Another directory can use the
+// same number for an unrelated type, so every hit also checks the token.
+class ClassIndex {
+    @imports : Imports
+    @families : Slots[ClassFamily]
+    @rows : Slots[ClassRow]
+    @hints : Buffer[Tuple[i64, i32]]
+    @capacity : i32
+    @count : i32
+
+    def init(@imports : Imports) {
+        @capacity = 64;
+        @families = Slots{@capacity};
+        @rows = Slots{@capacity};
+        @count = 0;
+        @hints = Buffer.new(@capacity);
+    }
+    def number(typ : NamedType) -> i32 {
+        (tag, slot) = typ.lookup_hint();
+        if slot < 0 or slot >= @count { return self.search(typ); }
+        (address, result) = @hints.[slot];
+        if address != tag { return self.search(typ); }
+        if result >= 0 { return result; }
+        row = @rows.get(slot);
+        if row is not Nil { return row.first(typ).index(); }
+        return self.search(typ);
+    }
+    def search(typ : NamedType) -> i32 {
+        family = self.family(@imports.number(typ));
+        next = @count;
+        row = family.match(typ, next);
+        index = row.index();
+        if index == next { self.add(row); }
+        key = row.key();
+        if key is Buffer[u8] and typ.fixed_shape() { typ.cache_lookup(key, index); }
+        return index;
+    }
+    def add(row : ClassRow) {
+        index = row.index();
+        if index == @capacity {
+            @capacity = @capacity * 2;
+            hints = Buffer[Tuple[i64, i32]].new(@capacity);
+            hints.copy_from(@hints, 0, 0, index);
+            @hints = hints;
+        }
+        key = row.key();
+        if key is Buffer[u8] {
+            result = index;
+            if row.guarded() { result = -1; }
+            @hints.[index] = (native_address(key), result);
+        }
+        @rows.append(row);
+        @count = index + 1;
+    }
+    def family(id : i32) -> ClassFamily {
+        found = @families.get(id);
+        if found is not Nil { return found; }
+        fresh = ClassFamily{};
+        @families.[id] = fresh;
+        return fresh;
+    }
+    def forget(id : i32) -> Array[ClassRow]? {
+        family = @families.get(id);
+        if family is Nil { return nil; }
+        @families.[id] = nil;
+        rows = family.rows();
+        for row in rows {
+            @hints.[row.index()] = (0 as i64, 0);
+            @rows.[row.index()] = nil;
+        }
+        return rows;
+    }
+}
+
+class ClassFamily {
+    @rows : Array[ClassRow]
+    @mutable : Array[ClassRow]
+    @buckets : Buffer[i32]
+    getter @rows
+
+    def init() {
+        @rows = [];
+        @mutable = [];
+        @buckets = Buffer.new(64);
+    }
+    // A bucket only suggests a starting point. Insertion order determines the answer.
+    def match(typ : NamedType, next : i32) -> ClassRow {
+        bucket = typ.argument_hint();
+        hint = @buckets.[bucket] - 1;
+        rows = @rows;
+        if hint >= 0 {
+            recent = rows.get_unchecked(hint);
+            if recent.typ().same_shape(typ) { return recent.first(typ); }
+        }
+        for i in 0..rows.size() {
+            row = rows.get_unchecked(i);
+            if row.typ().same_shape(typ) { return self.choose(row, bucket, i); }
+        }
+        row = ClassRow{typ, next, @mutable, @mutable.size()};
+        rows.append(row);
+        if not typ.fixed_shape() { @mutable.append(row); }
+        return self.choose(row, bucket, rows.size() - 1);
+    }
+    def choose(row : ClassRow, bucket : i32, position : i32) -> ClassRow {
+        if row.typ().fixed_shape() { @buckets.[bucket] = position + 1; }
+        return row;
+    }
+}
+
+// A mutable key inserted earlier can become equal to a previously found application.
+class ClassRow {
+    @typ : NamedType
+    @index : i32
+    @mutable : Array[ClassRow]
+    @count : i32
+    @key : Buffer[u8]?
+    getters @typ, @index, @key
+
+    def init(@typ : NamedType, @index : i32, @mutable : Array[ClassRow], @count : i32) {
+        if @typ.fixed_shape() { @key = @typ.lookup_key(); }
+    }
+
+    def guarded() -> Bool { return @count > 0 and not @typ.is_class_name(); }
+
+    def first(typ : NamedType) -> ClassRow {
+        for i in 0..@count {
+            row = @mutable.get_unchecked(i);
+            if row.typ().same_shape(typ) { return row; }
+        }
+        return self;
+    }
+}

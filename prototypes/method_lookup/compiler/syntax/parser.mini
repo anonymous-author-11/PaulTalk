@@ -1,0 +1,120 @@
+import cursor;
+import nodes;
+
+// Both stacks grow together. State ids occupy the first half and node ids the second.
+class Stacks {
+    @data : Buffer[i32]
+    @capacity : i32
+    getters @data, @capacity
+
+    def init() {
+        @capacity = 128;
+        @data = Buffer.new(@capacity * 2);
+    }
+    def grow() {
+        if @capacity > i32.max() / 4 { err.raise("Parser stack is too large."); }
+        next = Buffer[i32].new(@capacity * 4);
+        next.copy_from(@data, 0, 0, @capacity);
+        next.copy_from(@data, @capacity, @capacity * 2, @capacity);
+        @data = next;
+        @capacity = @capacity * 2;
+    }
+}
+
+class ParseFile {
+    @source : Source
+    @language : Language
+    @tree : SyntaxBuffer
+    @tokens : i32
+    getters @tree, @tokens
+
+    def init(@source : Source, @language : Language) {
+        @tree = SyntaxBuffer{@source.text().byte_length()};
+        @tokens = 0;
+    }
+    def read() {
+        @tokens = parse_source(@source, @language, @tree, true);
+        misplaced = @tree.late_import(@language.statements());
+        if misplaced < 0 { return; }
+        err.raise(@source.error(misplaced, "Imports must precede statements."));
+    }
+}
+
+def parse_source(source : Source, language : Language, tree : SyntaxBuffer, build : Bool) -> i32 {
+    bytes = source.text().c_string();
+    cursor = Cursor{source, bytes, language};
+    return parse_tokens(cursor, language.tables(), tree, build);
+}
+
+def parse_tokens(input : Cursor, table : Tables, tree : SyntaxBuffer, build : Bool) -> i32 {
+    (blocks, actions, stride) = (table.blocks(), table.actions(), table.stride());
+    (left, lengths, omitted) = (table.left(), table.lengths(), table.omitted());
+    (nodes, children) = (tree.nodes(), tree.children());
+    (room, slots) = (tree.capacity(), tree.slots());
+    stack = Stacks{};
+    (data, capacity) = (stack.data(), stack.capacity());
+    (top, state, tokens) = (0, 0, 1);
+    (used, edges) = (0, 0);
+    token = input.next(state);
+    (lo, hi) = (input.start(), input.position());
+    while true {
+        block = blocks.[state * stride + (token >> 4)];
+        action = actions.[block * 16 + (token bit_and 15)];
+        if action == i32.max() { break; }
+        if action == 0 { input.fail(state, token); }
+        shift = action > 0;
+        (kind, size, first) = (-1 - token, 0, 0);
+        (start, end) = (lo, hi);
+        emit = build;
+        state = action - 1;
+        if not shift {
+            kind = -1 - action;
+            size = lengths.[kind];
+            top = top - size;
+            if top < 0 { err.raise("Invalid reduction."); }
+            lhs = left.[kind];
+            block = blocks.[data.[top] * stride + (lhs >> 4)];
+            state = actions.[block * 16 + (lhs bit_and 15)] - 1;
+            if state < 0 { err.raise("Invalid goto."); }
+            emit = build and not omitted.[kind];
+            (first, end) = (edges, lo);
+        }
+        top = top + 1;
+        if top == capacity {
+            stack.grow();
+            data = stack.data();
+            capacity = capacity * 2;
+        }
+        data.[top] = state;
+        pos = capacity + top;
+        if emit and used == room {
+            room = tree.grow_nodes(used);
+            nodes = tree.nodes();
+        }
+        if emit and size > slots - edges {
+            slots = tree.grow_edges(edges, size);
+            children = tree.children();
+        }
+        if emit and size > 0 {
+            start = nodes.[data.[pos] * 4 + 1];
+            end = nodes.[data.[pos + size - 1] * 4 + 2];
+            children.copy_from(data, pos, edges, size);
+            edges = edges + size;
+        }
+        if emit {
+            offset = used * 4;
+            nodes.[offset] = kind;
+            nodes.[offset + 1] = start;
+            nodes.[offset + 2] = end;
+            nodes.[offset + 3] = first;
+            data.[pos] = used;
+            used = used + 1;
+        }
+        if not shift { continue; }
+        token = input.next(state);
+        (lo, hi) = (input.start(), input.position());
+        tokens = tokens + 1;
+    }
+    tree.finish(used, edges);
+    return tokens;
+}

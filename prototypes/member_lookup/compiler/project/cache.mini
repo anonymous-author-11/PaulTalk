@@ -1,0 +1,79 @@
+import modules;
+import digest.sha256;
+import graph.Digraph;
+
+class BitcodeCache {
+    @directory : Path
+    @compiler : String
+    @interfaces : Map[String, String]
+
+    def Self.new(directory : Path, project : SourceProject, compiler : String) -> Self {
+        return Self{directory, compiler, DependencyHashes{project}.compute()};
+    }
+
+    def init(@directory : Path, @compiler : String, @interfaces : Map[String, String]) {}
+
+    def entry(id : String, source : SourceFile, main : Bool) -> Path {
+        hash = SHA256{};
+        out = TextWriter{hash};
+        out << @compiler << "\0" << id << "\0";
+        if main { out << "main"; }
+        out << @interfaces.[id] << @interfaces.["lib.builtins"];
+        out << "\0" << source.name() << "\0" << source.checksum();
+        return @directory.join("${hash.hex()}.bc");
+    }
+}
+
+// Each import cycle shares a hash of its declarations and the interfaces it imports.
+class DependencyHashes {
+    @project : SourceProject
+
+    def init(@project : SourceProject) {}
+
+    def compute() -> Map[String, String] {
+        edges = Digraph[String]{};
+        graph = @project.files().graph();
+        for path in @project.paths() {
+            id = escape_symbol(@project.name(path));
+            edges.add_node(id);
+            for edge in graph.[id].edges() { edges.add_edge(id, edge.target().name()); }
+        }
+        hashes = SwissMap[String, String]{};
+        for members in edges.dependency_order() { self.group(members, hashes); }
+        return hashes;
+    }
+    def group(members : Array[String], hashes : Map[String, String]) {
+        hash = SHA256{};
+        out = TextWriter{hash};
+        imported = SwissSet[String]{};
+        for id in members.sort() {
+            out << self.module(id);
+            self.include(id, hashes, imported);
+        }
+        ordered = imported into Array;
+        out << "\0";
+        for value in ordered.sort() { out << value; }
+        value = hash.hex();
+        for id in members { hashes.[id] = value; }
+    }
+    def include(id : String, hashes : Map[String, String], imported : Set[String]) {
+        for edge in @project.files().graph().[id].edges() {
+            previous = hashes.get(edge.target().name());
+            if previous is String { imported.insert(previous); }
+        }
+    }
+    def module(id : String) -> String {
+        hash = SHA256{};
+        out = TextWriter{hash};
+        file = @project.files().graph().[id];
+        out << id << "\0";
+        for edge in file.edges() {
+            out << edge.spelling() << "\0" << edge.target().name() << "\0";
+            name = edge.entity();
+            if name is String { out << name; }
+            out << "\0";
+        }
+        out << @project.interface(id).fingerprint();
+        return hash.hex();
+    }
+}

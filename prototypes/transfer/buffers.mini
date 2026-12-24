@@ -1,0 +1,63 @@
+import core;
+
+// A cursor over a bounded contiguous buffer. Construction does not copy its contents.
+class BufferIterator[T] extends BulkIterator[T] {
+    @buffer : Buffer[T]
+    @cursor : i32
+    @end : i32
+
+    def init(@buffer : Buffer[T], @end : i32) { @cursor = 0; }
+    def init(@buffer : Buffer[T], @cursor : i32, @end : i32) {}
+
+    def remaining() -> i32 { return @end - @cursor; }
+
+    def next() -> T? {
+        if @cursor == @end { return nil; }
+        value = @buffer.[@cursor];
+        @cursor = @cursor + 1;
+        return value;
+    }
+
+    // The fallback exposes this contiguous range to the writer's block operation.
+    def copy_to(output : Writer[T], limit : i32) -> i32 {
+        count = Math.min(limit, self.remaining());
+        if count == 0 { return 0; }
+        written = output.transfer(@buffer, @cursor, count);
+        @cursor = @cursor + written;
+        return written;
+    }
+}
+
+// A fixed-capacity staging writer. iterator() exposes its filled prefix for flushing.
+class BufferWriter[T] extends Writer[T] {
+    @buffer : Buffer[T]
+    @cursor : i32
+    @capacity : i32
+
+    def init(@capacity : i32) {
+        if @capacity < 0 { err.raise("Negative buffer capacity."); }
+        @buffer = Buffer.new(@capacity);
+        @cursor = 0;
+    }
+
+    def size() -> i32 { return @cursor; }
+    getter @capacity
+    def remaining() -> i32 { return @capacity - @cursor; }
+    def clear() { @cursor = 0; }
+    def iterator() -> BufferIterator[T] { return BufferIterator{@buffer, @cursor}; }
+
+    def write(value : T) {
+        if self.remaining() == 0 { err.raise("Buffer is full."); }
+        @buffer.[@cursor] = value;
+        @cursor = @cursor + 1;
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        count = Math.min(count, self.remaining());
+        if count == 0 { err.raise("Buffer is full."); }
+        // Typed contiguous copy; no iterator or write() call for each element.
+        for i in 0..count { @buffer.[@cursor + i] = source.[start + i]; }
+        @cursor = @cursor + count;
+        return count;
+    }
+}

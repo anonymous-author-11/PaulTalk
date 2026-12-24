@@ -1,0 +1,430 @@
+import routines.refinements, routines.casts, routines.stores, routines.storage.receivers;
+import routines.objects, routines.effects, handlers.construction, frames.factory;
+
+// The concrete expression reader coordinates calls with the current routine's
+// handlers and destinations. BodyReader owns statements and control flow.
+class RoutineReader extends ExpressionReader {
+
+    def retention() -> ArgumentPlacement { return ArgumentPlacement{self}; }
+    def results() -> CallResults { return CallResults{self, self.retention()}; }
+    def class_calls() -> ClassCalls { return ClassCalls{self}; }
+    def literals() -> Literals { return Literals{self, self.class_calls()}; }
+    def records() -> RecordBuilder { return RecordBuilder{self, self.class_calls()}; }
+    def objects() -> ObjectReader { return ObjectReader{self.records()}; }
+    def conversions() -> Conversions { return Conversions{self.records()}; }
+    def views() -> ReturnedViews { return ReturnedViews{self.records()}; }
+
+    def class_call(member : Tree, nodes : Syntax) -> Result {
+        return self.class_calls().read(member, nodes);
+    }
+
+    def text_literal(at : Syntax, typ : NamedType, data : StringContents) -> StringLiteral {
+        return self.literals().text_literal(at, typ, data);
+    }
+    def character_literal(token : Token) -> Result {
+        return self.literals().character_literal(token);
+    }
+
+    def object_value(node : Syntax, typ : NamedType, dest : Destination?) -> Expr {
+        return self.objects().object_value(node, typ, dest);
+    }
+    def convert_to(input : ValueSite, target : ValueType, dest : Destination?) -> Expr {
+        return self.conversions().convert_to(input, target, dest);
+    }
+
+    def member_value(node : Tree) -> Expr {
+        member = node.children().[2];
+        name = self.name(member);
+        self.check_qualifier(node, name);
+        prefix = self.qualifier(node);
+        if prefix is String {
+            return self.function_value(node, @module.qualified_function(member, prefix));
+        }
+        hint = Advice{"To call this method, write '.${name}()'."};
+        message = "Expected an argument list after '.${name}'.";
+        err.raise(Diagnostic{self.location(node), message, hint});
+    }
+    def operation(node : Tree) -> Expr {
+        label = node.label();
+        if label == "member" { return self.member_value(node); }
+        if label == "yield" { return read_yield(self, @module, @signature, node); }
+        if label == "ramp" or label == "splat" {
+            lanes = vector_lanes(self, node.children().[0]);
+            value = self.expression(node.children().[2]);
+            if value.width() == 0 { self.fail(node, "Expected a numeric vector element."); }
+            typ = vector_type(value.typ(), lanes);
+            if label == "splat" { return Splat{value, typ}; }
+            if value.typ() is FloatType { self.fail(node, "A ramp requires an integer."); }
+            return Ramp{value, typ};
+        }
+        if label == "as" { return CastReader{self}.read(node); }
+        if label == "sizeof" {
+            typ = self.value_type(node.children().[2]);
+            return TypeSize{@module.descriptor(typ)};
+        }
+        if label == "into" { return self.conversions().into_value(node, nil); }
+        if label == "typed_call" { return self.class_calls().typed_call(node); }
+        if label == "range" or label == "inclusive_range" {
+            return self.literals().range_value(node, self.result_destination(node));
+        }
+        if label == "index" { return self.indexed(node, nil); }
+        if label == "array" {
+            return self.literals().array(node, self.result_destination(node), nil);
+        }
+        if label == "dictionary" {
+            return self.literals().dictionary(node, self.result_destination(node));
+        }
+        if constructs_buffer(node) { return self.place(node, self.buffer(node, nil)); }
+        if constructs_object(node) {
+            head = node.children().[0];
+            if head is Token and head.text() == "Coro" { return self.coro(node); }
+            typ = self.constructor_head(node.children().[0]);
+            return self.place(node, self.class_calls().construct(node, typ, false));
+        }
+        if label == "negative" { return Arithmetic{self}.negate(node.children().[1]); }
+        if label == "not" { return Arithmetic{self}.invert(node.children().[1]); }
+        if label == "string" {
+            return self.place(node, read_string(self, node));
+        }
+        if node.children().size() != 3 and label != "is_not" {
+            self.fail(node, "Unsupported expression: ${label}.");
+        }
+        left = self.pending(node.children().[0]);
+        if label == "is" or label == "is_not" {
+            if left is IntegerLiteral { self.check_default(node.children().[0], left); }
+            if left is NarrowedLocal { left = @locals.[left.slot()]; }
+            target = node.children().[-1];
+            typ = self.value_type(target);
+            test = self.type_test(left, target, typ);
+            if label == "is_not" { return negate_bool(test); }
+            return test;
+        }
+        lhs = left.typ();
+        if (lhs is NamedType or lhs is TypeParameter) and label != "and" and label != "or" {
+            parts = node.children();
+            return self.invoke_on(left, self.spelling(parts.[1]), node, [parts.[2]], nil);
+        }
+        if label == "and" or label == "or" {
+            if not left.typ().is_bool() { self.fail(node, "Expected Boolean operands."); }
+            outer = @bindings.names().variables();
+            @bindings.names().rebind(outer.copy());
+            Refinements{self}.branch(node.children().[0], label == "and");
+            right = self.operand(node.children().[2], 1);
+            @bindings.names().rebind(outer);
+            if label == "and" { return Choice{left, right, Truth{false}}; }
+            return Choice{left, Truth{true}, right};
+        }
+        return Arithmetic{self}.binary(node, left);
+    }
+
+    def invoke(rec : Expr, target : Tree, args : Syntax, expected : ValueType?) -> Expr {
+        name = self.name(target.children().[2]);
+        if rec is HandlerValue {
+            return HandlerCalls{self}.expression(rec.effect(), name, args);
+        }
+        if name == "init" { self.fail(target, "init is reserved for construction."); }
+        type = rec.typ();
+        if type is TupleType {
+            return TupleMethods{self, rec, type}.call(target.children().[2], args);
+        }
+        if type is CoroutineType { return resume(self, rec, type, name, args); }
+        if type is CoroType { return HandlerCalls{self}.resume(rec, type, name, args); }
+        if type is BufferType { return self.stores().buffer_method(rec, type, name, args); }
+        if type is TypeParameter {
+            use = MethodUse{target.children().[2], name, self.argument_nodes(args).size()};
+            view = self.bound_view(type, use);
+            return self.member_call(ObjectView{rec, view}, name, args, nil);
+        }
+        if rec.width() > 0 {
+            arity = self.argument_nodes(args).size();
+            view = MethodUse{target.children().[2], name, arity}.primitive(@module, type);
+            return self.member_call(BoxedValue{rec, view}, name, args, nil);
+        }
+        owner = nominal(self, target, type);
+        empty = args is Tree and args.label() == "no_expressions";
+        if expected is ValueType and empty and @module.selectors(owner).infers_result(name) {
+            return self.class_calls().inferred_call(target, rec, owner, expected);
+        }
+        inputs = self.operands(owner, name, args, self.argument_nodes(args));
+        inputs.selector() = target.children().[2];
+        return self.apply(rec, name, inputs, nil);
+    }
+
+    def apply(rec : Expr, key : String, inputs : CallInputs, to : Destination?) -> Expr {
+        if inputs.selection() is Nil {
+            typ = nominal(self, inputs.site(), rec.typ());
+            lookup = CallLookup{@module, typ, inputs.values()};
+            lookup.under(@bindings.facts());
+            lookup.bind(key, inputs);
+        }
+        scope = CallScope{@bindings.names().snapshot(), @bindings.handlers(), to};
+        use = Invocation{rec, key, inputs, scope};
+        sites = self.calls();
+        if sites is CallSites { sites.record(use); }
+        value = self.results().call_result(use);
+        scope.storage(@temporary, @isolated, @bindings.returning());
+        return value;
+    }
+
+    def infer_literal(node : Tree) -> Expr {
+        arg = self.literal_argument(node);
+        inferred = arg.declaration();
+        if inferred is Nil { err.raise("Missing callback type."); }
+        params = inferred.params();
+        boxed = Array[bool]{params.size()};
+        for p in params { boxed.append(p.typ() is TypeParameter); }
+        value = inferred.result();
+        typ = FunctionType{params, value, boxed, value is TypeParameter};
+        typ.require(inferred.handlers());
+        return bind_callback(@module, arg, typ);
+    }
+
+    def result_destination(node : Syntax) -> Destination {
+        temp = @temporary;
+        if temp is ResultRoot { return temp; }
+        if temp is ExpressionRegion { return temp.select(); }
+        if temp is Destination { return temp; }
+        bindings = @bindings;
+        if bindings is ProgramBindings { return bindings.storage(); }
+        dest = @returns.storage(@isolated);
+        if dest is Destination { return dest; }
+        dest = self.declared_storage(node);
+        if dest is Nil { return self.private_storage(); }
+        @returns.remember(@isolated, dest);
+        return dest;
+    }
+
+    def forwards_call(node : Syntax) -> bool {
+        call = self.inner(node);
+        if call is not Tree or call.label() != "call" { return false; }
+        target = self.inner(call.children().[0]);
+        if target is not Tree or target.label() != "member" { return false; }
+        base = self.inner(target.children().[0]);
+        if base is not Token or self.names_class(base) { return false; }
+        name = self.name(target.children().[2]);
+        args = self.argument_nodes(call.children().[2]);
+        return self.permitted(self.leaf(base), name, args, "ret");
+    }
+    def permitted(rec : Expr, name : String, args : Nodes, result : String) -> bool {
+        owner = rec.typ();
+        if owner is not NamedType { return false; }
+        if @bindings.aliases(@signature) is Nil { return false; }
+        lookup = MemberLookup{@module, owner};
+        group = lookup.group(@module.selectors(owner), name, args.size());
+        return self.retention().allows_call(rec, group, args, result);
+    }
+
+    def member_argument(node : Syntax) -> Expr {
+        root = self.inner(node);
+        if root is Tree and root.label() == "function_literal" {
+            return self.literal_argument(root);
+        }
+        if root is Token and @words.is_identifier(root) {
+            if root.text() == "self" { return self.leaf(root); }
+            if self.local(root.text().to_string()) is Variable { return self.expression(root); }
+            if self.handler(root) is HandlerType { return self.leaf(root); }
+            fn = @module.find_function(root, root.text().to_string());
+            if fn is Signature { return CallbackArgument{root, fn, @signature}; }
+            err.raise(self.unknown_local(root));
+        }
+        if root is Tree and root.label() == "string" {
+            return read_string(self, root);
+        }
+        return self.pending(node);
+    }
+
+    def stores() -> StoreChecker { return StoreChecker{self, self.retention()}; }
+
+    def temporary_view(node : Syntax) -> PlacedResult? {
+        storage = @temporary;
+        if not @isolated or storage is not ExpressionRegion { return nil; }
+        root = self.inner(node);
+        if root is not Tree or root.label() != "construct" { return nil; }
+        head = self.inner(root.children().[0]);
+        if head is not Token or self.spelling(head) == "Coro" { return nil; }
+        raw = self.constructor_head(head);
+        nodes = self.argument_nodes(root.children().[2]);
+        layout = @module.selectors(raw);
+        if not layout.has("Self.new", nodes.size()) { return nil; }
+        clauses = @module.specialization(raw).declarations(layout, "Self.new/${nodes.size()}");
+        if clauses.size() != 1 or clauses.[0].second().size() != 1 { return nil; }
+        site = clauses.[0].second().[0];
+        decl = MethodDecl{site};
+        term = decl.term(self);
+        rules = RegionClause{self, term}.rules();
+        if rules is Nil { return nil; }
+        for arg in nodes { if self.inner(arg) is not Token { return nil; } }
+        inputs = self.call_inputs(root.children().[2]);
+        typ = infer_class(@module, raw, inputs);
+        slot = self.class_calls().select(typ, "new", inputs);
+        if not view_contract(rules, slot.signature().params()) { return nil; }
+        call = self.class_calls().invoke(typ, inputs);
+        if call.typ() != typ { return nil; }
+        plan = FactoryRegions{@module, typ};
+        if not plan.bind(rules, slot, inputs.values()) { return nil; }
+        call.project(plan.cells(), nil);
+        return FactoryArgument{call, storage.select()};
+    }
+
+    def call_operand(at : Syntax, typ : NamedType, key : String, n : i32) -> Expr {
+        view = self.temporary_view(at);
+        if view is PlacedResult { return view; }
+        temp = self.temporary_input(at, typ, key, n);
+        if temp is TemporaryInput { return temp; }
+        return self.member_argument(at);
+    }
+    def temporary_input(at : Syntax, owner : NamedType, name : String, n : i32) -> TemporaryInput? {
+        root = self.inner(at);
+        if root is not Tree or root.label() != "construct" { return nil; }
+        head = self.inner(root.children().[0]);
+        if head is not Token or head.text() == "Coro" or head.text() == "Self" { return nil; }
+        layer = @module.selectors(owner);
+        if not layer.has(name, n) { return nil; }
+        lookup = MemberLookup{@module, owner};
+        if lookup.generic(layer, "${name}/${n}") { return nil; }
+        lookup.under(@bindings.facts());
+        methods = lookup.candidates(layer, name, n);
+        if methods.is_empty() or not borrows_arguments(@module, methods) { return nil; }
+        typ = self.constructor_head(head);
+        if unapplied(@module, typ) { return nil; }
+        count = self.argument_nodes(root.children().[2]).size();
+        if not direct_initializer(@module, typ, count, @signature) { return nil; }
+        constructors = MemberLookup{@module, typ}.group(@module.selectors(typ), "init", count);
+        for init_method in constructors {
+            for p in init_method.params() { if not p.typ().is_value() { return nil; } }
+        }
+        return TemporaryInput{self.class_calls().construct(root, typ, true)};
+    }
+    def type_test(value : Expr, site : Syntax, typ : ValueType) -> Expr {
+        from = value.typ();
+        if typ is UnionType {
+            // A union stores the tag of its active member. Both tests share one evaluation.
+            saved = SavedOperand{value};
+            if from.width() > 0 { return ConvertedValue{saved, Truth{self.proves(from, typ)}}; }
+            left = self.type_test(saved, site, typ.left());
+            right = self.type_test(saved, site, typ.right());
+            return ConvertedValue{saved, Choice{left, Truth{true}, right}};
+        }
+        if from.width() > 0 and from == typ { return TypeTest{value, typ}; }
+        if typ is ReceiverType { return AppliedTypeTest{value, self.class_calls().reference(typ)}; }
+        applied = typ is AppliedType and from != typ;
+        if applied and (from is UnionType or from is NamedType or from is AnyType) {
+            return AppliedTypeTest{value, @module.descriptor(typ)};
+        }
+        checked = tested_type(@module, from, site, typ);
+        if checked is TypeParameter { return self.parameter_test(value, checked); }
+        if checked is not NamedType { return TypeTest{value, checked}; }
+        if from is NullableType and self.proves(from.element(), checked) {
+            return negate_bool(TypeTest{value, NilType{}});
+        }
+        // Even a parent without parameters can depend on the receiver's arguments.
+        return AppliedTypeTest{value, @module.descriptor(checked)};
+    }
+    def parameter_test(value : Expr, typ : TypeParameter) -> Expr {
+        from = value.typ();
+        if from is not NullableType or from.element() != typ {
+            return AppliedTypeTest{value, @module.descriptor(typ)};
+        }
+        if self.proves(typ, external_class("Object", "lib.builtins")) {
+            return negate_bool(TypeTest{value, NilType{}});
+        }
+        return ParameterTest{value, @module.descriptor(typ)};
+    }
+    def argument(node : Syntax, pending : Expr, param : Variable) -> Argument {
+        formal = param.typ();
+        if pending is CallbackArgument { return callback_value(@module, pending, formal); }
+        if pending is FunctionLocal and formal is FunctionType and pending.typ() != formal {
+            fn = pending.function();
+            arg = CallbackArgument{node, fn, @signature};
+            context : TypeContext? = nil;
+            if fn is LiteralSignature { context = fn.context(); }
+            if context is TypeContext { arg.capture(context, pending.adapter_region()); }
+            return callback_value(@module, arg, formal);
+        }
+        if pending is TemporaryInput {
+            value = pending.value();
+            self.convert(node, value, formal);
+            return temporary_argument(@module, node, value);
+        }
+        actual = self.fit_literal(node, pending, formal);
+        value = self.coerce(node, actual, formal, param);
+        if value is StringLiteral { value = self.place(node, value); }
+        source = actual.typ();
+        if widens(source, value.typ()) { source = value.typ(); }
+        descriptor = @module.descriptor(source);
+        forwarded = self.argument_table(actual, formal);
+        if forwarded is InputCells { return ProjectedArgument{value, descriptor, forwarded}; }
+        allocation : Expr = actual;
+        if actual is ConstructedLocal { allocation = actual.construction(); }
+        if allocation is PlacedResult and formal is NamedType {
+            cells = argument_cells(@module, allocation, formal);
+            if cells is InputCells { return ProjectedArgument{value, descriptor, cells}; }
+        }
+        return TypedArgument{value, descriptor};
+    }
+
+    def coro(node : Tree) -> Expr {
+        value = read_coro(self, @module, @signature, node.children().[2]);
+        return self.place(node, value);
+    }
+    def returned_coro(node : Syntax, fn : CoroFactory) -> Expr {
+        dest : Destination = CallerResult{};
+        owner = fn.captures().owner();
+        if owner is HandlerType {
+            typ = nominal(self, node, owner.typ());
+            active = effective_handlers(@bindings.handlers());
+            selected = active.[required_slot(active, owner)];
+            shadowed = selected.region_name() != owner.region_name();
+            if shadowed { self.fail(node, "Shadowed result owner."); }
+            dest = ObjectStorage{HandlerValue{owner}, stored_region(@module, typ, "")};
+        }
+        previous = @temporary;
+        isolated = @isolated;
+        @temporary = dest;
+        @isolated = true;
+        expr = self.expression(node);
+        @isolated = isolated;
+        @temporary = previous;
+        if expr is not PlacedResult { err.raise("Expected a new Coro."); }
+        coro = expr.value();
+        if coro is not NewCoro { err.raise("Expected a new Coro."); }
+        if coro.typ() != fn.result() { self.fail(node, "Wrong Coro type."); }
+        HandlerCaptures{self}.returned(node, coro, fn);
+        return expr;
+    }
+
+}
+
+def tested_type(scope : ModuleReader, from : ValueType, at : Syntax, typ : ValueType) -> ValueType {
+    target = at;
+    boxed = from is NamedType and typ.width() > 0 and satisfies(scope.imports(), typ, from);
+    if from is AnyType or boxed {
+        scope.require_vtable(typ.symbol());
+        return typ;
+    }
+    if typ is AppliedType {
+        if from is NullableType and from.element() == typ { return typ; }
+        if from == typ { return typ; }
+        scope.fail(target, "Type test requires checking runtime type arguments.");
+    }
+    if from is UnionType {
+        scope.require_vtable(typ.symbol());
+        return typ;
+    }
+    if from is BufferType and typ is NilType { return typ; }
+    if from is BufferType and from == typ { return typ; }
+    if typ is CoroType and typ.input_type() is Nil and satisfies(scope.imports(), typ, from) {
+        scope.require_vtable(typ.symbol());
+        return typ;
+    }
+    if from is not NullableType {
+        nominal(scope, target, from);
+        return nominal(scope, target, typ);
+    }
+    if typ is NamedType and from.element() is NamedType { return typ; }
+    if typ is not NilType and from.element() != typ {
+        scope.fail(target, "Type is outside the tested union.");
+    }
+    if typ is not TypeParameter { scope.require_vtable(typ.symbol()); }
+    return typ;
+}

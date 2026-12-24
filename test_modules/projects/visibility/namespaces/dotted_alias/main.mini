@@ -1,0 +1,4 @@
+import pkg;
+import pkg.types;
+alias MaybeBox = pkg.types.Box?;
+value : MaybeBox = nil;

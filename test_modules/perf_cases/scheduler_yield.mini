@@ -1,0 +1,8 @@
+import io, sched.queue;
+
+queue = Bench{};
+begin {
+    for i in 0..8 { queue.add(Coro{work, 100000, 0}); }
+} with sched queue;
+queue.run();
+IO.print(queue.checksum());

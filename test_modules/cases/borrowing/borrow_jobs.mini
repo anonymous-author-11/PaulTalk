@@ -1,0 +1,41 @@
+import circle_queue, scheduler;
+
+extern def putchar(value : i32) -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Jobs extends Scheduler {
+    @ready : CircleQueue[Coro]
+    @buffer : Buffer[i32]
+    regions { self == @buffer }
+
+    def init() {
+        @ready = CircleQueue{};
+        @buffer = Buffer{262144};
+    }
+    def add(job : Coro) { @ready.enqueue(job); } ~> { @ready == @ready$elems == job }
+    def yield(next : Coro) { self.add(next); } ~> { @ready == @ready$elems == next }
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        self.add(next);
+    } ~> { @ready == @ready$elems == next }
+    def run() {
+        while not @ready.is_empty() {
+            job = @ready.dequeue();
+            if job is Coro { job.call(); }
+        }
+    }
+}
+
+def work() {
+    sched.yield();
+}
+
+for batch in 0..4 {
+    jobs = Jobs{};
+    begin {
+        for i in 0..8 { jobs.add(Coro{work}); }
+    } with sched jobs;
+    jobs.run();
+    check_regions(batch + 1);
+}
+putchar(74);

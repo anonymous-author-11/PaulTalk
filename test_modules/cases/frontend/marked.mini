@@ -1,0 +1,57 @@
+import markers, io, queue_scheduler;
+
+class Spelling extends String {
+
+    def byte_length() -> i32 { return 3; }
+    def char_length() -> i32 { return 2; }
+
+    def copy_into(dest : Buffer[u8], offset : i32) {
+        IO.print(71);
+        dest.[offset] = 0xCE;
+        dest.[offset + 1] = 0xBB;
+        dest.[offset + 2] = 0;
+    }
+}
+
+class Sizes extends StringTextWriter {
+
+    def init() { @output = String{}; }
+
+    def <<(source : Text) -> Self {
+        sched.yield();
+        if source is String {
+            size = source.byte_length();
+            count = source.char_length();
+            source.append('!');
+            IO.print("${size}/${count}/${source.byte_length()}");
+        }
+        return self;
+    }
+}
+
+dest = String{};
+markers(TextWriter{dest});
+seq = Counter{-1};
+numbers(TextWriter{dest}, seq);
+for byte in dest.bytes() { IO.print(byte as i32); }
+IO.print(seq.take());
+taking queue = QueueScheduler{} {
+    begin markers(Sizes{}) with sched queue;
+    IO.print("queued");
+    queue.run();
+    numbers(Sizes{}, Counter{-1});
+    begin markers(Sizes{}) with sched queue;
+}
+
+source = Spelling{};
+result = String{};
+counts = Counter{-1};
+mixed(TextWriter{result}, source, counts);
+for byte in result.bytes() { IO.print(byte as i32); }
+IO.print(counts.take());
+mixed(Sizes{}, source, Counter{-1});
+first = "a";
+spelling = String{};
+spell(TextWriter{spelling}, first);
+IO.print(spelling);
+IO.print(first);

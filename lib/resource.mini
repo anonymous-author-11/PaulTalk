@@ -1,0 +1,6 @@
+import builtins;
+
+class Resource {
+    def acquire() {}
+    abstract def release()
+}

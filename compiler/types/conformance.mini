@@ -1,0 +1,233 @@
+import classes.scope;
+
+class TypeBounds {
+    @known : Array[TypeBound]
+
+    def init() { @known = []; }
+
+    def assume(path : ParentBound?) {
+        while path is ParentBound {
+            @known.append(TypeBound{path.actual(), path.upper()});
+            path = path.prior();
+        }
+    }
+    def read(r : DeclarationReader, bounds : Syntax) {
+        if bounds is Tree and bounds.label() == "no_bounds" { return; }
+        node = r.tree(bounds, "bounds").children().[1];
+        while node is Tree {
+            parts = node.children();
+            p = r.value_type(parts.[-3]);
+            upper = r.value_type(parts.[-1]);
+            @known.append(TypeBound{p, upper});
+            if node.label() == "bound" { return; }
+            node = r.tree(node, "more_bounds").children().[0];
+        }
+    }
+    def bounds(p : TypeParameter) -> Array[ValueType] {
+        result = p.bounds().copy();
+        for bound in @known { if bound.parameter() == p { result.append(bound.upper()); } }
+        return result;
+    }
+    def proves(files : Imports, typ : ValueType, upper : ValueType) -> bool {
+        for fact in @known {
+            if fact.parameter() == typ and satisfies(files, fact.upper(), upper) { return true; }
+        }
+        if typ is NamedType and upper is NamedType {
+            return inherits(files, typ, upper, self);
+        }
+        return satisfies(files, typ, upper);
+    }
+}
+
+class TypeBound {
+    @parameter : ValueType
+    @upper : ValueType
+    getters @parameter, @upper
+
+    def init(@parameter : ValueType, @upper : ValueType)
+
+}
+
+def available(view : ClassScope, facts : TypeBounds?) -> bool {
+    paths = view.paths();
+    if paths is Nil { return true; }
+    for path in paths { if holds_path(view.module().modules(), path, facts) { return true; } }
+    return false;
+}
+
+def holds_path(files : Imports, path : ParentBound?, facts : TypeBounds?) -> bool {
+    while path is ParentBound {
+        if facts is TypeBounds {
+            if not facts.proves(files, path.actual(), path.upper()) { return false; }
+        }
+        else { if not satisfies(files, path.actual(), path.upper()) { return false; } }
+        path = path.prior();
+    }
+    return true;
+}
+
+def satisfies(imports : Imports, typ : ValueType, bound : ValueType) -> bool {
+    if bound is AnyType { return not typ.is_void(); }
+    if typ == bound { return true; }
+    if typ is TupleType and bound is TupleType {
+        if typ.elements().size() != bound.elements().size() { return false; }
+        for (i, item) in typ.elements().enumerate() {
+            if not satisfies(imports, item, bound.elements().[i]) { return false; }
+        }
+        return true;
+    }
+    if typ is TypeParameter {
+        pending = typ.bounds().copy();
+        visited = [typ] of ValueType;
+        while not pending.is_empty() {
+            upper = pending.pop();
+            if upper is Nil or visited.contains(upper) { continue; }
+            if upper == bound { return true; }
+            visited.append(upper);
+            if upper is TypeParameter { pending.extend(upper.bounds()); }
+            else { if satisfies(imports, upper, bound) { return true; } }
+        }
+        return false;
+    }
+    if typ is UnionType {
+        return satisfies(imports, typ.left(), bound) and satisfies(imports, typ.right(), bound);
+    }
+    if bound is UnionType {
+        return satisfies(imports, typ, bound.left()) or satisfies(imports, typ, bound.right());
+    }
+    if bound is not NamedType { return false; }
+    if typ is NamedType { return conforms(imports, typ, bound); }
+    if typ is CoroType { return bound.symbol() == "Object"; }
+    if typ.width() == 0 { return false; }
+    module = imported(imports, "lib.builtins");
+    cls = module.class_node(typ.name());
+    if cls is Nil { return false; }
+    for item in parent_types(module, cls) {
+        parent = module.value_type(item);
+        if parent is NamedType and conforms(imports, parent, bound) { return true; }
+    }
+    return false;
+}
+
+def conforms(imports : Imports, typ : NamedType, target : NamedType) -> bool {
+    return inherits(imports, typ, target, nil);
+}
+
+def inherits(imports : Imports, typ : NamedType, target : NamedType, facts : TypeBounds?) -> bool {
+    if typ == target { return true; }
+    if target is ReceiverType { return false; }
+    if typ is ReceiverType { return inherits(imports, typ.bound(), target, facts); }
+    if typ.symbol() == target.symbol() {
+        if typ is not AppliedType or target is not AppliedType { return false; }
+        return conforms_arguments(imports, typ, target);
+    }
+    if target.symbol() == "Object" { return class_source(imports, typ).derives(typ, target); }
+    link = ancestor_link(imports, typ, imports.number(target));
+    if link is Nil { return false; }
+    if link.conditional() {
+        views = ClassScopes{imports, typ};
+        view = views.[target.symbol()];
+        if matches_parent(view, target, facts) { return true; }
+        other = views.additional(target.symbol());
+        if other is Nil { return false; }
+        for peer in other { if matches_parent(peer, target, facts) { return true; } }
+        return false;
+    }
+    if target is not AppliedType { return true; }
+    for parent in inherited_types(imports, typ, link) {
+        if parent == target { return true; }
+        if parent is AppliedType and conforms_arguments(imports, parent, target) { return true; }
+    }
+    return false;
+}
+
+// A diamond can reach the same protocol with different type arguments.
+// Resolve only branches leading to the requested ancestor.
+def inherited_types(files : Imports, typ : NamedType, link : AncestorLink) -> Array[NamedType] {
+    known = link.applications(typ);
+    if known is Array[NamedType] { return known; }
+    module = class_source(files, typ);
+    decl = module.class_declaration(typ.name());
+    if decl is Nil { err.raise("Missing class '${typ.symbol()}'."); }
+    view = ClassScope{module, decl.node(), typ};
+    result = [] of NamedType;
+    for clause in decl.parents(module) {
+        head = clause.parent();
+        if files.number(head) == link.id() {
+            result.append(view.parent(clause));
+            continue;
+        }
+        next = ancestor_link(files, head, link.id());
+        if next is Nil { continue; }
+        base = view.parent(clause);
+        for item in inherited_types(files, base, next) {
+            if not result.contains(item) { result.append(item); }
+        }
+    }
+    link.remember(typ, result);
+    return result;
+}
+
+def ancestor_link(files : Imports, typ : NamedType, id : i32) -> AncestorLink? {
+    module = class_source(files, typ);
+    decl = module.class_declaration(typ.name());
+    if decl is Nil { err.raise("Missing class '${typ.symbol()}'."); }
+    return decl.ancestry(module).get(id);
+}
+
+def matches_parent(view : ClassScope, target : NamedType, facts : TypeBounds?) -> bool {
+    if not available(view, facts) { return false; }
+    if target is not AppliedType { return true; }
+    source = view.typ();
+    return source is AppliedType and conforms_arguments(view.module().modules(), source, target);
+}
+
+def conforms_arguments(imports : Imports, typ : AppliedType, target : AppliedType) -> bool {
+    module = class_source(imports, typ);
+    cls = module.class_node(typ.name());
+    if cls is Nil { err.raise("Missing class '${typ.name()}'."); }
+    node = module.tree(cls.children().[2], "type_parameters").children().[1];
+    pos = typ.arguments().size();
+    if pos != target.arguments().size() { return false; }
+    while node is Tree {
+        pos = pos - 1;
+        parts = node.children();
+        a = typ.arguments().[pos];
+        b = target.arguments().[pos];
+        if not matches_variance(imports, parts.[-2], a, b) { return false; }
+        if node.label() == "type_parameter" { return pos == 0; }
+        node = module.tree(node, "more_type_parameters").children().[0];
+    }
+    return false;
+}
+
+def matches_variance(imports : Imports, sign : Syntax, a : ValueType, b : ValueType) -> bool {
+    if a == b { return true; }
+    if sign is not Tree { return false; }
+    if sign.label() == "contravariant" { return satisfies(imports, b, a); }
+    if sign.label() == "covariant" { return satisfies(imports, a, b); }
+    return false;
+}
+
+def accepts_value(imports : Imports, actual : ValueType, formal : ValueType) -> bool {
+    if formal is AnyType { return not actual.is_void(); }
+    if actual == formal { return true; }
+    if actual is TypeParameter and satisfies(imports, actual, formal) { return true; }
+    if actual is NullableType {
+        if formal is not NullableType { return false; }
+        return accepts_value(imports, actual.element(), formal.element());
+    }
+    if actual is UnionType {
+        return accepts_value(imports, actual.left(), formal)
+            and accepts_value(imports, actual.right(), formal);
+    }
+    if formal is NullableType {
+        if actual is NilType { return true; }
+        return accepts_value(imports, actual, formal.element());
+    }
+    if formal is UnionType {
+        return accepts_value(imports, actual, formal.left())
+            or accepts_value(imports, actual, formal.right());
+    }
+    return satisfies(imports, actual, formal);
+}

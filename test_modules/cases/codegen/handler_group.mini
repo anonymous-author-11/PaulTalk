@@ -1,0 +1,1 @@
+begin print(42) with first 1, second 2, third 3;

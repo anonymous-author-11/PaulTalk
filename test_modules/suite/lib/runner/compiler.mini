@@ -1,0 +1,122 @@
+import capture, selection, host, system, digest.sha256;
+
+def python() -> Command {
+    executable = Environment.get("PTALK_TEST_PYTHON");
+    if executable is String { return Command{executable}; }
+    return Command{"python"};
+}
+
+def tool(name : String) -> String {
+    home = Environment.get("PTALK_HOME");
+    if home is Nil { home = "."; }
+    tools = Path{home} / "executables";
+    path = tools / "${name}.exe";
+    if FileSystem.exists(path) { return path.to_string(); }
+    return (tools / name).to_string();
+}
+
+def copy_files(files : Glob, target : Path) {
+    for file in files {
+        path = file.path();
+        FileSystem.write(target / path.basename(), FileSystem.read_text(path));
+    }
+}
+
+class Compiler {
+    @executable : String
+    @cache : String
+    @backend : String
+    @timeout : i64
+    @compile_timeout : i64
+    @runtime : Path
+    @staged : bool
+    @host : bool
+    @fresh : bool
+    getters @fresh, @host, @executable, @cache, @backend, @timeout, @compile_timeout, @runtime
+
+    def init(args : Arguments, root : Path, @host : bool) {
+        @runtime = root / "runtime";
+        @staged = args.has("stage-checks");
+        @fresh = args.has("fresh-codegen");
+        @executable = Self.select(args);
+        @cache = args.["build-dir"];
+        @backend = args.["backend"];
+        @timeout = args.["timeout"] into i64;
+        @compile_timeout = args.["compile-timeout"] into i64;
+    } ~> all_alias
+
+    def Self.select(args : Arguments) -> String {
+        installed = tool("paultalk");
+        if args.has("installed") { return installed; }
+        return args.get_or("compiler", setting("PTALK_TEST_COMPILER", installed));
+    }
+
+    def use(path : Path) { @executable = path.to_string(); }
+
+    def command() -> Command {
+        cmd = Command{@executable};
+        if @staged {
+            cmd.env("COMPILER_SRC", (FileSystem.current_dir() / "compiler").to_string());
+            cmd.env("PTALK_PATH", "COMPILER_SRC");
+        }
+        return cmd;
+    }
+
+    def frontend(source : Path, output : Path) -> Command {
+        command = self.command();
+        command.arg("--emit-mlir").arg(source).arg(output).arg(host_system()).arg("lib");
+        return command;
+    }
+    def batch(manifest : Path) -> Command {
+        return self.configure(self.command().arg("batch").arg(manifest), true);
+    }
+    def check(entry : Path, output : Path, extra : String?) -> Command {
+        if not @host {
+            cmd = self.frontend(entry, output);
+            if extra is String { cmd.arg(entry.dirname() / extra); }
+            return cmd;
+        }
+        cmd = self.build(entry, output.with_extension("exe"), true).arg("--check");
+        if extra is String {
+            cmd.env("PTALK_PATH", "EXTRA_SOURCE");
+            cmd.env("EXTRA_SOURCE", (entry.dirname() / extra).to_string());
+        }
+        return cmd;
+    }
+    def build(entry : Path, output : Path, debug : bool) -> Command {
+        if not @host { return self.compile(entry, output, debug); }
+        command = python().arg("ptalk_compile.py").arg(entry).arg("--no-timings");
+        command.arg("--save-temps").arg(output.dirname() / "ir");
+        return self.configure(command, debug).arg("-o").arg(output);
+    }
+    def compile(entry : Path, output : Path, debug : bool) -> Command {
+        command = self.command().arg("compile").arg(entry);
+        self.configure(command, debug);
+        return command.arg("-o").arg(output);
+    }
+    def configure(command : Command, debug : bool) -> Command {
+        command.arg("--build-dir").arg(@cache).arg("--backend").arg(@backend);
+        if debug { command.arg("--debug"); }
+        return command;
+    }
+}
+
+// The compiler includes source paths in the module identity. Publish each
+// generated input at a stable path, shared only for identical contents.
+def generated_source(cache : String, name : String, text : String) -> Path {
+    key = Hex.encode(SHA256.digest(text));
+    file = Path{cache} / "test_sources" / key / name;
+    if not FileSystem.exists(file) { publish_source(file, text); }
+    if FileSystem.read_text(file) != text { err.raise("Stale generated input: ${file}"); }
+    return file;
+}
+
+def publish_source(file : Path, text : String) {
+    folder = file.dirname();
+    FileSystem.create_dirs(folder);
+    taking temp = TempDir{folder} {
+        entry = temp.path() / "source";
+        FileSystem.write(entry, text);
+        FileSystem.publish_if_absent(entry, file);
+    }
+}

@@ -1,0 +1,16 @@
+import exhibits.primesieve;
+
+limit = 10_000_000;
+
+sieves = SwissMap[String, PrimeSieve].new(string_hasher, string_eq);
+sieves.insert("Naive Sieve", NaiveSieveWithCollection{limit});
+sieves.insert("Regular Sieve", SimplePrimeSieve{limit});
+sieves.insert("Optimized Sieve", CacheOptimizedSieve{limit});
+sieves.insert("Bitpacked Sieve", CacheOptimizedBitpackedSieve{limit});
+
+for (name, sieve) in sieves {
+    IO.print(name);
+    sieve.generate_primes();
+    prime_count = sieve.count_primes();
+    IO.print(prime_count);
+}

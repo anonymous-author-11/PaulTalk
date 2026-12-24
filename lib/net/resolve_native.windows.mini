@@ -1,0 +1,103 @@
+import io.event_state.{native_alloc, native_free, native_words};
+import unicode.wide.wide_c_string, io.error;
+
+no_export resolution_startup, GetAddrInfoExW, GetAddrInfoExCancel;
+no_export GetAddrInfoExOverlappedResult, FreeAddrInfoExW, CreateEventW, CloseHandle;
+no_export WaitForSingleObject, GetLastError, lstrcpyW, memcpy;
+no_export atomic_load32;
+
+extern def resolution_startup() -> i32
+extern def CreateEventW(security : i64, manual : i32, signalled : i32, name : Buffer[u8]) -> i64
+extern def CloseHandle(handle : i64) -> i32
+extern def GetLastError() -> i32
+extern def WaitForSingleObject(handle : i64, timeout : i32) -> i32
+extern def lstrcpyW(target : i64, source : Buffer[u8]) -> i64 ~> no_alias
+extern def GetAddrInfoExW(
+    name : i64, service : i64, namespace : u32, provider : i64, hints : Buffer[i64],
+    result : Buffer[i64], timeout : i64, overlap : Buffer[i64], callback : i64, handle : Buffer[i64]
+) -> i32
+extern def GetAddrInfoExCancel(handle : Buffer[i64]) -> i32
+extern def GetAddrInfoExOverlappedResult(overlap : Buffer[i64]) -> i32
+extern def FreeAddrInfoExW(result : i64)
+extern def memcpy(target : Buffer[u16], source : i64, size : i64) -> Buffer[u16]
+    ~> { ret == target }
+extern def atomic_load32(address : i64) -> i64
+
+// Shared header: wait handle, result list, error, done.
+// OVERLAPPED at byte 32, cancellation handle at 64, hints at 80, strings at 160.
+def resolution_open(host : String, port : i32) -> i64 {
+    code = resolution_startup();
+    if code != 0 { err.raise(IOError{"initialize resolver", code}); }
+    name = wide_c_string(host);
+    service_text = "${port}";
+    service = wide_c_string(service_text);
+    name_size = host.byte_length() * 2 + 2;
+    service_size = service_text.byte_length() * 2 + 2;
+    address = native_alloc(160 + name_size as i64 + service_size as i64);
+    if address == 0 { err.raise("Could not allocate resolver storage." into IOError); }
+    state = native_words(address);
+    event = CreateEventW(0, 1, 0, nil);
+    if event == 0 {
+        code = GetLastError();
+        native_free(address);
+        err.raise(IOError{"create resolver event", code});
+    }
+    state.[0] = event;
+    native_words(address + 32).[3] = event;
+    state.[10] = 8;
+    state.[11] = (6 as i64 << 32) bit_or 1;
+    name_address = address + 160;
+    service_address = name_address + name_size as i64;
+    lstrcpyW(name_address, name);
+    lstrcpyW(service_address, service);
+    code = GetAddrInfoExW(name_address, service_address, 12, 0, native_words(address + 80),
+        native_words(address + 8), 0, native_words(address + 32), 0, native_words(address + 64));
+    state.[2] = code as i64;
+    if code != 997 { state.[3] = 1; }
+    if code == 0 or code == 997 { return address; }
+    resolution_close(address);
+    err.raise(IOError{"start host resolution", code});
+}
+
+def resolution_ready(address : i64) -> bool {
+    state = native_words(address);
+    if state.[3] != 0 { return true; }
+    status = WaitForSingleObject(state.[0], 0);
+    if status == 258 { return false; }
+    if status != 0 { err.raise(IOError{"check host resolution", GetLastError()}); }
+    state.[2] = GetAddrInfoExOverlappedResult(native_words(address + 32)) as i64;
+    state.[3] = 1;
+    return true;
+}
+
+def resolution_wait(address : i64) {
+    if resolution_ready(address) { return; }
+    state = native_words(address);
+    if WaitForSingleObject(state.[0], -1) != 0 {
+        err.raise(IOError{"wait for host resolution", GetLastError()});
+    }
+    resolution_ready(address);
+}
+
+def resolution_close(address : i64) {
+    state = native_words(address);
+    if not resolution_ready(address) {
+        GetAddrInfoExCancel(native_words(address + 64));
+        resolution_wait(address);
+    }
+    if state.[1] != 0 { FreeAddrInfoExW(state.[1]); }
+    CloseHandle(state.[0]);
+    native_free(address);
+}
+
+def resolution_timeout(address : i64) -> i32 { return -1; }
+def resolution_next(entry : i64) -> i64 { return native_words(entry).[8]; }
+
+def resolution_copy(entry : i64, target : Buffer[u16]) -> bool {
+    family = atomic_load32(entry + 4);
+    if family != 2 and family != 23 { return false; }
+    size = 16;
+    if family == 23 { size = 28; }
+    memcpy(target, native_words(entry).[4], size as i64);
+    return true;
+}

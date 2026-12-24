@@ -1,0 +1,10 @@
+class Item {
+    $bytes : Region
+}
+
+class Api {
+    $result : Region
+
+    abstract def get() -> Item ~> { ret == $result }
+
+}

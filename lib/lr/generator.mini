@@ -1,0 +1,808 @@
+import parser, examples, packing, catalog, states, ascii;
+
+no_export Reader, Production, Preference, Messages, Builder, Closure, GrammarAnalysis, Transitions;
+no_export quoted, escape_byte, emit_number, read_example, put_message;
+no_export shift_key;
+no_export position_text, token_text;
+no_export needs_escape;
+
+def shift_key(rule : i32, token : i32) -> i64 {
+    return ((rule as i64) << 32) bit_or (token as i64);
+}
+
+class Preference {
+    @rule : TextView
+    @tokens : Indexed[TextView]
+    @line : i32
+    getters @rule, @tokens, @line
+
+    def init(@rule : TextView, @tokens : Indexed[TextView], @line : i32) {}
+
+}
+
+class Production {
+    @label : TextView
+    @left : TextView
+    @right : Indexed[TextView]
+    @line : i32
+    getters @label, @left, @right, @line
+
+    def init(@label : TextView, @left : TextView, @right : Indexed[TextView], @line : i32) {}
+
+}
+
+class Reader {
+    @symbols : Catalog[Text]
+    @rules : Array[Production]
+    @preferences : Array[Preference]
+    @start : Text
+    @terminals : i32
+
+    def Self.new(text : String) -> Self {
+        reader = Self{};
+        reader.read(text);
+        return reader;
+    }
+
+    def init() {
+        @symbols = Catalog{};
+        @rules = [];
+        @preferences = [];
+        @start = "";
+        @terminals = 0;
+    }
+
+    def read(text : String) {
+        @symbols.intern("EOF");
+        for (index, line) in text.lines().enumerate() {
+            clean = line.trim();
+            if clean.byte_length() == 0 { continue; }
+            if clean.slice_bytes(0, 1) == "#" { continue; }
+            words = clean.words() into Array;
+            self.entry(words, index + 1);
+        }
+        if @start.byte_length() == 0 or @terminals == 0 or @rules.is_empty() {
+            err.raise("Expected %start, %token, and grammar rules.");
+        }
+    }
+
+    def entry(words : Indexed[TextView], line : i32) {
+        if words.[0] == "%start" or words.[0] == "%token" {
+            self.header(words, line);
+            return;
+        }
+        if words.[0] != "%shift" {
+            self.production(words, line);
+            return;
+        }
+        if words.size() < 3 { err.raise("Line ${line}: expected %shift LABEL TOKEN... ."); }
+        @preferences.append(Preference{words.[1], words.slice(2, words.size()), line});
+    }
+
+    def rule_index(label : Text, grammar : Grammar) -> i32 {
+        for (index, rule) in grammar.rules().enumerate() {
+            if rule.label() == label { return index; }
+        }
+        err.raise("Unknown production in %shift: ${label}.");
+    } ~> no_alias
+
+    def shifts(grammar : Grammar) -> SwissSet[i64] {
+        result = SwissSet[i64]{};
+        for preference in @preferences {
+            rule = self.rule_index(preference.rule(), grammar);
+            for name in preference.tokens() { result.insert(shift_key(rule, self.terminal(name))); }
+        }
+        return result;
+    } ~> no_alias
+
+    def terminal(name : Text) -> i32 {
+        token = self.resolve(name);
+        if token >= @terminals { err.raise("Expected a terminal in %shift: ${name}."); }
+        return token;
+    } ~> no_alias
+
+    def header(words : Indexed[TextView], line : i32) {
+        if not @rules.is_empty() { err.raise("Line ${line}: declarations precede productions."); }
+        if words.[0] == "%start" {
+            if @start.byte_length() != 0 { err.raise("Line ${line}: duplicate %start."); }
+            if words.size() != 2 { err.raise("Line ${line}: expected %start NAME."); }
+            @start = words.[1];
+            return;
+        }
+        for name in words.slice(1, words.size()) {
+            if @symbols.id(name) is i32 { err.raise("Line ${line}: duplicate token ${name}."); }
+            @symbols.intern(name.to_string());
+        }
+        @terminals = @symbols.size();
+    }
+
+    def production(words : Indexed[TextView], line : i32) {
+        if words.size() < 4 or words.[1] != ":" or words.[3] != "->" {
+            err.raise("Line ${line}: expected LABEL : NONTERMINAL -> SYMBOLS.");
+        }
+        index = @symbols.intern(words.[2].to_string());
+        if index < @terminals {
+            err.raise("Line ${line}: a terminal cannot define a production.");
+        }
+        @rules.append(Production{words.[0], words.[2], words.slice(4, words.size()), line});
+    }
+
+    def resolve(name : Text) -> i32 {
+        index = @symbols.id(name);
+        if index is i32 { return index; }
+        err.raise("Undefined grammar symbol ${name}.");
+    } ~> no_alias
+
+    def right(rule : Production) -> Array[i32] {
+        result = Array[i32]{rule.right().size()};
+        for name in rule.right() {
+            symbol = @symbols.id(name);
+            if symbol is Nil { err.raise("Line ${rule.line()}: undefined symbol ${name}."); }
+            if symbol == 0 { err.raise("EOF is implicit and must not appear in a production."); }
+            result.append(symbol);
+        }
+        return result;
+    } ~> no_alias
+
+    def finish() -> Grammar {
+        start = self.resolve(@start);
+        if start < @terminals { err.raise("The start symbol must be a nonterminal."); }
+        if @symbols.id("$accept") is i32 { err.raise("Reserved grammar symbol."); }
+        augmented = @symbols.intern("$accept");
+        rules = Array[Rule]{@rules.size() + 1};
+        rules.append(Rule{"$start", augmented, [start]});
+        labels = SwissSet[Text]{};
+        labels.insert("$start");
+        for rule in @rules {
+            (label, line) = (rule.label(), rule.line());
+            if not labels.insert(label) { err.raise("Line ${line}: duplicate label ${label}."); }
+            label = rule.label().to_string();
+            rules.append(Rule{label, self.resolve(rule.left()), self.right(rule)});
+        }
+        return Grammar{@symbols, @terminals, rules};
+    }
+}
+
+// One authoring context per grammar position; lookahead differences remain in the rows.
+class Context extends Hashable, Equatable[Self] {
+    @core : State
+    @members : Array[i32]
+    getter @core
+
+    def init(@core : State) { @members = []; }
+    def include(state : i32) { @members.append(state); }
+    def states() -> Indexed[i32] { return @members; } ~> { ret == @members }
+    def hash() -> i32 { return @core.core_hash(); }
+    def ==(other : Context) -> bool { return @core.same_core(other.core()); }
+
+}
+
+class Contexts extends Indexed[Context] {
+    @values : Catalog[Context]
+    @groups : Array[i32]
+    regions { $elems == @values$elems }
+
+    def init(kernels : Indexed[State]) {
+        @values = Catalog{};
+        @groups = Array{kernels.size()};
+        for (state, kernel) in kernels.enumerate() {
+            group = @values.intern(Context{kernel});
+            @values.[group].include(state);
+            @groups.append(group);
+        }
+    } ~> { $elems holds kernels$elems }
+
+    def size() -> i32 { return @values.size(); }
+    def get_unchecked(index : i32) -> Context { return @values.get_unchecked(index); }
+    def group(state : i32) -> i32 { return @groups.[state]; }
+
+}
+
+class Automaton {
+    @parser : Parser
+    @states : Indexed[State]
+    @contexts : Contexts
+    @positions : Positions
+    getters @states, @contexts, @positions
+
+    def Self.new(text : String) -> Automaton {
+        reader = Reader{text};
+        grammar = reader.finish();
+        return Builder{grammar, reader.shifts(grammar)}.build();
+    }
+
+    def init(@parser : Parser, @states : Indexed[State], @contexts : Contexts, layout : Positions) {
+        @positions = layout;
+    } ~> { @positions == layout }
+
+    def size() -> i32 { return @states.size(); }
+    def parser() -> Parser { return @parser; } ~> { ret == @parser }
+
+    def parser(messages : String) -> Parser {
+        values = Messages{self, messages}.values();
+        return Parser{@parser.grammar(), @parser.table(), values};
+    } ~> { ret.grammar == @parser.grammar, ret.table == @parser.table }
+}
+
+class Report {
+    @machine : Automaton
+    @parser : Parser
+    @examples : Examples
+    @prefixes : Array[String]
+    @suffixes : SwissMap[Bitmap, String]
+    regions {
+        @parser.grammar == @machine.parser.grammar,
+        @parser.table == @machine.parser.table
+    }
+    getter @parser
+
+    def init(@machine : Automaton, messages : String) {
+        @parser = @machine.parser(messages);
+        @examples = Examples{@parser};
+        positions = @machine.positions();
+        @prefixes = Array{positions.size()};
+        @suffixes = SwissMap{};
+        for position in 0..positions.size() {
+            @prefixes.append(position_text(@parser.grammar(), positions, position));
+        }
+    }
+
+    def example_count() -> i32 { return @examples.count(); }
+    def context_count() -> i32 { return @machine.contexts().size(); }
+    def size() -> i32 { return @machine.size(); }
+
+    def covered() -> i32 {
+        count = 0;
+        for message in @parser.messages() {
+            if message.byte_length() != 0 { count = count + 1; }
+        }
+        return count;
+    }
+
+    def diagnostics(output : TextWriter) {
+        covered = SwissSet[i32]{};
+        for (i, message) in @parser.messages().enumerate() {
+            if message.byte_length() == 0 { continue; }
+            covered.insert(@machine.contexts().group(i));
+        }
+        for (index, context) in @machine.contexts().enumerate() {
+            self.write_context(index, context, output);
+            self.context_example(context.states(), output);
+        }
+        output.number(self.covered()) << " / ";
+        output.number(self.size()) << " states have custom messages.\n";
+        output.number(covered.size()) << " / ";
+        output.number(self.context_count()) << " contexts have custom messages.\n";
+        output.number(@examples.count()) << " states have verified error examples.\n";
+    } ~> no_alias
+
+    def expected_counts(states : Indexed[i32]) -> Array[i32] {
+        terminals = @parser.grammar().terminals();
+        counts = Array[i32]{terminals};
+        for i in 0..terminals { counts.append(0); }
+        for state in states {
+            for symbol in @parser.expected(state) { counts.[symbol] = counts.[symbol] + 1; }
+        }
+        return counts;
+    } ~> no_alias
+
+    def write_context(index : i32, context : Context, output : TextWriter) {
+        states = context.states();
+        grammar = @parser.grammar();
+        output << "Context ";
+        output.number(index) << "; states: ";
+        output.separated(states, ", ", emit_number);
+        output << "\n";
+        core = context.core();
+        for item in 0..core.size() {
+            self.write_position(core.position(item), output);
+            output << "\n";
+        }
+        common = Array[Text]{grammar.terminals()};
+        varying = Array[Text]{grammar.terminals()};
+        for (token, count) in self.expected_counts(states).enumerate() {
+            if count == states.size() { common.append(grammar.symbols().[token]); }
+            if count > 0 and count < states.size() { varying.append(grammar.symbols().[token]); }
+        }
+        output << "  expected in every state: ";
+        output.separated(common, ", ", quoted);
+        output << "\n  expected in some states: ";
+        output.separated(varying, ", ", quoted);
+        message = @parser.messages().[states.[0]];
+        covered = 0;
+        mixed = false;
+        for state in states {
+            current = @parser.messages().[state];
+            if current.byte_length() != 0 { covered = covered + 1; }
+            if current != message { mixed = true; }
+        }
+        if message.byte_length() == 0 { message = "<uncovered>"; }
+        if mixed { message = "<mixed; see the state listing>"; }
+        output << "\n  message: " << message << "\n\n";
+        output << "  covered states: ";
+        output.number(covered) << " / ";
+        output.number(states.size()) << "\n\n";
+    } ~> no_alias
+
+    def context_example(states : Indexed[i32], output : TextWriter) {
+        selected = -1;
+        length = i32.max();
+        for state in states {
+            sample = @examples.get(state);
+            if sample is Nil { continue; }
+            if sample.size() >= length { continue; }
+            selected = state;
+            length = sample.size();
+        }
+        if selected < 0 {
+            output << "  example: <none found>\n\n";
+            return;
+        }
+        output << "  example in state ";
+        output.number(selected) << ": ";
+        self.write_example(selected, output);
+        output << "\n";
+    } ~> no_alias
+
+    def write_example(state : i32, output : TextWriter) {
+        sample = @examples.get(state);
+        if sample is Nil {
+            output << "<none found>\n";
+            return;
+        }
+        for (i, symbol) in sample.enumerate() {
+            if i > 0 { output << " "; }
+            output << @parser.grammar().symbols().[symbol];
+        }
+        output << "\n";
+    } ~> no_alias
+
+    def describe(output : TextWriter) {
+        for (index, state) in @machine.states().enumerate() {
+            output << "State ";
+            output.number(index) << "\n";
+            self.write_state(state, output);
+            message = @parser.messages().[index];
+            if message.byte_length() != 0 { output << "  error: " << message << "\n"; }
+            output << "  example: ";
+            self.write_example(index, output);
+            output << "\n";
+        }
+    } ~> no_alias
+
+    def write_state(state : State, output : TextWriter) {
+        for item in 0..state.size() { self.write_items(state, item, output); }
+    } ~> no_alias
+
+    def write_items(state : State, item : i32, output : TextWriter) {
+        key = state.look().row(item);
+        text = @suffixes.get(key);
+        if text is Nil {
+            text = token_text(key, @parser.grammar().symbols());
+            @suffixes.put(key, text);
+        }
+        self.write_position(state.position(item), output);
+        output << text;
+    } ~> no_alias
+
+    def write_position(position : i32, output : TextWriter) {
+        output << @prefixes.[position];
+    } ~> no_alias
+
+    def emit(output : TextWriter) { emit(@parser, output); } ~> no_alias
+
+}
+
+def position_text(grammar : Grammar, positions : Positions, position : i32) -> String {
+    text = "";
+    output = TextWriter{text};
+    rule = grammar.rules().[positions.rule(position)];
+    dot = positions.dot(position);
+    output << "  " << rule.label() << ": " << grammar.symbols().[rule.left()] << " ->";
+    right = rule.right();
+    for (i, symbol) in right.enumerate() {
+        if i == dot { output << " ."; }
+        output << " " << grammar.symbols().[symbol];
+    }
+    if dot == right.size() { output << " ."; }
+    return text;
+} ~> no_alias
+
+def token_text(bits : Bitmap, symbols : Indexed[Text]) -> String {
+    text = "";
+    output = TextWriter{text};
+    output << " [";
+    first = true;
+    for token in bits.set_indices() {
+        if not first { output << ", "; }
+        first = false;
+        output << symbols.[token];
+    }
+    output << "]\n";
+    return text;
+} ~> no_alias
+
+def emit(parser : Parser, output : TextWriter) {
+    output << "import lr.parser;\n\ndef make_parser() -> Parser {\n";
+    output << "    return Parser.from_data(";
+    quoted(parser.encode(), output);
+    output << ");\n}\n";
+} ~> no_alias
+
+class GrammarAnalysis {
+    @positions : Positions
+    @terminals : i32
+    @suffix_first : Lookaheads
+    @suffix_empty : Buffer[bool]
+    @productions : Array[Array[i32]]
+    getter @positions
+
+    def Self.new(grammar : Grammar) -> Self {
+        analysis = Self{grammar};
+        analysis.prepare(grammar);
+        return analysis;
+    } ~> no_alias
+
+    def init(grammar : Grammar) {
+        @positions = Positions{grammar};
+        @terminals = grammar.terminals();
+        symbols = grammar.symbols().size();
+        width = (@terminals + 63) / 64;
+        @suffix_first = Lookaheads{@positions.size(), width};
+        @suffix_empty = Buffer{@positions.size()};
+        @productions = Array{symbols};
+        for i in 0..symbols { @productions.append([] of i32); }
+        for (index, rule) in grammar.rules().enumerate() {
+            @productions.[rule.left()].append(@positions.start(index));
+        }
+    }
+
+    def prepare(grammar : Grammar) {
+        symbols = grammar.symbols().size();
+        nullable = Buffer[bool]{symbols};
+        first = Lookaheads{symbols, @suffix_first.width()};
+        for i in 0..symbols {
+            nullable.[i] = false;
+            if i < @terminals { first.insert(i, i); }
+        }
+        rules = grammar.rules();
+        changed = true;
+        while changed {
+            changed = false;
+            for rule in rules { changed = self.first_rule(rule, first, nullable) or changed; }
+        }
+        for position in 0..@positions.size() {
+            rule = rules.[@positions.rule(position)];
+            self.suffix(rule, position, first, nullable);
+        }
+    } ~> no_alias
+
+    def first_rule(rule : Rule, first : Lookaheads, nullable : Buffer[bool]) -> bool {
+        left = rule.left();
+        changed = false;
+        for symbol in rule.right() {
+            changed = first.merge(left, first, symbol) or changed;
+            if not nullable.[symbol] { return changed; }
+        }
+        changed = not nullable.[left] or changed;
+        nullable.[left] = true;
+        return changed;
+    } ~> no_alias
+
+    def suffix(rule : Rule, position : i32, first : Lookaheads, nullable : Buffer[bool]) {
+        @suffix_empty.[position] = true;
+        right = rule.right();
+        for i in (@positions.dot(position) + 1)..right.size() {
+            symbol = right.[i];
+            @suffix_first.merge(position, first, symbol);
+            if nullable.[symbol] { continue; }
+            @suffix_empty.[position] = false;
+            break;
+        }
+    } ~> no_alias
+
+    def expand(position : i32, closure : Closure, scratch : Lookaheads) {
+        symbol = @positions.next(position);
+        if symbol < @terminals { return; }
+        scratch.copy(0, @suffix_first, position);
+        if @suffix_empty.[position] { scratch.merge(0, closure.look(), position); }
+        for start in @productions.[symbol] { closure.add(start, scratch, 0); }
+    } ~> no_alias
+}
+
+// Group a state's items by the symbol after the dot. Reuse the lists for the next state.
+class Transitions {
+    @symbols : i32
+    @heads : Buffer[i32]
+    @counts : Buffer[i32]
+    @links : Buffer[i32]
+
+    def init(@symbols : i32, positions : i32) {
+        @heads = Buffer{@symbols};
+        @counts = Buffer{@symbols};
+        @links = Buffer{positions};
+    }
+
+    def has(symbol : i32) -> bool { return @counts.[symbol] != 0; }
+
+    def kernel(state : State, symbol : i32) -> State {
+        result = State{@counts.[symbol], state.look().width()};
+        item = @heads.[symbol];
+        index = 0;
+        while item >= 0 {
+            result.put(index, state.position(item) + 1, state.look(), item);
+            item = @links.[item];
+            index = index + 1;
+        }
+        return result;
+    } ~> no_alias
+
+    def group(state : State, positions : Positions) {
+        for symbol in 0..@symbols {
+            @heads.[symbol] = -1;
+            @counts.[symbol] = 0;
+        }
+        item = state.size();
+        while item > 0 {
+            item = item - 1;
+            symbol = positions.next(state.position(item));
+            if symbol < 0 { continue; }
+            @links.[item] = @heads.[symbol];
+            @heads.[symbol] = item;
+            @counts.[symbol] = @counts.[symbol] + 1;
+        }
+    } ~> no_alias
+}
+
+class Builder {
+    @grammar : Grammar
+    @shifts : SwissSet[i64]
+    @analysis : GrammarAnalysis
+    @closure : Closure
+    @scratch : Lookaheads
+    @transitions : Transitions
+    @kernels : Catalog[State]
+    @states : Array[State]
+    @table : TableBuilder
+
+    def init(@grammar : Grammar, @shifts : SwissSet[i64]) {
+        @analysis = GrammarAnalysis{@grammar};
+        positions = @analysis.positions().size();
+        symbols = @grammar.symbols().size();
+        width = (@grammar.terminals() + 63) / 64;
+        @closure = Closure{positions, width};
+        @scratch = Lookaheads{1, width};
+        @transitions = Transitions{symbols, positions};
+        @kernels = Catalog{};
+        @states = [];
+        @table = TableBuilder{symbols};
+    }
+
+    def build() -> Automaton {
+        @scratch.insert(0, 0);
+        initial = State{1, @scratch.width()};
+        initial.put(0, 0, @scratch, 0);
+        self.intern(initial);
+        index = 0;
+        while index < @states.size() {
+            self.fill(index);
+            index = index + 1;
+        }
+        contexts = Contexts{@kernels};
+        messages = Array[Text]{@states.size()};
+        for i in 0..@states.size() { messages.append(""); }
+        table = @table.finish();
+        parser = Parser{@grammar, table, messages};
+        return Automaton{parser, @states, contexts, @analysis.positions()};
+    }
+
+    def close(seed : State) -> State {
+        for i in 0..seed.size() { @closure.add(seed.position(i), seed.look(), i); }
+        index = 0;
+        while index < @closure.pending().size() {
+            @analysis.expand(@closure.take(index), @closure, @scratch);
+            index = index + 1;
+        }
+        return @closure.finish();
+    } ~> no_alias
+
+    def intern(kernel : State) -> i32 {
+        index = @kernels.intern(kernel);
+        if index < @states.size() { return index; }
+        @states.append(self.close(kernel));
+        return index;
+    } ~> { @kernels$elems holds kernel }
+
+    def fill(index : i32) {
+        state = @states.[index];
+        @transitions.group(state, @analysis.positions());
+        for symbol in 0..@grammar.symbols().size() {
+            if not @transitions.has(symbol) { continue; }
+            kernel = @transitions.kernel(state, symbol);
+            self.action(index, symbol, Action.shift(self.intern(kernel)));
+        }
+        for item in 0..state.size() { self.reduce(index, state, item); }
+        @table.finish_row();
+    }
+
+    def reduce(index : i32, state : State, item : i32) {
+        position = state.position(item);
+        positions = @analysis.positions();
+        if positions.next(position) >= 0 { return; }
+        rule = positions.rule(position);
+        action = Action.reduce(rule);
+        if rule == 0 { action = Action.accept(); }
+        column = 0;
+        bits = state.look().word(item, column);
+        while column < state.look().width() {
+            if bits == 0 { column = column + 1; }
+            if column == state.look().width() { break; }
+            if bits == 0 { bits = state.look().word(item, column); }
+            if bits == 0 { continue; }
+            self.action(index, column * 64 + (cttz(bits) as i32), action);
+            bits = bits bit_and (bits - 1);
+        }
+    } ~> no_alias
+
+    def action(state : i32, symbol : i32, action : i32) {
+        old = @table.get(symbol);
+        if old != 0 and old != action {
+            preferred = self.preferred_shift(symbol, old, action);
+            if preferred != 0 { @table.put(symbol, preferred); }
+            if preferred != 0 { return; }
+            name = @grammar.symbols().[symbol];
+            choices = "${self.action_name(old)} versus ${self.action_name(action)}";
+            err.raise("LR(1) conflict in state ${state} on ${name}: ${choices}.");
+        }
+        @table.put(symbol, action);
+    }
+
+    def preferred_shift(token : i32, old : i32, action : i32) -> i32 {
+        shift = old;
+        reduce = action;
+        if old < 0 { shift = action; }
+        if old < 0 { reduce = old; }
+        if shift <= 0 or shift == Action.accept() or reduce >= 0 { return 0; }
+        if @shifts.contains(shift_key(Action.rule(reduce), token)) { return shift; }
+        return 0;
+    }
+
+    def action_name(action : i32) -> String {
+        if action == Action.accept() { return "accept"; }
+        if action > 0 { return "shift to state ${Action.target(action)}"; }
+        return "reduce ${@grammar.rules().[Action.rule(action)].label()}";
+    } ~> no_alias
+
+}
+
+
+// PaulTalk source literals, not a general-purpose text escaping convention.
+def quoted(text : Text, output : TextWriter) {
+    output << "\"";
+    start = 0;
+    end = text.byte_length();
+    for position in 0..end {
+        byte = text.byte_at(position);
+        marker = byte == ('$' as u8) and position + 1 < end
+            and text.byte_at(position + 1) == ('{' as u8);
+        if marker or needs_escape(byte) {
+            if start < position { output << text.slice_bytes(start, position); }
+            escape_byte(byte, output);
+            start = position + 1;
+        }
+    }
+    if start == 0 { output << text; }
+    if start > 0 and start < end { output << text.slice_bytes(start, end); }
+    output << "\"";
+} ~> no_alias
+
+def needs_escape(byte : u8) -> bool {
+    return byte == ('\"' as u8) or byte == ('\\' as u8) or byte < 32;
+}
+
+def escape_byte(byte : u8, output : TextWriter) {
+    if byte == ('\"' as u8) { output << "\\\""; }
+    if byte == ('\\' as u8) { output << "\\\\"; }
+    if byte == ('$' as u8) { output << "\\$"; }
+    if byte >= 32 { return; }
+    output << "\\u00";
+    output << Character{ASCII.hex_digit(byte >> 4, false) as i32};
+    output << Character{ASCII.hex_digit(byte, false) as i32};
+}
+
+def read_example(text : Text, grammar : Grammar) -> Array[i32] {
+    example = [] of i32;
+    for name in text.words() {
+        symbol = grammar.symbol(name);
+        if symbol >= grammar.terminals() { err.raise("Expected a terminal in the example."); }
+        example.append(symbol);
+    }
+    return example;
+} ~> no_alias
+
+class Messages {
+    @parser : Parser
+    @messages : Array[Text]
+    @defaults : Array[Text]
+    @machine : Automaton
+    @state : i32
+    @message : String
+    @shared : bool
+    regions {
+        @messages$elems == @defaults$elems,
+        @messages$elems holds @message,
+        @parser == @machine.parser
+    }
+
+    def Self.new(machine : Automaton, text : String) -> Self {
+        reader = Self{machine};
+        reader.read(text);
+        return reader;
+    } ~> { ret.machine == machine }
+
+    def init(@machine : Automaton) {
+        @parser = @machine.parser();
+        @messages = Array{@parser.size()};
+        for i in 0..@parser.size() { @messages.append(""); }
+        @defaults = Array{@machine.contexts().size()};
+        for i in 0..@machine.contexts().size() { @defaults.append(""); }
+        @state = -1;
+        @message = "";
+        @shared = false;
+    }
+
+    def read(text : String) {
+        for line in text.lines() { self.line(line); }
+        self.finish();
+        for index in 0..@messages.size() {
+            if @messages.[index].byte_length() != 0 { continue; }
+            @messages.[index] = @defaults.[@machine.contexts().group(index)];
+        }
+    } ~> no_alias
+
+    def line(text : Text) {
+        if text.trim().byte_length() == 0 {
+            self.finish();
+            return;
+        }
+        if @state < 0 {
+            header = text.trim();
+            @shared = header.byte_length() >= 9 and header.slice_bytes(0, 9) == "%context ";
+            if @shared { header = header.slice_bytes_from(9); }
+            @state = self.error_state(read_example(header, @parser.grammar()));
+            return;
+        }
+        output = TextWriter{@message};
+        if not @message.is_empty() { output << '\n'; }
+        output << text;
+    } ~> no_alias
+
+    def finish() {
+        if @state < 0 { return; }
+        clean = @message.trim();
+        if clean.byte_length() == 0 { err.raise("Expected an example followed by its message."); }
+        if @shared { put_message(@defaults, @machine.contexts().group(@state), clean); }
+        else { put_message(@messages, @state, clean); }
+        @state = -1;
+        @message = "";
+    }
+
+    def values() -> Indexed[Text] { return @messages; } ~> { ret == @messages }
+
+    def error_state(example : Indexed[i32]) -> i32 {
+        failure = rejection(@parser, example);
+        if failure is Nil { err.raise("Error example does not fail on its final token."); }
+        if failure.index() != example.size() - 1 {
+            err.raise("Error example fails before its final token.");
+        }
+        return failure.state();
+    } ~> no_alias
+
+}
+
+def put_message(target : Array[Text], index : i32, message : Text) {
+    if target.[index].byte_length() != 0 { err.raise("Duplicate diagnostic: ${index}."); }
+    target.[index] = message;
+} ~> { target$elems holds message }
+
+def emit_number(value : i32, output : TextWriter) { output.number(value); }

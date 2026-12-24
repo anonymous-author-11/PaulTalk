@@ -1,0 +1,74 @@
+frontend	test_bad_compaction	reject	invalid/test_bad_compaction.mini	"Expected a local variable"
+frontend	test_bad_compaction	reject	invalid/test_bad_compaction_2.mini	"requires a local object or buffer"
+frontend	test_bad_compaction	reject	invalid/test_bad_compaction_3.mini	"The target must come from a local allocation"	"local allocation"
+frontend	test_bad_compaction	reject	invalid/test_bad_compaction_4.mini	"A reference can escape this routine"	"can escape"
+frontend	test_bad_compaction	reject	invalid/test_bad_compaction_5.mini	"A reference can escape this routine"	"can escape"
+frontend	test_bad_compaction	reject	invalid/test_bad_compaction_6.mini	"An active loop may still refer to it"	"Another allocation"
+frontend	test_element_return	reject	invalid/test_element_return.mini	"Unproven generic result"	"ret holds"
+frontend	test_empty_contract	parse	invalid/test_empty_contract.mini	"Empty region contract; write '~> no_alias'"
+frontend	test_empty_contract	parse	invalid/test_empty_contract_2.mini	"Empty region contract; write '~> no_alias'"
+frontend	test_empty_contract	parse	invalid/test_empty_contract_3.mini	"Empty region contract; write '~> no_alias'"
+frontend	test_factory_borrow	reject	invalid/test_factory_borrow.mini	"Cannot verify the storage"	"Missing relationship"
+frontend	test_field_retention	reject	invalid/test_field_retention.mini	"The field may retain an argument of 'keep'"	"item and self.item identical"
+frontend	test_fn_contract	reject	invalid/test_fn_contract.mini	"Returning 'value' would return the input itself"	"not subtype of declared parameter type"
+frontend	test_fn_contract	reject	invalid/test_fn_contract_2.mini	"Returning 'value' would return the input itself"	"not subtype of declared parameter type"
+frontend	test_fn_contract	reject	invalid/test_fn_contract_3.mini	"Expected (Box) -> Box ~> no_alias"	"not subtype of declared parameter type"
+frontend	test_forward_regions	reject	invalid/test_forward_regions.mini	"requires 'ret' and '@target' to share a region"	"Missing relationship"
+frontend	test_forward_regions	reject	invalid/test_forward_regions_2.mini	"'Batch.append' allows '@items.$elems' to retain 'x'"	"Missing relationship"
+frontend	test_join_contract	reject	invalid/test_join_contract.mini	"'NestedLoop.join' allows 'cont' to retain"	"region cont holds"
+frontend	test_join_contract	reject	invalid/test_join_contract_2.mini	"'NestedLoop.join' allows 'cont' to retain"	"region cont holds"
+frontend	test_join_contract	reject	invalid/test_join_contract_3.mini	"'NestedLoop.join' allows 'cont' to retain"	"region cont holds"
+frontend	test_method_all_alias	reject	invalid/test_method_all_alias.mini	"makes regions box and box.item identical"
+frontend	test_method_all_alias	reject	invalid/test_method_all_alias_2.mini	"makes regions box and box.item identical"
+frontend	test_method_all_alias	reject	invalid/test_method_all_alias_3.mini	"makes regions box and box.item identical"
+frontend	test_method_all_alias	reject	invalid/test_method_all_alias_4.mini	"'Child.inspect' must satisfy the inherited no_alias"	"Override check"
+frontend	test_method_all_alias	reject	invalid/test_method_all_alias_5.mini	"makes regions box and box.$item identical"
+frontend	test_missing_class_region	reject	invalid/test_missing_class_region.mini	"Referenced region value does not exist in class Bad. Did you mean @value?"
+frontend	test_path_storage	reject	invalid/test_path_storage.mini	"StringBytes has no method 'source'"	"StringBytes.source"
+frontend	test_path_storage	reject	invalid/test_path_storage_2.mini	"Path has no method 'fast_join'"	"Path.fast_join"
+frontend	test_region_alloc	reject	invalid/test_region_alloc.mini	"Cannot allocate the result. self.box may be nil"	"self.box may be nil"
+frontend	test_region_alloc	reject	invalid/test_region_alloc_2.mini	"Cannot allocate the result. self.box may be nil"	"self.box may be nil"
+frontend	test_region_decl_requires_region_type	reject	invalid/test_region_decl_requires_region_type.mini	"region field must have type Region"	"Region variable $x must have type Region"
+frontend	test_region_input_store	reject	invalid/test_region_input_store.mini	"'values' retain 'result'"	"Missing relationship"
+frontend	test_scoped_alias_required	reject	invalid/test_scoped_alias_required.mini	"'touched' and 'touched.$value' to share a region"	"makes regions touched and touched.value identical"
+frontend	test_view_contract	reject	invalid/test_view_contract.mini	"'@saved' retain 'value'"	"With reference-free"
+frontend	test_view_contract	reject	invalid/test_view_contract_2.mini	"Incompatible override: 'self' can retain 'value'"	"Override check"
+frontend	test_view_contract	reject	invalid/test_view_contract_3.mini	"Expected one region type"	"one view type"
+frontend	test_view_contract	reject	invalid/test_view_contract_4.mini	"'$elems' to retain 'source'"	"Missing relationship"
+frontend	test_wait_contract	reject	invalid/test_wait_contract.mini	"'Notifier.await' allows 'sched' to retain 'self'"	"cont holds self.condition"
+regression	test_copied_element	both	test_copied_element.mini	"one\ntwo\nthree"
+regression	test_factory_argument	both	test_factory_argument.mini	"first\nfirst\nsecond"
+regression	test_factory_copy	both	test_factory_copy.mini	"first\nsecond\nlast"
+regression	test_field_argument	both	test_field_argument.mini	"saved"
+regression	test_field_copy	both	test_field_copy.mini	"fresh\n5"
+regression	test_field_replacement	both	test_field_replacement.mini	"hello"
+regression	test_field_views	both	test_field_views.mini	"64\n64\n65\n66\n70\n71\n71\n99\nfirst\nsecond\n11\n12"
+regression	test_fn_regions	both	test_fn_regions.mini	"42\n43\n17"
+regression	test_fresh_contents	both	test_fresh_contents.mini	"a\nb\nc\nb\nc\nd"
+regression	test_fresh_return	both	fresh_return.mini	"true\nfound\nmissing"
+regression	test_hidden_result	both	test_hidden_result.mini	"abc"
+regression	test_init_equality	both	test_init_equality.mini	"42"
+regression	test_join_inputs	both	test_join_inputs.mini	"42"
+regression	test_local_result	both	test_local_result.mini	"before after"
+regression	test_nested_factory	both	test_nested_factory.mini	"Ada Lovelace"
+regression	test_nested_local	both	test_nested_local.mini	"example"
+regression	test_region_dollar_syntax	both	test_region_dollar_syntax.mini	"ok"
+regression	test_region_reuse	both	region_reuse.mini	"42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n42\n"
+regression	test_region_views	both	region_views.mini	"bytesbytes\nkept\nreference\n42"
+regression	test_scoped_all_alias	both	test_scoped_all_alias.mini	"ok"
+frontend	test_separate_copies	reject	invalid/test_separate_copies.mini	"Cannot prove the temporary value lives as long as '@names.$elems'"	native
+frontend	test_field_alias	reject	invalid/test_field_alias.mini	"Missing retention contract"	native
+frontend	test_unchecked_return	reject	invalid/test_unchecked_return.mini	"Expected String, got String?"	native
+frontend	test_view_source	reject	invalid/test_view_source.mini	"The view must borrow the declared input"	native
+frontend	test_linked_inputs	reject	invalid/test_linked_inputs.mini	"permits aliasing parameter"	native
+regression	test_earlier_input	both	test_earlier_input.mini	"42\n42"	native
+regression	test_loop_storage	release	test_loop_storage.mini	"one\ntwo\none\ntwo\nthree"	native
+regression	test_override_lifetime	release	test_override_lifetime.mini	"5"	native
+regression	test_derived_result	release	test_derived_result.mini	"17\n42"	native
+regression	test_nested_field	release	test_nested_field.mini	"71\n43"	native
+regression	test_nested_copy	debug	test_nested_copy.mini	"value\n0\nvalue\n1\nvalue\n2\nvalue\n3\nvalue\n4\nvalue\n5\nvalue\n6\nvalue\n7"	native
+regression	test_init_copy	debug	test_init_copy.mini	"abc\ndef"	native
+regression	test_field_versions	debug	test_field_versions.mini	"41\n42\n40"	native
+regression	test_initial_store	debug	initial_store.mini	"17"	native
+regression	test_constructor_buffer	release	constructor_buffer.mini	"41"	native
+regression	test_parsed_return	both	parsed_return.mini	"42\n0"	native

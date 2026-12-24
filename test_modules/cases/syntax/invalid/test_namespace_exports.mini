@@ -1,0 +1,3 @@
+class Box { def init() {} }
+alias Box = i32;
+value : Box = 1;

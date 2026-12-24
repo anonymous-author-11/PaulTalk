@@ -1,0 +1,63 @@
+import builtins;
+
+class Plain {
+
+    def init()
+
+}
+
+// i32 lists Hashable first. Reverse supplies the same two parents in the opposite order.
+class Reverse extends Comparable[Reverse], Hashable {
+
+    def init()
+    def compare(other : Reverse) -> i32 { return 0; }
+    def hash() -> i32 { return 1; }
+
+}
+
+class Choice[T] {
+
+    def init()
+    def id() -> i32 where T <: Comparable[T] { return 11; }
+    def id() -> i32 { return 22; }
+    def id() -> i32 where T <: Hashable { return 44; }
+    def add(x : i32) -> i32 { return x; }
+    def add(x : i32) -> i32 where T <: Hashable { return x + 1; }
+
+}
+
+class Run {
+
+    def Self.read[T](choice : Choice[T]) -> i32 { return choice.id(); }
+
+}
+
+class A {
+
+    def id() -> i32 { return 44; }
+
+}
+
+class B {
+
+    def id() -> i32 { return 22; }
+
+}
+
+class Child[T] extends (A where T <: Hashable), B {
+
+    def init()
+
+}
+
+def read(value : B) -> i32 { return value.id(); }
+
+print(Run.read(Choice[i32]{}));
+print(Run.read(Choice[Reverse]{}));
+print(Run.read(Choice[Plain]{}));
+print(Choice[bool]{}.add(5));
+print(Choice[Plain]{}.add(5));
+print(Child[i32]{}.id());
+print(Child[Plain]{}.id());
+print(read(Child[i32]{}));
+print(read(Child[Plain]{}));

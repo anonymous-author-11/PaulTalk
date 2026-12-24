@@ -1,0 +1,305 @@
+import types.specialization;
+import classes.layout.frame_mapping;
+import frames.results.return_frame;
+import frames.inputs.receiver;
+
+def write_formals(out : IRWriter, names : Array[String], types : Array[String]) {
+    out.separated(names.zip(types), ", ", (arg : Pair[String, String], dest : TextWriter) => {
+        (dest << arg.first() << ": ").write(arg.second());
+    });
+}
+
+alias ClassLayouts = Map[String, Specialization];
+
+class MethodFrames {
+    @types : ModuleTypes
+    @receiver : FrameReceiver
+    @empty : Set[String]
+    @layouts : ClassLayouts
+    @arguments : Map[String, Descriptors]
+    @results : Map[String, OutputMap]
+    @inputs : Map[String, ReceiverInputs]
+    @getters : Map[String, ResultFrame]
+
+    def init(@types : ModuleTypes, @layouts : ClassLayouts, @receiver : FrameReceiver) {
+        @empty = SwissSet{};
+        @arguments = SwissMap{};
+        @results = SwissMap{};
+        @inputs = SwissMap{};
+        @getters = SwissMap{};
+    }
+
+    def bind(symbol : String, arguments : Descriptors) { @arguments.[symbol] = arguments; }
+
+    def remaps(fn : MethodSignature) -> Bool {
+        return not fn.has_receiver() and @arguments.has_key(fn.owner_symbol());
+    }
+    def adapts(fn : MethodSignature) -> Bool {
+        return not fn.is_abstract() and (fn.returns_self() or self.remaps(fn));
+    }
+
+    def result(view : String, fn : Signature, slots : OutputMap) {
+        @results.["${view}:${fn.symbol()}"] = slots;
+    }
+    def adapts(view : String, fn : MethodSignature) -> Bool {
+        key = "${view}:${fn.symbol()}";
+        return self.adapts(fn) or @results.has_key(key) or @getters.has_key(key);
+    }
+    def getter_entry(view : String, fn : Signature, frame : ResultFrame) {
+        @getters.["${view}:${fn.symbol()}"] = frame;
+    }
+    def maps_result(view : String, fn : Signature) -> Bool {
+        return @results.has_key("${view}:${fn.symbol()}");
+    }
+
+    def clear(view : String, fn : Signature) { @empty.insert("${view}:${fn.symbol()}"); }
+
+    def bind_inputs(view : String, fn : Signature, cells : ReceiverInputs) {
+        @inputs.["${view}:${fn.symbol()}"] = cells;
+    }
+    def inputs(view : String, fn : Signature) -> ReceiverInputs? {
+        return @inputs.get("${view}:${fn.symbol()}");
+    }
+
+    def clears(view : String, fn : Signature) -> Bool {
+        return @empty.contains("${view}:${fn.symbol()}");
+    }
+
+    def owner() -> Specialization { return @layouts.[@receiver.owner()]; }
+
+    def spelling(view : String) -> String { return descriptor_name(@layouts.[view].typ()); }
+
+    def input_view(out : IRWriter, fn : MethodSignature, view : String) -> String {
+        parent = self.spelling(view);
+        inputs = self.inputs(view, fn);
+        symbol = fn.symbol();
+        stem = symbol.slice_bytes(0, symbol.byte_length() - 1);
+        adapter = "${stem}_from_${parent}_in_${@receiver.owner()}\"";
+        name = extend_symbol(fn.selector(@receiver.owner()), "_as_${parent}");
+        fat = receiver_type();
+        if fn.params().is_empty() { name = adapter; }
+        else {
+            out << "func.func " << name << "(%r: ${fat}, %args: !ptr) -> !ptr {\n";
+            out << "%target = llvm.mlir.addressof " << adapter << " : !ptr\n";
+            out << "func.return %target : !ptr\n}\n";
+        }
+        args = ["%r", "%u", "%c"];
+        types = [fat, fat, "!ptr"];
+        out << "func.func " << adapter << "(%r: ${fat}, %u: ${fat}, %c: !ptr";
+        for i in 0..fn.params().size() {
+            types.append(fn.argument_abi(i));
+            args.append("%a${i}");
+            out << ", %a${i}: " << types.[-1];
+        }
+        out << ")";
+        result = fn.native_result();
+        if not result.is_void() { out << " -> " << result.ir_type(); }
+        out << " {\n";
+        code = Emitter{out, 0};
+        if inputs is ExpandedInputs { @receiver.bind(code, "%r"); }
+        previous = self.prepare_inputs(code, fn, inputs);
+        if not result.is_void() { out << "%result = "; }
+        out << "func.call " << symbol << "(";
+        out.separated(args, ", ") << ") : (";
+        out.separated(types, ", ") << ") -> ";
+        out << result.ir_type() << "\n";
+        restore_output(code, previous);
+        out << "func.return";
+        if not result.is_void() { out << " %result : " << result.ir_type(); }
+        out << "\n}\n";
+        return name;
+    }
+    def prepare_inputs(code : Emitter, fn : MethodSignature, inputs : ReceiverInputs?) -> i32 {
+        preserves = not scalar_result(fn.result());
+        if inputs is Nil {
+            if preserves { return install_output(code, caller_group(code, 0)); }
+            return forward_continuation(code);
+        }
+        incoming = inputs.groups(code, "%r");
+        if preserves { return install_frame(code, caller_group(code, 0), incoming); }
+        return install_frame(code, null_binding(code), incoming);
+    }
+
+    def frame(view : String, fn : MethodSignature, declared : Signature) -> ReturnFrame {
+        receiver = @layouts.[view];
+        caller = receiver.shape();
+        ret = declared.result();
+        if ret is NamedType and ret is not ReceiverType { caller = receiver.result_shape(ret); }
+        own = self.owner();
+        native = @layouts.[fn.owner_symbol()];
+        target = native.shape();
+        inputs = fn.has_receiver() and target.receiver_inputs();
+        if inputs and not receiver.shape().matches_inputs(target) {
+            err.raise("Self override requires a receiver input adapter.");
+        }
+        return ReturnFrame{self.project(caller, own), self.project(caller, native), @receiver};
+    }
+    def arm(out : IRWriter, fn : MethodSignature, view : String, declared : Signature) -> String {
+        entry = self.result_arm(out, fn, view, declared);
+        if entry is String { return entry; }
+        name = fn.symbol();
+        adapter = self.adapter_name(fn, view);
+        if self.remaps(fn) and not fn.returns_self() {
+            class_entry(out, fn, adapter, name, @arguments.[fn.owner_symbol()]);
+            return adapter;
+        }
+        if self.remaps(fn) {
+            target = "${adapter.slice_bytes(0, adapter.byte_length() - 1)}$context\"";
+            class_entry(out, fn, target, name, @arguments.[fn.owner_symbol()]);
+            name = target;
+        }
+        adapt_self(out, fn, adapter, name, self.frame(view, fn, declared));
+        return adapter;
+    }
+    def selector(out : IRWriter, fn : MethodSignature, via : String, base : Signature) -> String {
+        symbol = fn.selector(@receiver.owner());
+        name = "${symbol.slice_bytes(0, symbol.byte_length() - 1)}_as_${self.spelling(via)}\"";
+        adapter = self.arm(out, fn, via, base);
+        out << "func.func " << name << "(";
+        if fn.has_receiver() { out << "%receiver: " << receiver_type() << ", "; }
+        out << "%args: !ptr) -> !ptr attributes {passthrough = [\"alwaysinline\"]} {\n";
+        out << "%method = llvm.mlir.addressof " << adapter << " : !ptr\n";
+        out << "func.return %method : !ptr\n}\n";
+        return name;
+    }
+    def adapter_name(fn : MethodSignature, view : String) -> String {
+        name = fn.symbol();
+        stem = name.slice_bytes(0, name.byte_length() - 1);
+        return "${stem}_from_${self.spelling(view)}_in_${@receiver.owner()}\"";
+    }
+    def result_arm(out : IRWriter, fn : MethodSignature, via : String, sig : Signature) -> String? {
+        key = "${via}:${fn.symbol()}";
+        slots = @results.get(key);
+        getter = @getters.get(key);
+        if slots is Nil and getter is Nil { return nil; }
+        name = self.adapter_name(fn, via);
+        callee = fn.symbol();
+        if self.remaps(fn) {
+            callee = extend_symbol(name, "_context");
+            class_entry(out, fn, callee, fn.symbol(), @arguments.[fn.owner_symbol()]);
+        }
+        if getter is ResultFrame and getter.from_inputs() and fn.returns_self() {
+            target = extend_symbol(name, "_self");
+            adapt_self(out, fn, target, callee, self.frame(via, fn, sig));
+            callee = target;
+        }
+        fat = receiver_type();
+        out << "func.func " << name << "(";
+        args = [] of String;
+        types = [] of String;
+        if fn.has_receiver() {
+            out << "%v0: " << fat << ", %u: " << fat << ", ";
+            args.extend(["%v0", "%u"]);
+            types.extend([fat, fat]);
+        }
+        out << "%ctx: !ptr";
+        args.append("%ctx");
+        types.append("!ptr");
+        for i in 0..fn.params().size() {
+            abi = fn.argument_abi(i);
+            args.append("%a${i}");
+            types.append(abi);
+            out << ", %a${i}: ${abi}";
+        }
+        result = fn.native_result().ir_type();
+        if getter is ResultFrame and getter.from_inputs() and fn.has_result_entry() {
+            prepared = extend_symbol(name, "_prepare");
+            out << ") -> " << result << " {\n";
+            out << "%prepared = llvm.mlir.addressof " << prepared << " : !ptr\n";
+            out << "%target = func.call " << extend_symbol(fn.symbol(), "$result_entry");
+            out << "(%prepared) : (!ptr) -> !ptr\n";
+            out << "%r = llvm.call %target(";
+            out.separated(args, ", ") << ") : !ptr, (";
+            out.separated(types, ", ") << ") -> " << result;
+            out << "\nfunc.return %r : " << result << "\n}\n";
+            out << "func.func private " << prepared << "(";
+            write_formals(out, args, types);
+        }
+        out << ") -> " << result << " attributes {passthrough = [\"alwaysinline\"]} {\n";
+        code = Emitter{out, 0, 1};
+        inputs = self.inputs(via, fn);
+        symbolic = inputs is ExpandedInputs or (slots is OutputMap and slots.symbolic());
+        if symbolic { @receiver.bind(code, "%v0"); }
+        groups : i32? = nil;
+        if inputs is ReceiverInputs { groups = inputs.groups(code, "%v0"); }
+        prior = 0;
+        if getter is ResultFrame { prior = getter.install(code, 0); }
+        if slots is OutputMap {
+            out << "%out = \"mid.region_output\"() : () -> !ptr\n";
+            out << "%root = \"mid.region_load\"(%out) : (!ptr) -> !ptr\n";
+            group = slots.output(code, "result_cells");
+            incoming = "%in";
+            if groups is i32 { incoming = "%v${groups}"; }
+            else { out << "%in = \"mid.region_inputs\"() : () -> !ptr\n"; }
+            out << "%cont = \"mid.region_continuation\"() : () -> !ptr\n";
+            out << "%old = \"mid.region_install\"(" << group << ", " << incoming << ", %cont) : ";
+            out << "(!ptr, !ptr, !ptr) -> !ptr\n";
+        }
+        out << "%value = func.call " << callee << "(";
+        out.separated(args, ", ") << ") : (";
+        out.separated(types, ", ") << ") -> " << result << "\n";
+        if slots is OutputMap {
+            out << "\"mid.restore_output_region_frame\"(%old) : (!ptr) -> ()\n";
+        }
+        if getter is ResultFrame { restore_output(code, prior); }
+        out << "func.return %value : " << result << "\n}\n";
+        return name;
+    }
+    def project(source : RegionShape, view : Specialization) -> OutputMap? {
+        target = view.shape();
+        if source.matches(target) { return nil; }
+        incoming = source.paths();
+        required = target.paths();
+        if source.fixed() and incoming.size() == 1 { return SlotMap{[0]}; }
+        if not source.fixed() or not target.fixed() {
+            return FrameMapping{@types, source, target}.output(view);
+        }
+        slots = Array[i32]{required.size()};
+        identity = true;
+        for (i, path) in required.enumerate() {
+            slot = incoming.index_of(path);
+            if slot is Nil { slot = 0; }
+            slots.append(slot);
+            identity = identity and slot == i;
+        }
+        if identity { return nil; }
+        return SlotMap{slots};
+    }
+}
+
+// The callee uses its defining class's arguments. Self and method-local
+// parameters still belong to the original call.
+def class_entry(out : IRWriter, fn : Signature, name : String, to : String, params : Descriptors) {
+    types = ["!ptr"];
+    args = ["%new"];
+    out << "func.func " << name << "(%context: !ptr";
+    for i in 0..fn.params().size() {
+        typ = fn.argument_abi(i);
+        types.append(typ);
+        args.append("%a${i}");
+        out << ", %a${i}: " << typ;
+    }
+    result = fn.native_result();
+    out << ")";
+    if not result.is_void() { out << " -> " << result.ir_type(); }
+    out << " {\n";
+    code = ClassEmitter{out, 0};
+    values = Array[i32]{params.size()};
+    for param in params { values.append(param.emit(code)); }
+    out << "%params, %end = \"mid.class_parameters_array\"(";
+    out.separated(values, ", ", emit_operand);
+    out << ") : (";
+    out.pointer_types(values.size());
+    out << ") -> (!ptr, !ptr)\n";
+    part = " : (!ptr) -> !ptr\n";
+    out << "%method = \"mid.context_part\"(%context) {index = 0 : i32}" << part;
+    out << "%self = \"mid.context_part\"(%context) {index = 3 : i32} : (!ptr) -> !ptr\n";
+    out << "%new = \"mid.class_context\"(%method, %params, %end, %self) : ";
+    out << "(!ptr, !ptr, !ptr, !ptr) -> !ptr\n";
+    if not result.is_void() { out << "%result = "; }
+    out << "func.call " << to << "(";
+    out.separated(args, ", ") << ") : (";
+    out.separated(types, ", ") << ") -> " << result.ir_type() << "\nfunc.return";
+    if not result.is_void() { out << " %result : " << result.ir_type(); }
+    out << "\n}\n";
+}

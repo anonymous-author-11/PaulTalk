@@ -1,0 +1,111 @@
+import runtime.readings;
+
+class BorrowTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        scope = Lifetimes{"43"};
+        scope.at(1, 1, 1).at(1, 2, 2).at(2, 2, 2).at(3, 2, 0);
+        self.borrow("scope", scope);
+        nested = Lifetimes{"42", 3};
+        self.borrow("nested", nested.at(1, 1, 1).at(2, 1, 1).at(3, 1, 0));
+        handoff = Lifetimes{"42\n42"};
+        self.borrow("handoff", handoff.at(1, 1, 1).at(2, 1, 1).at(3, 1, 1).at(4, 1, 0));
+        inputs = Lifetimes{"7\n42\n42\n7"};
+        self.borrow("inputs", inputs.at(1, 1, 0).at(2, 2, 0).at(3, 3, 1));
+        self.borrow("copy", Lifetimes{"A\na\nB\nb"}.at(1, 2, 1).at(2, 4, 2));
+        self.borrow("literal", Lifetimes{"65"}.at(1, 1, 1).at(2, 1, 0));
+        self.borrow("escape", Lifetimes{"42"}.at(1, 1, 1).at(2, 1, 0));
+        recent = Lifetimes{"42"};
+        self.borrow("recent", recent.at(2, 2, 1).at(1, 2, 1).at(3, 2, 1).at(4, 2, 0));
+        parent = Lifetimes{"A", 2}.at(1, 1, 1).at(2, 1, 0);
+        @catalog.example("test_coro_parent", "borrowing/borrow_parent", parent);
+        self.cancellation();
+        self.paths();
+        self.borrow("reuse", BorrowReuse{"581"}.at(3, 34, 0));
+    } ~> all_alias
+    def paths() {
+        versions = Lifetimes{"42\n6\n5\n43"}.at(1, 1, 0);
+        for n in [3, 5, 7] { versions.at(2, n, 0).at(3, n + 1, 0); }
+        self.borrow("versions", versions);
+        paths = Lifetimes{"42\n2\n50\n45\n18\n45"};
+        paths.at(1, 2, 1).at(2, 2, 0);
+        paths.at(3, 3, 0).at(4, 4, 0).at(3, 5, 0).at(4, 6, 0).at(5, 6, 0);
+        paths.at(6, 8, 1).at(7, 8, 0).at(8, 10, 1);
+        for n in [12, 13, 15, 16] { paths.at(9, n, 0); }
+        self.borrow("paths", paths.at(10, 18, 1).at(11, 18, 0));
+    } ~> all_alias
+    def cancellation() {
+        jobs = Lifetimes{"J"};
+        for batch in 1..5 { jobs.at(batch, batch, 0); }
+        self.borrow("jobs", jobs);
+        // The cancelling handler still reads its input. The parked task
+        // without a borrower can release its private storage immediately.
+        cancelled = Lifetimes{"42\ntrue"};
+        self.borrow("cancel", cancelled.at(1, 1, 1).at(2, 1, 0).at(3, 2, 1).at(4, 2, 0));
+    } ~> all_alias
+    def borrow(name : String, check : Lifetimes) {
+        @catalog.example("test_borrow_${name}", "borrowing/borrow_${name}", check);
+    }
+}
+
+class Tracked extends Measured {
+
+    def lifetimes() -> bool { return true; }
+
+}
+
+class Lifetimes extends Tracked {
+    @samples : Array[String]
+    @variants : i32
+
+    def init(@expected : String) {
+        @samples = [];
+        @variants = 1;
+    }
+
+    def init(@expected : String, @variants : i32) { @samples = []; }
+
+    def at(stage : i32, allocated : i32, live : i32) -> Self {
+        @samples.append("LIFETIME ${stage} allocated=${allocated} live=${live} bad=0");
+        return self;
+    }
+    def check(test : Test, project : Project) {
+        project.compile();
+        for i in 0..@variants {
+            readings = self.measure(project, self.variant(project, i));
+            test.equal(self.transcript(readings), @expected);
+            self.inspect(test, readings);
+        }
+    }
+    def variant(project : Project, i : i32) -> Command {
+        command = project.command();
+        if i > 0 { command.arg("${i}"); }
+        return command;
+    } ~> all_alias
+    def transcript(stats : Readings) -> String {
+        samples = [] of TextView;
+        output = [] of TextView;
+        for line in stats.output().lines() {
+            if line.starts_with("LIFETIME ") { samples.append(line); }
+            else { output.append(line); }
+        }
+        actual = "\n".join(samples);
+        expected = "\n".join(@samples);
+        if stats.regions() and actual != expected {
+            err.raise("Expected\n${expected}\nGot\n${actual}");
+        }
+        return "\n".join(output).trim().to_string();
+    } ~> all_alias
+}
+
+class BorrowReuse extends Lifetimes {
+    def inspect(test : Test, stats : Readings) {
+        if not stats.regions() { return; }
+        test.equal(stats.["borrow_records"], 2 as i64);
+        test.equal(stats.["borrow_reuses"], 32 as i64);
+    }
+}

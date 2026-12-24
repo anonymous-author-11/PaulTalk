@@ -1,15 +1,92 @@
-import iteration;
-import path;
-import info;
+import iteration, path, info, array, error, scan, handle, entry;
 
-no_export iteration, path, info;
+no_export iteration, path, info, array, error, scan, handle, entry;
 
-class DirEntries extends Iterable[PathInfo] {
+// Each iterator has its own scan. The listing closes any scans left by early exits.
+class DirResults[T] extends Iterable[T], Resource {
     @path : Path
+    @open : Array[DirScan]
+    @closed : bool
+
+    regions { $elems == @path, @open$elems holds @path }
 
     getter @path
 
-    def init(@path : Path) {}
+    def init(@path : Path) {
+        @open = [];
+        @closed = false;
+    }
 
-    abstract def iterator() -> ClosableIterator[PathInfo]
+    def prepare() {
+        if @closed { err.raise("Directory results have been released." into FSErr); }
+        index = @open.size();
+        while index > 0 {
+            index = index - 1;
+            if @open.[index].closed() { @open.remove_at(index); }
+        }
+    }
+
+    def release() {
+        @closed = true;
+        if @open.is_empty() { return; }
+        taking remaining = self { remaining.drain(); }
+    }
+
+    def drain() {
+        while not @open.is_empty() {
+            scan = @open.pop();
+            if scan is DirScan { scan.close(); }
+        }
+    }
+}
+
+class DirEntries extends DirResults[Entry] {
+
+    abstract def iterator() -> ClosableIterator[Entry] ~> +{ all_alias(ret$nxt.path, @path) }
+
+}
+
+class DirNames extends DirResults[DirItem] {
+    def iterator() -> NameIterator {
+        self.prepare();
+        handle = open_directory(@path);
+        @open.append(handle);
+        return NameIterator{handle};
+    } ~> +{ ret.handle == @open$elems }
+}
+
+class NameIterator extends ClosableIterator[DirItem] {
+    @handle : DirHandle
+    regions { $elems == @handle.path, all_alias(@handle.path) }
+
+    def init(@handle : DirHandle) {}
+
+    def next() -> DirItem? {
+        data = @handle.next_entry();
+        if data is Nil { return nil; }
+        return directory_item(data);
+    }
+
+    def close() { @handle.close(); }
+
+}
+
+class DirListing extends DirEntries {
+    def iterator() -> DirIterator {
+        self.prepare();
+        handle = open_directory(@path);
+        @open.append(handle);
+        return DirIterator{handle};
+    } ~> +{ ret.handle == @open$elems }
+}
+
+class DirIterator extends ClosableIterator[Entry] {
+    @handle : DirHandle
+
+    regions { $elems == @handle.path, $nxt.path == $elems, all_alias(@handle.path) }
+
+    def init(@handle : DirHandle) {}
+    def next() -> Entry? { return @handle.read(); }
+    def close() { @handle.close(); }
+
 }

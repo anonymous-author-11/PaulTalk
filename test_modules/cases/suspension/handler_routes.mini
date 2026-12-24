@@ -1,0 +1,26 @@
+import io;
+
+class Stop {
+    def init() uses () {}
+    def stop() uses () {}
+}
+
+class Step {
+    def init() uses () {}
+    def pause(job : Coro) uses also (halt : Stop) {
+        job.call();
+        IO.print(99);
+        halt.stop();
+    } ~> no_alias
+}
+
+def work() uses also (step : Step, halt : Stop) {
+    step.pause();
+    step.pause();
+    IO.print(43);
+}
+
+begin {
+    begin work() with step Step{};
+} with halt Stop{};
+IO.print(17);

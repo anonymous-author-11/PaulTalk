@@ -1,0 +1,16 @@
+import time, swiss, io;
+
+epoch = Timestamp{0, 0};
+before = Timestamp{-1, 999_999_999};
+after = Timestamp{0, 1};
+times = [after, epoch, before];
+times.sort();
+IO.print(times == [before, epoch, after]);
+seen = times into SwissSet;
+IO.print(seen.contains(Timestamp{0, 1}) and not seen.contains(Timestamp{0, 2}));
+
+letters = ['λ', 'A', 'b'] of Character;
+letters.sort();
+IO.print(letters into String);
+chars = letters into SwissSet;
+IO.print(chars.contains(Character{65}) and chars.contains('λ'));

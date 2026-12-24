@@ -1,0 +1,15 @@
+import string;
+class Label {
+    @text : String
+    getter @text
+
+    def init(text : String) {
+        @text = text;
+        for i in 0..3 {
+            if i == 0 { continue; }
+            if i == 2 { break; }
+            @text = text;
+        }
+    } ~> { @text == text }
+}
+print(Label{"kept"}.text());

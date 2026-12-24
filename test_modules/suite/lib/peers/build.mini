@@ -1,0 +1,86 @@
+import file_system, io, net, environment, program_args, time;
+
+def check_input(expected : String) {
+    received = String.from_bytes(Array[u8]{}.extend(IO.stdin()));
+    if received != expected { err.raise("Wrong child input."); }
+}
+
+def wait_partner(directory : String, index : i32) {
+    root = Path{directory};
+    start = index - index % 2;
+    for i in 0..start {
+        if not FileSystem.exists(root / "done-${i}") { err.raise("Too many concurrent children."); }
+    }
+    partner = root / "start-${start + 1 - index % 2}";
+    deadline = Timer{10000};
+    while not FileSystem.exists(partner) {
+        if deadline.ready() { err.raise("The other child did not start."); }
+        Clock.sleep(10);
+    }
+}
+
+// Behave as the compiler child of the build exhibit. Publish the marker
+// only after checking the arguments and inherited process environment.
+class BuildPeer {
+    @state : Path
+    @source : Path
+    @output : Path
+    @mode : String
+    @index : i32
+    @args : ProgramArgs
+    regions { all_alias(@state, @source, @output, @args) }
+
+    def init(@args : ProgramArgs) {
+        (@state, @mode) = (Path{@args.[1]}, @args.[2]);
+        (@source, @output) = (Path{@args.[4]}, Path{@args.[6]});
+        @index = FileSystem.read(@source) into i32;
+    } ~> all_alias
+    def check() {
+        check_input("");
+        if @args.[3] != "two words" or @args.[5] != "-o" { err.raise("Wrong arguments."); }
+        if @args.[7] != "-MD" or @args.[8] != "-MF" { err.raise("Missing dependency options."); }
+        if @args.size() != 12 or @args.[10] != "-MT" { err.raise("Missing target."); }
+        if not @source.is_absolute() { err.raise("Source must be absolute."); }
+        if FileSystem.current_dir() != @state.dirname() / "child cwd" { err.raise("Wrong cwd."); }
+        locale = Environment.get("LC_ALL");
+        if locale is Nil or locale != "C" { err.raise("Wrong locale."); }
+        flag = Environment.get("BUILD_INHERITED");
+        if flag is Nil or flag != "yes" { err.raise("Lost environment."); }
+    } ~> all_alias
+    def run() -> i32 {
+        self.check();
+        taking live = TcpListener{"127.0.0.1", 0} {
+            marker = "${live.local_port()}\n${@output.dirname()}";
+            FileSystem.write(@state / "start-${@index}", marker);
+            if @mode == "hold" { return self.hold(); }
+            wait_partner(@args.[1], @index);
+            self.channel(IO.stderr(), "ERR", "e");
+            self.channel(IO.stdout(), "OUT", "o");
+            self.publish();
+            if @mode == "fail" and @index == 0 { return 7; }
+            return 0;
+        }
+    } ~> all_alias
+    def hold() -> i32 {
+        IO.stdout() << "ready\n".bytes();
+        Clock.sleep(20000);
+        FileSystem.write(@state / "expired", "Child was never cancelled.");
+        return 9;
+    } ~> all_alias
+    def channel(output : Writer[u8], name : String, fill : String) {
+        output << "${name} ${@index}\n".bytes();
+        output.write(0);
+        output << fill.repeat(65536).bytes();
+        output.write(255);
+        output.write(254);
+        output.write(10);
+    }
+    def publish() {
+        if @mode != "missing" or @index != 0 { FileSystem.write(@output, "object ${@index}"); }
+        name = @source.to_string().replace("\\", "\\\\").replace(" ", "\\ ");
+        name = name.replace("#", "\\#").replace("$", "$$");
+        FileSystem.write(@args.[9], "${@args.[11]}: ${name}\n");
+        FileSystem.write(@output.with_extension("side"), "temporary side output");
+        FileSystem.write(@state / "done-${@index}", "");
+    } ~> all_alias
+}

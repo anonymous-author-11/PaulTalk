@@ -1,0 +1,183 @@
+import checksums.keys, modules, units, slots, graph.Digraph, project.dependencies;
+import name_index;
+
+// The plan depends on the scope. Only the selected modules need different code.
+class BuildKey {
+    @digest : String
+    @scope : String?
+    getters @digest, @scope
+
+    def init(@digest : String, @scope : String?) {}
+
+    def watches(source : SourceFile) -> bool {
+        scope = @scope;
+        if scope is Nil { return false; }
+        if scope.ends_with("/") { return source.name().starts_with(scope); }
+        return source.name() == scope;
+    }
+}
+
+class ModuleCache {
+    @directory : Path
+    @compiler : BuildKey
+    @interfaces : Map[String, String]
+    @known : NameIndex[CompiledModule]
+    getter @compiler
+
+    def init(@directory : Path, @compiler : BuildKey, @interfaces : Map[String, String]) {
+        @known = NameIndex{};
+    }
+
+    def remember(files : Indexed[CompiledModule]) {
+        for file in files { @known.[file.name()] = file; }
+    }
+
+    def key(id : String) -> String { return @interfaces.[id]; }
+
+    def entry(part : ModulePart, index : i32) -> CompiledModule {
+        hash = KeyWriter{};
+        out = TextWriter{hash};
+        out << @interfaces.[part.id()] << @interfaces.["lib.builtins"];
+        part.fingerprint(out, index);
+        name = "${hash.hex()}.unit";
+        saved = @known.get(name);
+        if saved is CompiledModule { return saved; }
+        return CompiledModule{@directory, name};
+    }
+}
+
+// Import edges, visibility rules and implicit imports are structural.
+// Ordinary declarations are dependencies of the code that uses them.
+class DependencyHashes {
+    @project : SourceProject
+    @declarations : DeclarationIndex
+    @modules : Array[ModuleKey]
+    @closures : Slots[ImportClosure]
+    @queries : Map[String, String]
+    getters @queries, @project
+
+    def init(@project : SourceProject) {
+        @queries = SwissMap{};
+        @declarations = DeclarationIndex{};
+        @modules = Array{@project.paths().size()};
+        @closures = Slots{@project.paths().size()};
+    }
+
+    def vocabulary() -> String { return @declarations.names().data(); }
+
+    def compute() -> Map[String, String] {
+        edges = Digraph[i32]{};
+        graph = @project.files().graph();
+        errors = Diagnostics{};
+        for path in @project.paths() {
+            name = escape_symbol(@project.name(path));
+            file = graph.[name];
+            id = file.index();
+            edges.add_node(id);
+            for edge in file.edges() { edges.add_edge(id, edge.target().index()); }
+            begin self.index(file) with err errors;
+        }
+        errors.finish();
+        @declarations.connect();
+        for members in edges.dependency_order() { self.group(members); }
+        keys = SwissMap[String, String]{};
+        for unit in @modules {
+            file = unit.file();
+            id = file.name();
+            closure = @closures.get(file.index());
+            if closure is Nil { err.raise("Unresolved imports for ${id}."); }
+            keys.[id] = self.digest(unit, closure);
+        }
+        return keys;
+    }
+    // SourceProject adds the files to the graph in path order. Keep their
+    // summaries in that order throughout the component and reference walks.
+    def index(file : ImportFile) {
+        id = file.name();
+        unit = ModuleKey{file, @project.interface(id), @project.implicit(id)};
+        @modules.append(unit);
+        unit.index(@declarations);
+    }
+    def group(members : Array[i32]) {
+        hash = KeyWriter{};
+        reachable = ImportClosure{@modules.size()};
+        units = Array[ModuleKey]{members.size()};
+        for id in members { units.append(@modules.[id]); }
+        units.sort((a : ModuleKey, b : ModuleKey) => { a.file().name().compare(b.file().name()); });
+        for unit in units {
+            unit.fingerprint(@project.files().graph().reader()).write_to(hash);
+            self.include(unit.file(), reachable);
+        }
+        hash.write(0);
+        reachable.finish(hash);
+        for id in members { @closures.[id] = reachable; }
+    }
+    def include(file : ImportFile, reachable : ImportClosure) {
+        reachable.add(file.index());
+        for edge in file.edges() {
+            group = @closures.get(edge.target().index());
+            if group is ImportClosure { reachable.include(group); }
+        }
+    }
+    def digest(unit : ModuleKey, closure : ImportClosure) -> String {
+        summary = unit.summary();
+        names = @declarations.names();
+        words = names.names_in(summary.references().words());
+        @queries.[unit.file().name()] = summary.queries(words);
+        hash = KeyWriter{};
+        TextWriter{hash} << closure.digest() << summary.definitions() << "\0";
+        @declarations.references(unit.selected(names, words), closure, hash);
+        return hash.hex();
+    }
+}
+
+class ModuleKey {
+    @file : ImportFile
+    @summary : InterfaceSummary
+    @implicit : bool
+    getters @file, @summary
+
+    def init(@file : ImportFile, @summary : InterfaceSummary, @implicit : bool) {}
+
+    def index(declarations : DeclarationIndex) {
+        if @implicit { return; }
+        input = Decoder{@summary.definitions()};
+        while not input.done() {
+            name = input.text().to_string();
+            header = input.text();
+            references = input.text();
+            declarations.define(@file, name, header, references);
+        }
+        for edge in @file.renames() {
+            if edge.namespace() { continue; }
+            member = edge.member_name();
+            declarations.define(@file, edge.local_name(), member, member);
+        }
+    }
+    def fingerprint(reader : HeaderReader) -> String {
+        hash = KeyWriter{};
+        out = TextWriter{hash};
+        out << @file.name() << "\0";
+        for path in @file.variants() {
+            other = reader.source(path);
+            if other is SourceFile { out << other.checksum(); }
+        }
+        for edge in @file.edges() {
+            out << edge.spelling() << "\0" << edge.target().name() << "\0";
+            out << edge.member_name() << "\0" << edge.rename() << "\0";
+        }
+        out << @summary.fingerprint();
+        if @implicit { out << @summary.definitions(); }
+        return hash.hex();
+    }
+    def selected(names : LookupNames, words : Array[i32]) -> Array[i32] {
+        if @implicit { return words; }
+        selected = String{};
+        for edge in @file.edges() {
+            if edge.spelling().is_empty() { continue; }
+            if edge.namespace() { return words; }
+            selected.extend(edge.member_name()).extend(" ");
+        }
+        return names.names_in(selected);
+    }
+}

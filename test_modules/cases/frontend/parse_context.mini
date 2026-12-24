@@ -1,0 +1,30 @@
+import lr.parser;
+
+class ParseContext {
+    @source : Source
+    @grammar : Grammar
+    getters @source, @grammar
+
+    def init(@source : Source, @grammar : Grammar) {}
+
+    def leaf(node : Syntax, replacement : Syntax) -> Syntax {
+        while node is Tree { node = replacement; }
+        return node;
+    }
+    def tree(node : Syntax) -> Tree {
+        if node is Tree { return node; }
+        err.raise("Expected a syntax tree.");
+    }
+    def steps(count : i32) -> i32 {
+        step = 0;
+        total = 0;
+        while step != count {
+            step = step + 1;
+            if step == 2 { continue; }
+            while true { break; }
+            total = total + step;
+            if step == 4 { break; }
+        }
+        return total;
+    }
+}

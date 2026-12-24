@@ -1,0 +1,2 @@
+b = Buffer[i32]{2};
+r = b.[1, (true, false)];

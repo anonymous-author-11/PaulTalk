@@ -1,0 +1,18 @@
+import array;
+import io;
+class Bar[T] { def init() {} }
+class Foo {
+    @field : Bar[i32]
+    @ary : Array[i8]
+    @stack : Stack[i32]
+    getters @field, @ary, @stack
+    def init() {
+        @field = Bar{};
+        @ary = [];
+        @stack = [];
+    }
+}
+foo = Foo{};
+IO.print(foo.field() is Bar[i32]);
+IO.print(foo.ary().size());
+IO.print(foo.stack().is_empty());

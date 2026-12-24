@@ -1,0 +1,63 @@
+import error;
+import io.event_state.{native_alloc, native_free, native_words, native_bytes, memcpy};
+
+// Control: handle, references, open, write generation, append, backend, first, last.
+// Transfer: owner, count, error, done, writing, event, native block, bytes, previous, next.
+// The native control block and transfer bytes follow this 80-byte header.
+// Completion: -1 before submission, 0 pending, 1 finished.
+def transfer_storage(control : i64, count : i32, extra : i32, writing : bool) -> i64 {
+    owner = native_words(control);
+    if owner.[2] == 0 { err.raise("File is closed." into FSErr); }
+    if count < 0 { err.raise("Negative file transfer size." into FSErr); }
+    address = native_alloc(80 + extra as i64 + count as i64);
+    if address == 0 { err.raise("Could not allocate file transfer storage." into FSErr); }
+    state = native_words(address);
+    state.[6] = address + 80;
+    state.[7] = address + 80 + extra as i64;
+    transfer_link(address, control, count, writing);
+    return address;
+}
+
+def transfer_link(address : i64, control : i64, count : i32, writing : bool) {
+    owner = native_words(control);
+    state = native_words(address);
+    state.[0] = control;
+    state.[1] = count as i64;
+    state.[2] = 0;
+    state.[3] = -1;
+    state.[4] = 0;
+    if writing {
+        state.[4] = 1;
+        owner.[3] = owner.[3] + 1;
+    }
+    state.[8] = owner.[7];
+    state.[9] = 0;
+    if owner.[7] != 0 { native_words(owner.[7]).[9] = address; }
+    else { owner.[6] = address; }
+    owner.[7] = address;
+    owner.[1] = owner.[1] + 1;
+}
+
+def transfer_done(address : i64, count : i64, code : i32) {
+    state = native_words(address);
+    if state.[3] == 1 { return; }
+    state.[1] = count;
+    state.[2] = code as i64;
+    state.[3] = 1;
+    if state.[4] == 0 { return; }
+    owner = native_words(state.[0]);
+    owner.[3] = owner.[3] + 1;
+}
+
+def transfer_unlink(address : i64) -> i64 {
+    state = native_words(address);
+    control = state.[0];
+    owner = native_words(control);
+    previous = state.[8];
+    next = state.[9];
+    if previous == 0 { owner.[6] = next; }
+    else { native_words(previous).[9] = next; }
+    if next == 0 { owner.[7] = previous; }
+    else { native_words(next).[8] = previous; }
+    return control;
+}

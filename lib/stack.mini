@@ -1,4 +1,4 @@
-import list;
+import list, exception.OutOfBounds;
 
 class Stack[T] extends List[T] {
 
@@ -6,13 +6,18 @@ class Stack[T] extends List[T] {
 
     def push(item : T) -> Self {
         return self.append(item);
-    }
+    } ~> { $elems holds item, ret == self }
 
     def peek() -> T? {
         return self.last();
     }
 
     def clear() {
-        while not self.is_empty() { self.pop(); }
+        self.truncate(0);
+    }
+
+    def truncate(size : i32) {
+        if size < 0 or size > self.size() { err.raise(OutOfBounds{self.size(), size}); }
+        while self.size() > size { self.pop(); }
     }
 }

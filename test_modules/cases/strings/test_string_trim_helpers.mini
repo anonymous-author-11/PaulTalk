@@ -1,0 +1,9 @@
+import core;
+import io;
+
+text = "  hello  ";
+IO.print(text.trim() == "hello");
+IO.print(text.trim_start() == "hello  ");
+IO.print(text.trim_end() == "  hello");
+IO.print("  电脑  ".trim() == "电脑");
+IO.print(" \n\t".trim().byte_length());

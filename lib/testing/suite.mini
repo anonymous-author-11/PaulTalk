@@ -1,0 +1,118 @@
+import testing.assertions, io.tasks, time;
+
+class TestCase {
+
+    abstract def name() -> String
+    abstract def check(test : Test) ~> { cont holds (self, test, err) }
+
+}
+
+class Procedure extends TestCase {
+    @name : String
+    @body : (Test)
+
+    def init(@name : String, @body : (Test))
+    def name() -> String { return @name; }
+    def check(test : Test) { @body.call(test); }
+
+}
+
+class Attempt extends Operation[i32] {
+    @index : i32
+    @case : TestCase
+    @test : Test
+    @failure : ErrorCapture
+    @elapsed : i64
+    getters @test, @elapsed
+
+    def init(@index : i32, @case : TestCase) {
+        @test = Test{};
+        @failure = ErrorCapture{};
+        @elapsed = 0;
+    }
+
+    def item() -> TestCase { return @case; }
+    def name() -> String { return @case.name(); }
+    def error() -> Exception? { return @failure.error(); }
+
+    def skipped() -> bool {
+        return @test.issues().is_empty() and @test.reason() is String;
+    }
+    def failed() -> bool {
+        if not @test.issues().is_empty() { return true; }
+        return @test.reason() is Nil and @failure.error() is Exception;
+    }
+    def message() -> String {
+        issues = @test.issues().copy();
+        error = @failure.error();
+        if error is Exception { issues.append(AssertionSite{}.describe(error)); }
+        return "\n".join(issues);
+    }
+    def run() -> i32 {
+        start = Clock.nanoseconds();
+        begin @case.check(@test) with err @failure;
+        @elapsed = Clock.nanoseconds() - start;
+        return @index;
+    } ~> { cont holds (@case, @test, @failure) }
+}
+
+class TestReport {
+
+    def init() {}
+    def start(index : i32) {}
+
+    def finish(index : i32, result : Attempt) {
+        skip = result.test().reason();
+        if skip is String { print("SKIP ${result.name()}: ${skip}"); }
+        if not result.failed() { return; }
+        print("FAIL ${result.name()}");
+        for issue in result.test().issues() { print(issue); }
+        error = result.error();
+        if error is Exception { error.report(); }
+    }
+}
+
+class Suite {
+    @cases : Array[TestCase]
+    @worker_ns : i64
+    getters @cases, @worker_ns
+
+    def init() {
+        @cases = [];
+        @worker_ns = 0;
+    }
+
+    def add(name : String, body : (Test)) { self.add(Procedure{name, body}); }
+    def add(test : TestCase) { @cases.append(test); }
+    def run() -> bool { return self.run(1, TestReport{}); } ~> all_alias
+    def run(jobs : i32) -> bool { return self.run(jobs, TestReport{}); } ~> all_alias
+
+    def run(jobs : i32, report : TestReport) -> bool {
+        taking group = TaskGroup[i32]{jobs} { return self.schedule(group, report); }
+    } ~> all_alias
+    def schedule(group : TaskGroup[i32], report : TestReport) -> bool {
+        @worker_ns = 0;
+        pending = Array[Attempt]{@cases.size()};
+        passed = true;
+        while pending.size() < @cases.size() or group.size() != 0 {
+            self.fill(group, report, pending);
+            task = group.next();
+            if task is Nil { err.raise("Test worker did not finish."); }
+            i = task.result();
+            result = pending.[i];
+            @worker_ns = @worker_ns + result.elapsed();
+            report.finish(i, result);
+            if result.failed() { passed = false; }
+        }
+        return passed;
+    } ~> all_alias
+    def fill(group : TaskGroup[i32], report : TestReport, pending : Array[Attempt]) {
+        while not group.full() and pending.size() < @cases.size() {
+            i = pending.size();
+            report.start(i);
+            trial = Attempt{i, @cases.[i]};
+            pending.append(trial);
+            group.start(trial);
+        }
+    } ~> all_alias
+}

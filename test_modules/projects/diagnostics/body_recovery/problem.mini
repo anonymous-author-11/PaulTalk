@@ -1,0 +1,7 @@
+def sum(a : i32) -> i32 {
+    left = missing;
+    right = left + a;
+    print(right);
+    name : String = 4;
+    return "bad";
+}

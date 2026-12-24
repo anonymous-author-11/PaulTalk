@@ -1,0 +1,26 @@
+import scheduler;
+
+// Supplies readiness notifications or a polling deadline to an event loop.
+class Notifier extends Waitable {
+    // Attach to a port, submitting lazy operations if needed; return current readiness.
+
+    abstract def attach(port : i64) -> bool
+    abstract def ready() -> bool
+
+    // Opt in only when the port reports every wakeup, including closure.
+    // The loop can update the slot of an outstanding registration.
+
+    def subscribe(loop : i64, index : i32) -> bool { return false; }
+
+    // Maximum milliseconds before readiness should be checked again; -1 has no deadline.
+
+    def poll_timeout() -> i32 { return -1; }
+    def detach() {}
+    def close() { self.detach(); }
+    def acquire() {}
+    def release() { self.close(); }
+
+    def await() {
+        if not self.ready() { sched.wait(self); }
+    }
+}

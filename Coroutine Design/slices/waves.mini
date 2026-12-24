@@ -1,0 +1,63 @@
+import program_args, time, io;
+
+alias Handle = Buffer[u8];
+alias Slots = Buffer[Handle];
+alias Capture = Tuple[Slots, i32, i32, Buffer[i32]];
+alias Input = Buffer[Capture];
+alias Handler = (Slots, Handle, Input) uses ();
+alias Body = (Handle, Input) uses ();
+
+extern def CreateRegion() -> Handle
+extern def RemoveRegionExact(owner : Handle)
+extern def deferred(owner : Handle, fn : Body, input : Input, bytes : i64) -> Handle
+    ~> { ret == owner }
+extern def defer_park(owner : Handle, input : Input, bytes : i64) -> Handle ~> { ret == owner }
+extern def ask(task : Handle, fn : Handler, slots : Slots, arg : Input, to : Input, bytes : i64)
+extern def resume(task : Handle, reply : Input)
+extern def stack_size(task : Handle) -> i64
+
+def save(slots : Slots, next : Handle, input : Input) uses () {
+    slots.[input.[0].[1]] = next;
+}
+
+def park(task : Handle, input : Input) uses () {
+    (slots, index, turns, done) = input.[0];
+    i = 0;
+    while i < turns {
+        ask(task, save, slots, input, input, 0);
+        i = i + 1;
+    }
+    done.[index] = done.[index] + 1;
+} ~> no_alias
+
+def run(count : i32, turns : i32, waves : i32, named : bool) {
+    owner = CreateRegion();
+    slots = Buffer[Handle]{count};
+    done = Buffer[i32]{count};
+    input = Buffer[Capture]{1};
+    width = sizeof(Capture) as i64;
+    elapsed = 0 as i64;
+    for wave in 0..waves {
+        for i in 0..count {
+            input.[0] = (slots, i, turns, done);
+            if named { save(slots, defer_park(owner, input, width), input); }
+            else { save(slots, deferred(owner, park, input, width), input); }
+        }
+        for i in 0..count { resume(slots.[i], input); }
+        if wave == 0 { IO.print(stack_size(slots.[0])); }
+        start = Clock.nanoseconds();
+        for turn in 0..turns {
+            for i in 0..count { resume(slots.[i], input); }
+        }
+        elapsed = elapsed + (Clock.nanoseconds() - start);
+    }
+    for n in 0..count {
+        if done.[n] != waves { err.raise("Lost a completion."); }
+    }
+    IO.print(elapsed);
+    RemoveRegionExact(owner);
+}
+
+args = ProgramArgs{};
+named = args.size() > 3 and args.[3] == "named";
+run(args.[0] into i32, args.[1] into i32, args.[2] into i32, named);

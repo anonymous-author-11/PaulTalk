@@ -1,5 +1,4 @@
-import std;
-import allocator_churn_benchmark;
+import std, allocator_churn_benchmark;
 
 def status(checksum : i64) -> String {
     if checksum == allocator_churn_benchmark.expected_checksum() { return "ok"; }

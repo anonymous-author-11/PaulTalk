@@ -1,0 +1,4 @@
+%start goal
+%token A B
+goal : goal -> A
+loop : dead -> dead B

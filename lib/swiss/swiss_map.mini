@@ -1,37 +1,31 @@
-import keyed.map;
-import swiss_store;
+import keyed.map, swiss_store;
 
 class SwissMap[K, V] extends SwissStore[K, V, Pair[K, V]], Map[K, V] {
-    @keys : Buffer[K]
     @values : Buffer[V]
 
-    regions { $keys == @keys, $values == @values }
+    regions { $values == @values }
 
-    def init(@hasher : (K) -> i32, @eq : (K, K) -> Bool) {
-        entries_len = min_capacity();
-        capacity = padded_capacity(entries_len);
-        @keys = Buffer[K].new(entries_len);
-        @values = Buffer[V].new(entries_len);
-        @hashes = Buffer[i32].new(entries_len);
-        @metadata = Buffer[i8].new(capacity);
-        @entries_len = entries_len;
-        @size = 0;
-
-        for i in entries_len..capacity { @metadata.[i] = padding(); }
+    def Self.new() -> SwissMap[K, V] where K <: Hashable, K <: Equatable[K] {
+        return ProtocolMap[K, V]{};
     }
+
+    def Self.new(hasher : (K) -> i32, eq : (K, K) -> bool) -> SwissMap[K, V] {
+        return CallbackMap[K, V]{hasher, eq};
+    } ~> { ret holds (hasher, eq) }
 
     def value_at(index : i32) -> V { return @values.[index]; }
 
-    def key_at(index : i32) -> K { return @keys.[index]; }
-
-    def set_value_at(index : i32, value : V) { @values.[index] = value; }
-
-    def set_key_at(index : i32, key : K) { @keys.[index] = key; }
-
-    def reset_records(capacity : i32) {
-        @keys = Buffer[K].new(capacity);
-        @values = Buffer[V].new(capacity);
+    def put(key : K, value : V) -> bool {
+        hash = self.hash(key);
+        self.ensure_capacity(@size + 1);
+        index = self.find_slot(key, hash);
+        @keys.[index] = key;
+        @values.[index] = value;
+        if occupy(@metadata, @hashes, index, hash) { @size = @size + 1; }
+        return true;
     }
+
+    def reset_values(capacity : i32) { @values = Buffer{capacity}; }
 
     def resize(new_capacity : i32) {
         old_keys = @keys;
@@ -47,8 +41,7 @@ class SwissMap[K, V] extends SwissStore[K, V, Pair[K, V]], Map[K, V] {
             slot = self.find_slot_for_new_hash(hash);
             @keys.[slot] = old_keys.[i];
             @values.[slot] = old_values.[i];
-            @hashes.[slot] = hash;
-            @metadata.[slot] = h2_to_control(hash);
+            occupy(@metadata, @hashes, slot, hash);
             @size = @size + 1;
         }
     }
@@ -62,5 +55,44 @@ class SwissMap[K, V] extends SwissStore[K, V, Pair[K, V]], Map[K, V] {
             return Pair{cursor + 1, entry};
         }
         return nil;
+    }
+}
+
+class ProtocolMap[K, V] extends SwissMap[K, V] where K <: Hashable, K <: Equatable[K] {
+
+    def empty_copy() -> SwissMap[K, V] { return SwissMap[K, V]{}; }
+
+    def init() {
+        entries_len = min_capacity();
+        capacity = padded_capacity(entries_len);
+        @keys = Buffer{entries_len};
+        @values = Buffer{entries_len};
+        @hashes = Buffer{entries_len};
+        @metadata = Buffer{capacity};
+        @entries_len = entries_len;
+        @size = 0;
+        for i in entries_len..capacity { @metadata.[i] = padding(); }
+    }
+
+    def hash(key : K) -> i32 { return key.hash(); }
+
+    def same_key(left : K, right : K) -> bool { return left == right; }
+
+}
+
+class CallbackMap[K, V] extends SwissMap[K, V], CallbackStore[K, V, Pair[K, V]] {
+
+    def empty_copy() -> SwissMap[K, V] { return SwissMap[K, V]{@hasher, @eq}; }
+
+    def init(@hasher : (K) -> i32, @eq : (K, K) -> bool) {
+        entries_len = min_capacity();
+        capacity = padded_capacity(entries_len);
+        @keys = Buffer{entries_len};
+        @values = Buffer{entries_len};
+        @hashes = Buffer{entries_len};
+        @metadata = Buffer{capacity};
+        @entries_len = entries_len;
+        @size = 0;
+        for i in entries_len..capacity { @metadata.[i] = padding(); }
     }
 }

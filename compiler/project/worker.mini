@@ -1,0 +1,101 @@
+import project.jobs, scalar_tables, program_args, backend.objects;
+import io, text.lines, unicode.utf8, iteration.buffer_writer;
+
+// A worker can release old syntax and intermediate results between files.
+// Keep the compiler and jobs together because they share the source catalog.
+def run_worker(stage : Path) {
+    taking worker = Worker.open(stage.to_string()) {
+        while worker.compile_batch() { compact worker; }
+        worker.finish();
+    }
+}
+
+class Worker extends Resource {
+    @compiler : BatchCompiler
+    @input : Iterator[u8]
+    @lengths : LineReader
+    @ready : Writer[u8]
+    regions { all_alias(@compiler, @input, @lengths, @ready) }
+
+    def init(@compiler : BatchCompiler) {
+        @input = IO.stdin();
+        @lengths = LineReader{UTF8Decoder{@input}};
+        @ready = IO.stdout();
+    } ~> all_alias
+
+    def Self.open(path : String) -> Worker {
+        stage = Path{path};
+        args = ProgramArgs{};
+        directory = Path{args.[6]};
+        headers = Path{args.[5]};
+        output = worker_output(args);
+        limit = args.[2] into i32;
+        sources = ManifestReader{FileSystem.read_text(directory / "sources")};
+        cache = sources.open(headers, stage / "interface");
+        reader = FileParser{make_parser(), cache};
+        reader.limit_errors(limit);
+        frontend = Frontend{reader};
+        frontend.open_project(packet((directory / "imports").to_string()));
+        compiler = BatchCompiler{frontend, output, stage};
+        compiler.limit_errors(limit);
+        return Worker{compiler};
+    }
+
+    // Return true only when another batch will use the retained declarations.
+    def compile_batch() -> bool {
+        bytes = 0 as i64;
+        while bytes < compaction_interval() {
+            if @compiler.failed() { @ready.write(0); }
+            else { @ready.write(1); }
+            line = @lengths.next();
+            if line is Nil { return false; }
+            length = line into i32;
+            data = GrowingWriter[u8]{length};
+            if @input.copy_to(data, length) != length { err.raise("Incomplete module request."); }
+            text = String.from_bytes(Span{data.buffer(), length});
+            file = SourceJobs.read(@compiler.frontend(), Decoder{text});
+            @compiler.check(file);
+            bytes = bytes + source_weight(file.jobs());
+        }
+        return true;
+    }
+
+    def finish() { @compiler.finish(); }
+    def release() { @compiler.release(); }
+
+}
+
+def worker_output(args : ProgramArgs) -> ModuleOutput {
+    length = args.size();
+    heap = args.[length - 1] == "--heap";
+    if heap { length = length - 1; }
+    options = LoweringOptions{Path{args.[4]}, args.[1] == "debug", heap};
+    if length == 8 { return BitcodeOutput{options, args.[3]}; }
+    return debug_output(args, 8, options);
+}
+
+def dispatch_worker(args : ProgramArgs) {
+    if args.size() < 7 { err.raise("Incomplete dispatch request."); }
+    heap = args.[args.size() - 1] == "--heap";
+    options = LoweringOptions{Path{args.[2]}, true, heap};
+    output = debug_output(args, 4, options);
+    file = Path{args.[1]};
+    batch = DispatchBatch.read(file, output.extension());
+    taking work = TempDir{file.dirname()} { output.compile(batch, work.path()); }
+}
+
+// Both worker modes carry the target triple at position three and end
+// with the SDK, target layout and prepared runtime directory.
+def debug_output(args : ProgramArgs, start : i32, options : LoweringOptions) -> DebugOutput {
+    length = args.size();
+    if options.heap() { length = length - 1; }
+    combined = args.[length - 1] == "--object";
+    if combined { length = length - 1; }
+    if length != start + 3 { err.raise("Incomplete compiler worker request."); }
+    tools = Toolchain{Path{args.[start]}, options.directory()};
+    triple = args.[3];
+    platform = tools.platform(triple);
+    target = Target{triple, platform.system(), platform.architecture(), args.[start + 1]};
+    runtime = DebugRuntime{tools, target, Path{args.[start + 2]}, nil};
+    return DebugOutput{options, runtime, combined};
+}

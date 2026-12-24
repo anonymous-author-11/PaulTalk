@@ -15,9 +15,9 @@ class Span[T] extends IndexedStore[T] {
 
     def Self.from_collection(collection : Collection[T]) -> Self {
         collection_size = collection.size();
-        buf = Buffer[T].new(collection_size);
+        buf = Buffer[T]{collection_size};
         for (i, elem) in collection.enumerate() { buf.[i] = elem; }
-        return Span{buf, collection_size, 0};
+        return Self{buf, collection_size, 0};
     } ~> { ret$elems holds collection$elems }
 
     def init(@buffer : Buffer[T], @size : i32, @start : i32) {}
@@ -30,5 +30,12 @@ class Span[T] extends IndexedStore[T] {
 
     def put_unchecked(canonical_index : i32, value : T) {
         @buffer.[@start + canonical_index] = value;
+    }
+
+    def transfer_to(output : Writer[T], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, @size - start);
+        if count <= 0 { return 0; }
+        offset = @start + start;
+        return BufferIterator{@buffer, offset, offset + count}.transfer_to(output, count);
     }
 }

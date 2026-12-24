@@ -1,0 +1,48 @@
+import iteration;
+import io;
+import circle_queue;
+
+pair1 = Pair{5, 7.0};
+t = pair1.second();
+IO.print(t);
+swapped1 = pair1.swapped();
+IO.print(swapped1.first());
+IO.print(swapped1.second());
+
+pair2 = Pair{7.0, 9};
+t = pair2.second();
+IO.print(t);
+
+pair3 = Pair{(1.0, 2.0, 3.0, 4.0), 5.0};
+t = pair3.first();
+fourth = t.[3];
+IO.print(fourth);
+
+class FancyPair extends Pair[Tuple[f64,f64,f64,f64], f64] {
+
+    def init(@first : Tuple[f64,f64,f64,f64], @second : f64) {}
+
+    def second() -> f64 {
+        return @second;
+    }
+}
+
+b = FancyPair{(1.0, 2.0, 3.0, 4.0), 5.0};
+IO.print(b.second());
+
+class Pairs[A, B] {
+    @queue : CircleQueue[Pair[A, B]]
+
+    def init() { @queue = CircleQueue{}; }
+    def add(first : A, second : B) { @queue.enqueue(Pair{first, second}); }
+    def take() -> Pair[A, B]? { return @queue.dequeue(); }
+
+}
+
+pairs = Pairs[i32, i32]{};
+pairs.add(12345, 65536);
+result = pairs.take();
+if result is Pair[i32, i32] {
+    IO.print(result.first());
+    IO.print(result.second());
+}

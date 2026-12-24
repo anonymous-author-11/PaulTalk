@@ -1,0 +1,60 @@
+import calls.arguments, frames.results.frame;
+
+// The Coro outlives the stack tables at its construction site. Save the handles
+// in its own region and reinstall the argument groups when the Coro starts.
+class CapturedInput {
+    @index : i32
+    @cells : InputCells
+    @width : RegionWidth
+    getter @index
+
+    def init(@index : i32, @cells : InputCells, @width : RegionWidth) {}
+
+    def table(code : Emitter, value : i32) -> i32 { return @cells.emit(code, value); }
+
+    def size(code : Emitter, group : i32) -> i32 {
+        width = @width.emit(code);
+        n = code.next_value();
+        code.out() << "%v${n} = \"mid.region_present\"(%v${group}, %v${width}) : ";
+        code.out() << "(!ptr, i64) -> i64\n";
+        return n;
+    }
+}
+
+class CapturedInputs extends Array[CapturedInput] {
+
+    def save(code : Emitter, owner : i32, values : Array[i32]) -> i32 {
+        out = code.out();
+        zero = code.next_value();
+        out << "%v${zero} = arith.constant 0 : i64\n";
+        offsets = [zero];
+        groups = Array[i32]{self.size()};
+        sizes = Array[i32]{self.size()};
+        for input in self {
+            group = input.table(code, values.[input.index() - 1]);
+            size = input.size(code, group);
+            total = code.next_value();
+            out << "%v${total} = arith.addi %v${offsets.[-1]}, %v${size} : i64\n";
+            offsets.append(total);
+            groups.append(group);
+            sizes.append(size);
+        }
+        n = self.[-1].index() + 1;
+        frame = code.next_value();
+        out << "%v${frame} = \"mid.region_capture\"(%v${owner}, %v${offsets.[-1]}) ";
+        out << "{count = ${n} : i32} : (!ptr, i64) -> !ptr\n";
+        saved = Array[i32].filled(n, null_binding(code));
+        for (i, input) in self.enumerate() {
+            copy = code.next_value();
+            out << "%v${copy} = \"mid.region_capture_group\"(%v${frame}, %v${groups.[i]}, ";
+            out << "%v${sizes.[i]}, %v${offsets.[i]}) {inputs = ${n} : i32} ";
+            out << ": (!ptr, !ptr, i64, i64) -> !ptr\n";
+            saved.[input.index()] = copy;
+        }
+        for (i, group) in saved.enumerate() {
+            out << "\"mid.region_capture_store\"(%v${frame}, %v${group}) {index = ${i} : i32} ";
+            out << ": (!ptr, !ptr) -> ()\n";
+        }
+        return frame;
+    }
+}

@@ -1,0 +1,1 @@
+def writing() -> i32 { return from_core(); }

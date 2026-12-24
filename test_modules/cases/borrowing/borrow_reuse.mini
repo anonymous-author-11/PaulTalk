@@ -1,0 +1,40 @@
+import io;
+
+extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias
+extern def check_regions(stage : i32) ~> no_alias
+
+class Scheduler {
+    abstract def observe(buffer : Buffer[i32], pending : Coro) uses () ~> { self holds pending }
+}
+
+class Queue extends Scheduler {
+    @pending : Coro?
+    @seen : i32
+    def init() uses () {
+        @pending = nil;
+        @seen = 0;
+    }
+    def observe(buffer : Buffer[i32], pending : Coro) uses () {
+        @pending = pending;
+        pending.call();
+        @seen = @seen + checked_read(buffer);
+    } ~> { @pending == pending }
+    def seen() -> i32 uses () { return @seen; }
+}
+
+def work(value : i32) uses (worker : Scheduler) {
+    buffer = Buffer[i32]{262144};
+    buffer.[0] = value;
+    worker.observe(buffer);
+}
+
+queue = Queue{};
+for i in 0..32 {
+    begin work(i) with worker queue;
+}
+begin {
+    work(42);
+    work(43);
+} with worker queue;
+check_regions(3);
+IO.print(queue.seen());

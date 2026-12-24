@@ -1,0 +1,118 @@
+import llvm, swiss.swiss_map;
+
+// Borrow a stack slot only while it still contains the value read at the
+// expression's evaluation point. A callee can mutate a field or an array
+// element through another reference, so neither qualifies as a private slot.
+class Locals {
+    @object : i64
+    @private : SwissMap[i64, bool]
+    @aliases : SwissMap[i64, i64]
+    @bases : SwissMap[i64, i64]
+
+    def init(@object : i64) {
+        @private = SwissMap[i64, bool]{};
+        @aliases = SwissMap[i64, i64]{};
+        @bases = SwissMap[i64, i64]{};
+    }
+
+    // An immutable local initialized in the entry block can keep using its
+    // initializer's address for as long as the function lives.
+    def bind(slot : i64, source : i64, exact : bool) {
+        if LLVMIsAAllocaInst(slot) == 0 or LLVMGetAllocatedType(slot) != @object { return; }
+        if not private_access(slot, @object) { return; }
+        use = LLVMGetFirstUse(slot);
+        writes = 0;
+        while use != 0 {
+            if LLVMIsAStoreInst(LLVMGetUser(use)) != 0 { writes = writes + 1; }
+            use = LLVMGetNextUse(use);
+        }
+        if writes != 1 { return; }
+        @bases.put(slot, source);
+        if exact and self.is_private(slot) { @aliases.put(slot, source); }
+    }
+
+    def address(value : i64, call : i64, separate_view : bool) -> i64 {
+        if LLVMIsALoadInst(value) != 0 {
+            return self.borrow(value, call, LLVMGetOperand(value, 0), separate_view);
+        }
+        // Recognize the five consecutive field loads emitted by mid.unwrap.
+        slot = 0 as i64;
+        i = 5;
+        while i > 0 {
+            i = i - 1;
+            if LLVMIsAInsertValueInst(value) == 0 or LLVMGetNumIndices(value) != 1 { return 0; }
+            if LLVMGetIndices(value).[0] != i { return 0; }
+            load = LLVMGetOperand(value, 1);
+            if LLVMIsALoadInst(load) == 0 { return 0; }
+            field = LLVMGetOperand(load, 0);
+            if LLVMIsAGetElementPtrInst(field) == 0 { return 0; }
+            if LLVMGetGEPSourceElementType(field) != @object { return 0; }
+            if LLVMGetNumOperands(field) != 3 { return 0; }
+            if not constant(LLVMGetOperand(field, 1), 0) { return 0; }
+            if not constant(LLVMGetOperand(field, 2), i) { return 0; }
+            base = LLVMGetOperand(field, 0);
+            if i < 4 and slot != base { return 0; }
+            slot = base;
+            if i == 0 { return self.borrow(load, call, slot, separate_view); }
+            if LLVMGetInstructionParent(load) != LLVMGetInstructionParent(call) { return 0; }
+            value = LLVMGetOperand(value, 0);
+        }
+        return 0;
+    }
+    def borrow(load : i64, call : i64, slot : i64, separate_view : bool) -> i64 {
+        if LLVMIsAAllocaInst(slot) == 0 { return 0; }
+        source = @aliases.get(slot);
+        if separate_view { source = @bases.get(slot); }
+        if source is i64 { return source; }
+        if LLVMGetInstructionParent(load) != LLVMGetInstructionParent(call) { return 0; }
+        if not self.is_private(slot) { return 0; }
+        inst = LLVMGetNextInstruction(load);
+        while inst != call {
+            if inst == 0 { return 0; }
+            if LLVMIsAStoreInst(inst) != 0 and LLVMGetOperand(inst, 1) == slot { return 0; }
+            inst = LLVMGetNextInstruction(inst);
+        }
+        return slot;
+    }
+    def is_private(slot : i64) -> bool {
+        known = @private.get(slot);
+        if known is bool { return known; }
+        answer = private_access(slot, 0);
+        @private.put(slot, answer);
+        return answer;
+    }
+}
+
+def constant(value : i64, expected : i32) -> bool {
+    return LLVMIsAConstantInt(value) != 0 and LLVMConstIntGetZExtValue(value) == expected as i64;
+}
+
+def private_access(slot : i64, object : i64) -> bool {
+    use = LLVMGetFirstUse(slot);
+    while use != 0 {
+        user = LLVMGetUser(use);
+        use = LLVMGetNextUse(use);
+        if LLVMIsALoadInst(user) != 0 { continue; }
+        if LLVMIsAStoreInst(user) != 0 and LLVMGetOperand(user, 1) == slot { continue; }
+        if LLVMIsAGetElementPtrInst(user) == 0 { return false; }
+        if not field_access(user, object) { return false; }
+    }
+    return true;
+}
+
+// A write to the offset does not affect a caller supplying that offset separately.
+def field_access(field : i64, object : i64) -> bool {
+    view = LLVMGetGEPSourceElementType(field) == object and LLVMGetNumOperands(field) == 3;
+    view = view and constant(LLVMGetOperand(field, 1), 0) and constant(LLVMGetOperand(field, 2), 3);
+    use = LLVMGetFirstUse(field);
+    while use != 0 {
+        user = LLVMGetUser(use);
+        use = LLVMGetNextUse(use);
+        if LLVMIsALoadInst(user) != 0 { continue; }
+        if not view or LLVMIsAStoreInst(user) == 0 { return false; }
+        if LLVMGetOperand(user, 1) != field { return false; }
+        value = LLVMGetOperand(user, 0);
+        if LLVMTypeOf(value) != LLVMStructGetTypeAtIndex(object, 3) { return false; }
+    }
+    return true;
+}

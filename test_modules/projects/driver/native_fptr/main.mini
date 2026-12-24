@@ -1,0 +1,33 @@
+import std, loader;
+
+module = open_library();
+if module == 0 { err.raise("Could not load native test library."); }
+class Native {
+    @function : (i32) -> i32 uses ()
+
+    def init(@function : (i32) -> i32 uses ())
+    def run(value : i32) -> i32 uses () { return @function.call(value); }
+
+}
+def apply(function : (i32) -> i32 uses (), value : i32) -> i32 uses () {
+    return function.call(value);
+}
+address = lookup(module, "abs");
+if address == 0 { err.raise("Native abs was not found."); }
+absolute = address as (i32) -> i32 uses ();
+unsigned = address as u64 as (i32) -> i32 uses ();
+IO.print(absolute.call(-42));
+IO.print(apply(unsigned, -17));
+IO.print(Native{absolute}.run(-23));
+length = lookup(module, "strlen") as (Buffer[u8]) -> u64 uses ();
+IO.print(length.call("hello".c_string()) as i64);
+fill = lookup(module, "memset") as (Buffer[u8], i32, u64) -> i64 uses ();
+buffer = Buffer[u8]{8};
+IO.print(fill.call(buffer, 42, 8) != 0);
+IO.print(buffer.[7] as i32);
+number = lookup(module, "atof") as (Buffer[u8]) -> f64 uses ();
+IO.print(number.call("3.5".c_string()) == 3.5);
+seed = lookup(module, "srand") as (u32) uses ();
+seed.call(123);
+IO.print(99);
+close_library(module);

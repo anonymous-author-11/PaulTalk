@@ -1,0 +1,171 @@
+import checksums.keys, spellings, text.codec, ascii, swiss, bitmap;
+import declarations.imports.file.ImportFile;
+
+// File numbers are dense. All files in an import cycle share one row.
+class ImportClosure {
+    @members : Bitmap
+    @imports : Set[String]
+    @digest : String
+    getters @members, @digest
+
+    def init(files : i32) {
+        @members = Bitmap{files};
+        @imports = SwissSet{};
+        @digest = "";
+    }
+
+    def add(id : i32) { @members.[id] = true; }
+    def contains(id : i32) -> bool { return @members.[id]; }
+
+    def include(other : ImportClosure) {
+        if @imports.insert(other.digest()) { @members.union_with(other.members()); }
+    }
+    def finish(hash : KeyWriter) {
+        hashes = @imports into Array;
+        for value in hashes.sort() { value.write_to(hash); }
+        @digest = hash.hex();
+    }
+}
+
+// The same spellings drive full resolution and the check for a body-only
+// edit. A changed file can reuse the old answers only if it asks the same
+// questions of the same set of declarations.
+class LookupNames {
+    @names : Spellings
+    @letters : Buffer[bool]
+    @list : Encoder
+    @size : i32
+
+    def init() {
+        @names = Spellings{};
+        @list = Encoder{};
+        @size = 0;
+        @letters = Buffer{256};
+        for i in 0..256 { @letters.[i] = ASCII.is_alnum(i as u8) or i == 95; }
+    }
+    def intern(name : String) -> i32 {
+        index = @names.intern(name);
+        if index == @size {
+            @list.text(name);
+            @size = @size + 1;
+        }
+        return index;
+    }
+
+    def data() -> String { return @list.data(); }
+
+    def read(data : String) {
+        input = Decoder{data};
+        while not input.done() { self.intern(input.text().to_string()); }
+    }
+    // Qualified spellings can contain several names separated by dots.
+    def names_in(source : Text) -> Array[i32] {
+        (letters, names) = (@letters, @names);
+        data = GrowingWriter[u8]{source.byte_length()};
+        source.write_to(data);
+        (bytes, size) = (data.buffer(), data.size());
+        seen = Buffer[bool]{@size};
+        pending = [] of i32;
+        i = 0;
+        while i < size {
+            first = i;
+            i = i + 1;
+            if not letters.[bytes.[first] as i32] { continue; }
+            while i < size and letters.[bytes.[i] as i32] { i = i + 1; }
+            slot = names.find(bytes_at(bytes, first), i - first);
+            if slot < 0 or seen.[slot] { continue; }
+            seen.[slot] = true;
+            pending.append(slot);
+        }
+        return pending;
+    } ~> no_alias
+}
+
+// Resolve the names used in each signature once. Following those edges covers
+// inferred types too: a caller of make() depends on the class make() returns.
+class DeclarationIndex {
+    @names : LookupNames
+    @entries : Array[Definitions]
+    getter @names
+
+    def init() {
+        @names = LookupNames{};
+        @entries = [];
+    }
+    def define(file : ImportFile, name : String, header : Text, references : Text) {
+        slot = @names.intern(name);
+        if slot == @entries.size() { @entries.append(Definitions{}); }
+        hash = KeyWriter{};
+        TextWriter{hash} << file.name() << "\0" << name << "\0" << header;
+        @entries.[slot].append(DeclarationKey{file.index(), hash.hex(), references});
+    }
+    def connect() {
+        for defs in @entries {
+            for decl in defs { decl.links() = @names.names_in(decl.references()); }
+        }
+    }
+    def references(roots : Array[i32], reachable : ImportClosure, out : KeyWriter) {
+        pending = PendingNames{@entries.size()};
+        pending.include(roots);
+        for name in pending { @entries.get_unchecked(name).write(reachable, pending, out); }
+    }
+}
+
+// The order of first visits determines the order of bytes in the build key.
+class PendingNames extends Iterator[i32] {
+    @seen : Buffer[bool]
+    @names : Buffer[i32]
+    @end : i32
+    @cursor : i32
+
+    def init(size : i32) {
+        @seen = Buffer{size};
+        @names = Buffer{size};
+        (@cursor, @end) = (0, 0);
+    }
+    def include(names : Array[i32]) {
+        (order, seen, end) = (@names, @seen, @end);
+        (i, size) = (0, names.size());
+        while i < size {
+            name = names.get_unchecked(i);
+            i = i + 1;
+            if seen.[name] { continue; }
+            seen.[name] = true;
+            order.[end] = name;
+            end = end + 1;
+        }
+        @end = end;
+    } ~> no_alias
+
+    def next() -> i32? {
+        if @cursor == @end { return nil; }
+        name = @names.[@cursor];
+        @cursor = @cursor + 1;
+        return name;
+    }
+}
+
+class Definitions extends Array[DeclarationKey] {
+    def write(reachable : ImportClosure, pending : PendingNames, out : KeyWriter) {
+        i = 0;
+        while i < self.size() {
+            key = self.get_unchecked(i);
+            i = i + 1;
+            if not reachable.contains(key.module()) { continue; }
+            key.digest().write_to(out);
+            pending.include(key.links());
+        }
+    }
+}
+
+class DeclarationKey {
+    @module : i32
+    @digest : String
+    @references : Text
+    @links : Array[i32]
+    getters @module, @digest, @references, @links
+    setter @links
+
+    def init(@module : i32, @digest : String, @references : Text) { @links = []; }
+
+}

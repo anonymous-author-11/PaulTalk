@@ -1,0 +1,4 @@
+import util;
+print(util.make.call());
+f = util.make;
+print(f.call());

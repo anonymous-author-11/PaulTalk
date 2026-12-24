@@ -1,0 +1,1 @@
+def f() -> i8 { return 0xff; }

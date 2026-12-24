@@ -1,0 +1,249 @@
+import ir.emitter;
+import array;
+
+class Descriptor {
+
+    abstract def name() -> String
+    abstract def emit(code : Emitter) -> i32
+
+    def for_allocation(code : Emitter) -> i32 { return self.emit(code); }
+    def call_view(code : Emitter, stable : i32) -> i32 { return stable; }
+
+    def capture(code : Emitter) {}
+
+}
+
+class ConstantDescriptor extends Descriptor {
+    @constant : StaticType
+    getter @constant
+
+    def init(@constant : StaticType) {}
+    def name() -> String { return @constant.name(); }
+
+    def emit(code : Emitter) -> i32 {
+        id = code.next_value();
+        out = code.out();
+        out.constants().declare(@constant);
+        @constant.address(out, "%v${id}");
+        return id;
+    }
+}
+
+def closed_type(symbol : String, name : String, count : i32, children : Descriptors) -> Descriptor {
+    types = Array[StaticType]{children.size()};
+    for child in children {
+        if child is not ConstantDescriptor { err.raise("Expected a closed type descriptor."); }
+        types.append(child.constant());
+    }
+    return ConstantDescriptor{StaticType{name, symbol, count, types}};
+}
+
+class ParameterDescriptor extends Descriptor {
+    @name : String
+    @index : i32
+    getter @name
+
+    def init(@name : String, @index : i32) {}
+    def emit(code : Emitter) -> i32 { return code.parameter(@index); }
+
+}
+
+// Instance calls pass argument descriptors directly. Class calls put them in context part zero.
+class MethodDescriptor extends Descriptor {
+    @name : String
+    @slot : i32
+    @static : Bool
+    getter @name
+
+    def init(@name : String, @slot : i32, @static : Bool) {}
+
+    // The caller owns the argument table. A saved continuation can outlive that caller.
+    def capture(code : Emitter) {
+        if code.method_type(@slot) is Nil { code.save_type(@slot, self.emit(code)); }
+    }
+    def emit(code : Emitter) -> i32 {
+        saved = code.method_type(@slot);
+        if saved is i32 { return saved; }
+        table = "%context";
+        out = code.out();
+        if @static {
+            id = code.next_value();
+            out << "%v${id} = \"mid.context_part\"(%context) {index = 0 : i32}";
+            out << " : (!ptr) -> !ptr\n";
+            table = "%v${id}";
+        }
+        slot = code.next_value();
+        result = code.next_value();
+        out << "%v${slot} = llvm.getelementptr ${table}[${@slot}]";
+        out << " : (!ptr) -> !ptr, !ptr\n";
+        out << "%v${result} = \"mid.type_load\"(%v${slot}) : (!ptr) -> !ptr\n";
+        return result;
+    }
+}
+
+class NestedDescriptor extends Descriptor {
+    @root : Descriptor
+    @indices : Array[i32]
+    getters @root, @indices
+
+    def init(@root : Descriptor, @indices : Array[i32]) {}
+    def name() -> String { return @root.name(); }
+    def capture(code : Emitter) { @root.capture(code); }
+
+    def emit(code : Emitter) -> i32 {
+        parent = @root.emit(code);
+        id = code.next_value();
+        out = code.out();
+        out << "%v${id} = \"mid.parameterization_indexation\"(%v${parent}) {indices = [";
+        out.separated(@indices, ",", (i : i32, w : TextWriter) => { w.number(i).write(":i32"); });
+        out << "]} : (!ptr) -> !ptr\n";
+        return id;
+    }
+}
+
+class ArgumentDescriptor extends Descriptor {
+    @name : String
+    @view : NamedType
+    @argument : i32
+    @slot : i32
+    getters @name, @view, @slot
+
+    def init(@name : String, @view : NamedType, @argument : i32, @slot : i32) {}
+
+    def at(slot : i32) -> ArgumentDescriptor {
+        return ArgumentDescriptor{@name, @view, @argument, slot};
+    }
+
+    def emit(code : Emitter) -> i32 {
+        object = code.next_value();
+        result = code.next_value();
+        out = code.out();
+        fat = receiver_type();
+        out << "%v${object} = \"mid.wrap\"(%arg${@argument}) : (${fat}) -> !ptr\n";
+        out << "\"mid.set_offset\"(%v${object}) {to_typ = \"${@view.symbol()}\"}";
+        out << " : (!ptr) -> ()\n";
+        out << "%v${result} = \"mid.get_type_field\"(%v${object}) {offset = ${@slot} : i64, ";
+        out << "vtable_bytes = ${8 * (@slot + 1)} : i32} : (!ptr) -> !ptr\n";
+        return result;
+    }
+}
+
+// Each stored T contributes the region count of the actual T at this call.
+class RecordDescriptor extends Descriptor {
+    @name : String
+    @symbol : String
+    @layout : RegionCount
+    @arguments : Array[Descriptor]
+    getter @name
+
+    def init(@symbol : String, @name : String, @layout : RegionCount, @arguments : Descriptors) {}
+
+    def arguments(code : Emitter) -> Array[i32] {
+        args = Array[i32]{@arguments.size()};
+        for arg in @arguments { args.append(arg.emit(code)); }
+        return args;
+    }
+    def emit(code : Emitter) -> i32 {
+        return @layout.descriptor(code, @symbol, self.arguments(code));
+    }
+
+    def call_view(code : Emitter, stable : i32) -> i32 { return self.for_allocation(code); }
+
+    // Allocation reads the outer record and copies its children into the object.
+    // Only the children have to survive the call.
+    def for_allocation(code : Emitter) -> i32 {
+        args = self.arguments(code);
+        count = @layout.size(code, args);
+        id = code.next_value();
+        out = code.out();
+        out << "%vt${id} = llvm.mlir.addressof @\"${@symbol}\" : !ptr\n";
+        out << "%size${id} = llvm.inttoptr %v${count} : i64 to !ptr\n";
+        out << "%end${id} = llvm.mlir.zero : !ptr\n";
+        out << "%table${id} = \"mid.parameterizations_array\"(%size${id}, %vt${id}";
+        for arg in args { out << ", %v${arg}"; }
+        out << ", %end${id}) : (";
+        out.pointer_types(args.size() + 3);
+        out << ") -> !ptr\n%v${id} = llvm.getelementptr %table${id}[1] : (!ptr) -> !ptr, !ptr\n";
+        return id;
+    }
+}
+
+alias Descriptors = Array[Descriptor];
+
+class RegionWidth {
+    @offset : RegionCount
+    @arguments : Descriptors
+
+    def init(@offset : RegionCount, @arguments : Descriptors) {}
+    def constant() -> i32? { return @offset.constant(); }
+
+    def Self.new(parameter : Descriptor) -> Self {
+        count = RegionCount{1, [] of i32};
+        count.rooted(0);
+        return Self{count, [parameter]};
+    }
+
+    def emit(code : Emitter) -> i32 {
+        args = Array[i32]{@arguments.size()};
+        for desc in @arguments { args.append(desc.emit(code)); }
+        return @offset.size(code, args);
+    }
+}
+
+class RegionCount {
+    @fixed : i32
+    @fields : Array[i32]
+    @roots : Array[i32]
+
+    def init(@fixed : i32, @fields : Array[i32]) { @roots = []; }
+
+    def constant() -> i32? {
+        if @fields.is_empty() and @roots.is_empty() { return @fixed; }
+        return nil;
+    }
+
+    def rooted(index : i32) {
+        @roots.append(index);
+        @fixed = @fixed - 1;
+    }
+
+    def size(code : Emitter, args : Array[i32]) -> i32 {
+        out = code.out();
+        parts = Array[i32]{@fields.size()};
+        for field in @fields { parts.append(args.[field]); }
+        count = code.next_value();
+        out << "%v${count} = \"mid.region_size\"(";
+        out.separated(parts, ", ", emit_operand);
+        out << ") {base = ${@fixed} : i64, minimum = 0 : i64} : (";
+        out.pointer_types(parts.size());
+        out << ") -> i64\n";
+        if not @roots.is_empty() {
+            parts.clear();
+            for i in @roots { parts.append(args.[i]); }
+            floor = code.next_value();
+            out << "%v${floor} = \"mid.region_size\"(";
+            out.separated(parts, ", ", emit_operand);
+            out << ") {base = 0 : i64, minimum = 1 : i64} : (";
+            out.pointer_types(parts.size());
+            out << ") -> i64\n";
+            sum = code.next_value();
+            out << "%v${sum} = \"mid.region_sum\"(%v${count}, %v${floor})";
+            out << " {base = 0 : i64} : (i64, i64) -> i64\n";
+            count = sum;
+        }
+        return count;
+    }
+    def descriptor(code : Emitter, symbol : String, args : Array[i32]) -> i32 {
+        count = self.size(code, args);
+        out = code.out();
+        vt = code.next_value();
+        out << "%v${vt} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+        id = code.next_value();
+        out << "%v${id} = \"mid.type_cache\"(%v${count}, %v${vt}";
+        for arg in args { out << ", %v${arg}"; }
+        out << ") {cache = \"_type_cache_${args.size() + 2}_${symbol}\"} : (i64, !ptr";
+        for arg in args { out << ", !ptr"; }
+        out << ") -> !ptr\n";
+        return id;
+    }
+}

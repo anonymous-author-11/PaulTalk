@@ -31,6 +31,7 @@ If you like functional programming, this is not the language for you. This is no
 ## Syntax Nuts and Bolts
 
 *   **Object-Oriented:** Classes, multiple inheritance, Ruby-like `@field` syntax, `init` constructors.
+*   **[Forwarding](compiler/README.md#forwarding)** exposes the instance methods of one or more fields with `forwards @a, @b, @c`.
 *   **Multiple Dispatch:** Method dispatch automata constructed at compile time. Especially useful for operator overloading.
 *   **Generics:** Parameterized types (`Map[K, V]`), type bounds (`where K <: Hashable`).
 *   **First-Class Functions:** Anonymous functions with `(a : i32, b : i32) => ( a*b; )` syntax. No closures yet.
@@ -63,14 +64,17 @@ Things which don't necessarily need to be in 1.0 but are on the roadmap:
 
 ## Language Inspirations
 
-Obviously PaulTalk has been influenced strongly by previous languages. Foremost among them are:
+PaulTalk has been influenced strongly by previous languages. Foremost among them are:
 
 *	**Crystal:** Flow-sensitive type inference, union types, multiple dispatch, Fibers
-*	**Lua:** Stackful asymmetric coroutines, elegant simple language, fantastic interoperability with C
-*	**Swift:** Non-monomorphized generics, stated (if not necessarily followed) philosophy of 'progressive disclosure of complexity'
-*	**Simula:** The original statically-typed object-oriented language
-*	**Cyclone:** Region-based memory management (in a procedural language)
-*	**SmallTalk:** For the name, mostly. Also the original *ergonomic* OO language.
+*	**Ceylon:** Especially its generic type system, with unions, intersections, and variance
+*	**Eiffel:** Multiple inheritance, generics with dynamic dispatch, design by contract
+*	**Lua:** Stackful coroutines, elegant simple language, great interoperability with C
+*	**Swift:** Non-monomorphized generics, aspiration towards 'progressive disclosure of complexity'
+*	**Simula:** The original object-oriented language, statically typed and with coroutines
+*	**Cyclone:** Region-based memory management in a procedural language
+*	**CLOS/Dylan:** Multiple dispatch, C3 linearization, condition handlers
+*	**Smalltalk:** For the name, mostly. Also the original *ergonomic* OO language
 
 ## Install Prerequisites
 

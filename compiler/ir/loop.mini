@@ -1,0 +1,50 @@
+import ir.blocks;
+
+class LoopTarget {
+    @id : i32
+    @limit : i32
+    getters @id, @limit
+
+    def init(@id : i32, @limit : i32)
+    def contains(offset : i32) -> bool { return @id <= offset and offset < @limit; }
+    def head() -> String { return "test${@id}"; }
+    def body() -> String { return "body${@id}"; }
+    def end() -> String { return "end${@id}"; }
+    def exit() -> Statement { return LoopJump{self.end()}; }
+    def restart() -> Statement { return LoopJump{self.head()}; }
+
+}
+
+class Loop extends Statement {
+    @condition : Expr
+    @body : Array[Statement]
+    @target : LoopTarget
+    @endless : bool
+
+    def init(@condition : Expr, @body : Array[Statement], @target : LoopTarget, @endless : bool) {}
+
+    def emit(code : Emitter) -> bool {
+        out = code.out();
+        (head, end, body) = (@target.head(), @target.end(), @target.body());
+        out << "cf.br ^${head}\n^${head}:\n";
+        if not @endless {
+            test = @condition.emit(code);
+            out << "cf.cond_br %v${test}, ^${body}, ^${end}\n^${body}:\n";
+        }
+        if not emit_block(code, @body) { out << "cf.br ^${head}\n"; }
+        if @endless { return true; }
+        out << "^${end}:\n";
+        return false;
+    }
+}
+
+class LoopJump extends Statement {
+    @target : String
+
+    def init(@target : String) {}
+
+    def emit(code : Emitter) -> bool {
+        code.out() << "cf.br ^${@target}\n";
+        return true;
+    }
+}

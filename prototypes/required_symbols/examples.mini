@@ -1,0 +1,10 @@
+import symbols;
+import io;
+
+seen = KnownSymbols{};
+// The first two equal-length strings have the same 32-bit FNV-1a hash.
+unique = ["abc2798a", "0c9e1ae7", "", "a\0b", "β"];
+for i in 0..100 { unique.append("symbol${i}"); }
+for name in unique { if not seen.insert(name) { err.raise("Missing distinct symbol."); } }
+for name in unique.reversed() { if seen.insert(name) { err.raise("Repeated symbol."); } }
+IO.print("ok");

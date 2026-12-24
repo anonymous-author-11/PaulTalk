@@ -1,0 +1,67 @@
+import calls.method, calls.function;
+
+// A direct call has no overload set. It still needs the active bindings and
+// handler row when its arguments are checked against the declared effects.
+class FunctionUse extends BodyCall {
+    @site : Syntax
+    @nodes : Nodes
+    @call : DirectCall
+    @scope : CallScope
+    getters @site, @nodes, @call, @scope
+
+    def init(@site : Syntax, @nodes : Nodes, @call : DirectCall, @scope : CallScope) {
+        @call.position() = @site.start();
+    }
+
+    def record(sites : CallSites) {
+        node = @site;
+        if node is not Tree or node.label() != "call" { return; }
+        sites.at(node).bind(@call.callee());
+        list = node.children().[2];
+        sites.at(list).arguments(CallInputs{list, @nodes, @call.arguments()});
+    }
+}
+
+// Every invocation in a routine is bound before its frame is lowered.
+// Nested receivers and arguments keep the same identity throughout checking.
+class CallGraph {
+    @calls : Array[BodyCall]
+    @temporaries : Array[ExpressionRegion]?
+    getter @calls
+
+    def init() { @calls = []; }
+    def size() -> i32 { return @calls.size(); }
+
+    def track(region : ExpressionRegion) {
+        temps = @temporaries;
+        if temps is Nil { temps = [] of ExpressionRegion; }
+        temps.append(region);
+        @temporaries = temps;
+    }
+
+    def bind(call : MethodCall) -> MethodCall {
+        @calls.append(call);
+        return call;
+    } ~> { ret == call, @calls$elems holds call }
+
+    def schedule(use : BodyCall) { @calls.append(use); } ~> { @calls$elems holds use }
+
+    def bind_getter(call : GetterCall) -> GetterCall {
+        @calls.append(call);
+        return call;
+    } ~> { ret == call, @calls$elems holds call }
+    // The enclosing contract also checks calls through a local function literal.
+    def record(sites : CallSites) {
+        for call in @calls { call.record(sites); }
+    }
+    def lower(module : ModuleReader) {
+        for call in @calls { call.lower(module); }
+        temps = @temporaries;
+        if temps is Nil { return; }
+        for region in temps {
+            if not region.used() { continue; }
+            for fn in temporary_api() { module.declare_external(fn); }
+            return;
+        }
+    }
+}

@@ -1,0 +1,41 @@
+import iteration;
+import math;
+import exception;
+
+// MLIR consumes a byte count and expects an accessible NUL immediately after it.
+class ModuleText extends Writer[u8] {
+    @buffer : Buffer[u8]
+    @size : i32
+    @capacity : i32
+    getter @size
+
+    def init(estimate : i32) {
+        @capacity = Math.max(1, estimate);
+        @buffer = Buffer.new(@capacity);
+        @size = 0;
+    }
+    def write(value : u8) {
+        if @size == @capacity - 1 { self.grow(1); }
+        @buffer.[@size] = value;
+        @size = @size + 1;
+    }
+    def transfer(source : Buffer[u8], start : i32, count : i32) -> i32 {
+        if count <= 0 { return 0; }
+        if count >= @capacity - @size { self.grow(count); }
+        @buffer.copy_from(source, start, @size, count);
+        @size = @size + count;
+        return count;
+    }
+    def terminated() -> Buffer[u8] {
+        @buffer.[@size] = 0;
+        return @buffer;
+    } ~> { ret == @buffer }
+    def grow(extra : i32) {
+        if extra >= i32.max() - @size { err.raise("Module text is too large."); }
+        capacity = i32.max();
+        if @capacity <= i32.max() / 2 { capacity = Math.max(@capacity * 2, @size + extra + 1); }
+        bytes = Buffer[u8].new(capacity);
+        bytes.copy_from(@buffer, 0, 0, @size);
+        (@buffer, @capacity) = (bytes, capacity);
+    }
+}

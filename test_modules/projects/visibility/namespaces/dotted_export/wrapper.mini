@@ -1,0 +1,2 @@
+import inner;
+export inner.Box;

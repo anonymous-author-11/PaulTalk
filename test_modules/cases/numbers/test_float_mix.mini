@@ -1,0 +1,5 @@
+def extend(a : i32, b : f64) -> f64 { return a + b; }
+def small(a : f32, b : u16) -> f32 { return a + b; }
+
+print(extend(16777217, 0.5));
+print(small(0.5 as f32, 65535 as u16));

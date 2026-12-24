@@ -1,0 +1,28 @@
+extern def putchar(value : i32) -> i32 ~> no_alias
+
+def value(mark : i32) -> i32 {
+    putchar(mark);
+    return mark;
+}
+
+class Pair {
+    @first : i32
+    @second : i32
+
+    def init(@first : i32, @second : i32) {}
+    def sum() -> i32 { return @first + @second; }
+
+}
+
+class Action {
+    @body : ()
+
+    def init(@body : ()) {}
+    def run() { @body.call(); }
+
+}
+
+pair = Pair{value(65), value(66)};
+putchar(pair.sum() - 64);
+action = Action{() => { putchar(68); return; }};
+action.run();

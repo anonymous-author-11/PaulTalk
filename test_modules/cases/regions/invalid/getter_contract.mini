@@ -1,0 +1,19 @@
+class Entry {
+    @item : Object
+    @items : Object
+    getters @item, @items
+
+    def init(@item : Object, @items : Object) {}
+
+}
+
+class Alias {
+    @left : Entry
+    @right : Entry
+    regions { @left == @right }
+
+    def init(@left : Entry) { @right = @left; }
+    def valid() -> Object { return @left.item(); } ~> { ret == @right.item }
+    def wrong() -> Object { return @left.item(); } ~> { ret == @right.items }
+
+}

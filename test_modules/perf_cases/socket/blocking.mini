@@ -1,0 +1,8 @@
+import session;
+
+def run_blocking(clients : Clients) -> i64 {
+    for session in clients.sessions() {
+        for round in 0..session.rounds() { session.exchange(); }
+    }
+    return 0 as i64;
+}

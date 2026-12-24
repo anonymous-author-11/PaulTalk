@@ -1,0 +1,6 @@
+import std;
+
+name = "Paul";
+IO.print("foo \${bar} baz");
+IO.print("name: \${name}, value: ${name}");
+IO.print("$ $price $$ $${name}$");

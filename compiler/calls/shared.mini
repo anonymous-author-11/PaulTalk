@@ -1,0 +1,58 @@
+import calls.site;
+
+// Arguments are evaluated in the caller. The helper receives the actual
+// owner's layout and a slot relative to the end of its selector table.
+class SharedCall {
+    @code : Emitter
+    @calls : CallImports
+    @slot : MethodSlot
+    @args : Operands
+    @output : i32?
+    @layout : i32?
+    @shape : CallShape
+    getter @shape
+    setters @output, @layout
+
+    def init(@code : Emitter, @calls : CallImports, @slot : MethodSlot, @args : Operands) {
+        @shape = CallShape{@args.types().size()};
+    }
+    def method(raw : i32, typ : ValueType) -> i32 {
+        out = @code.out();
+        owner = typ.symbol();
+        out.require_type(owner);
+        table = @code.next_value();
+        out << "%v${table} = llvm.mlir.addressof @\"_selectors_${owner}\" : !ptr\n";
+        result = self.invoke(raw, table, @calls.offset(typ, @slot.offset()));
+        if @slot.signature().result().is_void() { return result; }
+        return @slot.unpack(@code, result);
+    }
+    def construct(descriptor : i32, owner : String) -> i32 {
+        @shape.allocates() = true;
+        allocate = @code.next_value();
+        @code.out() << "%v${allocate} = llvm.mlir.addressof @\"_allocate_self_${owner}\" : !ptr\n";
+        return self.invoke(descriptor, allocate, @slot.offset());
+    }
+    def invoke(value : i32, target : i32, offset : i32) -> i32 {
+        code = @code;
+        (group, layout) = (@output, @layout);
+        @shape.has_output() = group is i32;
+        @shape.getter_context() = layout is i32;
+        symbol = @calls.symbol(@shape.encode(@slot));
+        actuals = Array[i32]{@shape.arguments_start() + @slot.arity()};
+        index = code.next_value();
+        out = code.out();
+        out << "%v${index} = arith.constant ${offset} : i32\n";
+        actuals.append(value).append(target).append(index);
+        if group is i32 { actuals.append(group); }
+        if layout is i32 { actuals.append(layout); }
+        actuals.extend(@args.types()).extend(@args.values());
+        previous = pass_handlers(code, @slot.signature().handlers());
+        result = code.next_value();
+        if symbol.result() != "()" { out << "%v${result} = "; }
+        out << "llvm.call x86_regcallcc " << symbol.name() << "(";
+        out.operands(actuals);
+        out << ") : (" << symbol.params() << ") -> " << symbol.result() << "\n";
+        restore_handlers(code, previous);
+        return result;
+    }
+}

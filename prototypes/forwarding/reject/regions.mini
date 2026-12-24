@@ -1,0 +1,13 @@
+class Parent {
+
+    def view() -> Parent { return self; } ~> { ret == self }
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+
+}

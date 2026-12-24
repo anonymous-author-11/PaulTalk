@@ -1,0 +1,71 @@
+import std, graph;
+
+def modules() -> Digraph[String] {
+    graph = Digraph[String]{};
+    graph.add_edge("app", "parser");
+    graph.add_edge("parser", "lexer");
+    graph.add_edge("lexer", "unicode");
+    graph.add_edge("parser", "symbols");
+    graph.add_edge("symbols", "types");
+    graph.add_edge("types", "symbols");
+    graph.add_edge("app", "symbols");
+    graph.add_node("docs");
+    graph.add_node("app".copy());
+    graph.add_edge("app", "parser");
+    return graph;
+}
+
+def chain() {
+    graph = Digraph[i32]{};
+    for i in 0..4095 { graph.add_edge(i, i + 1); }
+    groups = graph.dependency_order();
+    valid = groups.size() == 4096;
+    for i in 0..groups.size() {
+        group = groups.[i];
+        valid = valid and group.size() == 1 and group.[0] == 4095 - i;
+    }
+    IO.print(valid and graph.descendants(0).size() == 4095);
+    IO.print(graph.ancestors(4095).size() == 4095);
+}
+
+IO.print("empty");
+empty = Digraph[i32]{};
+IO.print(empty.size() == 0 and empty.dependency_order().is_empty());
+IO.print(empty.successors(7).is_empty() and empty.ancestors(7).is_empty());
+IO.print(not empty.contains(7) and empty.size() == 0);
+
+IO.print("modules");
+graph = modules();
+IO.print(graph.size() == 7 and graph.edge_count() == 7);
+IO.print(",".join(graph.nodes()));
+IO.print(",".join(graph.successors("parser")));
+IO.print(",".join(graph.predecessors("symbols")));
+IO.print(",".join(graph.descendants("parser")));
+IO.print("groups");
+for group in graph.dependency_order() { IO.print(",".join(group)); }
+IO.print("affected by unicode");
+IO.print(",".join(graph.ancestors("unicode")));
+snapshot = graph.successors("parser");
+snapshot.clear();
+IO.print(graph.successors("parser").size() == 2);
+IO.print(graph.descendants("absent").is_empty() and graph.predecessors("absent").is_empty());
+
+IO.print("self loop");
+empty.add_edge(7, 7);
+empty.add_edge(7, 7);
+groups = empty.dependency_order();
+IO.print(empty.size() == 1 and empty.edge_count() == 1);
+IO.print(groups.size() == 1 and groups.[0].size() == 1 and groups.[0].[0] == 7);
+IO.print(empty.ancestors(7).is_empty() and empty.descendants(7).is_empty());
+
+IO.print("cycles");
+cycles = Digraph[i32]{};
+for i in 0..8 { cycles.add_edge(i, (i / 4) * 4 + (i + 1) % 4); }
+cycles.add_edge(1, 5);
+groups = cycles.dependency_order();
+IO.print(groups.size() == 2 and groups.[0].size() == 4 and groups.[1].size() == 4);
+IO.print(groups.[0].[0] == 4 and groups.[0].[3] == 7 and groups.[1].[0] == 0);
+IO.print(cycles.descendants(0).size() == 7 and cycles.ancestors(0).size() == 3);
+
+IO.print("chain");
+chain();

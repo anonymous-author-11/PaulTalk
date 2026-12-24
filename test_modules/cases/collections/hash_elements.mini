@@ -1,0 +1,27 @@
+class Copies {
+
+    def Self.move[T](dest : Buffer[T], src : Buffer[T], i : i32, j : i32) {
+        dest.[j] = src.[i];
+    }
+
+}
+
+def group(bytes : Buffer[u8], start : i32) -> i32 {
+    return cttz(bytes.[32 from start] == (32 of 1 as u8));
+}
+
+def copy_and_find() -> i32 {
+    bytes = Buffer[u8]{33};
+    for i in 0..33 { bytes.[i] = 0; }
+    bytes.[0] = 1;
+    Copies.move(bytes, bytes, 0, 32);
+    return group(bytes, 1);
+}
+
+class Source[T] {
+
+    abstract def read() -> T
+
+}
+
+def key(source : Source[i32]) -> i32 { return source.read(); }

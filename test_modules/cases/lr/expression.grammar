@@ -1,0 +1,16 @@
+%start statement
+%token IDENT INT EQUAL SEMI PLUS STAR LPAREN RPAREN COMMA
+
+assign : statement -> IDENT EQUAL expr SEMI
+sum : expr -> expr PLUS term
+value : expr -> term
+product : term -> term STAR atom
+factor : term -> atom
+number : atom -> INT
+name : atom -> IDENT
+group : atom -> LPAREN expr RPAREN
+call : atom -> IDENT LPAREN args RPAREN
+no_args : args ->
+arguments : args -> list
+one : list -> expr
+more : list -> list COMMA expr

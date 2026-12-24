@@ -1,0 +1,29 @@
+import syntax.imports;
+import declarations.outline;
+import declarations.outline_writer;
+
+class InterfaceSummary {
+    @fingerprint : String
+    @tokens : i32
+    getters @fingerprint, @tokens
+
+    def init(@fingerprint : String, @tokens : i32) {}
+
+}
+
+class ModuleInterface extends InterfaceSummary {
+    @header : Header
+    @data : InterfaceDecoder
+    @tree : Syntax?
+    getter @header
+
+    def init(@header : Header, @data : InterfaceDecoder, @fingerprint : String, @tokens : i32) {}
+
+    def tree() -> Syntax {
+        saved = @tree;
+        if saved is Syntax { return saved; }
+        tree = @data.tree();
+        @tree = tree;
+        return tree;
+    }
+}

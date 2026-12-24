@@ -1,0 +1,116 @@
+import calls.generic_slot;
+import frames.results.frame;
+import ir.buffer;
+import frames.results.return_frame;
+
+// An overloaded call whose return shapes conflict supplies a table per arm.
+class ArmOutput extends OutputMap {
+    @index : i32
+
+    def init(@index : i32) {}
+    def symbolic() -> Bool { return true; }
+
+    def output(code : Emitter, name : String) -> String {
+        table = caller_group(code, 0);
+        return "%v${output_cell(code, table, @index + 1)}";
+    }
+}
+
+// Bridge the declaring view's native signature to the selected implementation.
+class OverloadAdapter {
+    @method : Signature
+    @declared : Signature
+    @entry : NativeEntry
+
+    def init(@method : Signature, @declared : Signature, @entry : NativeEntry) {}
+
+    def needed() -> Bool {
+        if @method.native_result().ir_type() != @entry.result().ir_type() { return true; }
+        for (i, abi) in @entry.inputs().enumerate() {
+            if @method.argument_abi(i) != abi { return true; }
+        }
+        return false;
+    }
+
+    def adapt(code : Emitter, index : i32) -> String {
+        from = @entry.inputs().[index];
+        to = @method.argument_abi(index);
+        if from == to { return "%a${index}"; }
+        ptr = code.next_value();
+        code.out() << "%v${ptr} = \"mid.wrap\"(%a${index}) : (${from}) -> !ptr\n";
+        actual = @declared.params().[index].typ();
+        target = @method.params().[index].typ();
+        value = NativeOperand{actual, from};
+        return "%v${value.convert(code, ptr, target, to)}";
+    }
+    def emit(out : IRWriter, name : String, callee : String, clear : Bool) {
+        fat = receiver_type();
+        args = [] of String;
+        types = [] of String;
+        out << "func.func " << name << "(";
+        if @method.has_receiver() {
+            args.extend(["%self", "%unboxed"]);
+            types.extend([fat, fat]);
+            out << "%self: ${fat}, %unboxed: ${fat}, ";
+        }
+        args.append("%context");
+        types.append("!ptr");
+        out << "%context: !ptr";
+        for (i, abi) in @entry.inputs().enumerate() { out << ", %a${i}: " << abi; }
+        result = @method.native_result();
+        expected = @entry.result();
+        out << ")";
+        if not expected.is_void() { out << " -> " << expected.ir_type(); }
+        out << " {\n";
+        code = Emitter{out, 0};
+        for i in 0..@method.params().size() {
+            args.append(self.adapt(code, i));
+            types.append(@method.argument_abi(i));
+        }
+        previous = 0;
+        if clear { previous = forward_continuation(code); }
+        returned = code.next_value();
+        if not result.is_void() { out << "%v${returned} = "; }
+        out << "func.call " << callee << "(";
+        out.separated(args, ", ") << ") : (";
+        out.separated(types, ", ") << ") -> ";
+        out << result.ir_type() << "\n";
+        if clear { restore_output(code, previous); }
+        if result.ir_type() != expected.ir_type() {
+            from = result.ir_type();
+            ptr = wrap_operand(code, returned, from);
+            value = NativeOperand{result, from};
+            returned = value.convert(code, ptr, expected, expected.ir_type());
+        }
+        out << "func.return";
+        if not expected.is_void() { out << " %v${returned} : " << expected.ir_type(); }
+        out << "\n}\n";
+    }
+}
+
+class NativeOperand {
+    @source : ValueType
+    @ir : String
+
+    def init(@source : ValueType, @ir : String) {}
+
+    def convert(code : Emitter, ptr : i32, target : ValueType, to : String) -> i32 {
+        incoming = @ir.starts_with("!llvm.struct<(ptr, i");
+        tagged = to.starts_with("!llvm.struct<(ptr, i");
+        if incoming and tagged {
+            return unwrap_operand(code, resize_union(code, ptr, @ir, to), to);
+        }
+        if @ir == receiver_type() and tagged {
+            return unwrap_operand(code, resize_union(code, ptr, erased_ir(), to), to);
+        }
+        if incoming and to == receiver_type() and target is NamedType {
+            ptr = resize_union(code, ptr, @ir, erased_ir());
+            code.out() << "\"mid.set_offset\"(%v${ptr}) {to_typ = \"${target.symbol()}\"} ";
+            code.out() << ": (!ptr) -> ()\n";
+            return unwrap_operand(code, ptr, to);
+        }
+        if incoming { return unwrap_operand(code, unbox_value(code, ptr, target, @ir), to); }
+        if tagged { return pack_value(code, @source, unwrap_operand(code, ptr, @ir), to); }
+        err.raise("No overload ABI conversion from ${@ir} to ${to}.");
+    }
+}

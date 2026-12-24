@@ -1,0 +1,23 @@
+import unicode.wide;
+
+no_export GetEnvironmentVariableW, SetEnvironmentVariableW;
+
+extern def GetEnvironmentVariableW(name : Buffer[u8], out : Buffer[u8], n : i32) -> i32
+extern def SetEnvironmentVariableW(name : Buffer[u8], value : Buffer[u8]) -> i32
+
+// Install one unpaired UTF-16 surrogate. Passing it through String would
+// destroy precisely the data the child's inherited environment must preserve.
+def install_opaque() {
+    value = Buffer[u8]{4};
+    value.[0] = 0xff;
+    value.[1] = 0xdc;
+    name = wide_c_string("PTALK_OPAQUE");
+    if SetEnvironmentVariableW(name, value) == 0 { err.raise("Setting the test variable failed."); }
+}
+
+def inherited_opaque() -> bool {
+    value = Buffer[u8]{4};
+    name = wide_c_string("PTALK_OPAQUE");
+    if GetEnvironmentVariableW(name, value, 2) != 1 { return false; }
+    return value.[0] == 0xff and value.[1] == 0xdc;
+}

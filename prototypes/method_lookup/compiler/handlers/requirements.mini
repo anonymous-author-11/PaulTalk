@@ -1,0 +1,64 @@
+import types.value;
+import array;
+
+class HandlerType {
+    @name : String
+    @typ : ValueType
+    getters @name, @typ
+
+    def init(@name : String, @typ : ValueType) {}
+    def supplies(typ : ValueType) -> Bool { return @typ == typ; }
+    def region_name() -> String { return @name; }
+    def continuation_path() -> String { return "cont"; }
+
+}
+
+alias Handlers = Array[HandlerType];
+
+def compare_channels(a : HandlerType, b : HandlerType) -> i32 {
+    return a.name().compare(b.name());
+} ~> no_alias
+
+def default_handlers() -> Handlers {
+    error = external_class("ErrHandler", "lib.exception");
+    scheduler = external_class("Scheduler", "lib.scheduler");
+    return [HandlerType{"err", error}, HandlerType{"sched", scheduler}];
+}
+
+def effective_handlers(declared : Handlers?) -> Handlers {
+    if declared is Handlers { return declared; }
+    return default_handlers();
+}
+
+def handler_index(handlers : Handlers, name : String) -> i32? {
+    for (i, entry) in handlers.enumerate() { if entry.name() == name { return i; } }
+    return nil;
+} ~> no_alias
+
+def required_slot(have : Handlers, effect : HandlerType) -> i32 {
+    slot = handler_index(have, effect.name());
+    if slot is Nil { err.raise("Required handler '${effect.name()}' is unavailable."); }
+    if have.[slot].supplies(effect.typ()) { return slot; }
+    err.raise("Wrong type for handler '${effect.name()}'.");
+}
+
+def installed_handlers(outer : Handlers?, effect : HandlerType) -> Handlers {
+    inner = effective_handlers(outer).copy();
+    slot = handler_index(inner, effect.name());
+    if slot is i32 { inner.[slot] = effect; }
+    else { inner.append(effect); }
+    return inner;
+}
+
+def same_handlers(left : Handlers?, right : Handlers?) -> Bool {
+    if left is Nil {
+        if right is Nil { return true; }
+        return default_handlers().corresponds(right, same_handler);
+    }
+    if right is Nil { return left.corresponds(default_handlers(), same_handler); }
+    return left.corresponds(right, same_handler);
+} ~> no_alias
+
+def same_handler(a : HandlerType, b : HandlerType) -> Bool {
+    return a.name() == b.name() and a.typ() == b.typ();
+} ~> no_alias

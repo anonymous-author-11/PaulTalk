@@ -1,0 +1,27 @@
+import io;
+
+class Stopper {
+    def init() {}
+    def stop() {}
+}
+
+def helper(stop_now : bool) uses also (stop : Stopper) {
+    if stop_now { stop.stop(); }
+} ~> no_alias
+
+def work(stop_now : bool, kept : Buffer[i32]) uses also (stop : Stopper) {
+    buffer = Buffer[i32]{4};
+    buffer.[0] = kept.[0] - 25;
+    helper(stop_now);
+    IO.print(buffer.[0]);
+} ~> no_alias
+
+kept = Buffer[i32]{4};
+kept.[0] = 42;
+stopper = Stopper{};
+begin {
+    work(false, kept);
+    work(true, kept);
+    IO.print(999);
+} with stop stopper;
+IO.print(kept.[0]);

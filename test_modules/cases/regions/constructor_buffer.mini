@@ -1,0 +1,27 @@
+import array, io;
+
+class Row {
+    @data : Buffer[i32]
+
+    def init(@data : Buffer[i32]) {}
+    def first() -> i32 { return @data.[0]; }
+
+}
+
+class Rows {
+    @rows : Array[Row]
+    @empty : Row
+
+    def init() {
+        data = Buffer[i32]{1};
+        @rows = Array{1};
+        @rows.append(Row{data});
+        @empty = Row{data};
+        data.[0] = 41;
+    } ~> { @rows$elems holds @empty.data }
+
+    def first() -> i32 { return @rows.[0].first(); }
+
+}
+
+IO.print(Rows{}.first());

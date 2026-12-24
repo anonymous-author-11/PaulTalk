@@ -1,0 +1,110 @@
+import handlers.program, ir.module_body, classes.primitives, calls.callback, calls.handler;
+import frames.projection, strings.globals;
+
+class ModuleIR {
+    @reader : ModuleReader
+    @body : ModuleBody
+    @entry : ProgramEntry?
+
+    def init(@reader : ModuleReader, @body : ModuleBody, @entry : ProgramEntry?)
+
+    def emit(out : IRWriter) {
+        self.dependencies(out);
+        declared = self.header(out);
+        symbols = out.constants().externals();
+        first = symbols.size();
+        for body in @body.classes() {
+            if @body.part().declarations() { self.emit_class(out, body.owner()); }
+            body.emit(out);
+        }
+        if not @reader.coro_entries().is_empty() { coro_api(out); }
+        for entry in @reader.coro_entries() { entry.emit(out); }
+        for routine in @body.functions() { routine.emit(out, nil); }
+        entry = @entry;
+        if entry is ProgramEntry { entry.emit(out); }
+        out.emit_definitions();
+        calls = out.instructions().features().imports();
+        if calls is CallImports { calls.declare(out); }
+        out.initializers().emit(out, @body.part().complete());
+        out.entries().emit(out, @body.part().complete());
+        for i in first..symbols.size() { out.declare_type(symbols.[i], declared); }
+        if out.uses_nil() { out.declare_type("nil_typ", declared); }
+        if out.projects() { out << "llvm.func @ProjectFields(!ptr, !ptr, !ptr, !ptr)\n"; }
+        out.constants().write_to(out);
+        out << "}\n";
+    }
+    def emit_class(out : IRWriter, cls : ClassDef) {
+        calls = out.instructions().features().imports();
+        if calls is CallImports {
+            calls.define(out, cls.typ(), class_id(cls.typ().symbol()));
+        }
+        order : Array[String]? = nil;
+        if cls.has_secondary() { order = @reader.selectors(cls.typ()).order(cls.typ().symbol()); }
+        scopes = @reader.specialization(cls.typ()).views();
+        cls.vtable().emit(out, cls.shape(), order, scopes);
+    }
+    def dependencies(out : IRWriter) {
+        externals = @reader.types();
+        for fn in @reader.functions() { if fn.handlers() is Handlers { externals.use_handlers(); } }
+        for cls in @reader.classes() {
+            wide = cls.shape().paths().size() > 1;
+            if @body.part().declarations() and wide { emit_projection(out, @reader, cls); }
+            for fn in cls.methods() { if fn.handlers() is Handlers { externals.use_handlers(); } }
+        }
+        if externals.uses_handlers() {
+            for fn in abort_api() { @reader.declare_external(fn); }
+        }
+    }
+    def header(out : IRWriter) -> Spellings {
+        types = out.constants().externals();
+        uses_classes = not @reader.classes().is_empty() or not types.is_empty();
+        if uses_classes { self.require_root(); }
+        out.aliases();
+        builtin = @reader.module() == "lib.builtins";
+        if builtin { out << "!erased = !llvm.struct<(ptr, i192)>\n"; }
+        out.module_header();
+        emit_strings(out, @reader.strings());
+        if uses_classes or not @body.functions().is_empty() {
+            out.runtime();
+            out << "llvm.func @direct_method(!object, i32) -> !ptr\n";
+        }
+        declared = Spellings{};
+        if @body.part().declarations() and not @reader.classes().is_empty() {
+            out << "llvm.mlir.global private constant @__pt_no_entry() : !ptr {\n";
+            out << "%none = llvm.mlir.zero : !ptr\nllvm.return %none : !ptr\n}\n";
+        }
+        for cls in @reader.classes() {
+            out.entries().declare(cls.typ().symbol());
+            if @body.part().declarations() { declared.insert(cls.typ().symbol()); }
+            else { out.declare_type(cls.typ().symbol(), declared); }
+        }
+        if builtin and @body.part().declarations() { builtin_tables(out, declared); }
+        if not @reader.classes().is_empty() {
+            out.declare_type("Object", declared);
+            out.declare_type("any_typ", declared);
+        }
+        for symbol in types { out.declare_type(symbol, declared); }
+        for callee in @reader.calls() {
+            if callee is LiteralSignature { continue; }
+            callee.header(out, true);
+            out << "\n";
+        }
+        return declared;
+    }
+    def require_root() {
+        module = @reader.imports().get("lib.builtins");
+        if module is Declarations and module.root() is Tree { return; }
+        err.raise("Missing builtin Object layout.");
+    } ~> all_alias
+}
+
+class StaticSelectors extends SelectorLimits {
+    @types : ModuleTypes
+
+    def init(@types : ModuleTypes)
+
+    def limit(owner : ValueType) -> i32 {
+        if owner is NamedType { return @types.selectors(owner).limit(); }
+        err.raise("Expected a class for a method call.");
+    }
+}

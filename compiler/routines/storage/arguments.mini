@@ -1,0 +1,319 @@
+import routines.contracts.retention, calls.construction, literals.arrays, frames.constructor;
+import strings.value.StringLiteral;
+import routines.storage.iteration.IterationStorage;
+
+// The same overload family governs both where an argument is stored and
+// whether any other effect on that argument must be checked.
+class ArgumentRegion {
+    @scope : ModuleReader
+    @call : ResolvedCall
+    @index : i32
+    @site : Syntax
+    getters @index, @site
+
+    def init(@scope : ModuleReader, @call : ResolvedCall, @index : i32, @site : Syntax) {}
+    def type() -> NamedType { return @call.member().owner(); }
+    def value() -> Expr { return @call.arguments().[@index]; }
+
+    def defer(calls : CallSites?) {
+        if calls is CallSites { calls.defer(@site, "argument"); }
+    }
+
+    def shares_receiver() -> bool {
+        for fn in @call.contracts(@scope) {
+            site = fn.source();
+            if site is not Tree { return false; }
+            clause = MethodDecl{site}.regions(@scope);
+            if not clause.omitted() and not clause.all_alias() { return false; }
+        }
+        return true;
+    } ~> all_alias
+
+    def owner() -> String? {
+        return retained_by(@scope, @call.contracts(@scope), @index, "");
+    }
+    def element_owner() -> String? {
+        return retained_by(@scope, @call.contracts(@scope), @index, ".$elems");
+    }
+    def contents_owner() -> String? {
+        return retained_by(@scope, @call.contracts(@scope), @index, nil);
+    }
+
+    def retention_only() -> bool {
+        for method in @call.contracts(@scope) {
+            if not method.only_retains(@scope, @index) { return false; }
+        }
+        return true;
+    } ~> all_alias
+    def captured() -> bool {
+        found = false;
+        for fn in @call.contracts(@scope) {
+            node = fn.source();
+            if node is not Tree or node.label() != "method" { return false; }
+            clause = MethodDecl{node}.regions(@scope);
+            if clause.independent() { continue; }
+            rules = clause.rules();
+            if rules is Nil { return false; }
+            name = fn.params().[@index].name();
+            captured = self.capture(rules, name);
+            if captured is Nil { return false; }
+            found = found or captured;
+        }
+        return found;
+    } ~> all_alias
+    def capture(rules : RegionRules, name : String) -> bool? {
+        found = false;
+        for edge in rules {
+            if not edge.involves(name) { continue; }
+            if edge is not Retention { return nil; }
+            if edge.left() != "cont" or edge.right() != name { return nil; }
+            found = true;
+        }
+        return found;
+    } ~> no_alias
+    def storage() -> String? {
+        path = self.owner();
+        if path is Nil { return nil; }
+        if self.replacement(path) is NamedType { return path; }
+        if path.starts_with("$") and not path.contains(".") { return path; }
+        if flat_backing(@scope, self.type(), path) { return path; }
+        marker = path.index_of(".$");
+        if not path.starts_with("@") or marker is Nil { return nil; }
+        if path.slice_bytes_from(marker + 2).contains(".") { return nil; }
+        if self.retention_only() { return path; }
+        return nil;
+    }
+    // A field parameter and an explicit equality with the same field both
+    // replace the object, including the storage behind its reference fields.
+    def replacement(path : String) -> NamedType? {
+        if not path.starts_with("@") or path.contains(".") { return nil; }
+        param = @call.member().slot().signature().params().[@index];
+        typ = result_object(param.typ());
+        if typ is Nil { return nil; }
+        if param.name() == path { return typ; }
+        if self.retention_only() { return nil; }
+        if @scope.types().field(self.type(), path).payload() == typ { return typ; }
+        return nil;
+    }
+    // A loop may put an item back in the input that supplied it. Its producer
+    // can also allocate a new item, so supply the destination to the producer.
+    def store_back(items : IterationStorage, rec : Variable) -> RetainedInput? {
+        source = items.source();
+        if source is not Variable or rec.slot() != source.slot() { return nil; }
+        if not self.retention_only() { return nil; }
+        region = items.backing();
+        path = self.storage();
+        if region is Nil or path is Nil { return nil; }
+        rules = [] of RegionRelation;
+        input_relations(@scope, self.type(), rec.name(), rules);
+        owner = CallRelations{rec.name(), rules};
+        if not owner.permits(owner.path(path), owner.path(region), true) { return nil; }
+        if not items.keep(owner.path(path), self.destination(rec, path)) { return nil; }
+        return RetainedInput{self.value(), path};
+    }
+    // The receiver of a chain is evaluated after its arguments. If every
+    // intermediate result shares the original receiver's regions, read the
+    // destination there without evaluating any intervening method twice.
+    def original_receiver(receiver : Expr) -> Expr? {
+        while receiver is MethodCall {
+            use = receiver.invocation();
+            if use is Nil or use.owner() != self.type() { return nil; }
+            if not self.returns_receiver(use.call()) { return nil; }
+            receiver = use.receiver().underlying();
+        }
+        return receiver;
+    }
+    def returns_receiver(call : ResolvedCall) -> bool {
+        for method in call.contracts(@scope) {
+            source = method.source();
+            if source is not Tree { return false; }
+            clause = MethodDecl{source}.regions(@scope);
+            if clause.list() is Nil or not clause.result().returns_self() { return false; }
+        }
+        return true;
+    }
+    def destination(receiver : Expr, path : String) -> Destination {
+        typ = self.replacement(path);
+        if typ is NamedType {
+            field = replaced_field(@scope, self.type(), path, typ);
+            field.object() = receiver;
+            actual = result_object(self.value().typ());
+            if actual is Nil or actual == typ { return field; }
+            if not conforms(@scope.imports(), actual, typ) { return field; }
+            return ConstructorLayout{@scope, actual, typ}.result(field);
+        }
+        backing = stored_region(@scope, self.type(), ".${field_spelling(path)}");
+        return ObjectStorage{receiver, backing};
+    }
+}
+
+// With only literal operands, evaluating the receiver once before their
+// allocations preserves evaluation order and provides each field's handle.
+class LiteralReceiver {
+    @saved : SavedOperand
+    @started : bool
+
+    def init(receiver : Expr) {
+        @saved = SavedOperand{receiver};
+        @started = false;
+    }
+
+    def Self.for_call(rec : Expr, args : Array[Expr]) -> LiteralReceiver? {
+        if args.is_empty() { return nil; }
+        for arg in args { if arg is not StringLiteral or not arg.plain() { return nil; } }
+        return LiteralReceiver{rec};
+    }
+    def destination(arg : ArgumentRegion, owner : String?) -> Destination? {
+        if owner is String { return arg.destination(@saved, owner); }
+        // A field may outlive the object holding it. An intermediate result
+        // already has its own placement, which the call checker must see.
+        if @saved.expression() is not Field or not arg.shares_receiver() { return nil; }
+        return ObjectStorage{@saved, StoredRegion{[] of FieldAccess, nil, false}};
+    }
+    def place(arg : ArgumentRegion) -> RetainedInput? {
+        value = arg.value();
+        if value is not StringLiteral { return nil; }
+        owner = arg.storage();
+        dest = self.destination(arg, owner);
+        if dest is Nil { return nil; }
+        if @started { return RetainedInput{PlacedResult{value, dest}, owner}; }
+        @started = true;
+        return RetainedInput{LiteralArgument{value, dest, @saved}, owner};
+    }
+}
+
+// Collect every allocation that must move with a result. If any input
+// belongs to the caller, leave the whole expression where it was.
+class FreshInputs {
+    @scope : ModuleReader
+    @values : Array[PlacedResult]
+    @calls : Array[MethodCall]
+    @buffers : Array[ArrayBuffer]
+
+    def init(@scope : ModuleReader) {
+        @values = [];
+        @calls = [];
+        @buffers = [];
+    }
+
+    def collect(record : Construction, checked : bool) -> bool {
+        if record.typ() is not NamedType { return false; }
+        if not record.slot().initializer().fields_only() { return false; }
+        return self.arguments(record.args(), checked);
+    }
+    // Any arm may return an input or keep it in the result. A single
+    // destination works when the whole group consists of fresh values.
+    def collect(call : ClassCall) -> bool {
+        if call.independent() { return true; }
+        for method in call.selection().contracts(@scope) {
+            source = method.source();
+            if source is not Tree { return false; }
+            clause = MethodDecl{source}.regions(@scope);
+            if clause.omitted() or clause.all_alias() or clause.independent() { continue; }
+            return false;
+        }
+        return self.arguments(call.args(), false);
+    }
+    def arguments(args : CallArgs, checked : bool) -> bool {
+        for arg in args {
+            if argument_type(arg).is_value() { continue; }
+            if arg is not TypedArgument { return false; }
+            value = arg.value().underlying();
+            if checked and value is Variable { continue; }
+            if not self.fresh(value) { return false; }
+        }
+        return true;
+    }
+    def fresh(value : Expr) -> bool {
+        if value.typ().is_value() or value is NilLiteral { return true; }
+        if value is ArrayBuffer {
+            for item in value.items() { if not self.fresh(item.underlying()) { return false; } }
+            @buffers.append(value);
+            return true;
+        }
+        if value is MethodCall and value.independent_storage() is Destination {
+            @calls.append(value);
+            return true;
+        }
+        if value is not PlacedResult or value.destination() is not TrackedRegion { return false; }
+        made = value.value();
+        fresh = made is StringLiteral;
+        if made is ClassCall { fresh = self.collect(made); }
+        if made is Construction { fresh = self.collect(made, false); }
+        if fresh { @values.append(value); }
+        return fresh;
+    }
+    def place(dest : Destination) {
+        for buffer in @buffers { buffer.place(dest); }
+        for value in @values { value.place(dest); }
+        for call in @calls { call.place(dest); }
+    }
+}
+
+// A conversion can either wrap its argument or return an existing instance.
+// Use the same table for both arms only when their declarations require the
+// same source for every reference-bearing part of the result.
+class BorrowedFactory {
+    @scope : ModuleReader
+    @result : NamedType
+    @source : NamedType
+    @fields : FieldRegions
+
+    def init(@scope : ModuleReader, @result : NamedType, @source : NamedType) {
+        @fields = FieldRegions{@scope, @result};
+    }
+
+    def cells(group : Signatures, slot : MethodSlot) -> ArgumentCells? {
+        if group.is_empty() { return nil; }
+        selected = self.borrowed_slots(group.[0]);
+        if selected is Nil { return nil; }
+        for i in 1..group.size() {
+            other = self.borrowed_slots(group.[i]);
+            if other is Nil { return nil; }
+            for j in 0..selected.size() { if selected.[j] != other.[j] { return nil; } }
+        }
+        size = @fields.paths().size();
+        slots = Array[i32]{size};
+        args = SwissMap[i32, FrameCell]{};
+        root = stored_region(@scope, @source, "");
+        cell = ArgumentCell{0, root, slot.argument_ir(0)};
+        for (i, path) in @fields.paths().enumerate() {
+            slots.append(i);
+            if selected.[i] { args.[i] = cell; }
+        }
+        return ArgumentCells{slots, args};
+    }
+    def borrowed_slots(fn : MemberSignature) -> Array[bool]? {
+        node = fn.source();
+        if node is not Tree or fn.params().size() != 1 or fn.result() != @result { return nil; }
+        rules = MethodDecl{node}.regions(@scope).rules();
+        if rules is Nil or rules.is_empty() { return nil; }
+        input = fn.params().[0];
+        roots = SwissSet[i32]{};
+        required = [] of String;
+        for rule in rules {
+            if rule is not Equality { return nil; }
+            other = rule.other(input.name());
+            if other is Nil or other != "ret" and not other.starts_with("ret.") { return nil; }
+            part = other.remove_prefix("ret").to_string();
+            index = @fields.paths().index_of(part);
+            if index is Nil { return nil; }
+            roots.insert(@fields.root(index));
+            required.append(part);
+        }
+        input_relations(@scope, @result, "ret", rules);
+        formal = input.typ();
+        if formal is NamedType { input_relations(@scope, formal, input.name(), rules); }
+        proof = CallRelations{"", rules};
+        use = RegionUse{@scope, @result, fn.params(), @result};
+        selected = Array[bool]{@fields.paths().size()};
+        for (i, path) in @fields.paths().enumerate() {
+            name = "ret${path}";
+            same = roots.contains(@fields.root(i)) or proof.permits(name, input.name(), true);
+            selected.append(same);
+            if same or not use.carries(name) { continue; }
+            for part in required { if path.starts_with("${part}.") { return nil; } }
+        }
+        return selected;
+    }
+}

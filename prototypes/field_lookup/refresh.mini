@@ -1,0 +1,24 @@
+import frontend;
+import scalar_tables;
+
+def replace_parent(parser : FileParser, files : ModuleFiles, parent : String) {
+    roots = "class Small { @value : i32 } class Large { @value : i64 }";
+    children = "class Middle extends ${parent} {} class Leaf extends Middle {}";
+    source = Source{"example", "${roots} ${children}"};
+    declarations = Declarations{source, "", "example", files};
+    declarations.read(parser.parse(source));
+    files.modules().ids().["example"] = declarations;
+}
+
+parser = FileParser{make_parser(), nil};
+files = ModuleFiles{ImportGraph{parser}, parser.grammar()};
+replace_parent(parser, files, "Small");
+env = ModuleEnvironment{files};
+types = ModuleTypes{env};
+leaf = files.modules().declared("Leaf", "example");
+before = types.field(leaf, "@value");
+if before.payload().width() != 32 { err.raise("Expected Small.value."); }
+replace_parent(parser, files, "Large");
+env.refresh(files.modules().declared("Middle", "example"));
+after = types.field(leaf, "@value");
+if after.payload().width() != 64 { err.raise("Expected Large.value."); }

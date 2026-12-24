@@ -1,0 +1,67 @@
+import routines.expressions;
+import coroutines.entry;
+
+def exchange_type(fn : Signature) -> NullableType {
+    typ = fn.yielded();
+    if typ is Nil { typ = external_class("Exception", "lib.exception"); }
+    if typ is NullableType { return typ; }
+    return NullableType{typ};
+}
+
+def new_coroutine(r : ExpressionReader, m : ModuleReader, name : String, at : Syntax) -> Result {
+    nodes = r.argument_nodes(at);
+    if nodes.is_empty() { r.fail(at, "Coroutine.new requires a function."); }
+    fn = r.resolve(nodes.[0]);
+    if fn.params().size() + 1 != nodes.size() { r.fail(at, "Wrong coroutine argument count."); }
+    args = Array[Expr]{fn.params().size()};
+    for (i, param) in fn.params().enumerate() {
+        arg = nodes.[i + 1];
+        if not param.typ().is_value() { r.fail(arg, "Missing retained coroutine input regions."); }
+        args.append(r.convert(arg, r.expression(arg), param.typ()));
+    }
+    result = fn.result();
+    outputs = m.stored_regions(result);
+    if not result.is_void() { result = r.nullable_type(at, result); }
+    exchange = exchange_type(fn);
+    state = CoroutineType{[exchange] of ValueType, exchange, result};
+    stem = name.slice_bytes(2, name.byte_length() - 1);
+    symbol = "@\"_coroutine_${stem}_${at.start()}\"";
+    m.require_vtable("nil_typ");
+    if fn.result().width() > 0 { m.require_vtable(fn.result().symbol()); }
+    entry = CoroutineEntry{symbol, fn, state, outputs};
+    return NewCoroutine{entry, args};
+}
+
+def resume(r : ExpressionReader, job : Expr, co : CoroutineType, op : String, at : Syntax) -> Expr {
+    args = r.argument_nodes(at);
+    if op == "result" {
+        if not args.is_empty() or co.result().is_void() {
+            r.fail(at, "Expected a coroutine result.");
+        }
+        typ = r.nullable_type(at, co.result());
+        return CoroutineResult{job, co, typ};
+    }
+    if op != "call" or args.size() > 1 {
+        r.fail(at, "Expected Coroutine.call with zero or one argument.");
+    }
+    input : Expr? = nil;
+    if args.size() == 1 {
+        node = args.[0];
+        input = r.convert(node, r.expression(node), co.exchange());
+    }
+    return CoroutineCall{job, co, input};
+}
+
+def read_yield(r : ExpressionReader, module : ModuleReader, fn : Signature, node : Tree) -> Expr {
+    clause = node.children().[2];
+    exchange = exchange_type(fn);
+    if clause is Tree and clause.label() == "no_expression" {
+        return CoroutineYield{nil, exchange, false};
+    }
+    at = r.tree(clause, "optional_expression").children().[0];
+    value = r.expression(at);
+    typ = value.typ();
+    exception = external_class("Exception", "lib.exception");
+    cold = typ is NamedType and conforms(module.imports(), typ, exception);
+    return CoroutineYield{r.convert(at, value, exchange), exchange, cold};
+}

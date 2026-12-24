@@ -1,0 +1,146 @@
+import declarations.scope;
+import declarations.imports.spellings;
+
+// Each ancestor contributes one scope with the type arguments it inherits here.
+class ClassScopes {
+    @names : Spellings
+    @values : Array[ClassScope]
+    getter @values
+
+    def init(imports : Imports, typ : NamedType) {
+        @names = Spellings{};
+        @values = [];
+        self.include(imports, typ);
+    }
+    def include(imports : Imports, typ : NamedType) {
+        id = @names.intern(typ.symbol());
+        if id < @values.size() {
+            if @values.[id].typ() == typ { return; }
+            err.raise("Conflicting specializations of '${typ.name()}'.");
+        }
+        module = class_source(imports, typ);
+        cls = module.class_node(typ.name());
+        if cls is Nil { err.raise("Missing declaration for '${typ.symbol()}'."); }
+        view = ClassScope{module, cls, typ};
+        @values.append(view);
+        for item in parent_types(module, cls) {
+            self.include(imports, nominal(view, item, view.value_type(item)));
+        }
+    }
+
+    def has_key(symbol : String) -> Bool { return @names.find(symbol) >= 0; }
+
+    def get(symbol : String) -> ClassScope? {
+        slot = @names.find(symbol);
+        if slot < 0 { return nil; }
+        return @values.[slot];
+    }
+    def [](symbol : String) -> ClassScope {
+        view = self.get(symbol);
+        if view is ClassScope { return view; }
+        err.raise("Missing class scope for '${symbol}'.");
+    }
+}
+
+// Resolve member and parent types in the declaring module, with this view's arguments.
+class ClassScope extends DeclarationReader {
+    @module : Declarations
+    @params : Array[String]
+    @node : Tree
+    @typ : NamedType
+    regions { @source == @module.source, @grammar == @module.grammar }
+    getters @module, @typ, @node
+
+    def init(@module : Declarations, @node : Tree, @typ : NamedType, @params : Array[String]) {
+        (@source, @grammar) = (@module.source(), @module.grammar());
+    }
+    def Self.new(module : Declarations, cls : Tree, typ : NamedType) -> Self {
+        names = formal_names(module, cls);
+        size = 0;
+        if typ is AppliedType { size = typ.arguments().size(); }
+        if size != names.size() { module.fail(cls, "Wrong number of type arguments."); }
+        return Self{module, cls, typ, names};
+    }
+    def erased(node : Syntax) -> Bool {
+        if @params.is_empty() { return false; }
+        root = self.inner(node);
+        if root is Tree and root.label() == "nullable" { return self.erased(root.children().[0]); }
+        return root is Token and @params.contains(root.text().to_string());
+    }
+
+    def class_bounds(node : Syntax) { self.method_bounds(node); }
+
+    def method_bounds(node : Syntax) {
+        if node is Tree and node.label() == "no_bounds" { return; }
+        bounds = self.tree(node, "bounds").children().[1];
+        while bounds is Tree {
+            parts = bounds.children();
+            if not self.erased(parts.[-3]) { self.fail(parts.[-3], "Unknown class parameter."); }
+            self.value_type(parts.[-1]);
+            if bounds.label() == "bound" { return; }
+            bounds = self.tree(bounds, "more_bounds").children().[0];
+        }
+        self.fail(node, "Expected a method bound.");
+    }
+
+    def derives(typ : NamedType, base : NamedType) -> Bool { return @module.derives(typ, base); }
+    def receiver_bound(name : String, symbol : String) -> NamedType { return @typ; }
+
+    def named_type(node : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        if name == "Self" and arity == 0 { return @typ; }
+        if @params.is_empty() { return @module.named_type(node, name, arity, trail); }
+        i = @params.index_of(name);
+        if i is Nil { return @module.named_type(node, name, arity, trail); }
+        if arity != 0 { self.fail(node, "A type parameter does not take type arguments."); }
+        owner = @typ;
+        if owner is AppliedType { return owner.arguments().[i]; }
+        self.fail(node, "Missing type arguments.");
+    }
+}
+
+def formal_names(module : SyntaxReader, cls : Tree) -> Array[String] {
+    node = cls.children().[2];
+    names = [] of String;
+    if node is Tree and node.label() == "no_type_parameters" { return names; }
+    list = module.tree(node, "type_parameters").children().[1];
+    while list is Tree {
+        names.append(module.name(list.children().[-1]));
+        if list.label() == "type_parameter" { break; }
+        list = module.tree(list, "more_type_parameters").children().[0];
+    }
+    return names.reverse();
+}
+
+def declared_class(r : SyntaxReader, cls : Tree, base : NamedType) -> NamedType {
+    names = formal_names(r, cls);
+    if names.is_empty() { return base; }
+    return generic_class(r, cls, base);
+}
+
+def parameter_signs(r : SyntaxReader, cls : Tree) -> Array[i32] {
+    spec = cls.children().[2];
+    signs = [] of i32;
+    if spec is Tree and spec.label() == "no_type_parameters" { return signs; }
+    list = r.tree(spec, "type_parameters").children().[1];
+    while list is Tree {
+        sign = list.children().[-2];
+        value = 0;
+        if sign is Tree and sign.label() == "covariant" { value = 1; }
+        if sign is Tree and sign.label() == "contravariant" { value = -1; }
+        signs.append(value);
+        if list.label() == "type_parameter" { break; }
+        list = r.tree(list, "more_type_parameters").children().[0];
+    }
+    return signs.reverse();
+}
+
+def generic_class(r : SyntaxReader, cls : Tree, base : NamedType) -> AppliedType {
+    names = formal_names(r, cls);
+    args = Array[ValueType]{names.size()};
+    for (i, formal) in names.enumerate() {
+        first = names.index_of(formal);
+        if first is i32 and first != i { r.fail(cls, "Duplicate class parameter."); }
+        args.append(ClassParameter{formal, base.qualified().identity(), i});
+    }
+    return bound_application(base, args);
+}

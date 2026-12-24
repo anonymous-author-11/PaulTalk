@@ -1,0 +1,220 @@
+import selection, time, io.timed.Timeout, exception;
+
+no_export TaskScheduler, Producer, Reading;
+
+class TaskSource[T] {
+
+    abstract def read() -> T?
+
+}
+
+class Operation[T] extends TaskSource[T] {
+
+    abstract def run() -> T
+
+    def read() -> T? {
+        value : T? = self.run();
+        if value is Nil { err.raise("An operation must return a non-nil value."); }
+        return value;
+    }
+}
+
+class Callback[T] extends Operation[T] {
+    @call : () -> T
+
+    def init(@call : () -> T) {}
+    def run() -> T { return @call.call(); }
+
+}
+
+class Reading[T] extends TaskSource[T] {
+    @input : Iterator[T]
+
+    def init(@input : Iterator[T]) {}
+    def read() -> T? { return @input.next(); }
+
+}
+
+// Each task has at most one continuation to resume. Its waits are combined
+// with the other selected sources before the consumer suspends.
+class TaskScheduler extends Scheduler {
+    @next : Coro?
+    @condition : Notifier?
+    getter @condition
+
+    def init() {}
+    def done() -> bool { return @next is Nil; }
+
+    def wait(condition : Waitable, next : Coro) {
+        if condition is not Notifier { err.raise("A task requires a scheduler-aware wait."); }
+        @condition = condition;
+        self.yield(next);
+    } ~> { @next == next, @condition == condition }
+    def yield(next : Coro) {
+        if @next is Coro { err.raise("Task already suspended."); }
+        @next = next;
+    } ~> { @next == next }
+    def take() -> Coro? {
+        next = @next;
+        (@condition, @next) = (nil, nil);
+        return next;
+    } ~> { ret == @next }
+    def advance() {
+        condition = @condition;
+        if condition is Notifier and not condition.ready() { return; }
+        next = self.take();
+        if next is Coro { next.call(); }
+    }
+    def cancel() {
+        next = self.take();
+        if next is Coro { next.cancel(); }
+    }
+}
+
+// Suspend at each result. A stream that ends before producing another
+// element completes normally, distinct from either failure or cancellation.
+class Producer[T] {
+    @source : TaskSource[T]
+    @step : TaskScheduler
+    @failure : ErrorCapture
+    @repeat : bool
+    @value : T?
+    getters @step, @failure, @value
+
+    def init(@source : TaskSource[T], @repeat : bool) {
+        @step = TaskScheduler{};
+        @failure = ErrorCapture{};
+    }
+
+    def start() { begin self.execute() with sched @step; } ~> all_alias
+    def execute() { begin self.produce() with err @failure; }
+
+    def produce() {
+        while true {
+            @value = @source.read();
+            if @value is Nil or not @repeat { return; }
+            sched.yield();
+            @value = nil;
+        }
+    }
+}
+
+class Task[T] extends Selectable {
+    @producer : Producer[T]
+    @deadline : Timer?
+    @delivered : bool
+    @expired : bool
+    @cancelled : bool
+    getters @expired, @cancelled
+
+    def Self.start(work : Operation[T], deadline : Timer?) -> Self {
+        return Self{work, deadline, false};
+    }
+    def Self.watch(work : Operation[T], timeout : i32) -> Self {
+        return Self{work, Timer{timeout}, true};
+    }
+
+    def Self.read(input : Iterator[T]) -> Self { return Self{Reading[T]{input}, nil, true}; }
+
+    def init(input : TaskSource[T], @deadline : Timer?, repeat : bool) {
+        @producer = Producer[T]{input, repeat};
+        (@delivered, @expired, @cancelled) = (false, false, false);
+        limit = @deadline;
+        if limit is Timer and limit.ready() {
+            (@cancelled, @expired) = (true, true);
+            return;
+        }
+        @producer.start();
+    } ~> all_alias
+
+    def error() -> Exception? { return @producer.failure().error(); }
+    def done() -> bool { return @producer.step().done(); }
+
+    def value() -> T? {
+        failure = self.error();
+        if failure is Exception { err.raise(failure); }
+        if @expired { err.raise("Task deadline expired." into Timeout); }
+        if @cancelled { err.raise("Task cancelled."); }
+        value = @producer.value();
+        if value is Nil and not self.done() { err.raise("Task has not produced a value."); }
+        return value;
+    }
+    def result() -> T {
+        value = self.value();
+        if value is Nil { err.raise("No task result available."); }
+        return value;
+    }
+    def poll() -> bool {
+        if self.done() { return true; }
+        if not @delivered and @producer.value() is not Nil {
+            @delivered = true;
+            return true;
+        }
+        limit = @deadline;
+        // Consumer time is outside the deadline of the next invocation.
+        if @delivered and limit is Timer { limit.reset(); }
+        if limit is Timer and limit.ready() {
+            @expired = true;
+            self.cancel();
+            return true;
+        }
+        @producer.step().advance();
+        @delivered = @producer.value() is not Nil;
+        return @delivered or self.done();
+    }
+    def watches(sources : Array[Notifier]) -> bool {
+        wait = @producer.step().condition();
+        if wait is Nil { return false; }
+        sources.append(wait);
+        deadline = @deadline;
+        if deadline is Timer { sources.append(deadline); }
+        return true;
+    }
+    def cancel() {
+        if self.done() { return; }
+        @cancelled = true;
+        @producer.step().cancel();
+    }
+
+    def release() { self.cancel(); }
+
+}
+
+class TaskGroup[T] extends Resource {
+    @tasks : Selection[Task[T]]
+    @limit : i32
+
+    def init(limit : i32) {
+        if limit <= 0 { err.raise("Expected a positive task limit."); }
+        @limit = limit;
+        @tasks = Selection[Task[T]]{limit};
+    }
+
+    def size() -> i32 { return @tasks.size(); }
+    def full() -> bool { return self.size() >= @limit; }
+    def start(work : Operation[T]) -> Task[T] { return self.start(work, nil); }
+    def watch(work : Operation[T]) -> Task[T] { return self.schedule(work, nil, true); }
+
+    def start(work : Operation[T], deadline : Timer?) -> Task[T] {
+        return self.schedule(work, deadline, false);
+    }
+    def watch(work : Operation[T], timeout : i32) -> Task[T] {
+        return self.schedule(work, Timer{timeout}, true);
+    }
+    def schedule(work : Operation[T], deadline : Timer?, repeat : bool) -> Task[T] {
+        if self.full() { err.raise("Task group is full."); }
+        @tasks.ensure_open();
+        task = Task[T]{work, deadline, repeat};
+        @tasks.add(task, task);
+        return task;
+    }
+    def next() -> Task[T]? {
+        task = @tasks.next();
+        if task is not Nil and task.done() { @tasks.remove(@tasks.selected()); }
+        return task;
+    }
+
+    def cancel() { @tasks.clear(); }
+    def release() { @tasks.release(); }
+
+}

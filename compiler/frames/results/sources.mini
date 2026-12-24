@@ -1,0 +1,340 @@
+import frames.projection, calls.output, frames.inputs.cells, syntax.relations;
+
+class FrameArguments {
+    @code : Emitter
+    @receiver : String
+    @prefix : String
+    @native : Signature?
+    getter @code
+
+    def init(@code : Emitter, @receiver : String, @prefix : String, @native : Signature?) {}
+
+    def wrap(index : i32, typ : String) -> i32 {
+        value = @receiver;
+        if index >= 0 { value = "%${@prefix}${index}"; }
+        fn = @native;
+        if index >= 0 and fn is Signature { typ = fn.argument_abi(index); }
+        ptr = @code.next_value();
+        @code.out() << "%v${ptr} = \"mid.wrap\"(${value}) : (${typ}) -> !ptr\n";
+        return ptr;
+    }
+}
+
+// Allocation destinations named by the signature. Argument indices refer to
+// the declared interface, so an overriding method can rename its parameters.
+class ReturnSource {
+    @argument : i32
+    @type : String
+    @storage : StoredRegion
+    @path : String
+    getters @storage, @argument
+
+    def init(@argument : i32, @type : String, @storage : StoredRegion, @path : String) {}
+
+    def path(receiver : Expr, args : Array[Expr]) -> String? {
+        value = receiver;
+        if @argument >= 0 { value = args.[@argument]; }
+        root = value.region_path();
+        if root is Nil { return nil; }
+        return projected_path(root, @path);
+    }
+
+    def operand(args : FrameArguments) -> i32 { return args.wrap(@argument, @type); }
+
+    def cell(args : FrameArguments) -> i32 {
+        return @storage.emit(args.code(), self.operand(args));
+    }
+
+    def receiver_path(path : String) -> bool { return @argument == -1 and @path == path; }
+
+    def shares_field(other : ReturnSource) -> bool {
+        if @argument != other.argument() { return false; }
+        (left, right) = (@storage.steps(), other.storage().steps());
+        if left.is_empty() or right.is_empty() { return false; }
+        return left.[0].name() == right.[0].name();
+    }
+    def handle(code : Emitter, receiver : i32, args : Array[i32], slot : MethodSlot) -> i32 {
+        value = receiver;
+        typ = @type;
+        if @argument >= 0 {
+            value = args.[@argument];
+            typ = slot.argument_ir(@argument);
+        }
+        return @storage.handle(code, code.spill(value, typ));
+    }
+}
+
+// The enclosing method already knows this destination from one of its inputs.
+class CallerCell extends FrameCell {
+    @source : ReturnSource
+    @signature : Signature
+
+    def init(@source : ReturnSource, @signature : Signature) {}
+
+    def emit(code : Emitter, values : Array[i32], dest : Destination) -> i32 {
+        return @source.cell(FrameArguments{code, "%receiver", "arg", @signature});
+    }
+}
+
+class ReturnSources extends ResultFrame, EntryOutput {
+    @slots : Map[i32, ReturnSource]
+    @paths : Paths
+    @native : Signature?
+    getter @paths
+
+    def init(@paths : Paths) { @slots = SwissMap{}; }
+
+    def from_inputs() -> bool { return true; }
+    def complete() -> bool { return @paths.size() == @slots.size(); }
+    def empty() -> bool { return @slots.is_empty(); }
+    def caller_root() -> bool { return not @slots.has_key(0); }
+
+    // Only a whole-receiver binding can use the shared Self entry. An
+    // unrepresented path must still come from the caller's result table.
+    def from_receiver() -> bool {
+        if not @slots.has_key(0) { return false; }
+        for (i, source) in @slots {
+            if not source.receiver_path(@paths.[i]) { return false; }
+        }
+        return true;
+    }
+    def project(m : ModuleReader, cls : ClassDef, fn : MethodSignature, view : NamedType) -> bool {
+        if not fn.returns_self() or not fn.has_result_entry() or not self.from_receiver() {
+            return false;
+        }
+        frames = cls.vtable().views();
+        if frames is Nil or cls.typ() is AppliedType { return false; }
+        if not projectable(m, cls.typ()) {
+            // Missing cells have the caller's numbering. A changed view
+            // needs the ordinary adapter to translate those positions.
+            shape = cls.shape();
+            seen = m.specialization(view).shape();
+            if not shape.fixed() or not shape.matches(seen) { return false; }
+        }
+        frames.use_receiver(view.symbol(), fn);
+        return true;
+    }
+    def caller_supplies(path : String) -> bool {
+        prefix = "${path}.";
+        for i in @slots.keys() {
+            name = @paths.[i];
+            if name == path or name.starts_with(prefix) { return false; }
+        }
+        return true;
+    }
+
+    def bind(i : i32, source : ReturnSource) { @slots.[i] = source; }
+
+    def bind_paths(m : ModuleReader, cls : NamedType?, params : Locals, edge : Equality) {
+        dst = edge.left();
+        if dst != "ret" and not dst.starts_with("ret.") { dst = edge.right(); }
+        if dst != "ret" and not dst.starts_with("ret.") { return; }
+        src = edge.other(dst);
+        if src is Nil { return; }
+        target = input_path(src);
+        dot = target.index_of(".");
+        root = target;
+        prefix = "";
+        if dot is i32 {
+            root = target.slice_bytes(0, dot).to_string();
+            prefix = target.slice_bytes_from(dot).to_string();
+        }
+        if root == "self" {
+            self.bind_from(m, cls, -1, dst, prefix);
+            return;
+        }
+        for (i, p) in params.enumerate() {
+            if p.name() == root { self.bind_from(m, p.typ(), i, dst, prefix); }
+        }
+    }
+    def bind_from(m : ModuleReader, typ : ValueType?, arg : i32, left : String, prefix : String) {
+        if typ is not NamedType and typ is not BufferType { return; }
+        storage : StorageGroups? = nil;
+        if typ is NamedType { storage = m.types().storage(typ, m.output_paths(typ)); }
+        start = left.remove_prefix("ret");
+        nested = "${start}.";
+        trim = start.byte_length();
+        direct = start.is_empty() and prefix.is_empty();
+        for (i, path) in @paths.enumerate() {
+            if trim > 0 and path != start and not path.starts_with(nested) { continue; }
+            source = path;
+            if not direct { source = "${prefix}${path.slice_bytes_from(trim)}"; }
+            if storage is StorageGroups { self.bind_stored(storage, arg, i, source); }
+            if typ is not BufferType or not source.is_empty() { continue; }
+            binding = StoredRegion{[] of FieldAccess, nil, true};
+            self.bind(i, ReturnSource{arg, typ.ir_type(), binding, source});
+        }
+    }
+
+    def bind_stored(storage : StorageGroups, arg : i32, i : i32, path : String) {
+        index = storage.groups().indices().get(path);
+        if index is Nil { return; }
+        value = storage.sources().get(index);
+        // A virtual region has a handle, but no fields to traverse. Its
+        // declared equality with a stored object can supply the children.
+        if value is Nil and arg == -1 and path.starts_with(".$") {
+            value = storage.backing(index);
+            if value is StoredRegion and (value.guarded() or value.nullable()) { return; }
+        }
+        if value is StoredRegion { self.bind(i, ReturnSource{arg, receiver_type(), value, path}); }
+    }
+
+    def adapt(fn : Signature) { @native = fn; }
+
+    def size() -> i32 { return @paths.size(); }
+
+    def root_path(receiver : Expr, args : Array[Expr]) -> String? {
+        source = @slots.get(0);
+        if source is Nil { return nil; }
+        return source.path(receiver, args);
+    }
+    def partial(dest : Destination?) -> PartialOutput? {
+        if dest is Nil or self.complete() { return nil; }
+        return PartialOutput{dest, self};
+    }
+
+    def get(i : i32) -> ReturnSource? { return @slots.get(i); }
+
+    def table(code : Emitter) -> i32 { return self.table(code, "%receiver", "arg"); }
+
+    def table(code : Emitter, receiver : String, prefix : String) -> i32 {
+        count = @paths.size();
+        cells = RegionTable{code, count};
+        group = 0;
+        if not self.complete() { group = code.current_output(); }
+        args = FrameArguments{code, receiver, prefix, @native};
+        i = 0;
+        while i < count { i = self.append_reads(args, cells, group, i); }
+        return cells.finish();
+    }
+    def append_reads(args : FrameArguments, cells : RegionTable, group : i32, i : i32) -> i32 {
+        start = @slots.get(i);
+        if start is Nil {
+            cells.copy(group, i);
+            return i + 1;
+        }
+        end = i + 1;
+        while end < @paths.size() {
+            next = @slots.get(end);
+            if next is Nil or not start.shares_field(next) { break; }
+            end = end + 1;
+        }
+        if end == i + 1 {
+            cells.append(start.cell(args));
+            return end;
+        }
+        reads = ResultReads{args.code(), end - i};
+        for j in i..end { reads.add(@slots.[j].storage(), j - i); }
+        reads.append_cells(args.code(), start.operand(args), cells);
+        return end;
+    }
+    def install(code : Emitter, receiver : i32) -> i32 {
+        group = self.table(code, "%v${receiver}", "a");
+        inputs = code.next_value();
+        out = code.out();
+        out << "%v${inputs} = \"mid.region_inputs\"() : () -> !ptr\n";
+        return install_frame(code, group, inputs);
+    }
+}
+
+// The callee fills its bound slots. Every other subtree uses the caller's table.
+class PartialOutput extends CallerOutput {
+    @sources : ReturnSources
+
+    def init(@destination : Destination, @sources : ReturnSources) {}
+    def supplies(path : String) -> bool { return @sources.caller_supplies(path); }
+    def supplies_root() -> bool { return @sources.caller_root(); }
+
+}
+
+def input_path(name : String) -> String {
+    if name.starts_with("@") { return "self.${name.remove_prefix("@")}"; }
+    if name.starts_with("$") { return "self.${name}"; }
+    return name;
+}
+
+def result_plan(m : ModuleReader, cls : NamedType?, fn : Signature, at : Syntax) -> ReturnSources? {
+    if fn.name() == "init" { return nil; }
+    // A vtable compiled for an open class cannot depend on the calling
+    // module's concrete substitutions when choosing its result convention.
+    if cls is AppliedType { return nil; }
+    if cls is ReceiverType and cls.bound() is AppliedType { return nil; }
+    if at is not Tree or at.label() != "contract" { return nil; }
+    rule = at.children().[1];
+    if rule is not Tree or rule.label() != "contract_relations" { return nil; }
+    edges = region_relations(m, rule.children().[1]);
+    found = false;
+    for edge in edges { found = found or edge is Equality and edge.involves("ret"); }
+    if not found { return nil; }
+    typ = result_object(fn.result());
+    if typ is ReceiverType { typ = cls; }
+    paths = [""];
+    if typ is NamedType {
+        layout = m.specialization(typ).shape();
+        if not layout.fixed() { return nil; }
+        paths = layout.paths();
+    }
+    else { if fn.result() is not BufferType { return nil; } }
+    sources = ReturnSources{paths};
+    for edge in edges {
+        if edge is not Equality { continue; }
+        sources.bind_paths(m, cls, fn.params(), edge);
+    }
+    if sources.empty() { return nil; }
+    return sources;
+}
+
+def method_sources(m : ModuleReader, owner : NamedType, fn : MethodSignature) -> ReturnSources? {
+    clause = fn.contract();
+    if clause is not Tree or clause.label() != "method_contract" { return nil; }
+    if not fn.returns_self() and fn.owner_symbol() != owner.symbol() {
+        view = m.specialization(owner).views().get(fn.owner_symbol());
+        if view is ClassScope { owner = view.typ(); }
+    }
+    return result_plan(m, owner, fn, clause.children().[0]);
+}
+
+// A Self-returning arm can inherit its result equality. Its slot adapter must
+// recover the frame from the same declaration that allows the caller to omit it.
+def slot_sources(m : ModuleReader, owner : NamedType, decl : MethodSignature) -> ReturnSources? {
+    direct = method_sources(m, owner, decl);
+    if direct is ReturnSources or decl.contract() is Syntax { return direct; }
+    if not decl.has_receiver() or not decl.returns_self() { return nil; }
+    lookup = MemberLookup{m, owner};
+    group = lookup.candidates(m.selectors(owner), decl.name(), decl.params().size());
+    if group.is_empty() or not same_signature(group, m.imports()) { return nil; }
+    site = contract_source(m, group);
+    if site is not Tree or site.label() != "method" { return nil; }
+    clause = MethodDecl{site}.contract();
+    if clause is not Tree or clause.label() != "method_contract" { return nil; }
+    return result_plan(m, owner, decl, clause.children().[0]);
+}
+
+def bind_return_entries(m : ModuleReader, cls : ClassDef) {
+    views = m.specialization(cls.typ()).views();
+    tables = [cls.table()];
+    tables.extend(cls.bases());
+    for table in tables {
+        owner = views.[table.symbol()].typ();
+        declarations = table.declarations();
+        for (i, fn) in table.methods().enumerate() {
+            if fn.is_abstract() or fn is not MethodSignature { continue; }
+            decl = declarations.[i];
+            if decl is not MethodSignature { continue; }
+            own = table.symbol() == cls.typ().symbol() and fn.owner_symbol() == table.symbol();
+            if own and decl.symbol() == fn.symbol() and not fn.returns_self() { continue; }
+            native = views.[fn.owner_symbol()].typ();
+            // A method with its own declared result equality already derives
+            // that frame in its defining module. Receiver inputs are adapted
+            // independently by the vtable when their layout changes.
+            direct = decl.symbol() == fn.symbol() and native is not AppliedType;
+            if direct and not fn.returns_self() { continue; }
+            plan = slot_sources(m, owner, decl);
+            if plan is not ReturnSources { continue; }
+            if plan.project(m, cls, fn, owner) { continue; }
+            plan.adapt(fn);
+            cls.derive_result(table.symbol(), fn, plan);
+        }
+    }
+}
+

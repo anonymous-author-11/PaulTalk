@@ -1,0 +1,25 @@
+import process, io.loop;
+
+// The caller can let a query run on an event loop while it prepares inputs.
+// Report a failed command at the point where the caller needs its answer.
+class ToolQuery {
+    @name : String
+    @command : Command
+    @output : String
+    @errors : String
+    @success : bool
+
+    def init(@name : String, @command : Command) {
+        (@output, @errors) = ("", "");
+        @success = false;
+    }
+    def start(loop : EventLoop) uses (err : ErrHandler) {
+        begin {
+            @success = @command.run(@output, @errors).success();
+        } with sched loop;
+    } ~> { loop.ready holds (loop, self, err) }
+    def text() -> String {
+        if not @success { err.raise("${@name}: ${@errors}"); }
+        return @output;
+    } ~> { ret == @output }
+}

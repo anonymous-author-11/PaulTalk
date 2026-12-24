@@ -1,0 +1,83 @@
+import declarations.module, frames.access, frames.groups;
+
+// A nil field carries its root region. Regions below the absent object are
+// deferred independently, with one cell per group of equal paths.
+class NullableFieldFrame extends ResultFrame {
+    @path : Array[FieldAccess]
+    @cells : Slots[StoredRegion]
+    @groups : RegionGroups
+
+    def init(@path : Array[FieldAccess], @cells : Slots[StoredRegion], @groups : RegionGroups) {}
+
+
+    def install(code : Emitter, receiver : i32) -> i32 {
+        object = wrapped_value(code, receiver);
+        for step in @path { object = step.load(code, object); }
+        if @path.is_empty() or not @path.[-1].nullable() {
+            return install_output(code, self.present_group(code, object));
+        }
+        test = nil_value(code, object);
+        table = code.next_value();
+        out = code.out();
+        out << "%v${table} = scf.if %v${test} -> (!ptr) {\n";
+        absent = self.empty_group(code, object);
+        out << "scf.yield %v${absent} : !ptr\n} else {\n";
+        present = self.present_group(code, object);
+        out << "scf.yield %v${present} : !ptr\n}\n";
+        return install_output(code, table);
+    }
+    def present_group(code : Emitter, object : i32) -> i32 {
+        definite = SwissSet[i32]{};
+        for i in @cells.indices() {
+            cell = @cells.get(i);
+            if cell is StoredRegion and not cell.guarded() { definite.insert(@groups.root(i)); }
+        }
+        handles = SwissMap[i32, i32]{};
+        for i in @cells.indices() {
+            cell = @cells.get(i);
+            if cell is Nil { continue; }
+            key = @groups.root(i);
+            guarded = cell.guarded();
+            if guarded and definite.contains(key) { continue; }
+            prior = handles.get(key);
+            if prior is i32 and not guarded { continue; }
+            handle = cell.handle(code, object, 0);
+            if prior is i32 { handle = available_handle(code, prior, handle); }
+            handles.[key] = handle;
+        }
+        return self.table(code, handles);
+    }
+    def empty_group(code : Emitter, object : i32) -> i32 {
+        zero = code.next_value();
+        code.out() << "%v${zero} = llvm.mlir.zero : !ptr\n";
+        handles = SwissMap[i32, i32]{};
+        for i in @cells.indices() { handles.[@groups.root(i)] = zero; }
+        handles.[@groups.root(0)] = object_region(code, object);
+        return self.table(code, handles);
+    }
+    def table(code : Emitter, handles : Map[i32, i32]) -> i32 {
+        cells = Array[i32]{@cells.extent()};
+        seen = SwissMap[i32, i32]{};
+        zero = null_binding(code);
+        for i in @cells.indices() {
+            key = @groups.root(i);
+            slot = seen.get(key);
+            if slot is Nil { slot = region_cell(code, handles.get_or(key, zero)); }
+            seen.[key] = slot;
+            cells.append(slot);
+        }
+        return cell_table(code, cells);
+    }
+}
+
+def available_handle(code : Emitter, first : i32, second : i32) -> i32 {
+    zero = code.next_value();
+    missing = code.next_value();
+    chosen = code.next_value();
+    out = code.out();
+    out << "%v${zero} = llvm.mlir.zero : !ptr\n";
+    out << "%v${missing} = llvm.icmp \"eq\" %v${first}, %v${zero} : !ptr\n";
+    out << "%v${chosen} = arith.select %v${missing}, %v${second}, %v${first} : !ptr\n";
+    return chosen;
+}
+

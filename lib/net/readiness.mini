@@ -1,0 +1,52 @@
+import native, watcher.SocketInterest, io.notifier, array;
+
+no_export native;
+
+// Compact slots in the same order as the loop's waiting continuations.
+// No native registrations are needed while one poll can cover every wait.
+class Readiness {
+    @data : Buffer[i64]
+    @capacity : i32
+    @size : i32
+    @polls : i64
+    @exclusive : bool
+    getters @size, @polls, @exclusive
+
+    def init(@exclusive : bool) {
+        @capacity = 8;
+        @data = poll_buffer(@capacity);
+        (@size, @polls) = (0, 0);
+    }
+    def append() {
+        if @size == @capacity {
+            @capacity = @capacity * 2;
+            @data = poll_buffer(@capacity);
+        }
+        @size = @size + 1;
+    }
+
+    def truncate(size : i32) { @size = size; }
+
+    // A different coroutine can close the socket after a wait was requested.
+    // Snapshot handles only when no further switch precedes the native poll.
+    def wait(pending : Array[Notifier], timeout : i32) {
+        closed = 0;
+        for i in 0..@size {
+            item = pending.[i];
+            if item is not SocketInterest { err.raise("Expected a socket wait."); }
+            if not item.register(@data, i) { closed = closed + 1; }
+        }
+        if closed == @size { return; }
+        if closed > 0 { timeout = 0; }
+        @polls = @polls + 1;
+        poll_wait(@data, @size, timeout);
+    } ~> no_alias
+    def ready(index : i32) -> bool {
+        return poll_handle(@data, index) == -1 or poll_ready(@data, index);
+    }
+    // The cost of scanning a few dozen idle sockets exceeds registering
+    // a wait once. Leave sparse waits on the port until they wake.
+    def sparse(ready : i32) -> bool {
+        return @size >= 32 and ready <= @size / 32;
+    }
+}

@@ -1,0 +1,36 @@
+no_export kqueue, kevent, close, fcntl, ptalk_errno;
+
+extern def kqueue() -> i32
+extern def kevent(
+    queue : i32, changes : Buffer[i64], count : i32,
+    events : Buffer[i64], capacity : i32, timeout : Buffer[i64]
+) -> i32
+extern def close(handle : i32) -> i32
+extern def fcntl(handle : i32, command : i32, value : i32) -> i32
+extern def ptalk_errno() -> i32
+
+def process_wait_flags() -> i32 { return 0x24; }
+def process_pid_word() -> i32 { return 3; }
+
+def process_descriptor(pid : i32) -> i32 {
+    descriptor = kqueue();
+    if descriptor < 0 { return -ptalk_errno(); }
+    if fcntl(descriptor, 2, 1) < 0 {
+        code = ptalk_errno();
+        close(descriptor);
+        return -code;
+    }
+    // struct kevent: ident, filter/flags/fflags, data, udata.
+    change = Buffer[i64]{4};
+    change.[0] = pid as i64;
+    flags = ((0x15 as i64) << 16) bit_or 65531;
+    change.[1] = ((0x80000000 as i64) << 32) bit_or flags;
+    change.[2] = 0;
+    change.[3] = 0;
+    if kevent(descriptor, change, 1, nil, 0, nil) < 0 {
+        code = ptalk_errno();
+        close(descriptor);
+        return -code;
+    }
+    return descriptor;
+}

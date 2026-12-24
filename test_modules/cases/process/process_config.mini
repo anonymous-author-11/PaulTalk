@@ -1,0 +1,106 @@
+import std, process, opaque;
+
+extern def exit(code : i32)
+
+def value(name : String) -> String {
+    result = Environment.get(name);
+    if result is String { return result; }
+    return "<unset>";
+}
+
+def capture(command : Command) -> Text {
+    taking child = command.capture_stdout().spawn() {
+        output = child.stdout();
+        result = String.from_bytes(Array[u8]{}.extend(output)).trim();
+        if not child.wait().success() { err.raise("Child failed."); }
+        return result;
+    }
+} ~> { all_alias(ret) }
+
+args = ProgramArgs{};
+if args.[0] == "opaque" {
+    IO.print(inherited_opaque());
+    exit(0);
+}
+if args.[0] == "child" {
+    cwd = FileSystem.current_dir().to_string();
+    selected = value("PTALK_CHILD_VALUE");
+    if args.[1] == "quiet" {
+        if cwd != args.[2] or selected != "chïld2" { exit(1); }
+    } else {
+        empty = value("PTALK_CHILD_EMPTY");
+        removed = value("PTALK_REMOVE");
+        inherited = value("PTALK_INHERITED");
+        only = value("PTALK_ONLY");
+        IO.print("${cwd}|${selected}|${empty}|${removed}|${inherited}|${only}");
+    }
+} else {
+    install_opaque();
+    dir = Path{args.[0]};
+    before = FileSystem.current_dir().to_string();
+    program = args.program_name();
+    Environment.set("PTALK_CHILD_VALUE", "parent");
+    Environment.set("PTALK_REMOVE", "stay");
+    Environment.set("PTALK_INHERITED", "early");
+    Environment.unset("PTALK_ONLY");
+    prefix = [program, "child"];
+    command = Command{prefix}.args(["show"]).directory(dir);
+    prefix.[0] = "not the executable";
+    prefix.append("not an argument");
+    command.env("PTALK_CHILD_VALUE", "child1").env("PTALK_CHILD_VALUE", "chïld2");
+    command.env("PTALK_CHILD_EMPTY", "").unset_env("PTALK_REMOVE");
+    Environment.set("PTALK_INHERITED", "late");
+    expected = "${dir}|chïld2||<unset>|late|<unset>";
+    IO.print("inherit");
+    IO.print(capture(command) == expected);
+    IO.print(capture(command) == expected);
+    plain = Command{program}.args(["child", "quiet", dir]);
+    IO.print(plain.directory(args.[0]).env("PTALK_CHILD_VALUE", "chïld2").status().success());
+    taking child = plain.spawn() {
+        empty = child.get_stdin() is Nil and child.get_stdout() is Nil;
+        IO.print(empty and child.get_stderr() is Nil);
+        begin child.stdin() with err (e : Exception) => { IO.print(e is ProcErr); };
+        begin child.stdout() with err (e : Exception) => { IO.print(e is ProcErr); };
+        begin child.stderr() with err (e : Exception) => { IO.print(e is ProcErr); };
+        child.wait();
+    }
+    out = [] of u8;
+    errors = [] of u8;
+    status = command.run(out.writer(), errors.writer());
+    status.check();
+    IO.print(status.success() and errors.is_empty());
+    IO.print(String.from_bytes(out).trim() == expected);
+
+    command.env("ptalk_child_value", "lower");
+    if args.[1] == "windows" { expected = "${dir}|lower||<unset>|late|<unset>"; }
+    IO.print(capture(command) == expected);
+
+    IO.print("native");
+    raw = Command{program}.arg("opaque");
+    raw.env("PTALK_EXTRA", "changed");
+    IO.print(capture(raw) == "true");
+
+    IO.print("clear");
+    command.clear_env().env("PTALK_ONLY", "ok");
+    IO.print(capture(command) == "${dir}|<unset>|<unset>|<unset>|<unset>|ok");
+    command.clear_env();
+    IO.print(capture(command) == "${dir}|<unset>|<unset>|<unset>|<unset>|<unset>");
+
+    IO.print("errors");
+    for name in ["", "A=B", "A\0B"] {
+        begin command.env(name, "value") with err (e : Exception) => { IO.print(e is ProcErr); };
+    }
+    begin command.env("VALID", "bad\0value") with err (e : Exception) => {
+        IO.print(e is ProcErr);
+    };
+    begin command.directory("bad\0dir") with err (e : Exception) => { IO.print(e is ProcErr); };
+    command.directory("${dir}/missing");
+    begin command.status() with err (e : Exception) => { IO.print(e is ProcErr); };
+    begin Command{[] of String} with err (e : Exception) => { IO.print(e is ProcErr); };
+    begin ExitStatus{7}.check() with err (e : Exception) => { IO.print(e is ProcErr); };
+
+    IO.print("parent");
+    IO.print(FileSystem.current_dir().to_string() == before);
+    IO.print(value("PTALK_CHILD_VALUE") == "parent" and value("PTALK_REMOVE") == "stay");
+    IO.print(value("PTALK_INHERITED") == "late" and value("PTALK_ONLY") == "<unset>");
+}

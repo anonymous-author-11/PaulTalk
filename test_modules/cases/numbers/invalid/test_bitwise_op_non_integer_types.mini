@@ -1,0 +1,5 @@
+def test() {
+    x : f64 = 5.0;
+    y : f64 = 5.0;
+    z = x bit_and y; // Non-integer types
+}

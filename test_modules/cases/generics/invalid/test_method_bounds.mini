@@ -1,0 +1,2 @@
+class Check { def Self.hash[T](value : T) -> i32 where T <: Hashable { return value.hash(); } }
+Check.hash(1.0);

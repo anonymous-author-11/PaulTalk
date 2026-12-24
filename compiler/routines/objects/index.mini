@@ -1,0 +1,311 @@
+import routines.objects.views, routines.objects.conversions;
+
+// Resolve an object expression in the storage supplied by its consumer.
+class ObjectReader {
+    @reader : ExpressionReader
+    @records : RecordBuilder
+    @module : ModuleReader
+
+    def init(@records : RecordBuilder) {
+        (@reader, @module) = (@records.reader(), @records.module());
+    } ~> { @reader == @records.reader, @module == @records.module }
+
+    def object_value(node : Syntax, typ : NamedType, dest : Destination?) -> Expr {
+        term = @reader.inner(node);
+        sig = @reader.signature();
+        dynamic = sig.separate_factory() and typ is ReceiverType;
+        if dynamic and dest is DynamicSelf and term is Tree and term.label() == "construct_self" {
+            call = term;
+            inputs = @reader.call_inputs(call.children().[2]);
+            factory = @records.classes().factory_result(typ, inputs, false);
+            if factory is ClassCall { return PlacedResult{factory, dest}; }
+            slot = @records.classes().initializer(typ, inputs);
+            selected = slot.initializer();
+            check = @reader.temporary() is not FieldResult and selected.reference_inputs() > 0;
+            if check { @records.factory_fields(typ, selected, inputs); }
+            value = @records.classes().build(typ, slot, inputs);
+            return PlacedResult{value, dest};
+        }
+        if term is Tree and term.label() == "parenthesized" {
+            return self.object_value(term.children().[1], typ, dest);
+        }
+        if term is Token and @reader.words().is_character(term) {
+            literal = @records.literals().character_literal(term);
+            if dest is Nil { dest = @reader.result_destination(node); }
+            value = PlacedResult{literal, dest};
+            return ObjectView{@reader.coerce(node, value, typ), typ};
+        }
+        if term is Token { return self.borrowed(term, typ); }
+        owner = @reader.enclosing_class();
+        destination = dest;
+        if destination is Nil { destination = @reader.result_destination(node); }
+        overridden = owner is ClassDef and sig.overrides();
+        forwarding = overridden and destination is CallerResult;
+        if term is Tree and (term.label() == "range" or term.label() == "inclusive_range") {
+            value = @records.literals().range_value(term, destination);
+            return @reader.coerce(term, value, typ);
+        }
+        if term is Tree and object_operator(term) {
+            return self.operator_view(term, typ, destination);
+        }
+        if term is Tree and term.label() == "array" {
+            return @records.literals().array(term, destination, typ);
+        }
+        if term is Tree and term.label() == "into" {
+            value = Conversions{@records}.into_value(term, destination);
+            if value.typ() == typ { return value; }
+            @reader.coerce(term, value, typ);
+            return ObjectView{value, typ};
+        }
+        if term is Tree and constructs_object(term) {
+            return @records.constructed(term, typ, destination, forwarding);
+        }
+        if term is Tree and term.label() == "string" {
+            // The supported base contract aliases a fresh result with the receiver.
+            if forwarding { destination = ReceiverResult{}; }
+            return @records.placed_string(term, typ, destination);
+        }
+        if term is Tree and term.label() == "as" and typ is ReceiverType {
+            hint = Advice{"Use Self{...} to construct an instance of the receiving class."};
+            @reader.explain(term, "A cast cannot establish that the result is Self.", hint);
+        }
+        call = @reader.tree(term, "call");
+        target = @reader.inner(call.children().[0]);
+        if target is Token {
+            result = @reader.direct_call(call, destination);
+            return self.returned_call(call, result, typ, destination);
+        }
+        if target is Tree and @reader.class_member(target) {
+            value = @reader.class_call(target, call.children().[2]);
+            return self.returned_call(call, value, typ, destination);
+        }
+        if dest is Destination and dest.in_field() {
+            return self.member_value(call, typ, dest);
+        }
+        if target is Tree and target.label() == "member" and destination is CallerResult {
+            fluent = self.return_chain(target, call, typ, destination);
+            if fluent is Expr { return fluent; }
+            source = @reader.inner(target.children().[0]);
+            made = source is Tree and constructs_object(source);
+            if made { return self.constructed_call(call, target, typ, destination); }
+        }
+        if forwarding and shared_result(@module, @reader.owner(), @reader.signature()) {
+            return ReturnedViews{@records}.forward_call(call, typ, destination);
+        }
+        if forwarding {
+            member = @reader.tree(target, "member").children();
+            nodes = @reader.argument_nodes(call.children().[2]);
+            views = ReturnedViews{@records};
+            rec = views.forwarding_receiver(member.[0], false);
+            key = @reader.name(member.[2]);
+            if nodes.is_empty() { rec = self.forwarding_view(call, rec, key, typ); }
+            prior = @reader.temporary();
+            @reader.place_in(ResultRoot{});
+            for arg in nodes { views.forwarded_input(arg); }
+            value = @reader.member_call(rec, key, call.children().[2], destination);
+            @reader.place_in(prior);
+            if value.typ() == typ { return value; }
+            selected = @reader.resolved(call.children().[2], key);
+            exact = typ is ReceiverType and self.forwards_self(rec, selected);
+            if exact { return ObjectView{value, typ}; }
+            @reader.fail(call, "Expected ${typ.name()} from '${key}', got ${value.typ().name()}'.");
+        }
+        result = @reader.call(call, nil);
+        actual = nominal(@reader, call, result.typ());
+        @records.require_result(call, actual, typ);
+        if dest is Destination and result is MethodCall {
+            if actual != typ { dest = @records.result_view(actual, typ, dest); }
+            result.place(dest);
+        }
+        return ObjectView{result, typ};
+    }
+    def forwards_self(receiver : Expr, call : ResolvedCall?) -> bool {
+        if receiver is not Receiver or call is Nil { return false; }
+        for fn in call.feasible(@module.imports()) {
+            node = fn.source();
+            if node is not Tree or node.label() != "method" { return false; }
+            if not self_return(@module, MethodDecl{node}.result()) { return false; }
+        }
+        return true;
+    }
+
+    def borrowed(name : Token, typ : NamedType) -> Expr {
+        words = @reader.words();
+        if not words.is_identifier(name) and not words.is_field(name) and name.text() != "self" {
+            err.raise(@reader.mismatch(name, typ, @reader.leaf(name).typ()));
+        }
+        value = self.borrowed_value(name);
+        actual = nominal(@reader, name, value.typ());
+        @records.require_result(name, actual, typ);
+        return ObjectView{value, typ};
+    }
+    def borrowed_value(name : Token) -> Expr {
+        (sig, owner) = (@reader.signature(), @reader.enclosing_class());
+        if name.text() == "self" {
+            if not sig.has_receiver() { @reader.fail(name, "No instance receiver."); }
+            init = @reader.initializing();
+            if init { @reader.fail(name, "Cannot refer to self in init."); }
+            bound = @reader.owner().typ();
+            return Receiver{ReceiverType{bound}};
+        }
+        if @reader.words().is_field(name) and owner is ClassDef {
+            source = @reader.returns().field();
+            declared = source is String and source == name.text();
+            shared = not declared and sig.overrides();
+            rules = @reader.bindings().permissions();
+            path = name.text().to_string();
+            if rules is Permissions and rules.equates("ret", path) { shared = false; }
+            if shared { require_shared_result(@module, owner, sig); }
+            return @reader.leaf(name);
+        }
+        var = @reader.local(name.text().to_string());
+        if var is Variable {
+            local = var.slot() >= sig.params().size();
+            overridden = owner is ClassDef and sig.overrides();
+            if not local or not overridden { return var; }
+            require_shared_result(@module, @reader.owner(), sig);
+            record_return(@reader, @reader.locals().[var.slot()], name);
+            return var;
+        }
+        value = @reader.identifier(name);
+        err.raise(@reader.error(name, "Expected an object value, got ${value.typ().display()}."));
+    }
+    def operator_call(node : Tree, dest : Destination) -> Expr {
+        if node.label() == "index" { return @reader.indexed(node, dest); }
+        parts = node.children();
+        rec = @reader.expression(parts.[0]);
+        key = @reader.spelling(parts.[1]);
+        return @reader.invoke_on(rec, key, node, [parts.[2]], dest);
+    }
+    def operator_view(node : Tree, typ : ValueType, dest : Destination) -> Expr {
+        result = self.operator_call(node, dest);
+        if result.typ() == typ { return result; }
+        if result.typ() is NullableType { return @reader.coerce(node, result, typ); }
+        expected = typ;
+        if expected is NullableType { expected = expected.element(); }
+        base = nominal(@reader, node, expected);
+        actual = nominal(@reader, node, result.typ());
+        @records.require_result(node, actual, base);
+        placed = dest is CallerResult or dest is FieldResult;
+        if placed and not @records.same_layout(base, actual) {
+            if result is not MethodCall { err.raise("Operator result frame mismatch."); }
+            result = PlacedCall{result, @records.result_view(actual, base, dest)};
+        }
+        return @reader.coerce(node, ObjectView{result, base}, typ);
+    }
+    def member_value(call : Tree, typ : NamedType, dest : Destination) -> Expr {
+        member = @reader.tree(@reader.inner(call.children().[0]), "member").children();
+        receiver = @reader.expression(member.[0]);
+        value = @reader.member_call(receiver, @reader.name(member.[2]), call.children().[2], dest);
+        actual = value.typ();
+        if actual == typ { return value; }
+        if value is not MethodCall { return @reader.coerce(call, value, typ); }
+        if actual is not NamedType { return @reader.coerce(call, value, typ); }
+        @records.require_result(call, actual, typ);
+        return ObjectView{PlacedCall{value, @records.result_view(actual, typ, dest)}, typ};
+    }
+    def returned_call(at : Syntax, call : Result, base : NamedType, dest : Destination) -> Expr {
+        actual = nominal(@reader, at, call.typ());
+        if actual == base { return PlacedResult{call, dest}; }
+        @records.require_result(at, actual, base);
+        if dest is CallerResult or dest is FieldResult {
+            dest = @records.result_view(actual, base, dest);
+        }
+        return ObjectView{PlacedResult{call, dest}, base};
+    }
+
+    def view_receiver(at : Tree, rec : PlacedResult, typ : NamedType, arms : Signatures) -> Expr? {
+        m = @module;
+        source = rec.typ();
+        made = rec.value();
+        if source is not NamedType or made is not Construction { return nil; }
+        if not m.specialization(source).shape().fixed() { return nil; }
+        if not m.specialization(typ).shape().fixed() { return nil; }
+        fields = ReceiverFields{FieldRegions{m, source}, FieldRegions{m, typ}};
+        for arm in arms {
+            node = arm.source();
+            if node is not Tree or not arm.params().is_empty() { return nil; }
+            rules = MethodDecl{node}.regions(@reader).rules();
+            if rules is Nil or rules.is_empty() or not fields.links(rules) { return nil; }
+        }
+        frame = fields.frame();
+        if fields.private_inputs(m, source, made) { return PlacedResult{made, frame}; }
+        checked = @reader.returns().declared_result() and @reader.calls() is CallSites;
+        if checked and self.returns_inputs(made) { return PlacedResult{made, frame}; }
+        allowed = @reader.bindings().permissions();
+        plain = checked and made.slot().initializer().fields_only();
+        if plain and allowed is Permissions {
+            view = ContractView{m};
+            valid = view.object("ret", typ, typ) and fields.permitted(view, made, allowed);
+            if valid { return PlacedResult{made, frame}; }
+        }
+        return @records.classes().field_record(at, made, frame);
+    }
+    def returns_inputs(record : Construction) -> bool {
+        typ = record.typ();
+        if typ is not NamedType { return false; }
+        if not record.slot().initializer().fields_only() { return false; }
+        values = record.inputs();
+        if values is not Array[Expr] { return false; }
+        return @records.classes().placement().retains_inputs("ret", values);
+    }
+    def constructed_receiver(node : Syntax) -> Expr {
+        if node is not Tree or not constructs_object(node) { return @reader.expression(node); }
+        if @reader.temporary() is not CallerResult { return @reader.expression(node); }
+        return @reader.expression_in(node, @reader.bindings().routine_region());
+    }
+    def constructed_call(call : Tree, member : Tree, typ : NamedType, dest : Destination) -> Expr {
+        source = @reader.inner(member.children().[0]);
+        rec = self.constructed_receiver(source);
+        key = @reader.name(member.children().[2]);
+        args = call.children().[2];
+        if rec is PlacedResult and source is Tree and @reader.argument_nodes(args).is_empty() {
+            owner = nominal(@reader, source, rec.typ());
+            group = MemberLookup{@module, owner}.group(@module.selectors(owner), key, 0);
+            mapped = self.view_receiver(source, rec, typ, contracts(@module, group));
+            if mapped is Expr { rec = mapped; }
+            calls = @reader.calls();
+            forwarded = mapped is Expr and dest is CallerResult;
+            if forwarded and calls is CallSites { calls.at(call).place("ret"); }
+        }
+        sent = @reader.member_call(rec, key, args, dest);
+        return @reader.coerce(call, sent, typ);
+    }
+    def return_chain(target : Tree, call : Tree, typ : NamedType, dest : Destination) -> Expr? {
+        source = @reader.inner(target.children().[0]);
+        while source is Tree and source.label() == "parenthesized" {
+            source = @reader.inner(source.children().[1]);
+        }
+        if source is not Tree or (source.label() != "into" and not constructs_object(source)) {
+            return nil;
+        }
+        key = @reader.name(target.children().[2]);
+        args = call.children().[2];
+        layout = @module.selectors(typ);
+        nodes = @reader.argument_nodes(args);
+        if not layout.has(key, nodes.size()) { return nil; }
+        lookup = CallLookup{@module, typ, @reader.call_inputs(args, nodes).values()};
+        lookup.under(@reader.bindings().facts());
+        group = lookup.group(layout, key, nodes.size());
+        if not returns_receiver(@reader, contracts(@module, group)) { return nil; }
+        value = self.object_value(source, typ, dest);
+        calls = @reader.calls();
+        if calls is CallSites { calls.at(source).place("ret"); }
+        return @reader.coerce(call, @reader.member_call(value, key, args, dest), typ);
+    }
+    def forwarding_view(at : Syntax, rec : Expr, name : String, expected : NamedType) -> Expr {
+        typ = nominal(@reader, at, rec.typ());
+        layout = @module.selectors(typ);
+        lookup = MemberLookup{@module, typ};
+        views = @module.specialization(typ).views();
+        for (symbol, nodes) in layout.contributors("${name}/0") {
+            view = views.[symbol];
+            methods = lookup.members(view, name, nodes);
+            if methods.is_empty() or methods.[0].result() != expected { continue; }
+            if symbol == typ.symbol() { return rec; }
+            @module.require_vtable(symbol);
+            return ObjectView{rec, view.typ()};
+        }
+        return rec;
+    }
+}

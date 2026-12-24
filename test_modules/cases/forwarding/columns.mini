@@ -1,0 +1,46 @@
+import array, io;
+
+class Column[T] extends Indexed[T] {
+    @items : Indexed[T]
+    regions { @items == self }
+    forwards @items
+
+    def init(@items : Indexed[T])
+    def values() -> Self { return self; }
+
+}
+
+class Batch[T] {
+    @items : Array[T]
+    forwards @items
+
+    def init(@items : Array[T])
+
+}
+
+class Numbers extends Collection[i32] {
+    @items : Collection[i32]
+    forwards @items
+
+    def init(@items : Collection[i32])
+
+}
+
+def read(items : Indexed[i32]) {
+    IO.print(items.lower_bound(12));
+    for n in items.map((i : i32) => { i * 2; }) { IO.print(n); }
+    for (x, y) in items.zip([1, 2]) { IO.print(x + y); }
+    for (x, y) in items.product([2]) { IO.print(x * y); }
+    IO.print(items.slice_from(1).[0]);
+}
+
+column = Column[i32]{[5, 10, 15]};
+read(column);
+IO.print(column.values() is Column[i32]);
+names = ["Ada"];
+batch = Batch[String]{names};
+batch.append("Grace").append("Livia");
+IO.print(batch.size());
+IO.print(names.[2]);
+numbers = Numbers{[1, 2]};
+IO.print(numbers.chain([3, 4]).size());

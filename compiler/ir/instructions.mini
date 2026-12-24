@@ -1,0 +1,181 @@
+import core, types.value, ir.call_abi;
+
+// Record which optional lowering passes this module needs as we emit it.
+class ModuleFeatures {
+    @calls : bool
+    @powers : bool
+    @heap : bool
+    @vectors : bool
+    @imports : CallImports?
+    getters @calls, @powers, @heap, @vectors, @imports
+    setters @calls, @powers, @heap, @vectors
+
+    def init() {
+        @calls = false;
+        @powers = false;
+        @heap = false;
+        @vectors = false;
+    }
+
+    def share_calls(views : SelectorLimits) { @imports = CallImports{views}; }
+
+    def requests() -> String {
+        imports = @imports;
+        if imports is CallImports { return imports.requests(); }
+        return "";
+    } ~> no_alias
+
+    def Self.all() -> Self {
+        features = Self{};
+        features.calls() = true;
+        features.powers() = true;
+        features.vectors() = true;
+        return features;
+    }
+}
+
+// The most frequent instructions differ only in their operand numbers.
+// Keep one set of literal segments per module and write into the MLIR buffer.
+class ModuleText extends GrowingWriter[u8] {
+    @values : Buffer[i32]
+    @null : Instruction
+    @method : Instruction
+    @selector : Instruction
+    @dispatch : Instruction
+    @cell : Instruction
+    @uniform : Instruction
+    @enter : Instruction
+    @restore : Instruction
+    @features : ModuleFeatures
+    getter @features
+
+    def init(estimate : i32) {
+        @features = ModuleFeatures{};
+        @capacity = Math.max(1, estimate);
+        @buffer = Buffer{@capacity};
+        @size = 0;
+        @values = Buffer{5};
+        @null = Instruction{"%v# = llvm.mlir.zero : !ptr\n"};
+        slot = "{slot = array<i32: #>, vtable_bytes = # : i64}";
+        method = "%v# = \"layout.method\"(%v#) ${slot} : (${receiver_type()}) -> !ptr\n";
+        @method = Instruction{method};
+        selector = "%v# = \"layout.selector\"(%v#, %v#) ${slot} : (!ptr, i32) -> !ptr\n";
+        @selector = Instruction{selector};
+        dispatch = "%v# = llvm.call @behavior_wrapper(%v#, %v#, %v#) ";
+        @dispatch = Instruction{dispatch.extend(": (!ptr, ${receiver_type()}, !ptr) -> !ptr\n")};
+        cell = "%v# = \"mid.alloc\"() {typ = !llvm.struct<(ptr, ptr)>} : () -> !ptr\n";
+        cell.extend("llvm.call @InitRegionCell(%v#, %v#) : (!ptr, !ptr) -> ()\n");
+        @cell = Instruction{cell};
+        @uniform = Instruction{"%v# = \"mid.region_uniform\"(%v#) : (!ptr) -> !ptr\n"};
+        frame = "%v# = \"mid.alloc\"() {typ = !llvm.array<3 x ptr>} : () -> !ptr\n";
+        frame.extend("%v# = llvm.call @EnterRegionFrame(%v#, %v#, %v#) ");
+        @enter = Instruction{frame.extend(": (!ptr, !ptr, !ptr) -> !ptr\n")};
+        restore = "\"mid.restore_output_region_frame\"(%v#) {ordinary} : (!ptr) -> ()\n";
+        @restore = Instruction{restore};
+    }
+    def null_pointer(id : i32) {
+        @values.[0] = id;
+        self.emit(@null);
+    } ~> no_alias
+    def method(id : i32, receiver : i32, slot : i32, bytes : i32) {
+        @values.[4 from 0] = (id, receiver, slot, bytes);
+        self.emit(@method);
+    } ~> no_alias
+    def selector(id : i32, vt : i32, adjustment : i32, slot : i32, bytes : i32) {
+        @values.[5 from 0] = (id, vt, adjustment, slot, bytes);
+        self.emit(@selector);
+    } ~> no_alias
+    def dispatch(id : i32, fn : i32, receiver : i32, record : i32) {
+        @values.[4 from 0] = (id, fn, receiver, record);
+        self.emit(@dispatch);
+    } ~> no_alias
+    def cell(id : i32, region : i32) {
+        @values.[3 from 0] = (id, id, region);
+        self.emit(@cell);
+    } ~> no_alias
+    def uniform(group : i32, cell : i32) {
+        @values.[2 from 0] = (group, cell);
+        self.emit(@uniform);
+    } ~> no_alias
+    def enter(frame : i32, old : i32, group : i32, inputs : i32) {
+        @values.[5 from 0] = (frame, old, frame, group, inputs);
+        self.emit(@enter);
+    } ~> no_alias
+    def restore(old : i32) {
+        @values.[0] = old;
+        self.emit(@restore);
+    } ~> no_alias
+    def emit(line : Instruction) {
+        space = line.maximum();
+        if @capacity - @size < space { self.reserve_extra(space); }
+        @size = line.render(@buffer, @size, @values);
+    } ~> no_alias
+
+    // The MLIR parser borrows the terminated bytes for the duration of the call.
+    def terminated() -> Buffer[u8] {
+        self.reserve_extra(1);
+        @buffer.[@size] = 0;
+        return @buffer;
+    } ~> { ret == @buffer }
+}
+
+// Each # represents a nonnegative i32, at most ten decimal digits.
+class Instruction {
+    @text : Buffer[u8]
+    @cuts : Buffer[i32]
+    @maximum : i32
+    @arity : i32
+    getter @maximum
+
+    def init(pattern : String) {
+        @text = pattern.c_string();
+        length = pattern.byte_length();
+        @cuts = Buffer{6};
+        @arity = 0;
+        for i in 0..length {
+            if @text.[i] != ('#' as u8) { continue; }
+            if @arity == 5 { err.raise("Too many operands in an instruction."); }
+            @cuts.[@arity] = i;
+            @arity = @arity + 1;
+        }
+        @cuts.[@arity] = length;
+        @maximum = length + 9 * @arity;
+    }
+    def render(data : Buffer[u8], offset : i32, values : Buffer[i32]) -> i32 {
+        (cuts, text, n) = (@cuts, @text, @arity);
+        pos = offset;
+        start = 0;
+        i = 0;
+        while true {
+            end = cuts.[i];
+            data.copy_from(text, start, pos, end - start);
+            pos = pos + end - start;
+            if i == n { break; }
+            pos = write_index(data, pos, values.[i]);
+            start = end + 1;
+            i = i + 1;
+        }
+        return pos;
+    } ~> no_alias
+}
+
+def write_index(data : Buffer[u8], start : i32, value : i32) -> i32 {
+    n = value;
+    pos = start;
+    while true {
+        data.[pos] = (48 + n % 10) as u8;
+        pos = pos + 1;
+        n = n / 10;
+        if n == 0 { break; }
+    }
+    left = start;
+    right = pos - 1;
+    while left < right {
+        temp = data.[left];
+        data.[left] = data.[right];
+        data.[right] = temp;
+        left = left + 1;
+        right = right - 1;
+    }
+    return pos;
+} ~> no_alias

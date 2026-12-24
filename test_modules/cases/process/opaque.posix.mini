@@ -1,0 +1,20 @@
+import string;
+
+no_export setenv, getenv;
+
+extern def setenv(name : Buffer[u8], value : Buffer[u8], overwrite : i32) -> i32
+extern def getenv(name : Buffer[u8]) -> Buffer[u8]
+
+def install_opaque() {
+    value = Buffer[u8]{2};
+    value.[0] = 0xff;
+    if setenv("PTALK_OPAQUE".c_string(), value, 1) != 0 {
+        err.raise("Setting the test variable failed.");
+    }
+}
+
+def inherited_opaque() -> bool {
+    value = getenv("PTALK_OPAQUE".c_string());
+    if value is Nil { return false; }
+    return value.[0] == 0xff and value.[1] == 0;
+}

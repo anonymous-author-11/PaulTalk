@@ -1,0 +1,5 @@
+def foo(x : i32) {}
+
+def test() {
+    foo(5.0); // Arg not subtype
+}

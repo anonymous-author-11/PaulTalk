@@ -1,0 +1,186 @@
+import fields, spellings;
+
+def vtable_header() -> i32 {
+    // Three integers followed by seven pointers, in native words.
+    return 10;
+}
+
+// Indices use the start of the declared class's view, after the native header.
+class MethodTable {
+    @symbol : String
+    @fields : Fields
+    @methods : Array[Signature]
+    @declarations : Methods?
+    @counts : Array[i32]?
+    getters @symbol, @methods, @fields
+
+    def init(@symbol : String, @fields : Fields, @methods : Methods) {}
+    def field_count() -> i32 { return @fields.size(); }
+
+    def declarations() -> Methods {
+        declared = @declarations;
+        if declared is Methods { return declared; }
+        return @methods;
+    }
+
+    def from_view(table : MethodTable) { @declarations = table.declarations(); }
+
+    def finish_layout() {
+        if @counts is Array[i32] { return; }
+        counts = Array[i32]{@methods.size() + 1};
+        count = 0;
+        counts.append(count);
+        for (i, method) in @methods.enumerate() {
+            if i == 0 or not shares_selector(@methods.[i - 1], method) { count = count + 1; }
+            counts.append(count);
+        }
+        @counts = counts;
+    }
+    def selectors(end : i32) -> i32 {
+        counts = @counts;
+        if counts is Array[i32] { return counts.[end]; }
+        return selector_count(@methods, end);
+    }
+    def selector(index : i32) -> i32 {
+        return @fields.size() + self.selectors(index + 1) - 1;
+    }
+    def implementation(index : i32) -> i32 {
+        return @fields.size() + self.selectors(@methods.size()) + index;
+    }
+    // Single-method and overload selectors both receive the original vtable.
+    def implementation_slot(index : i32) -> i32 {
+        return vtable_header() + self.implementation(index);
+    }
+
+    def size() -> i32 { return self.implementation(@methods.size()) + 4; }
+
+    def embedded_size() -> i32 { return self.size() - 2; }
+
+    def size(bases : Array[MethodTable]) -> i32 {
+        size = self.size();
+        for base in bases { size = size + base.embedded_size(); }
+        return size;
+    } ~> no_alias
+    def child_methods(own : Array[Signature]) -> Array[Signature] {
+        // Overrides keep the parent's slot order, after the child-only methods.
+        ordered = Array[Signature]{own.size() + @methods.size()};
+        used = Spellings{};
+        for member in @methods { used.insert(member.symbol()); }
+        for method in own {
+            if used.find(method.symbol()) < 0 { ordered.append(method); }
+        }
+        ordered.extend(@methods);
+        for fn in own {
+            if fn is not MethodSignature or not grouped_method(fn) { continue; }
+            if self.specializes_arm(fn) { self.order_arms(ordered, own, fn); }
+        }
+        return ordered;
+    }
+    def specializes_arm(fn : MethodSignature) -> bool {
+        declared = self.declarations();
+        for (i, method) in @methods.enumerate() {
+            if method.symbol() != fn.symbol() { continue; }
+            base = declared.[i];
+            return base is MethodSignature and fn.mangled_name() != base.mangled_name();
+        }
+        return false;
+    }
+    def declares_arm(fn : MethodSignature) -> bool {
+        for base in self.declarations() {
+            if base is not MethodSignature or not base.same_family(fn) { continue; }
+            if base.mangled_name() == fn.mangled_name() { return true; }
+        }
+        return false;
+    }
+    def order_arms(ordered : Methods, own : Methods, family : Signature) {
+        slots = [] of i32;
+        first = [] of Signature;
+        seen = Array[String]{own.size()};
+        for method in own {
+            if method is not MethodSignature or not method.same_family(family) { continue; }
+            if self.declares_arm(method) { continue; }
+            first.append(method);
+            seen.append(method.symbol());
+        }
+        for (i, fn) in ordered.enumerate() {
+            if not fn.same_family(family) { continue; }
+            slots.append(i);
+            if not seen.contains(fn.symbol()) { first.append(fn); }
+        }
+        for (i, slot) in slots.enumerate() { ordered.[slot] = first.[i]; }
+    }
+    def contains(candidate : Signature) -> bool {
+        for method in @methods { if method.same_selector(candidate) { return true; } }
+        return false;
+    }
+    def implements(candidate : Signature) -> bool {
+        for method in @methods {
+            if not method.is_abstract() and method.same_selector(candidate) { return true; }
+        }
+        return false;
+    }
+}
+
+// Each additional direct parent begins after the previous parent's Object view.
+class SecondaryView extends MethodTable {
+
+    def embedded_size() -> i32 { return self.size(); }
+
+}
+
+alias Methods = Array[Signature];
+
+class ArgumentLayout {
+
+    abstract def ir() -> String
+    abstract def payload() -> String?
+
+}
+
+class DirectLayout extends ArgumentLayout {
+    @typ : ValueType
+
+    def init(@typ : ValueType) {}
+    def ir() -> String { return @typ.ir_type(); }
+    def payload() -> String? { return @typ.dispatch_payload(); }
+
+}
+
+class TaggedLayout extends ArgumentLayout {
+    @bits : i32
+
+    def init(@bits : i32) {}
+    def ir() -> String { return "!llvm.struct<(ptr, i${@bits})>"; }
+    def payload() -> String? { return "i${@bits}"; }
+
+}
+
+class MethodSlot extends DispatchSlot {
+    @signature : Signature
+    @offset : i32
+    @size : i32
+    getters @signature, @offset, @size
+
+    def init(@signature : Signature, @offset : i32, @size : i32) {}
+
+    def initializer() -> InitSignature {
+        init = @signature;
+        if init is InitSignature { return init; }
+        err.raise("Expected an initializer slot.");
+    } ~> { ret == @signature }
+
+    def arity() -> i32 { return @signature.params().size(); }
+    def argument_ir(index : i32) -> String { return @signature.params().[index].typ().ir_type(); }
+    def argument_symbol(i : i32) -> String { return @signature.params().[i].typ().symbol(); }
+    def result_ir() -> String { return @signature.result().ir_type(); }
+    def pack(code : Emitter, index : i32, value : i32) -> i32 { return value; }
+    def append_types(code : Emitter, types : Array[i32]) {}
+
+    def dispatch_payload(i : i32) -> String? {
+        return @signature.params().[i].typ().dispatch_payload();
+    }
+    def unpack(code : Emitter, value : i32) -> i32 {
+        if @signature is not GetterOverride { return value; }
+        return receiver_view(code, value, @signature.result().symbol());
+    }
+}

@@ -1,60 +1,431 @@
-import builtins;
-import collection;
-import writer;
-import list;
-import range;
-import ascii;
-import unicode;
-import span;
-import exception;
-import char;
+import builtins, collection, iteration, list, indexed.Range;
+import ascii, unicode, span, exception, char;
+import text.number, iteration.buffer_writer;
 
 no_export span, exception, unicode, ascii;
-no_export SplitString, SplitStringIterator, StringByteWriter, StringCodepointWriter;
+no_export SplitText, SplitTextIterator, delimiter_end, StringCodepointWriter;
+no_export TextLines, TextLineIterator, TextCodepoints;
+no_export text.number;
+no_export TextSlice, TextSliceBytes, find_text;
+no_export Words, WordIterator;
 
 class Representable {
+
     def repr() -> String { return "Object"; }
+
 }
 
-class String extends List[Character], Representable {
-    @bytes : Buffer[i8]
+// Hash keys must retain the same contents while stored, including a view's backing text.
+class Text extends Sequence[Character], Comparable[Self] {
+    $bytes : Region
+    regions { $elems == $bytes }
+
+    abstract def bytes() -> Collection[u8] ~> { ret holds self, ret$elems == $bytes }
+    def byte_length() -> i32 { return self.bytes().size(); }
+
+    // The caller supplies an in-bounds byte offset.
+
+    abstract def byte_at(index : i32) -> u8
+
+    def char_length() -> i32 {
+        count = 0;
+        for byte in self.bytes() { if not UTF8.is_continuation(byte) { count = count + 1; } }
+        return count;
+    }
+
+    def size() -> i32 { return self.char_length(); }
+    def is_empty() -> bool { return self.byte_length() == 0; }
+    def codepoints() -> Collection[i32] { return TextCodepoints{self}; }
+    ~> { ret$elems == $bytes, ret holds self }
+
+    def iterator() -> Iterator[Character] {
+        return self.codepoints().map((cp : i32) => { Character{cp}; }).iterator();
+    }
+
+    def write_to(output : Writer[u8]) { output << self.bytes(); } ~> no_alias
+
+    def to_string() -> String { return String.from_bytes(self.bytes()); } ~> no_alias
+
+    // Byte offsets must fall on UTF-8 character boundaries.
+    def slice_bytes(start : i32, end : i32) -> TextView {
+        return TextSlice{self, start, end};
+    } ~> { ret$bytes == $bytes, ret holds self }
+    def slice_bytes_from(start : i32) -> TextView {
+        return self.slice_bytes(start, self.byte_length());
+    } ~> { ret$bytes == $bytes, ret holds self }
+
+    def trim_start() -> TextView { return self.trim(true, false); }
+    ~> { ret$bytes == $bytes, ret holds self }
+    def trim_end() -> TextView { return self.trim(false, true); }
+    ~> { ret$bytes == $bytes, ret holds self }
+    def trim() -> TextView { return self.trim(true, true); }
+    ~> { ret$bytes == $bytes, ret holds self }
+
+    // ASCII whitespace, like trim(). Empty runs produce no words; text is not copied.
+
+    def words() -> Iterable[TextView] { return Words{self}; } ~> { ret$elems == self }
+
+    def index_of(target : Text) -> i32? { return find_text(self.bytes(), target.bytes(), false); }
+
+    // Like index_of, return a byte offset at a character boundary.
+    def index_of_any(delimiters : Text) -> i32? {
+        offset = 0;
+        for ch in self {
+            if delimiters.contains(ch) { return offset; }
+            offset = offset + ch.n_bytes();
+        }
+        return nil;
+    } ~> no_alias
+    def equals_ignore_ascii_case(other : Text) -> bool {
+        return self.bytes().corresponds(other.bytes(), (a : u8, b : u8) => {
+            ASCII.lower(a) == ASCII.lower(b);
+        });
+    } ~> no_alias
+
+    def last_index_of(needle : Text) -> i32? {
+        return find_text(self.bytes(), needle.bytes(), true);
+    } ~> no_alias
+
+    def contains(value : Text) -> bool { return self.index_of(value) is i32; }
+
+    def starts_with(prefix : Text) -> bool {
+        source = self.bytes().iterator();
+        for byte in prefix.bytes() {
+            next = source.next();
+            if next is Nil or next != byte { return false; }
+        }
+        return true;
+    }
+    def remove_prefix(prefix : Text) -> TextView {
+        start = 0;
+        if self.starts_with(prefix) { start = prefix.byte_length(); }
+        return self.slice_bytes_from(start);
+    } ~> { ret$bytes == $bytes, ret holds self }
+    def ends_with(suffix : Text) -> bool {
+        start = self.byte_length() - suffix.byte_length();
+        if start < 0 { return false; }
+        source = self.bytes().iterator();
+        for i in 0..start { source.next(); }
+        for byte in suffix.bytes() {
+            next = source.next();
+            if next is Nil or next != byte { return false; }
+        }
+        return true;
+    }
+    def remove_suffix(suffix : Text) -> TextView {
+        end = self.byte_length();
+        if self.ends_with(suffix) { end = end - suffix.byte_length(); }
+        return self.slice_bytes(0, end);
+    } ~> { ret$bytes == $bytes, ret holds self }
+    def find_view(needle : Text) -> TextView? {
+        start = self.index_of(needle);
+        if start is Nil { return nil; }
+        return self.slice_bytes(start, start + needle.byte_length());
+    } ~> { ret$bytes == $bytes, ret holds self }
+
+    // Starting at a byte boundary, stop just before the next delimiter.
+    def slice_bytes_until(start : i32, delimiter : Text) -> TextView {
+        if delimiter.byte_length() == 1 {
+            end = self.bytes().index_from(delimiter.byte_at(0), start);
+            if end is i32 { return self.slice_bytes(start, end); }
+            return self.slice_bytes_from(start);
+        }
+        limit = delimiter_end(self, start, delimiter);
+        return self.slice_bytes(start, limit);
+    } ~> { ret$bytes == $bytes, ret holds self }
+
+    def split(delimiter : Text) -> Iterable[TextView] { return SplitText{self, delimiter}; }
+    ~> { ret$elems == self, ret holds delimiter }
+    def lines() -> Iterable[TextView] { return TextLines{self}; } ~> { ret$elems == self }
+
+    // Measuring lazy parts before writing them would run the producer twice.
+    def join[T](parts : Iterable[T]) -> String where T <: Text {
+        return self.join(parts, 0);
+    } ~> no_alias
+    def join[T](parts : Iterable[T], capacity : i32) -> String where T <: Text {
+        result = String{capacity};
+        first = true;
+        for part in parts {
+            if not first { result.extend(self); }
+            result.extend(part);
+            first = false;
+        }
+        return result;
+    } ~> no_alias
+    def replace(old : Text, new : Text) -> String {
+        if old.is_empty() { return self.to_string(); }
+        return new.join(self.split(old));
+    } ~> no_alias
+    def repeat(times : i32) -> String {
+        if times <= 0 { return ""; }
+        result = String{self.byte_length() * times};
+        for i in 0..times { result.extend(self); }
+        return result;
+    } ~> no_alias
+
+    def trim(left : bool, right : bool) -> TextView {
+        start = 0;
+        end = 0;
+        position = 0;
+        for byte in self.bytes() {
+            space = ASCII.is_whitespace(byte);
+            if left and space and start == position { start = start + 1; }
+            position = position + 1;
+            if not right or not space { end = position; }
+        }
+        if end < start { end = start; }
+        return self.slice_bytes(start, end);
+    } ~> { ret$bytes == $bytes, ret holds self }
+
+    def split_once(sep : Text) -> Pair[TextView, TextView]? {
+        return self.split_once(sep, false);
+    } ~> { ret.first$bytes == ret.second$bytes == $bytes, (ret.first, ret.second) holds self }
+    def rsplit_once(sep : Text) -> Pair[TextView, TextView]? {
+        return self.split_once(sep, true);
+    } ~> { ret.first$bytes == ret.second$bytes == $bytes, (ret.first, ret.second) holds self }
+
+    def split_once(sep : Text, last : bool) -> Pair[TextView, TextView]? {
+        if sep.is_empty() { return nil; }
+        position = find_text(self.bytes(), sep.bytes(), last);
+        if position is Nil { return nil; }
+        return Pair{self.slice_bytes(0, position),
+            self.slice_bytes_from(position + sep.byte_length())};
+    } ~> { ret.first$bytes == ret.second$bytes == $bytes, (ret.first, ret.second) holds self }
+
+    // Parsing consumes the whole text. Radices are 2..36, without inferred prefixes.
+    def parse_int[T]() -> T? where T <: Integer {
+        return self.parse_int[T](10);
+    } ~> no_alias
+    def parse_int[T](radix : i32) -> T? where T <: Integer {
+        value = parse_integer(self.c_string(), self.byte_length(), radix, T.width(), T.is_signed());
+        if value is u128 { return T.from_bits(value); }
+        return nil;
+    } ~> no_alias
+
+    def to_int[T]() -> T where T <: Integer { return self.to_int[T](10); } ~> no_alias
+
+    def to_int[T](radix : i32) -> T where T <: Integer {
+        value = self.parse_int[T](radix);
+        if value is T { return value; }
+        err.raise("Invalid or out-of-range integer.");
+    } ~> no_alias
+    def parse_f32() -> f32? {
+        value = Decimal{self.c_string(), self.byte_length()}.parse(true);
+        if value is f64 { return value as f32; }
+        return nil;
+    }
+    def to_f32() -> f32 {
+        value = self.parse_f32();
+        if value is f32 { return value; }
+        err.raise("Invalid or out-of-range f32.");
+    }
+
+    def parse_f64() -> f64? { return Decimal{self.c_string(), self.byte_length()}.parse(false); }
+
+    def to_f64() -> f64 {
+        value = self.parse_f64();
+        if value is f64 { return value; }
+        err.raise("Invalid or out-of-range f64.");
+    }
+
+
+    // Fold complete scalars as Sequence[Character] does. Text already guarantees
+    // valid UTF-8, so this needs neither lookahead nor a Character per element.
+    def hash() -> i32 {
+        hash = 0;
+        (cp, remaining) = (0, 0);
+        for byte in self.bytes() {
+            if remaining == 0 { (cp, remaining) = UTF8.classify_lead(byte); }
+            else { cp = UTF8.accumulate(cp, byte); }
+            remaining = remaining - 1;
+            if remaining == 0 { hash = hash * 31 + cp.hash(); }
+        }
+        return hash.hash();
+    }
+
+    def ==(other : Text) -> bool { return self.compare(other) == 0; }
+
+    // Ordinal UTF-8 order, independent of locale and backing storage.
+
+    def compare(other : Text) -> i32 { return self.bytes().compare(other.bytes()); }
+
+    def c_string() -> Buffer[u8] {
+        source = self.bytes();
+        count = source.size();
+        buffer = Buffer[u8]{count + 1};
+        i = 0;
+        for byte in source {
+            buffer.[i] = byte;
+            i = i + 1;
+        }
+        buffer.[count] = 0;
+        return buffer;
+    } ~> no_alias
+}
+
+// KMP keeps searches linear even when the byte collection is not indexable.
+def find_text(source : Collection[u8], needle : Collection[u8], last : bool) -> i32? {
+    count = needle.size();
+    if count == 0 { return 0; }
+    pattern = needle into Span;
+    links = Buffer[i32]{count};
+    links.[0] = 0;
+    matched = 0;
+    for i in 1..count {
+        while matched > 0 and pattern.[i] != pattern.[matched] { matched = links.[matched - 1]; }
+        if pattern.[i] == pattern.[matched] { matched = matched + 1; }
+        links.[i] = matched;
+    }
+    matched = 0;
+    position = 0;
+    found = nil;
+    for byte in source {
+        while matched > 0 and byte != pattern.[matched] { matched = links.[matched - 1]; }
+        if byte == pattern.[matched] { matched = matched + 1; }
+        position = position + 1;
+        if matched != count { continue; }
+        found = position - count;
+        if not last { return found; }
+        matched = links.[matched - 1];
+    }
+    return found;
+} ~> no_alias
+
+class TextView extends Text {
+
+    abstract def start() -> i32
+    abstract def end_exclusive() -> i32
+
+}
+
+class Words extends Iterable[TextView] {
+    @source : Text
+    regions { $elems == @source }
+
+    def init(@source : Text) {}
+    def iterator() -> Iterator[TextView] { return WordIterator{@source}; }
+
+}
+
+class WordIterator extends Iterator[TextView] {
+    @source : Text
+    @bytes : Iterator[u8]
+    @position : i32
+    regions {
+        $elems == @source, $nxt$bytes == @source$bytes,
+        @bytes$elems == @source$bytes, @bytes holds @source
+    }
+
+    def init(@source : Text) {
+        @bytes = @source.bytes().iterator();
+        @position = 0;
+    }
+
+    def next() -> TextView? {
+        start = @position;
+        for byte in @bytes {
+            @position = @position + 1;
+            if not ASCII.is_whitespace(byte) { continue; }
+            if start < @position - 1 { return @source.slice_bytes(start, @position - 1); }
+            start = @position;
+        }
+        if start < @position { return @source.slice_bytes(start, @position); }
+        return nil;
+    }
+}
+
+class TextSlice extends TextView {
+    @source : Text
+    @start : i32
+    @end : i32
+    regions { $bytes == @source$bytes }
+    getter @start
+
+    def end_exclusive() -> i32 { return @end; }
+
+    def init(source : Text, start : i32, end : i32) {
+        length = source.byte_length();
+        if start < 0 or end < start or end > length {
+            err.raise("Invalid text slice.");
+        }
+        if start < length and UTF8.is_continuation(source.byte_at(start)) {
+            err.raise(InvalidUnicodeError{});
+        }
+        if end < length and UTF8.is_continuation(source.byte_at(end)) {
+            err.raise(InvalidUnicodeError{});
+        }
+        @source = source;
+        @start = start;
+        @end = end;
+    } ~> { @source == source }
+
+    def byte_length() -> i32 { return @end - @start; }
+    def byte_at(index : i32) -> u8 { return @source.byte_at(@start + index); }
+    def bytes() -> Collection[u8] { return TextSliceBytes{@source, @start, @end}; }
+
+    def slice_bytes(start : i32, end : i32) -> TextView {
+        if start < 0 or end < start or end > self.byte_length() {
+            err.raise("Invalid text slice.");
+        }
+        return @source.slice_bytes(@start + start, @start + end);
+    }
+
+}
+
+class TextSliceBytes extends Indexed[u8] {
+    @source : Text
+    @start : i32
+    @end : i32
+    regions { $elems == @source$bytes }
+
+    def init(@source : Text, @start : i32, @end : i32) {}
+
+    def size() -> i32 { return @end - @start; }
+    def get_unchecked(index : i32) -> u8 { return @source.byte_at(@start + index); }
+
+}
+
+class String extends List[Character], Representable, Text, Sink[u8] {
+    @bytes : Buffer[u8]
     @byte_length : i32
     @char_length : i32 // Number of unicode codepoints
     @capacity: i32
 
-    regions { $elems == @bytes }
+    regions { $elems == @bytes, $bytes == @bytes, $dest == @bytes }
 
     getters @byte_length, @char_length, @capacity
 
     def Self.empty() -> Self { return Self{}; }
+
+    def Self.new[T](chars : Iterable[T]) -> Self where T <: Character {
+        result = Self.empty();
+        for c in chars { result.append(c); }
+        return result;
+    }
 
     def Self.from_iterable(iterable : Iterable[Character]) -> Self {
         return Self.empty().extend(iterable);
     }
 
     // Strict, failable constructor. Validates input and can yield an error.
-    def Self.from_bytes(source_bytes: Collection[i8]) -> String yields InvalidUnicodeError {
+    def Self.from_bytes(source_bytes: Collection[u8]) -> String {
         result = String{source_bytes.size()};    // Pre-allocate
-        validator = UTF8BytesValidator{result.bytes().writer()};
-        n_chars = validator.write_codepoints_from(source_bytes.iterator());
-        result.increment_chars(n_chars);
+        result.write_bytes(source_bytes);
         return result;
     } ~> no_alias
 
     // Lossy constructor. Never fails, replaces invalid sequences with '�'.
     // Consequently, byte length of resultant string may be different than source length
-    def Self.from_bytes_lossy(source_bytes: Collection[i8]) -> String {
+    def Self.from_bytes_lossy(source_bytes: Collection[u8]) -> String {
         result = String{source_bytes.size()};    // Pre-allocate
-        validator = UTF8BytesValidator.lossy(result.bytes().writer());
-        n_chars = validator.write_codepoints_from(source_bytes.iterator());
-        result.increment_chars(n_chars);
+        result.write_codepoints(UTF8Decoder.lossy(source_bytes.iterator()));
         return result;
     } ~> no_alias
 
     // Construct from a null-terminated buffer of bytes
-    def Self.from_c_string(c_string : Buffer[i8]) -> String {
+    def Self.from_c_string(c_string : Buffer[u8]) -> String {
         size = 0;
-        while c_string.[size] != (0 as i8) { size = size + 1; } // count bytes
+        while c_string.[size] != 0 { size = size + 1; } // count bytes
         return String.from_bytes_lossy(Span{c_string, size}); // default to lossy conversion
     } ~> no_alias
 
@@ -65,223 +436,186 @@ class String extends List[Character], Representable {
     }
 
     def init() {
-        @bytes = Buffer[i8].new(1);
+        @bytes = Buffer{1};
         @capacity = 1;
         @byte_length = 0;
         @char_length = 0;
     }
     def init(@capacity : i32) {
-        @bytes = Buffer[i8].new(@capacity);
+        @bytes = Buffer{@capacity};
         @byte_length = 0;
         @char_length = 0;
     }
     // Constructor for internal use.
-    def init(@bytes : Buffer[i8], @byte_length : i32, @char_length : i32, @capacity : i32) {
+    def init(@bytes : Buffer[u8], @byte_length : i32, @char_length : i32, @capacity : i32) {
     }
+
     def size() -> i32 { return @char_length; }
 
-    def c_string() -> Buffer[i8] {
-        buf = Buffer[i8].new(@byte_length + 1);
-        for i in 0..@byte_length { buf.[i] = @bytes.[i]; }
-        null = 0 as i8;
-        buf.[@byte_length] = null;
+    def c_string() -> Buffer[u8] {
+        buf = Buffer[u8]{@byte_length + 1};
+        buf.copy_from(@bytes, 0, 0, @byte_length);
+        buf.[@byte_length] = 0;
         return buf;
-    } ~> no_alias
+    }
     def append(x : Character) -> Self {
-        self.writer().write(x);
+        width = x.n_bytes();
+        self.reserve_extra(width);
+        written = x.write_into(@bytes, @byte_length);
+        @byte_length = @byte_length + written;
+        @char_length = @char_length + 1;
         return self;
-    }
+    } ~> { ret == self }
+
+    def append_codepoint(codepoint : i32) -> Self {
+        x = Character{codepoint};
+        width = x.n_bytes();
+        self.reserve_extra(width);
+        written = x.write_into(@bytes, @byte_length);
+        @byte_length = @byte_length + written;
+        @char_length = @char_length + 1;
+        return self;
+    } ~> { ret == self }
+
+    def write_codepoints(source : Iterator[i32]) -> i32 {
+        return self.write_codepoints(source, i32.max());
+    } ~> no_alias
+    def write_codepoints(source : Iterator[i32], limit : i32) -> i32 {
+        tail = GrowingWriter[u8]{@bytes, @byte_length, @capacity};
+        count = UTF8Encoder{tail}.write_from(source, limit);
+        (@bytes, @byte_length, @capacity) = (tail.buffer(), tail.size(), tail.capacity());
+        @char_length = @char_length + count;
+        return count;
+    } ~> no_alias
+    def write_bytes(source : Iterator[u8]) -> i32 {
+        start = @byte_length;
+        self.write_codepoints(UTF8Decoder{source});
+        return @byte_length - start;
+    } ~> no_alias
+
+    def write_bytes(source : Iterable[u8]) -> i32 { return self.write_bytes(source.iterator()); }
+    ~> no_alias
+
+    def write_bytes(source : ValidStringBytes) -> i32 {
+        count = source.count_chars();
+        tail = GrowingWriter[u8]{@bytes, @byte_length, @capacity};
+        written = tail.write_from(source);
+        (@bytes, @byte_length, @capacity) = (tail.buffer(), tail.size(), tail.capacity());
+        @char_length = @char_length + count;
+        return written;
+    } ~> no_alias
+
+    def drain(source : Iterator[u8]) { self.write_bytes(source); }
+
     def extend(other : Iterator[Character]) -> Self {
-        self.writer().write_from(other);
+        self.write_codepoints(Mapper{other, (value : Character) => { value.codepoint(); }});
         return self;
-    }
+    } ~> { ret == self }
     def extend(other : Iterable[Character]) -> Self {
-        self.writer().write_from(other);
+        return self.extend(other.iterator());
+    } ~> { ret == self }
+    def extend(other : Collection[Character]) -> Self {
+        return self.extend(other.iterator());
+    } ~> { ret == self }
+    def extend(other : Text) -> Self {
+        tail = GrowingWriter[u8]{@bytes, @byte_length, @capacity};
+        other.write_to(tail);
+        // Count characters in the copy. Reading the source again can repeat a computation.
+        count = UTF8.count_valid(tail.buffer(), @byte_length, tail.size());
+        (@bytes, @byte_length, @capacity) = (tail.buffer(), tail.size(), tail.capacity());
+        @char_length = @char_length + count;
         return self;
-    }
-    // We know the other string is already valid and don't need to validate
+    } ~> { ret == self }
+    def extend(other : StringView) -> Self {
+        count = other.char_length();
+        tail = GrowingWriter[u8]{@bytes, @byte_length, @capacity};
+        other.write_to(tail);
+        (@bytes, @byte_length, @capacity) = (tail.buffer(), tail.size(), tail.capacity());
+        @char_length = @char_length + count;
+        return self;
+    } ~> { ret == self }
     def extend(other : String) -> Self {
-        // We know exactly how many bytes to reserve
-        other_b_len = other.byte_length();
-        old_b_len = @byte_length;
-        new_b_len = old_b_len + other_b_len;
-        self.reserve(new_b_len);
-        for i in 0..other_b_len {
-            @bytes.[i + old_b_len] = other.get_unchecked(i);
-        }
-        @byte_length = new_b_len;
-        @char_length = @char_length + other.size();
+        (size, chars) = (other.byte_length(), other.char_length());
+        if size > i32.max() - @byte_length { err.raise("Buffer is too large."); }
+        self.reserve_extra(size);
+        other.copy_into(@bytes, @byte_length);
+        @byte_length = @byte_length + size;
+        @char_length = @char_length + chars;
         return self;
-    }
-    def copy_into(dest : Buffer[i8], offset : i32) {
-        for i in 0..@byte_length {
-            dest.[offset + i] = @bytes.[i];
+    } ~> { ret == self }
+    // Implementations may write only the requested bytes starting at offset.
+    def copy_into(dest : Buffer[u8], offset : i32) {
+        self.copy_into(dest, offset, 0, @byte_length);
+    } ~> no_alias
+    def copy_into(dest : Buffer[u8], offset : i32, start : i32, count : i32) {
+        if start < 0 or count < 0 or count > @byte_length - start {
+            err.raise("Invalid text range.");
         }
-    }
-    def replace(old : String, new : String) -> String {
-        if old.is_empty() { return self.copy(); }
-        return new.join(self.split(old).map((v : StringView) => { v.to_string(); }));
-    }
+        dest.copy_from(@bytes, start, offset, count);
+    } ~> no_alias
+    def transfer_bytes(output : Writer[u8], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, @byte_length - start);
+        if count <= 0 { return 0; }
+        output.write_block(@bytes, start, count);
+        return count;
+    } ~> no_alias
+
+    def write_to(output : Writer[u8]) { self.write_to(output, 0, @byte_length); }
+
+    def write_to(output : Writer[u8], start : i32, count : i32) {
+        if start < 0 or count < 0 or count > @byte_length - start {
+            err.raise("Invalid text range.");
+        }
+        output.prepare(count);
+        output.write_block(@bytes, start, count);
+    } ~> no_alias
+
     def reserve(new_capacity : i32) {
         if new_capacity <= @capacity { return; }
         @capacity = new_capacity;
         old_bytes = @bytes;
-        @bytes = Buffer[i8].new(@capacity);
-        for i in 0..@byte_length { @bytes.[i] = old_bytes.[i]; }
-    } ~> no_alias
-    def ==(other : String) -> Bool {
-        if @byte_length != other.byte_length() { return false; }
-        for i in 0..@byte_length {
-            if @bytes.[i] != other.get_unchecked(i) { return false; }
-        }
-        return true;
+        @bytes = Buffer{@capacity};
+        @bytes.copy_from(old_bytes, 0, 0, @byte_length);
     }
-    def !=(other : String) -> Bool {
-        return not (self == other);
-    }
-    def find_view(needle : String) -> StringView? {
-        source_len = @byte_length;
-        needle_len = needle.byte_length();
-        if needle_len == 0 { return StringView{self, 0, 0, 0}; }
-        if needle_len > source_len { return nil; }
-        last_start = source_len - needle_len;
-        bytes = self.bytes();
-        for start in 0...last_start {
-            if not bytes.match_at(needle, start) { continue; }
-            end = start + needle_len;
-            return StringView{self, start, end, needle.char_length()};
-        }
-        return nil;
+    def slice_bytes(start : i32, end : i32) -> StringView {
+        return StringBytes{self, start, end}.to_string_view();
     } ~> { ret.str == self }
-    def starts_with(prefix : String) -> Bool {
-        return self.bytes().starts_with(prefix);
-    } ~> no_alias
-    def ends_with(suffix : String) -> Bool {
-        return self.bytes().ends_with(suffix);
-    }
-    def contains(needle : String) -> Bool {
-        return self.bytes().contains(needle);
-    }
-    def lead_whitespace() -> i32 {
-        for i in 0..@byte_length {
-            if not ASCII.is_whitespace(@bytes.[i]) { return i; }
-        }
-        return @byte_length;
-    }
-    def trail_whitespace() -> i32 {
-        for i in 0..@byte_length {
-            idx = @byte_length - i - 1;
-            if not ASCII.is_whitespace(@bytes.[idx]) { return i; }
-        }
-        return @byte_length;
-    }
-    def trim_start() -> String {
-        start = self.lead_whitespace();
-        slice_len = @byte_length - start;
-        copied = Buffer[i8].new(slice_len);
-        for i in 0..slice_len { copied.[i] = @bytes.[start + i]; }
-        chars = @char_length - start;
-        return String{copied, slice_len, chars, slice_len};
-    }
-    def trim_end() -> String {
-        removed = self.trail_whitespace();
-        end_exclusive = @byte_length - removed;
-        copied = Buffer[i8].new(end_exclusive);
-        for i in 0..end_exclusive { copied.[i] = @bytes.[i]; }
-        chars = @char_length - removed;
-        return String{copied, end_exclusive, chars, end_exclusive};
-    }
-    def trim() -> String {
-        start = self.lead_whitespace();
-        trail_whitespace = self.trail_whitespace();
-        end_exclusive = @byte_length - trail_whitespace;
-        if end_exclusive < start { end_exclusive = start; }
-        slice_len = end_exclusive - start;
-        copied = Buffer[i8].new(slice_len);
-        for i in 0..slice_len { copied.[i] = @bytes.[start + i]; }
-        removed = start + trail_whitespace;
-        if removed > @char_length { removed = @char_length; }
-        chars = @char_length - removed;
-        return String{copied, slice_len, chars, slice_len};
-    }
-    def repeat(times : i32) -> String {
-        if times <= 0 { return ""; }
-        result = String{@byte_length * times};
-        for i in 0..times { result.extend(self); }
-        return result;
-    }
-    def join(parts : Iterable[String]) -> String {
-        iterator = parts.iterator();
-        first_part = iterator.next();
-        if first_part is Nil { return ""; }
-        return self.join(first_part, iterator);
-    }
-    def join(parts : Collection[String]) -> String {
-        scan = parts.iterator();
-        first_part = scan.next();
-        if first_part is Nil { return ""; }
 
-        // count total bytes for preallocation
-        own_bytes = self.byte_length();
-        capacity = first_part.byte_length();
-        part = scan.next();
-        while part is String {
-            capacity = capacity + own_bytes + part.byte_length();
-            part = scan.next();
+    def slice_bytes_until(start : i32, delimiter : Text) -> StringView {
+        if delimiter.byte_length() != 1 {
+            limit = delimiter_end(self, start, delimiter);
+            return self.slice_bytes(start, limit);
         }
+        if start < 0 or start > @byte_length { err.raise("Invalid text slice."); }
+        if start < @byte_length and UTF8.is_continuation(@bytes.[start]) {
+            err.raise(InvalidUnicodeError{});
+        }
+        target = delimiter.byte_at(0);
+        (end, count) = (start, 0);
+        while end < @byte_length and @bytes.[end] != target {
+            if not UTF8.is_continuation(@bytes.[end]) { count = count + 1; }
+            end = end + 1;
+        }
+        return StringView{self, start, end, count};
+    } ~> { ret.str == self }
 
-        iterator = parts.iterator();
-        iterator.next();
-        accumulator = String{capacity}.extend(first_part);
-        return self.join(accumulator, iterator);
+    def to_string() -> String { return self.copy(); }
+
+    def byte_at(index : i32) -> u8 {
+        return @bytes.[index];
     }
-    def join(accumulator : String, iterator : Iterator[String]) -> String {
-        part = iterator.next();
-        while part is String {
-            accumulator.extend(self);
-            accumulator.extend(part);
-            part = iterator.next();
-        }
-        return accumulator;
-    }
-    def split(delimiter : String) -> Iterable[StringView] {
-        return SplitString{self, delimiter};
-    }
-    // Because both segments are produced eagerly, we defer counting bytes
-    // Elements of pair will actually always be ValidStringBytes at runtime
-    def split_once(sep : String) -> Pair[StringBytes, StringBytes]? {
-        return self.bytes().split_once(sep);
-    }
-    def rsplit_once(sep : String) -> Pair[StringBytes, StringBytes]? {
-        return self.bytes().rsplit_once(sep);
-    }
-    def lines() -> Iterable[StringView] {
-        return self.split("\n");
-    }
-    def get_unchecked(x : i32) -> i8 {
-        return @bytes.[x];
-    } ~> no_alias
     def copy() -> Self {
-        new_buf = Buffer[i8].new(@byte_length);
-        for i in 0..@byte_length { new_buf.[i] = @bytes.[i]; }
-        return String{new_buf, @byte_length, @char_length, @byte_length};
+        new_buf = Buffer[u8]{@byte_length};
+        new_buf.copy_from(@bytes, 0, 0, @byte_length);
+        return Self{new_buf, @byte_length, @char_length, @byte_length};
     } ~> no_alias
     def reserve_extra(n : i32) {
-        self.reserve(n + @byte_length);
-    } ~> no_alias
-    def increment_chars(n : i32) {
-        @char_length = @char_length + n;
-    } ~> no_alias
-    def append_byte(byte : i8) {
-        new_len = @byte_length + 1;
-        if new_len > @capacity {
-            grown_capacity = @capacity * 2;
-            if grown_capacity < new_len { grown_capacity = new_len; }
-            self.reserve(grown_capacity);
-        }
-        @bytes.[@byte_length] = byte;
-        @byte_length = new_len;
-    } ~> no_alias
+        needed = n + @byte_length;
+        if needed <= @capacity { return; }
+        capacity = @capacity * 2;
+        if capacity < needed { capacity = needed; }
+        self.reserve(capacity);
+    }
     def repr() -> String {
         return self;
     } ~> { ret == self }
@@ -291,80 +625,131 @@ class String extends List[Character], Representable {
     def codepoints() -> StringCodePoints {
         return StringCodePoints{self};
     } ~> { ret.str == self }
-    def bytes() -> StringBytesList {
-        return StringBytesList{self};
+    def bytes() -> ValidStringBytes {
+        return ValidStringBytes{self, 0, @byte_length, @char_length};
     } ~> { ret.str == self }
     def iterator() -> Iterator[Character] {
         return self.codepoints().map((cp : i32) => { Character{cp}; }).iterator();
-    } ~> { ret.str == self }
+    } ~> +{ ret.str == self }
     def writer() -> StringWriter {
         return StringWriter{self};
     } ~> { ret.string == self }
 
 }
 
-class SplitString extends Iterable[StringView] {
-    @source : String
-    @delimiter : String
+def delimiter_end(text : Text, start : i32, delimiter : Text) -> i32 {
+    if delimiter.is_empty() { return text.byte_length(); }
+    offset = text.slice_bytes_from(start).index_of(delimiter);
+    if offset is i32 { return start + offset; }
+    return text.byte_length();
+} ~> no_alias
 
-    def init(@source : String, @delimiter : String) {}
+class SplitText extends Iterable[TextView] {
+    @source : Text
+    @delimiter : Text
 
-    def iterator() -> SplitStringIterator {
-        return SplitStringIterator{@source, @delimiter};
-    } ~> { ret.source == @source, ret.delimiter == @delimiter }
+    regions { $elems == @source }
+
+    def init(@source : Text, @delimiter : Text) {}
+
+    def iterator() -> SplitTextIterator {
+        return SplitTextIterator{@source, @delimiter};
+    } ~> +{ ret.delimiter == @delimiter }
 }
 
-class SplitStringIterator extends Iterator[StringView] {
-    @source : String
-    @delimiter : String
+class SplitTextIterator extends Iterator[TextView] {
+    @source : Text
+    @delimiter : Text
     @cursor : i32
-    @done : Bool
+    @done : bool
 
-    regions { $nxt.str == @source }
+    regions { $elems == @source, $nxt$bytes == @source$bytes }
 
-    def init(@source : String, @delimiter : String) {
+    def init(@source : Text, @delimiter : Text) {
         @cursor = 0;
         @done = false;
     }
 
-    def build_segment(start : i32, end_exclusive : i32) -> StringView {
-        return ValidStringBytesView{@source, start, end_exclusive}.to_string_view();
-    } ~> { ret == $nxt }
-
-    def find_delimiter(last_start : i32) -> i32? {
-        source = @source.bytes();
-        for scan in @cursor...last_start {
-            if source.match_at(@delimiter, scan) { return scan; }
-        }
-        return nil;
-    } ~> no_alias
-
-    def next() -> StringView? {
+    def next() -> TextView? {
         if @done { return nil; }
+        part = @source.slice_bytes_until(@cursor, @delimiter);
+        end = @cursor + part.byte_length();
+        @done = end == @source.byte_length();
+        if not @done { @cursor = end + @delimiter.byte_length(); }
+        return part;
+    }
+}
 
-        source_len = @source.byte_length();
-        delimiter_len = @delimiter.byte_length();
-        if delimiter_len == 0 {
-            @done = true;
-            return self.build_segment(0, source_len);
+class TextLines extends Iterable[TextView] {
+    @source : Text
+
+    regions { $elems == @source }
+
+    def init(@source : Text) {}
+
+    def iterator() -> Iterator[TextView] {
+        return TextLineIterator{@source};
+    }
+}
+
+class TextLineIterator extends Iterator[TextView] {
+    @source : Text
+    @iterator : Iterator[i32]
+    @position : i32
+    @skip_lf : bool
+    @done : bool
+
+    regions {
+        $elems == @source, $nxt$bytes == @source$bytes,
+        @iterator$elems == @source$bytes, @iterator holds @source
+    }
+
+    def init(@source : Text) {
+        @iterator = @source.codepoints().iterator();
+        @position = 0;
+        @skip_lf = false;
+        @done = false;
+    }
+
+    def take() -> i32? {
+        codepoint = @iterator.next();
+        if codepoint is i32 { @position = @position + UTF8.encoded_width(codepoint); }
+        return codepoint;
+    }
+
+    def next() -> TextView? {
+        if @done { return nil; }
+        start = @position;
+        codepoint = self.take();
+        if @skip_lf and codepoint is i32 and codepoint == 10 {
+            start = @position;
+            codepoint = self.take();
         }
-
-        start = @cursor;
-        if start > source_len {
+        @skip_lf = false;
+        if codepoint is Nil {
             @done = true;
             return nil;
         }
-
-        last_start = source_len - delimiter_len;
-        next_delimiter = self.find_delimiter(last_start);
-        if next_delimiter is i32 {
-            @cursor = next_delimiter + delimiter_len;
-            return self.build_segment(start, next_delimiter);
+        end = start;
+        while codepoint is i32 {
+            @skip_lf = codepoint == 13;
+            if Unicode.is_line_break(codepoint) { return @source.slice_bytes(start, end); }
+            end = @position;
+            codepoint = self.take();
         }
-
         @done = true;
-        return self.build_segment(start, source_len);
+        return @source.slice_bytes(start, end);
     }
+}
+
+class TextCodepoints extends Sequence[i32] {
+    @source : Text
+    regions { $elems == @source$bytes }
+
+    def init(@source : Text) {}
+    def size() -> i32 { return @source.char_length(); }
+    def iterator() -> Iterator[i32] { return ValidUTF8Decoder{@source.bytes().iterator()}; }
+
 }
 
 class StringCodePoints extends List[i32] {
@@ -393,24 +778,38 @@ class StringCodePoints extends List[i32] {
     }
     def writer() -> Writer[i32] {
         return StringCodepointWriter{@str};
-    } ~> { ret.string == @str, ret$dest == $elems }
+    } ~> +{ ret.string == @str }
     def iterator() -> StringCodepointIterator {
         return StringCodepointIterator{@str};
-    } ~> { ret.str == @str }
+    } ~> +{ ret.str == @str }
 }
 
-class StringBytes extends Collection[i8] {
-    $source : Region
+class StringBytes extends Indexed[u8] {
+    @str : String
+    @start : i32
+    @end_exclusive : i32
 
-    regions { $elems == $source$elems }
+    regions { $elems == @str$bytes }
 
-    abstract def source() -> String ~> { ret == $source }
-    abstract def start() -> i32 ~> no_alias
-    abstract def end() -> i32 ~> no_alias
+    getter @start
+
+    def init(@str : String, @start : i32, @end_exclusive : i32) {}
+    def end() -> i32 { return @end_exclusive; }
 
     // StringBytes may have an invalid start or end due to slicing
-    abstract def validate() -> ValidStringBytes {
-    } ~> { ret == self } // conservative assumption
+    def validate() -> ValidStringBytes {
+        if @start < 0 or @end_exclusive < @start or @end_exclusive > @str.byte_length() {
+            err.raise("Invalid byte range.");
+        }
+        if @start < @str.byte_length() and UTF8.is_continuation(@str.byte_at(@start)) {
+            err.raise(InvalidUnicodeError{});
+        }
+        end_inside = @end_exclusive < @str.byte_length();
+        if end_inside and UTF8.is_continuation(@str.byte_at(@end_exclusive)) {
+            err.raise(InvalidUnicodeError{});
+        }
+        return ValidStringBytes{@str, @start, @end_exclusive, -1};
+    } ~> { ret == self }
 
     def size() -> i32 {
         return self.end() - self.start();
@@ -420,161 +819,55 @@ class StringBytes extends Collection[i8] {
         return StringBytesIterator{self};
     } ~> { ret.bytes == self }
 
-    def bounds_check(index : i32) yields OutOfBounds {
-        length = self.size();
-        if index < 0 or index >= length {
-            yield(OutOfBounds.new(length, index));
-        }
+    def get_unchecked(index : i32) -> u8 {
+        return @str.byte_at(self.start() + index);
     }
 
-    def get_unchecked(index : i32) -> i8 {
-        return self.source().get_unchecked(self.start() + index);
-    } ~> no_alias
+    def transfer_to(output : Writer[u8], start : i32, limit : i32) -> i32 {
+        count = Math.min(limit, self.size() - start);
+        if count <= 0 { return 0; }
+        return @str.transfer_bytes(output, self.start() + start, count);
+    }
 
-    def [](indices : i32) -> i8 yields OutOfBounds {
-        self.bounds_check(indices);
-        return self.get_unchecked(indices);
-    } ~> no_alias
-
-    def [](indices : Range) -> StringBytes {
-        iterator = indices.iterator();
+    def [](key : Range) -> Slice[u8] {
+        iterator = key.iterator();
         first = iterator.next();
         if first is not i32 { return self.slice(0, 0); }
 
         last = first;
-        next = iterator.next();
-        while next is i32 {
-            if next != last + 1 { yield(InvalidSliceRange{}); }
+        for next in iterator {
+            if next != last + 1 { err.raise(InvalidSliceRange{}); }
             last = next;
-            next = iterator.next();
         }
         return self.slice(first, last + 1);
-    } ~> { ret$source == $source }
+    } ~> { ret.source == self }
 
-    def split_once(sep : String) -> Pair[StringBytes, StringBytes]? {
-        return self.split_once(sep, true);
-    }
-
-    def rsplit_once(sep : String) -> Pair[StringBytes, StringBytes]? {
-        return self.split_once(sep, false);
-    }
-
-    def split_once(sep : String, from_left : Bool) -> Pair[StringBytes, StringBytes]? {
-        sep_len = sep.byte_length();
-        if sep_len == 0 { return nil; }
-
-        pos : i32?;
-        if from_left { pos = self.index_of(sep); }
-        else { pos = self.last_index_of(sep); }
-        if pos is not i32 { return nil; }
-
-        after_start = pos + sep_len;
-        return Pair{self.prefix(pos), self.suffix(after_start)};
-    }
-
-    def prefix(separator_index : i32) -> StringBytes {
-        return StringBytesView{self.source(), self.start(), self.start() + separator_index};
-    }
-
-    def suffix(separator_index : i32) -> StringBytes {
-        return StringBytesView{self.source(), self.start() + separator_index, self.end()};
-    }
-
-    def slice(start : i32, end_exclusive : i32) -> StringBytes yields OutOfBounds {
-        length = self.size();
-        if start < 0 or start > length {
-            yield(OutOfBounds.new(length, start));
-        }
-        if end_exclusive < start or end_exclusive > length {
-            yield(OutOfBounds.new(length, end_exclusive));
-        }
-        base = self.start();
-        source = self.source();
-        return StringBytesView{source, base + start, base + end_exclusive};
-    } ~> { ret$source == $source }
-
-    def starts_with(prefix : String) -> Bool {
-        prefix_len = prefix.byte_length();
-        if prefix_len > self.size() { return false; }
-        return self.match_at(prefix, 0);
-    } ~> no_alias
-
-    def ends_with(suffix : String) -> Bool {
-        suffix_len = suffix.byte_length();
-        if suffix_len > self.size() { return false; }
-        offset = self.size() - suffix_len;
-        return self.match_at(suffix, offset);
-    }
-
-    def match_at(needle : String, start : i32) -> Bool {
-        if start < 0 { return false; }
-        needle_len = needle.byte_length();
-        if start + needle_len > self.size() { return false; }
-        for i in 0..needle_len {
-            left = self.get_unchecked(start + i);
-            if left != needle.get_unchecked(i) { return false; }
-        }
-        return true;
-    } ~> no_alias
-
-    def contains(needle : String) -> Bool {
-        return self.index_of(needle) is i32;
-    }
-
-    def index_of(needle : String) -> i32? {
-        needle_len = needle.byte_length();
-        if needle_len == 0 { return 0; }
-        length = self.size();
-        if needle_len > length { return nil; }
-        last_start = length - needle_len;
-        for start in 0...last_start {
-            if self.match_at(needle, start) { return start; }
-        }
-        return nil;
-    }
-
-    def last_index_of(needle : String) -> i32? {
-        needle_len = needle.byte_length();
-        if needle_len == 0 { return 0; }
-        length = self.size();
-        if needle_len > length { return nil; }
-        start = length - needle_len;
-        while start >= 0 {
-            if self.match_at(needle, start) { return start; }
-            start = start - 1;
-        }
-        return nil;
-    }
-
-    def to_string_view() -> StringView yields InvalidUnicodeError {
+    def to_string_view() -> StringView {
         return self.validate().to_string_view();
-    } ~> { ret.str == $source }
+    } ~> { ret.str == @str }
 
-    def to_string() -> String yields InvalidUnicodeError {
+    def to_string() -> String {
         return self.to_string_view().to_string();
-    }
+    } ~> no_alias
 }
 
 class ValidStringBytes extends StringBytes {
+    @chars : i32
+
+    def init(@str : String, @start : i32, @end_exclusive : i32, @chars : i32) {}
 
     def count_chars() -> i32 {
+        if @chars >= 0 { return @chars; }
         n_chars = 0;
         for byte in self {
             if not UTF8.is_continuation(byte) { n_chars = n_chars + 1; }
         }
-        return n_chars;
-    } ~> no_alias
-
-    def prefix(separator_index : i32) -> ValidStringBytes {
-        return ValidStringBytesView{self.source(), self.start(), self.start() + separator_index};
-    }
-
-    def suffix(separator_index : i32) -> ValidStringBytes {
-        return ValidStringBytesView{self.source(), self.start() + separator_index, self.end()};
+        @chars = n_chars;
+        return @chars;
     }
 
     def to_string_view() -> StringView {
-        return StringView{self.source(), self.start(), self.end(), self.count_chars()};
+        return StringView{@str, self.start(), self.end(), @chars};
     }
 
     def validate() -> Self {
@@ -583,125 +876,58 @@ class ValidStringBytes extends StringBytes {
 
 }
 
-class StringBytesList extends ValidStringBytes, List[i8] {
-    @str : String
-
-    regions { $source == @str }
-
-    def Self.empty() -> Self {
-        return Self{""};
-    }
-    def Self.from_iterable(iterable : Iterable[i8]) -> Self {
-        return Self.empty().extend(iterable);
-    }
-    def init(@str : String) {
-    }
-    def source() -> String {
-        return @str;
-    }
-    def start() -> i32 {
-        return 0;
-    }
-    def end() -> i32 {
-        return @str.byte_length();
-    }
-    def append(x : i8) -> Self {
-        self.writer().write(x);
-        return self;
-    }
-    def extend(other : Iterable[i8]) -> Self {
-        self.writer().write_from(other);
-        return self;
-    }
-    def count_chars() -> i32 {
-        return @str.char_length();
-    }
-    def writer() -> Writer[i8] {
-        return StringByteWriter{@str};
-    } ~> { ret.string == @str, ret$dest == $elems }
-}
-
-class StringBytesView extends StringBytes {
-    @str : String
-    @start : i32
-    @end_exclusive : i32
-
-    regions { $source == @str }
-
-    getters @start
-
-    def init(@str : String, @start : i32, @end_exclusive : i32) {
-    }
-
-    def source() -> String {
-        return @str;
-    }
-    def end() -> i32 {
-        return @end_exclusive;
-    }
-
-    def validate() -> ValidStringBytesView yields InvalidUnicodeError {
-        source = self.source();
-        start = self.start();
-        end_exclusive = self.end();
-        source_len = source.byte_length();
-
-        if start < source_len {
-            start_byte = source.get_unchecked(start);
-            if UTF8.is_continuation(start_byte) { yield(InvalidUnicodeError{}); }
-        }
-        if end_exclusive < source_len {
-            end_byte = source.get_unchecked(end_exclusive);
-            if UTF8.is_continuation(end_byte) { yield(InvalidUnicodeError{}); }
-        }
-
-        return ValidStringBytesView{source, start, end_exclusive};
-    } ~> { ret.str == @str } // more precise override annotation
-}
-
-class ValidStringBytesView extends ValidStringBytes, StringBytesView {}
-
-class StringView {
+class StringView extends TextView {
     @str : String
     @start : i32
     @end_exclusive : i32
     @char_length : i32
 
-    getters @char_length, @start, @end_exclusive
+    regions { $bytes == @str$bytes }
+
+    getters @start, @end_exclusive
 
     def init(@str : String, @start : i32, @end_exclusive : i32, @char_length : i32) {}
 
     def byte_length() -> i32 {
         return @end_exclusive - @start;
-    } ~> no_alias
-
-    def is_empty() -> Bool {
-        return self.byte_length() == 0;
-    } ~> no_alias
-
-    def ==(other : String) -> Bool {
-        if self.byte_length() != other.byte_length() { return false; }
-        return self.bytes().match_at(other, 0);
     }
 
-    def !=(other : String) -> Bool {
-        return not (self == other);
+    def byte_at(index : i32) -> u8 { return @str.byte_at(@start + index); }
+
+    def slice_bytes(start : i32, end : i32) -> StringView {
+        if start < 0 or end < start or end > self.byte_length() {
+            err.raise("Invalid text slice.");
+        }
+        return @str.slice_bytes(@start + start, @start + end);
+    } ~> { ret.str == @str }
+
+    def char_length() -> i32 {
+        if @char_length < 0 { @char_length = self.bytes().count_chars(); }
+        return @char_length;
+    }
+    def write_to(output : Writer[u8]) {
+        @str.write_to(output, @start, @end_exclusive - @start);
+    }
+
+    def is_empty() -> bool {
+        return self.byte_length() == 0;
     }
 
     def to_string() -> String {
         n_bytes = self.byte_length();
-        bytes = Buffer[i8].new(n_bytes);
-        for i in 0..n_bytes { bytes.[i] = @str.get_unchecked(@start + i); }
+        bytes = Buffer[u8]{n_bytes};
+        @str.copy_into(bytes, 0, @start, n_bytes);
+        if @char_length < 0 { @char_length = UTF8.count_valid(bytes, n_bytes); }
         return String{bytes, n_bytes, @char_length, n_bytes};
-    } ~> no_alias
+    }
 
-    def bytes() -> ValidStringBytesView {
-        return ValidStringBytesView{@str, @start, @end_exclusive};
-    } ~> { ret.str == @str }
+    def bytes() -> ValidStringBytes {
+        return ValidStringBytes{@str, @start, @end_exclusive, @char_length};
+    } ~> +{ ret.str == @str }
 
 }
 
-class StringBytesIterator extends Iterator[i8] {
+class StringBytesIterator extends Iterator[u8] {
     @bytes : StringBytes
     @cursor : i32
 
@@ -717,17 +943,23 @@ class StringBytesIterator extends Iterator[i8] {
         return @bytes.start() + @cursor;
     }
 
-    def slice(n_bytes : i32) -> StringBytes {
+    def slice(n_bytes : i32) -> Slice[u8] {
         old_cursor = @cursor;
         for i in 0..n_bytes { self.next(); }
         return @bytes.slice(old_cursor, @cursor);
     }
 
-    def next() -> i8? {
+    def next() -> u8? {
         if @cursor >= @bytes.size() { return nil; }
         next = @bytes.get_unchecked(@cursor);
         @cursor = @cursor + 1;
         return next;
+    }
+
+    def transfer_to(output : Writer[u8], limit : i32) -> i32 {
+        count = @bytes.transfer_to(output, @cursor, limit);
+        @cursor = @cursor + count;
+        return count;
     }
 }
 
@@ -741,7 +973,7 @@ class StringCodepointIterator extends Iterator[i32] {
 
     regions {
         $elems == @str$elems,
-        @byte_iterator.bytes$source == @str,
+        @byte_iterator.bytes.str == @str,
         @decoder.peeker == @byte_iterator
     }
 
@@ -780,81 +1012,33 @@ class StringCodepointIterator extends Iterator[i32] {
 
 class StringWriter extends Writer[Character] {
     @string : String
-    @encoder : UTF8Encoder
-
-    regions {
-        $dest == @encoder$dest == @string$elems,
-        @encoder.writer$source == @string
-    }
-
-    def init(@string : String) {
-        @encoder = UTF8Encoder{@string.bytes().writer()};
-    }
-
-    def write(value : Character) {
-        @string.reserve_extra(value.n_bytes());
-        @encoder.write(value.codepoint());
-        @string.increment_chars(1);
-    }
-    // Avoid repeated reserve/copy while encoding known-size collections.
-    def write_from(source : Collection[Character], max_elems : i32) -> i32 {
-        n_chars = source.size();
-        if max_elems > n_chars { max_elems = n_chars; }
-        @string.reserve_extra(n_chars * 4);
-        return self.write_from(source.iterator(), max_elems);
-    }
-    // A String has already validated bytes, so we can just write its bytes directly
-    def write_from(source : String) -> i32 {
-        n_chars = source.char_length();
-        @string.bytes().writer().write_from(source.bytes());
-        @string.increment_chars(n_chars);
-        return n_chars;
-    }
-}
-
-class StringByteWriter extends Writer[i8] {
-	@string : String
-
     regions { $dest == @string$elems }
 
-	def init(@string : String) {}
+    def init(@string : String) {}
 
-	def write(value : i8) {
-		@string.append_byte(value);
-	}
-
-    // .write_from(bytes) with a single argument will delegate to this override
-    def write_from(source : Collection[i8], max_elems : i32) -> i32 {
-        n_bytes = source.size();
-        if max_elems > n_bytes { max_elems = n_bytes; }
-        @string.reserve_extra(max_elems);
-        return self.write_from(source.iterator(), max_elems);
+    def write(value : Character) {
+        @string.append(value);
+    }
+    def receive(source : Iterator[Character], limit : i32) -> i32 {
+        codepoints = Mapper{source, (value : Character) => { value.codepoint(); }};
+        return @string.write_codepoints(codepoints, limit);
+    }
+    def write_from(source : Text) -> i32 {
+        count = source.char_length();
+        @string.extend(source);
+        return count;
     }
 }
 
+// The published String length is unchanged until the whole append succeeds.
 class StringCodepointWriter extends Writer[i32] {
-	@string : String
-	@encoder : UTF8Encoder
+    @string : String
+    regions { $dest == @string$elems }
 
-    regions {
-        $dest == @encoder$dest == @string$elems,
-        @encoder.writer$source == @string
-    }
+    def init(@string : String) {}
+    def write(value : i32) { @string.append_codepoint(value); }
 
-	def init(@string : String) {
-		@encoder = UTF8Encoder{@string.bytes().writer()};
-	}
-
-	def write(value : i32) {
-        width = UTF8.encoded_width(value);
-        if width == 0 { return; }
-        @string.reserve_extra(width);
-		@encoder.write(value);
-		@string.increment_chars(1);
-	}
-    def write_from(source : Iterator[i32], max_elems : i32) -> i32 {
-        n_written = @encoder.write_from(source, max_elems);
-        @string.increment_chars(n_written);
-        return n_written;
+    def receive(source : Iterator[i32], limit : i32) -> i32 {
+        return @string.write_codepoints(source, limit);
     }
 }

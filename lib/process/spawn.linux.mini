@@ -1,0 +1,4 @@
+// 64-bit glibc spawn structures and sigset_t.
+def spawn_actions() -> Buffer[u8] { return Buffer[u8]{80}; }
+def spawn_attributes() -> Buffer[u8] { return Buffer[u8]{336}; }
+def spawn_signals() -> Buffer[u8] { return Buffer[u8]{128}; }

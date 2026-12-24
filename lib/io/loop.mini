@@ -1,0 +1,317 @@
+import queue_scheduler, array, circle_queue, error, notifier;
+import port.Port, timed.Timeout, time;
+import net.watcher.{SocketPoller, SocketInterest};
+import net.readiness.Readiness;
+
+no_export Cancellation, IOCancellation, Readiness;
+
+class EventLoop extends QueueScheduler, SocketPoller {
+    @port : Port
+    @pending : Array[Notifier]
+    @waiting : Array[Coro]
+    @yielded : CircleQueue[Coro]
+    @sockets : Readiness
+    @id : i64
+    @direct : i32
+
+    regions { @ready == @waiting$elems == @yielded$elems }
+
+    def Self.new() -> Self { return Self{Port{}, true}; }
+    def Self.new(port : Port) -> Self { return Self{port, false}; } ~> { ret.port == port }
+
+    def init(@port : Port, exclusive : bool) {
+        @sockets = Readiness{exclusive};
+        @ready = CircleQueue{};
+        @pending = [];
+        @waiting = [];
+        @yielded = CircleQueue{};
+        @idle = [];
+        @id = @port.register();
+        @direct = 0;
+    }
+
+    def polls() -> i64 { return @sockets.polls() + @port.polls(); }
+    def ensure_open() { @port.ensure_open(); }
+    def runnable() -> bool { return not @ready.is_empty() or not @yielded.is_empty(); }
+    def is_empty() -> bool { return @pending.is_empty() and not self.runnable(); }
+
+    // A publication can wake a waiter during this turn. Give it a chance
+    // to run before the publishing coroutine runs again.
+    def yield(next : Coro) {
+        if @pending.is_empty() { self.add(next); }
+        else { @yielded.append(next); }
+    } ~> { @ready == next }
+    def resume_yields() {
+        while not @yielded.is_empty() {
+            next = @yielded.dequeue();
+            if next is Coro { self.add(next); }
+        }
+    }
+
+    def wait(condition : Notifier, next : Coro) {
+        slot = self.register(condition);
+        if slot is Nil {
+            condition.detach();
+            self.add(next);
+            return;
+        }
+        end = @pending.size();
+        @pending.append(condition);
+        @waiting.append(next);
+        if slot == end { return; }
+        first = end - @direct;
+        if first < end { self.move_watch(first, end); }
+        if slot < first { self.move(slot, first); }
+        @pending.[slot] = condition;
+        @waiting.[slot] = next;
+    } ~> +{ @pending$elems holds condition }
+
+    // Batched sockets precede local waits. Completion-port subscriptions
+    // occupy the suffix and carry their index in the native registration.
+    def register(condition : Notifier) -> i32? {
+        if @sockets.exclusive() and condition is SocketInterest {
+            self.ensure_open();
+            slot = @sockets.size();
+            @sockets.append();
+            return slot;
+        }
+        if @port.watch(condition) { return nil; }
+        end = @pending.size();
+        if not condition.subscribe(@id, end) { return end - @direct; }
+        @direct = @direct + 1;
+        return end;
+    } ~> no_alias
+
+    // Move idle sockets to the completion port. Work from the end of
+    // the socket prefix so no surviving poll entries have to move.
+    def park_sockets() {
+        while @sockets.size() > 0 {
+            index = @sockets.size() - 1;
+            condition = @pending.[index];
+            ready = @port.watch(condition);
+            @sockets.truncate(index);
+            if ready { self.resume_socket(index); }
+            else { self.subscribe(index); }
+        }
+    }
+    def subscribe(index : i32) {
+        condition = @pending.[index];
+        slot = @pending.size() - @direct - 1;
+        if not condition.subscribe(@id, slot) { return; }
+        @direct = @direct + 1;
+        if index == slot { return; }
+        job = @waiting.[index];
+        self.move(slot, index);
+        @pending.[slot] = condition;
+        @waiting.[slot] = job;
+    }
+    def resume_socket(index : i32) {
+        @pending.[index].detach();
+        self.add(@waiting.[index]);
+        last = @pending.size() - 1;
+        slot = last - @direct;
+        if index != slot { self.move(slot, index); }
+        if slot != last { self.move_watch(last, slot); }
+        @pending.truncate(last);
+        @waiting.truncate(last);
+    }
+
+    def move_watch(from : i32, to : i32) {
+        @pending.[from].subscribe(@id, to);
+        self.move(from, to);
+    }
+
+    def collect() -> i32 {
+        if @sockets.size() > 0 { @sockets.wait(@pending, 0); }
+        if @port.pending() { @port.poll(0); }
+        return self.drain();
+    }
+    def drain() -> i32 {
+        completed = self.scan();
+        while @direct > 0 {
+            index = @port.completed(@id);
+            if index < 0 { break; }
+            if self.wake(index) { completed = completed + 1; }
+        }
+        return completed;
+    }
+    def wake(index : i32) -> bool {
+        condition = @pending.[index];
+        // A signal can concern another operation on this socket. ready()
+        // rearms the native watch if the requested direction is still blocked.
+        if not condition.ready() {
+            condition.subscribe(@id, index);
+            return false;
+        }
+        condition.detach();
+        self.add(@waiting.[index]);
+        last = @pending.size() - 1;
+        if index != last { self.move_watch(last, index); }
+        @pending.truncate(last);
+        @waiting.truncate(last);
+        @direct = @direct - 1;
+        return true;
+    }
+    def scan() -> i32 {
+        count = @pending.size() - @direct;
+        sockets = @sockets.size();
+        kept = 0;
+        for i in 0..sockets {
+            ready = @sockets.ready(i);
+            if ready { self.add(@waiting.[i]); }
+            if ready { continue; }
+            if kept < i { self.move(i, kept); }
+            kept = kept + 1;
+        }
+        sparse = @sockets.sparse(sockets - kept);
+        @sockets.truncate(kept);
+        for i in sockets..count {
+            condition = @pending.[i];
+            ready = condition.ready();
+            if ready { condition.detach(); }
+            if ready { self.add(@waiting.[i]); }
+            if ready { continue; }
+            if kept < i { self.move(i, kept); }
+            kept = kept + 1;
+        }
+        if kept != count { self.compact_waits(count, kept); }
+        before = @ready.size();
+        if sparse { self.park_sockets(); }
+        return count - kept + (@ready.size() - before);
+    }
+    def compact_waits(count : i32, kept : i32) {
+        // Fill holes from the tail without shifting all the idle watches.
+        end = kept + @direct;
+        for i in kept..Math.min(count, end) {
+            self.move_watch(@pending.size() - 1 - (i - kept), i);
+        }
+        @pending.truncate(end);
+        @waiting.truncate(end);
+    }
+    def move(from : i32, to : i32) {
+        @pending.[to] = @pending.[from];
+        @waiting.[to] = @waiting.[from];
+    }
+
+    def poll_timeout() -> i32 {
+        timeout = -1;
+        for i in @sockets.size()..(@pending.size() - @direct) {
+            delay = @pending.[i].poll_timeout();
+            if delay < 0 { continue; }
+            if timeout < 0 or delay < timeout { timeout = delay; }
+        }
+        return timeout;
+    }
+
+    def run(limit : i32) -> i32 {
+        if not @yielded.is_empty() {
+            self.collect();
+            self.resume_yields();
+        }
+        return self.run_ready(limit);
+    }
+    def run() -> i32 {
+        self.ensure_open();
+        count = 0;
+        while not self.is_empty() {
+            count = count + self.run(@ready.size() + @yielded.size());
+            if @pending.is_empty() or not @yielded.is_empty() { continue; }
+            self.poll(nil);
+        }
+        return count;
+    }
+
+    def run_until(limit : Timer) -> i32 {
+        self.ensure_open();
+        count = 0;
+        while true {
+            if limit.ready() { err.raise("Event loop deadline expired." into Timeout); }
+            if self.is_empty() { return count; }
+            count = count + self.run(1);
+            if not @pending.is_empty() and @yielded.is_empty() { self.poll(limit); }
+        }
+    } ~> no_alias
+
+    def poll(limit : Timer?) {
+        if @pending.is_empty() { return; }
+        if @sockets.size() != @pending.size() and self.collect() > 0 { return; }
+        timeout = 0;
+        if not self.runnable() { timeout = self.poll_timeout(); }
+        if limit is Timer {
+            remaining = limit.poll_timeout();
+            if remaining == 0 { return; }
+            if timeout < 0 or remaining < timeout { timeout = remaining; }
+        }
+        // A blocking wait must have a single wakeup source. Socket-only
+        // batches can instead sleep in poll, bounded by the nearest timer.
+        if timeout != 0 and @port.pending() and @sockets.size() > 0 {
+            self.park_sockets();
+            if self.runnable() { return; }
+        }
+        if @sockets.size() > 0 { @sockets.wait(@pending, timeout); }
+        else { @port.poll(timeout); }
+        self.drain();
+    } ~> no_alias
+
+    def close() {
+        if self.is_empty() {
+            @port.close();
+            return;
+        }
+        taking loop = self {
+            loop.cancel();
+        }
+    }
+
+    def release() { self.close(); }
+
+    def cancel() {
+        if self.is_empty() { return; }
+        @sockets.truncate(0);
+        self.resume_yields();
+        // Cleanup may suspend into this loop; its continuations must survive cancellation.
+        taking jobs = IOCancellation{@ready, @pending, @waiting} {
+            @ready = CircleQueue{};
+            @pending = [];
+            @waiting = [];
+            @direct = 0;
+            @id = @port.register();
+            jobs.drain();
+        }
+    }
+
+    def batch[T](work : (T), source : Iterator[T], limit : i32) -> i32 {
+        self.ensure_open();
+        queue = EventLoop{@port, false};
+        return queue.dispatch(work, source, limit);
+    }
+}
+
+class IOCancellation extends Cancellation {
+    @pending : Array[Notifier]
+    @waiting : Array[Coro]
+
+    regions { @ready == @waiting$elems }
+
+    def init(@ready : CircleQueue[Coro], @pending : Array[Notifier], @waiting : Array[Coro]) {
+    }
+
+    def is_empty() -> bool { return @waiting.is_empty() and @ready.is_empty(); }
+
+    def drain() {
+        while not @waiting.is_empty() {
+            // A notifier can borrow the job's resources. Release it before
+            // cancellation destroys them. If release raises, cleanup resumes
+            // with the job still present and its notifier already removed.
+            if @pending.size() == @waiting.size() { self.unregister(); }
+            job = @waiting.pop();
+            if job is Coro { job.cancel(); }
+        }
+        self.drain_ready();
+    }
+    def unregister() {
+        condition = @pending.pop();
+        if condition is Notifier { condition.release(); }
+    }
+}
+

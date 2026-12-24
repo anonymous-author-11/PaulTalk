@@ -1,0 +1,252 @@
+import calls.construction, frames.constructor, classes.layout.frame_mapping;
+import frames.results.nullable.available_handle, frames.reads;
+
+// An initializer can recover some cells from fields already copied from parameters.
+// A separately compiled caller can omit those cells from its supplied table.
+class InitializedField extends Destination {
+    @field : FieldResult
+    @sources : FieldSources
+
+    def init(@field : FieldResult, @sources : FieldSources) {}
+    def in_field() -> bool { return true; }
+    def region(code : Emitter) -> i32 { return self.region_at(code, 0); }
+
+    def region_at(code : Emitter, i : i32) -> i32 {
+        source = @sources.get(i);
+        if source is StoredRegion { return ReceiverStorage{source}.region(code); }
+        return @field.region_at(code, i);
+    }
+    def group(code : Emitter) -> i32? {
+        base = output_group(code, @field);
+        return @sources.table(code, code.self_address(), base).finish();
+    }
+}
+
+// The caller supplies the ordinary result frame. A class equation can also
+// require an allocation in the region of an object already passed to init.
+class InitializerInput {
+    @index : i32
+    @region : StoredRegion
+    @abi : String
+    @offset : RegionWidth
+    getters @index, @region, @offset
+
+    def init(@index : i32, @region : StoredRegion, @abi : String, @offset : RegionWidth) {}
+
+    def object(code : Emitter, args : Operands) -> i32 {
+        return code.spill(args.values().[@index], @abi);
+    }
+    def group(code : Emitter, args : Operands) -> i32 {
+        inputs = args.inputs();
+        if inputs is Array[i32] { return inputs.[@index + 1]; }
+        return null_binding(code);
+    }
+    def read(code : Emitter, table : i32, args : Operands) -> InputRegion {
+        object = self.object(code, args);
+        handle = @region.handle(code, object);
+        zero = null_binding(code);
+        frame = FrameCells{code, table, object, self.group(code, args), zero};
+        return InputRegion{frame, @offset.emit(code), handle, args.inputs() is Array[i32]};
+    }
+}
+
+// Only the backing handle is shared when an input cell is absent. Each
+// destination can still materialize its own region from a null handle.
+class InputRegion {
+    @frame : FrameCells
+    @index : i32
+    @handle : i32
+    @supplied : i32?
+
+    def init(@frame : FrameCells, @index : i32, @handle : i32, has_inputs : bool) {
+        if not has_inputs { @supplied = @frame.zero(); }
+    }
+    def store(part : CellTransfer) {
+        code = @frame.code();
+        cell = region_cell(code, @handle);
+        if not part.copies_group() { cell = self.selected(cell); }
+        part.store(@frame, @index, cell);
+    }
+    def selected(fallback : i32) -> i32 {
+        supplied = @supplied;
+        if supplied is Nil {
+            supplied = input_cell(@frame.code(), @frame.group(), @index, @frame.zero());
+            @supplied = supplied;
+        }
+        if supplied == @frame.zero() { return fallback; }
+        return available_handle(@frame.code(), supplied, fallback);
+    }
+}
+
+alias InitializerCell = Pair[i32, CellTransfer];
+
+class InitializerCells extends InitializerLayout {
+    @inputs : Array[InitializerInput]
+    @cells : Array[InitializerCell]
+
+    def init(@inputs : Array[InitializerInput], @cells : Array[InitializerCell]) {}
+
+    def frame(code : Emitter, dest : Destination, args : Operands, descriptor : i32) -> i32 {
+        old = construction_group(code, dest, args);
+        size = code.next_value();
+        code.out() << "%v${size} = \"mid.region_size\"(%v${descriptor}) ";
+        code.out() << "{base = 0 : i64, minimum = 1 : i64} : (!ptr) -> i64\n";
+        table = region_table(code, size);
+        zero = code.next_value();
+        code.out() << "%v${zero} = arith.constant 0 : i64\n";
+        copy_cells(code, table, zero, old, size);
+        if self.project(code, args, table) { return table; }
+        sources = Array[InputRegion]{@inputs.size()};
+        for input in @inputs { sources.append(input.read(code, table, args)); }
+        for (i, part) in @cells { sources.[i].store(part); }
+        return table;
+    }
+    def project(code : Emitter, args : Operands, table : i32) -> bool {
+        if not compact_projection(@cells.size()) { return false; }
+        batches = [] of InitializerMap;
+        i = 0;
+        while i < @cells.size() {
+            source = @inputs.[@cells.[i].first()];
+            batch = InitializerMap{source};
+            i = self.collect(batch, i);
+            if i < 0 { return false; }
+            batches.append(batch);
+        }
+        for batch in batches { batch.apply(code, args, table); }
+        return true;
+    }
+    def collect(batch : InitializerMap, i : i32) -> i32 {
+        while i < @cells.size() {
+            (input, transfer) = @cells.[i];
+            source = @inputs.[input];
+            if source.index() != batch.source().index() { break; }
+            if not batch.add(source, transfer) { return -1; }
+            i = i + 1;
+        }
+        return i;
+    }
+}
+
+// Each pair of indices copies one input cell into the result. If that
+// input is absent, the projected handle backs a fresh, independent cell.
+class InitializerMap extends IRDefinition {
+    @source : InitializerInput
+    @paths : ProjectionPlan
+    @indices : Array[i32]
+    @name : String
+    getter @source
+
+    def init(@source : InitializerInput) {
+        @paths = ProjectionPlan{0};
+        @indices = [];
+        @name = "";
+    }
+    def add(source : InitializerInput, part : CellTransfer) -> bool {
+        from = source.offset().constant();
+        to = part.fixed_slot();
+        if from is Nil or to is Nil { return false; }
+        if not @paths.add(source.region(), @indices.size() / 2) { return false; }
+        @indices.append(from).append(to);
+        return true;
+    }
+
+    def emit(out : IRWriter) { write_indices(out, @name, @indices); }
+
+    def apply(code : Emitter, args : Operands, table : i32) {
+        out = code.out();
+        count = @indices.size() / 2;
+        @name = "_mapping_${out.define(self)}";
+        storage = projection_storage(code, count);
+        fallback = projection_table(code, storage, count);
+        @paths.apply(code, @source.object(code, args), "%v${fallback}");
+        self.copy(code, @source.group(code, args), fallback, table);
+    }
+    def copy(code : Emitter, group : i32, fallback : i32, table : i32) {
+        out = code.out();
+        pos = code.next_value();
+        out << "%map${pos} = llvm.mlir.addressof @${@name} : !ptr\n";
+        out << "%n${pos} = arith.constant ${@indices.size() / 2} : i64\n";
+        out << "%lo${pos} = arith.constant 0 : i64\n%step${pos} = arith.constant 1 : i64\n";
+        out << "scf.for %v${pos} = %lo${pos} to %n${pos} step %step${pos} : i64 {\n";
+        src = self.index(code, pos, 0);
+        dest = self.index(code, pos, 1);
+        cell = input_cell(code, fallback, pos, null_binding(code));
+        put_cell(code, table, dest, input_cell(code, group, src, cell));
+        out << "}\n";
+    }
+    def index(code : Emitter, pos : i32, part : i32) -> i32 {
+        out = code.out();
+        id = code.next_value();
+        out << "%p${id} = llvm.getelementptr %map${pos}[%v${pos}, ${part}]";
+        out << " : (!ptr, i64) -> !ptr, !llvm.array<2 x i32>\n";
+        out << "%i${id} = llvm.load %p${id} : !ptr -> i32\n";
+        out << "%v${id} = arith.extui %i${id} : i32 to i64\n";
+        return id;
+    }
+}
+
+class InitializerFields {
+    @module : ModuleReader
+    @type : NamedType
+    @shape : RegionShape
+    @parts : Array[String]
+    @groups : RegionGroups
+    @inputs : Array[InitializerInput]
+    @indices : Map[String, i32]
+    @cells : Array[InitializerCell]
+
+    def init(@module : ModuleReader, @type : NamedType) {
+        @shape = @module.specialization(@type).shape();
+        @parts = @shape.parts();
+        @groups = stored_groups(@module, @type, @parts);
+        @inputs = [];
+        @indices = SwissMap{};
+        @cells = [];
+    } ~> all_alias
+
+    def layout() -> InitializerLayout { return InitializerCells{@inputs, @cells}; }
+
+    def bind(i : i32, p : Variable, source : String, abi : String) {
+        typ = p.typ();
+        if typ is not NamedType { err.raise("An initializer needs a named argument backing."); }
+        target = ".${field_spelling(p.name())}${source}";
+        self.project(i, typ, Projection{p.name(), source, target}, abi);
+    }
+    def project(i : i32, typ : NamedType, field : Projection, abi : String) {
+        input = @module.specialization(typ).shape();
+        mapping = FrameMapping{@module.types(), input, @shape};
+        first = @cells.size();
+        (source, target) = (field.source(), field.result());
+        for path in input.parts() {
+            if path != source and not path.starts_with("${source}.") { continue; }
+            key = "${target}${path.remove_prefix(source)}";
+            slot = @groups.indices().get(key);
+            if slot is Nil { continue; }
+            index = @indices.get_or_insert(key, @inputs.size());
+            if index == @inputs.size() { @inputs.append(self.input(i, typ, abi, path)); }
+            self.bind_group(slot, index, path, mapping);
+        }
+        if first == @cells.size() { err.raise("No initializer region for ${target}."); }
+    }
+    def input(i : i32, typ : NamedType, abi : String, path : String) -> InitializerInput {
+        backing = stored_region(@module, typ, region_prefix(path));
+        offset = @module.types().region_width(@module.specialization(typ).shape(), path);
+        return InitializerInput{i, backing, abi, offset};
+    }
+    def bind_group(slot : i32, input : i32, path : String, mapping : FrameMapping) {
+        for i in @groups.members(slot) {
+            part = mapping.part(@parts.[i], path, nil);
+            @cells.append(Pair{input, part});
+        }
+    }
+}
+
+// An abstract region supplies one fallback cell for its descendants.
+def region_prefix(path : String) -> String {
+    marker = path.index_of(".$");
+    if marker is Nil { return path; }
+    tail = path.slice_bytes_from(marker + 1);
+    stop = tail.index_of(".");
+    if stop is Nil { return path; }
+    return path.slice_bytes(0, marker + 1 + stop).to_string();
+}

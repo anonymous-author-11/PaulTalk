@@ -1,0 +1,6 @@
+import array;
+
+values = [40, 41];
+mapped = values.map((n : i32) => { n + 1; });
+print(mapped.size());
+for n in mapped { print(n); }

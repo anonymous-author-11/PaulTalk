@@ -1,0 +1,12 @@
+import io;
+
+x = 5;
+broadcast = 4 from x;
+IO.print(broadcast.[3]);
+words = Buffer[i32]{257};
+words.[2 from (127 as i8)] = 2 from 10;
+IO.print(words.[128]);
+words.[255] = 22;
+words.[256] = 23;
+pair = words.[2 from (255 as u8)];
+IO.print(pair.[1]);

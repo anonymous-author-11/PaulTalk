@@ -1,0 +1,19 @@
+import io;
+
+class Basket {
+    @items : Array[String]
+    getter @items
+
+    def init() {
+        @items = ["a"];
+        @items.extend(Self.more());
+        more = Self.more();
+        @items.extend(more);
+        @items.extend(["d"]);
+    }
+
+    def Self.more() -> Array[String] { return ["b", "c"]; }
+
+}
+
+for item in Basket{}.items() { IO.print(item); }

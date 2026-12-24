@@ -1,0 +1,3 @@
+import vocabulary;
+
+def count(words : Words) -> i32 { return words.size(); }

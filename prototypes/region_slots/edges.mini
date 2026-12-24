@@ -1,0 +1,23 @@
+import packed;
+import io;
+
+def expect(table : PackedLookup, name : String, slot : i32) {
+    actual = table.get(name);
+    if actual is i32 and actual == slot { return; }
+    if actual is Nil and slot == -1 { return; }
+    err.raise("Wrong region slot for '${name}'.");
+}
+
+table = PackedLookup{["", "a", "a", "a.\0", "a.λ", "b.c", "ñ"]};
+expect(table, "", 0);
+expect(table, "a", 1);
+expect(table, "a.", 3);
+expect(table, "a.\0", 3);
+expect(table, "a.λ", 4);
+expect(table, "b", -1);
+expect(table, "b.", 5);
+expect(table, "ñ", 6);
+expect(table, "z.", -1);
+empty = PackedLookup{[] of String};
+expect(empty, "", -1);
+IO.print("ordered");

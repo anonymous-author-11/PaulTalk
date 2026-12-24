@@ -1,0 +1,15 @@
+import std;
+import paultalk_parser;
+
+src = "def ok() {} def broken( { return; } def tail() {}";
+result = parse_paultalk_resilient(src);
+tree = result.tree();
+
+has_tail = false;
+for child in tree.children() {
+    is_tail = child is FunctionDef and child.value() == "tail";
+    if is_tail { has_tail = true; }
+}
+
+IO.print(result.errors().size() > 0);
+IO.print(has_tail);

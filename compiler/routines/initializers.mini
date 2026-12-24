@@ -1,0 +1,131 @@
+import routines.body, calls.binding;
+
+// An inherited body can construct the class on which it is invoked. Check
+// those calls against the child's initializer family, including overrides.
+class InheritedConstruction {
+    @scope : ModuleReader
+    @imports : Map[String, ModuleReader]
+    @checked : Set[String]
+
+    def init(@scope : ModuleReader) {
+        @imports = SwissMap{};
+        @checked = SwissSet{};
+    }
+    def check(cls : ClassDef) {
+        if cls.bases().is_empty() { return; }
+        methods = cls.table().methods();
+        required = self.missing(cls, methods);
+        if required is Nil { return; }
+        for fn in methods {
+            if fn is not MethodSignature or fn.is_abstract() { continue; }
+            if fn.owner_symbol() == cls.typ().symbol() { continue; }
+            self.inherited(cls, fn, required);
+        }
+    }
+    def missing(cls : ClassDef, methods : Methods) -> Field? {
+        target = cls.forwarding();
+        if target is ForwardTarget { return target; }
+        for fn in methods {
+            if fn is not MethodSignature or fn.name() != "init" { continue; }
+            if fn.owner_symbol() == cls.typ().symbol() { continue; }
+            field = self.unset(cls, fn.owner_symbol());
+            if field is Field { return field; }
+        }
+        return nil;
+    }
+    def unset(cls : ClassDef, owner : String) -> Field? {
+        layout = @scope.selectors(cls.typ());
+        covered = layout.order(owner);
+        for field in cls.fields() {
+            if field is RegionField or field is TypeSlot { continue; }
+            if field is IndirectField { continue; }
+            if field.typ() is NullableType { continue; }
+            if not covered.contains(layout.field(field.name()).owner()) { return field; }
+        }
+        return nil;
+    }
+    def inherited(cls : ClassDef, fn : MethodSignature, field : Field) {
+        view = @scope.specialization(cls.typ()).views().[fn.owner_symbol()];
+        unit = @scope;
+        if unit.initializers().get(fn.symbol()) is Nil {
+            if not self.uses_self(view, fn) { return; }
+            unit = self.module(view.module());
+            self.resolve(unit, view, fn);
+        }
+        calls = unit.initializers().get(fn.symbol());
+        if calls is Nil { return; }
+        binding = MethodBinding{view, cls.typ(), cls.node()};
+        for types in calls {
+            if field is ForwardTarget { self.check_forwarded(cls, fn, types.size()); }
+            args = Array[Expr]{types.size()};
+            for typ in types { args.append(Operand{binding.member(typ), 0}); }
+            if self.valid(cls.typ(), args) { continue; }
+            name = cls.typ().name();
+            message = "field ${field.name()} not properly initialized for class ${name}";
+            @scope.fail(cls.node(), "${message} by Self construction in '${fn.name()}'.");
+        }
+    }
+    // Self construction inside an inherited factory uses the parent's
+    // selector. A wrapper constructor of the same arity can have another ABI.
+    def check_forwarded(cls : ClassDef, fn : MethodSignature, arity : i32) {
+        for view in cls.bases() {
+            if view.symbol() != fn.owner_symbol() { continue; }
+            hidden = cls.vtable().hidden_initializer(view, arity);
+            if hidden is Signature { self.missing_factory(cls, fn, hidden); }
+        }
+    }
+    def missing_factory(cls : ClassDef, fn : MethodSignature, init : Signature) {
+        name = cls.typ().name();
+        message = "Inherited '${fn.name()}' constructs Self using ${init.display()}.";
+        note = "Implement that initializer or override '${fn.name()}' in ${name}.";
+        @scope.explain(cls.node(), message, Advice{note, fn.site()});
+    }
+    def valid(owner : NamedType, args : Array[Expr]) -> bool {
+        lookup = CallLookup{@scope, owner, args};
+        layout = @scope.selectors(owner);
+        if not layout.has("init", args.size()) { return false; }
+        member = lookup.initializers(layout, args.size());
+        slot = member.slot();
+        if slot is not InitChoice { err.raise("Missing initializer choices."); }
+        return lookup.initializes(slot);
+    }
+    def uses_self(view : ClassScope, fn : MethodSignature) -> bool {
+        key = "${fn.name()}/${fn.params().size()}";
+        if not fn.has_receiver() { key = "Self.${key}"; }
+        family = @scope.selectors(view.typ()).family(view.typ().symbol(), key);
+        if family is Nil { return false; }
+        for node in family {
+            if node.label() != "method" { continue; }
+            if @scope.constructs_self(MethodDecl{node}.body()) { return true; }
+        }
+        return false;
+    }
+
+    // No code is emitted for an imported body. Resolve it once, in its own
+    // module, only if an inherited initializer could leave a field unset.
+    def module(source : Declarations) -> ModuleReader {
+        name = source.module();
+        prior = @imports.get(name);
+        if prior is ModuleReader { return prior; }
+        files = @scope.files();
+        tree = files.graph().reader().declarations(source.source().name());
+        types = ModuleTypes{ModuleEnvironment{files}};
+        unit = ModuleReader{source.source(), source.words(), ModuleNames{name}, types};
+        unit.declare(tree, false);
+        @imports.[name] = unit;
+        return unit;
+    }
+    def resolve(unit : ModuleReader, view : ClassScope, fn : MethodSignature) {
+        if not @checked.insert(fn.symbol()) { return; }
+        cls = unit.local_class(view.typ().name());
+        if cls is Nil { err.raise("Missing declaring class."); }
+        for (i, method) in cls.methods().enumerate() {
+            if method.symbol() != fn.symbol() { continue; }
+            decl = unit.tree(cls.members().[i], "method");
+            if not @scope.constructs_self(MethodDecl{decl}.body()) { return; }
+            BodyReader{RoutineReader{unit, method, cls}}.resolve(decl).analyze();
+            return;
+        }
+        err.raise("Missing declaration for inherited method '${fn.name()}'.");
+    }
+}

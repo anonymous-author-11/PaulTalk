@@ -1,0 +1,42 @@
+import string;
+
+class Diagnostics {
+    @text : String
+    getter @text
+
+    def init(@text : String)
+
+    def expect(message : Text) {
+        for line in @text.lines() {
+            if line.starts_with("error: ") and line.contains(message) { return; }
+        }
+        err.raise("Missing error '${message}'.\n${@text}");
+    } ~> no_alias
+    def count() -> i32 {
+        n = 0;
+        for line in @text.lines() { if line.starts_with("error: ") { n = n + 1; } }
+        return n;
+    }
+}
+
+// A traceback can contain the expected words in source excerpts. Only
+// match the compiler's diagnostic following the final exception marker.
+class HostErrors extends Diagnostics {
+    @parsing : bool
+    getter @parsing
+
+    def init(stderr : String) {
+        lines = stderr.rsplit_once("\nException: ");
+        if lines is Nil { lines = stderr.rsplit_once("\nNotImplementedError: "); }
+        if lines is Nil { err.raise("Python compiler failed without a diagnostic.\n${stderr}"); }
+        message = lines.second().replace("\r\n", "\n");
+        @parsing = message.starts_with("Parsing Error:");
+        where = message.split_once("\n\nFile ");
+        if @parsing or where is Nil { @text = message; }
+        else { @text = "File ${where.second()}"; }
+    }
+
+    def expect(message : Text) {
+        if not @text.contains(message) { err.raise("Missing error '${message}'.\n${@text}"); }
+    } ~> no_alias
+}

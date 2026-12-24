@@ -1,0 +1,232 @@
+import runtime.readings;
+import integration.directories, peers.pipe;
+
+class IOTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        self.files();
+        self.paths();
+        self.streams();
+        clock = "test_modules/cases/library/clock.mini";
+        @catalog.check("test_clock", clock, @catalog.debug(), ClockScale{});
+        @catalog.example("test_batches", "network/batches", BatchErrors{});
+    } ~> all_alias
+    def files() {
+        stuff = FileStuff{"this\nis how\nwe do\nit\njolly good"};
+        source = "test_modules/cases/files/file_stuff.mini";
+        @catalog.check("test_file_stuff", source, @catalog.debug(), stuff);
+        writer = "2\n2\nAC\n65\n67\n3\nXabc\n4\n3\nXabc\n4\ntrue\ntrue\na\ntrue\ntrue\ntrue\ntrue";
+        check = Invocation{writer, ["writer.txt"], 15000};
+        file = "test_modules/cases/files/file_writer.mini";
+        @catalog.matrix("test_file_writer_and_iterator", file, check);
+        path = "test_modules/cases/streams/line_io.mini";
+        expected = self.lines();
+        @catalog.matrix("test_line_io", path, Invocation{expected, ["lines.txt"], 20000});
+        @catalog.only("test_line_audit", path, false, NativeIO{expected, ["lines.txt"], true});
+        file = FileIO{"true\n".repeat(24), ["source.txt", "target.txt"], true};
+        @catalog.example("test_file_io", "files/file_io", @catalog.debug(), file);
+        cancel = "test_modules/cases/files/file_cancel.mini";
+        @catalog.check("test_file_cancel", cancel, @catalog.debug(), PendingRead{"true\nclosed"});
+    } ~> all_alias
+    def lines() -> String {
+        lines = "endings\n";
+        lines.extend("true\n".repeat(10)).extend("views\n").extend("true\n".repeat(4));
+        lines.extend("lookahead\n").extend("true\n".repeat(3));
+        lines.extend("suspension\ntrue\ntrue\nutf16\ntrue\ntrue\ntrue\nfile\ntrue\ntrue\n");
+        return lines.extend("pipe\ntrue\ntrue\ntrue\nmalformed\ntrue\ncancel\ntrue");
+    }
+    def paths() {
+        @catalog.example("test_glob", "files/glob", GlobPatterns{});
+        @catalog.example("test_directory_tree", "files/tree", Walk{});
+        relative = "test_modules/cases/files/path_relative.mini";
+        @catalog.matrix("test_path_relative", relative, RelativePaths{});
+        expected = "C:/leaf\ntrue\nC:/\n//server/share/file\n//server/share\n//server/share";
+        roots = WindowsRoots{expected.extend("\ntrue\ntrue\ntrue")};
+        path = "test_modules/cases/files/path_windows_roots.mini";
+        @catalog.check("test_path_windows_roots", path, @catalog.debug(), roots);
+    } ~> all_alias
+    def streams() {
+        output = "ok|Xabc|Xabc|a|Xabc3\n".extend("true\n".repeat(6));
+        self.audited("output", output, 15000, false);
+        timers = "true\n".repeat(6).extend("42\n").extend("true\n".repeat(19));
+        self.audited("timers", timers, 15000, true);
+        scope = "true\n".repeat(4).extend("stop\n").extend("true\n".repeat(14));
+        self.audited("process_scope", scope, 45000, true);
+        cancel = Invocation{"true\ntrue\nstop\nreleased\nclose\ntrue", [] of String, 10000};
+        @catalog.example("test_process_cancel", "process/cancel_command", cancel);
+        stdout = "true\ntrue\nOutput is closed.\ncaught\n".extend("true\n".repeat(12));
+        path = "test_modules/cases/process/process_stdout.mini";
+        @catalog.check("test_process_stdout", path, @catalog.debug(), ProcessOutput{stdout});
+        lookup = NativeIO{"true\n".repeat(11), [] of String, true};
+        @catalog.example("test_lookup", "network/lookup", @catalog.debug(), lookup);
+    } ~> all_alias
+    def audited(name : String, output : String, timeout : i64, required : bool) {
+        path = "test_modules/cases/streams/${name}.mini";
+        @catalog.matrix("test_${name}", path, Invocation{output, [] of String, timeout});
+        audit = NativeIO{output, [] of String, required};
+        @catalog.only("test_${name}", path, false, audit);
+    }
+}
+
+class NativeIO extends Measured {
+    @args : Array[String]
+    @required : bool
+
+    def init(@expected : String, @args : Array[String], @required : bool)
+    def setup(project : Project) {}
+    def verify(test : Test, project : Project) {} ~> { all_alias(self, project) }
+
+    def check(test : Test, project : Project) {
+        self.setup(project);
+        project.compile();
+        stats = self.measure(project, self.command(project));
+        test.equal(stats.output(), @expected.trim());
+        stats.native(test, @required);
+        self.verify(test, project);
+    }
+    def command(project : Project) -> Command {
+        command = project.command();
+        command.args(@args);
+        return command;
+    } ~> all_alias
+}
+
+class FileIO extends NativeIO {
+    def setup(project : Project) {
+        file = project.directory() / "source.txt";
+        FileSystem.write(file, "A".repeat(8191).extend("\r\nB\n"));
+    }
+    def verify(test : Test, project : Project) {
+        actual = self.read_target(project);
+        test.equal(actual, "A".repeat(8191).extend("\r\nC\ntail"));
+    }
+    def read_target(project : Project) -> String {
+        return FileSystem.read(project.directory() / "target.txt");
+    } ~> all_alias
+}
+
+class ProcessOutput extends Measured {
+    def check(test : Test, project : Project) {
+        project.compile();
+        first = self.measure(project, project.command());
+        test.equal(first.output(), @expected.trim());
+        first.native(test, false);
+        last = self.measure(project, self.failure(project));
+        test.equal(last.output(), "true\ntrue\ncaught");
+        last.native(test, false);
+    }
+    def failure(project : Project) -> Command {
+        command = project.command();
+        return command.arg("fail");
+    } ~> all_alias
+}
+
+class FileStuff extends Transcript {
+    def check(test : Test, project : Project) {
+        self.input(project);
+        project.expect(test, @expected);
+    }
+    def input(project : Project) {
+        FileSystem.write(project.directory() / "bigtings.txt", "this\nis how\nwe do\nit");
+    } ~> all_alias
+}
+
+class ClockScale extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        data = self.read(project.transcript());
+        test.equal(data.size(), 6);
+        (start, before, after, end) = (data.[0], data.[2], data.[3], data.[5]);
+        test.require(start <= before and before <= after and after <= end, "Clock moved backwards");
+        test.require(after - before >= 20000000, "Sleep returned before 20 milliseconds.");
+        test.at_most(start / 1000000, data.[1]);
+        test.at_most(data.[1], before / 1000000);
+        test.at_most(after / 1000000, data.[4]);
+        test.at_most(data.[4], end / 1000000);
+    }
+    def read(text : Text) -> Array[i64] {
+        times = Array[i64]{6};
+        for line in text.lines() { times.append(line into i64); }
+        return times;
+    } ~> no_alias
+}
+
+class BatchErrors extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run(project.command(), 30000);
+        child.success("Batch cleanup");
+        self.verify(test, child.text());
+    }
+    def verify(test : Test, text : String) {
+        output = String{};
+        expected = "5\n5\n0\n0\n1\n2\ncleanup\n1\n1\n5\n10\n0\n0\n1\n2\ncleanup\n1\n1\n";
+        expected.extend("11\n0\n1\n2\n3\nlimit");
+        expected.extend("\n2\n1\n0\ncleanup\n1\n1\nclosed\n0\n1\n2\ncleanup\ntrue\n3\ntrue");
+        sections = text.replace("\r\n", "\n").split("---------\n");
+        count = 0;
+        for section in sections {
+            trace = section.starts_with("Exception thrown");
+            if not trace { output.extend(section); }
+            if not trace { continue; }
+            count = count + 1;
+            test.contains(section, "Stack trace:\n");
+            test.contains(section, ": main -");
+        }
+        test.equal(count, 3);
+        test.equal(output.trim(), expected);
+    } ~> { all_alias(self, text) }
+}
+
+class WindowsRoots extends Transcript {
+
+    def batchable() -> bool { return host_system() == "windows"; }
+
+    def check(test : Test, project : Project) {
+        if host_system() != "windows" { test.skip("Requires Windows path semantics."); }
+        project.expect(test, @expected);
+    }
+}
+
+class RelativePaths extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run(self.setup(project));
+        child.success("Relative paths");
+        test.equal(project.normalized(child.text()), Self.expected());
+    }
+    def setup(project : Project) -> Command {
+        source = project.directory() / "src";
+        for name in ["b/same.mini", "a/same.mini", "main.mini", "ignored.txt"] {
+            path = source / name;
+            FileSystem.create_dirs(path.dirname());
+            FileSystem.write(path, "");
+        }
+        FileSystem.create_dirs(source / "directory.mini");
+        command = project.command();
+        if host_system() == "windows" { command.arg("windows"); }
+        return command;
+    } ~> all_alias
+    def Self.expected() -> String {
+        expected = "parser/lexer.mini\n.\n../..\n../c\nfile\n";
+        expected.extend("../a\n../../a\n../a\n../a\n../c\n../..\n");
+        expected.extend("rejected\n".repeat(4));
+        if host_system() == "windows" {
+            expected.extend("a.mini\n../a\nrejected\nrejected\nrejected\n");
+        }
+        expected.extend("src/a/same.mini -> build/a/same.bc\nsrc/b/same.mini -> build/b/same.bc\n");
+        return expected.extend("src/main.mini -> build/main.bc");
+    }
+}

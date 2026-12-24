@@ -1,0 +1,101 @@
+import packed;
+import program_args;
+import file_system;
+import time;
+import lr.codec;
+
+class Queries {
+    @paths : Array[String]
+    @names : Array[String]
+    @slots : Array[i32]
+
+    def init(@paths : Array[String], @names : Array[String], @slots : Array[i32]) {}
+
+    def Self.read(data : Decoder) -> Self {
+        count = data.count();
+        paths = Array[String]{count};
+        for i in 0..count { paths.append(data.text().to_string()); }
+        count = data.count();
+        names = Array[String]{count};
+        slots = Array[i32]{count};
+        for i in 0..count {
+            names.append(data.text().to_string());
+            slots.append(data.count() - 1);
+        }
+        return Self{paths, names, slots};
+    }
+
+    def lookup() -> Lookup { return MapLookup{baseline_index(@paths)}; }
+
+    def check(table : Lookup) {
+        for (i, name) in @names.enumerate() {
+            actual = table.get(name);
+            expected = @slots.[i];
+            if actual is i32 and actual == expected { continue; }
+            if actual is Nil and expected == -1 { continue; }
+            err.raise("Wrong slot for '${name}'.");
+        }
+    } ~> no_alias
+    def sum(table : Lookup) -> i64 {
+        total = 0 as i64;
+        for name in @names {
+            slot = table.get(name);
+            if slot is i32 { total = total + (slot as i64) + 1; }
+        }
+        return total;
+    } ~> no_alias
+}
+
+class SortedQueries extends Queries {
+
+    def lookup() -> Lookup { return SortedLookup{@paths}; }
+
+}
+
+class PrefixQueries extends Queries {
+
+    def lookup() -> Lookup { return PrefixLookup{@paths}; }
+
+}
+
+class PackedQueries extends Queries {
+
+    def lookup() -> Lookup { return PackedLookup{@paths}; }
+
+}
+
+args = ProgramArgs{} into Array;
+mode = args.[1];
+data = Decoder{FileSystem.read(args.[0])};
+count = data.count();
+cases = Array[Queries]{count};
+for i in 0..count {
+    if mode == "packed" {
+        cases.append(PackedQueries.read(data));
+        continue;
+    }
+    if mode == "sort" {
+        cases.append(SortedQueries.read(data));
+        continue;
+    }
+    if mode == "prefix" {
+        cases.append(PrefixQueries.read(data));
+        continue;
+    }
+    cases.append(Queries.read(data));
+}
+if not data.done() { err.raise("Trailing trace data."); }
+for sample in cases { sample.check(sample.lookup()); }
+for trial in 0..5 {
+    (build, read) = (0 as i64, 0 as i64);
+    total = 0 as i64;
+    for sample in cases {
+        start = Clock.nanoseconds();
+        table = sample.lookup();
+        ready = Clock.nanoseconds();
+        total = total + sample.sum(table);
+        build = build + (ready - start);
+        read = read + (Clock.nanoseconds() - ready);
+    }
+    IO.print("${cases.size()} ${build} ${read} ${total}");
+}

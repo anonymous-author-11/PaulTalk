@@ -33,7 +33,164 @@
 // so more specialized patterns are typically higher benefit
 // example: @LowerUnwrapStruct (benefit 2) vs @LowerUnwrapSimple (benefit 1)
 
+#frame_root = #llvm.tbaa_root<id = "coroutine memory">
+#data_type = #llvm.tbaa_type_desc<id = "data memory", members = {<#frame_root, 0>}>
+#published_type = #llvm.tbaa_type_desc<id = "published memory", members = {<#data_type, 0>}>
+#private_type = #llvm.tbaa_type_desc<id = "private", members = {<#published_type, 0>}>
+#handle_type = #llvm.tbaa_type_desc<id = "region handle", members = {<#private_type, 0>}>
+#handle_tag = #llvm.tbaa_tag<base_type = #handle_type, access_type = #handle_type, offset = 0>
+#program_type = #llvm.tbaa_type_desc<id = "program", members = {<#published_type, 0>}>
+#program_tag = #llvm.tbaa_tag<base_type = #program_type, access_type = #program_type, offset = 0>
+#buffer_type = #llvm.tbaa_type_desc<id = "PaulTalk buffer payload", members = {<#program_type, 0>}>
+#buffer_tag = #llvm.tbaa_tag<base_type = #buffer_type, access_type = #buffer_type, offset = 0>
+#buffer_header_type = #llvm.tbaa_type_desc<id = "PaulTalk buffer header", members = {<#program_type, 0>}>
+#buffer_header_tag = #llvm.tbaa_tag<base_type = #buffer_header_type, access_type = #buffer_header_type, offset = 0>
+#field_type = #llvm.tbaa_type_desc<id = "object fields", members = {<#program_type, 0>}>
+#field_tag = #llvm.tbaa_tag<base_type = #field_type, access_type = #field_type, offset = 0>
+#handler_type = #llvm.tbaa_type_desc<id = "handler values", members = {<#frame_root, 0>}>
+#handler_tag = #llvm.tbaa_tag<base_type = #handler_type, access_type = #handler_type, offset = 0>
+#state_type = #llvm.tbaa_type_desc<id = "coroutine state", members = {<#published_type, 0>}>
+#active_frames_type = #llvm.tbaa_type_desc<id = "active frames", members = {<#frame_root, 0>}>
+#active_frame_tag = #llvm.tbaa_tag<base_type = #active_frames_type, access_type = #active_frames_type, offset = 0>
+#frame_type = #llvm.tbaa_type_desc<id = "region frame", members = {<#active_frames_type, 0>}>
+#frame_tag = #llvm.tbaa_tag<base_type = #frame_type, access_type = #frame_type, offset = 0>
 module @patterns {
+  pdl.pattern @CreateObject : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %fat = pdl.type : !llvm.struct<(ptr, ptr, i64, i32, i32)>
+    %region = pdl.operand : %ptr
+    %vtable = pdl.operand : %ptr
+    %parameters = pdl.operands
+    %root = pdl.operation "layout.new_object"(%region, %vtable, %parameters : !pdl.value, !pdl.value, !pdl.range<value>) -> (%fat : !pdl.type)
+    pdl.rewrite %root {
+      %i32 = pdl.type : i32
+      %i64 = pdl.type : i64
+      %pair = pdl.type : !llvm.struct<(i64, i64)>
+      %table = pdl.operation "mid.parameterizations_array"(%vtable, %parameters : !pdl.value, !pdl.range<value>) -> (%ptr : !pdl.type)
+      %descriptor = pdl.result 0 of %table
+      %layout = pdl.operation "mid.data_size"(%descriptor : !pdl.value) -> (%pair : !pdl.type)
+      %size_align = pdl.result 0 of %layout
+      %zero = pdl.attribute = array<i64: 0>
+      %one = pdl.attribute = array<i64: 1>
+      %three = pdl.attribute = array<i64: 3>
+      %four = pdl.attribute = array<i64: 4>
+      %size_op = pdl.operation "llvm.extractvalue"(%size_align : !pdl.value) {"position" = %zero} -> (%i64 : !pdl.type)
+      %size = pdl.result 0 of %size_op
+      %allocate = pdl.attribute = @Allocate
+      %segments = pdl.attribute = array<i32: 2, 0>
+      %bundles = pdl.attribute = array<i32>
+      %alloc = pdl.operation "placeholder.call"(%region, %size : !pdl.value, !pdl.value) {"callee" = %allocate, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%ptr : !pdl.type)
+      %data = pdl.result 0 of %alloc
+      %region_id = pdl.attribute = @RegionId
+      %single = pdl.attribute = array<i32: 1, 0>
+      %id_op = pdl.operation "placeholder.call"(%region : !pdl.value) {"callee" = %region_id, "operandSegmentSizes" = %single, "op_bundle_sizes" = %bundles} -> (%i32 : !pdl.type)
+      %id = pdl.result 0 of %id_op
+      %header = pdl.apply_native_rewrite "vtable_buffer_size" : !pdl.attribute
+      %offset_op = pdl.operation "llvm.mlir.constant" {"value" = %header} -> (%i32 : !pdl.type)
+      %offset = pdl.result 0 of %offset_op
+      %empty = pdl.operation "llvm.mlir.zero" -> (%fat : !pdl.type)
+      %base = pdl.result 0 of %empty
+      %typed = pdl.operation "llvm.insertvalue"(%base, %vtable : !pdl.value, !pdl.value) {"position" = %zero} -> (%fat : !pdl.type)
+      %a = pdl.result 0 of %typed
+      %backed = pdl.operation "llvm.insertvalue"(%a, %data : !pdl.value, !pdl.value) {"position" = %one} -> (%fat : !pdl.type)
+      %b = pdl.result 0 of %backed
+      %view = pdl.operation "llvm.insertvalue"(%b, %offset : !pdl.value, !pdl.value) {"position" = %three} -> (%fat : !pdl.type)
+      %c = pdl.result 0 of %view
+      %result = pdl.operation "llvm.insertvalue"(%c, %id : !pdl.value, !pdl.value) {"position" = %four} -> (%fat : !pdl.type)
+      pdl.replace %root with %result
+    }
+  }
+  pdl.pattern @BufferRegion : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %input = pdl.operand
+    %root = pdl.operation "mid.region_of_buffer"(%input : !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %load = pdl.operation "llvm.load"(%input : !pdl.value) -> (%ptr : !pdl.type)
+      %payload = pdl.result 0 of %load
+      %i8 = pdl.attribute = i8
+      %offset = pdl.attribute = array<i32: -8>
+      %gep = pdl.operation "llvm.getelementptr"(%payload : !pdl.value) {"elem_type" = %i8, "rawConstantIndices" = %offset} -> (%ptr : !pdl.type)
+      %header = pdl.result 0 of %gep
+      %callee = pdl.attribute = @buffer_region
+      %segments = pdl.attribute = array<i32: 1, 0>
+      %bundles = pdl.attribute = array<i32>
+      %tag = pdl.attribute = [#buffer_header_tag]
+      %call = pdl.operation "placeholder.call"(%header : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles, "tbaa" = %tag} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerTailEntry : benefit(1) {
+    %value = pdl.operand
+    %method = pdl.attribute
+    %result_type = pdl.type
+    %root = pdl.operation "mid.tail_entry"(%value : !pdl.value) {"method" = %method} -> (%result_type : !pdl.type)
+    pdl.rewrite %root {
+      %ptr = pdl.type : !llvm.ptr
+      %schema = pdl.type : !llvm.struct<(ptr, ptr, i64, i32, i32)>
+      %unwrap = pdl.operation "mid.unwrap"(%value : !pdl.value) -> (%schema : !pdl.type)
+      %raw = pdl.result 0 of %unwrap
+      %position = pdl.attribute = array<i64: 1>
+      %extract = pdl.operation "llvm.extractvalue"(%raw : !pdl.value) {"position" = %position} -> (%ptr : !pdl.type)
+      %body = pdl.result 0 of %extract
+      %address = pdl.operation "mid.addr_of" {"global_name" = %method} -> (%ptr : !pdl.type)
+      %function = pdl.result 0 of %address
+      %callee = pdl.attribute = @EffectTailEnter
+      %segments = pdl.attribute = array<i32: 2, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "llvm.call"(%function, %body : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%result_type : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerTailResume : benefit(1) {
+    %body = pdl.operand
+    %token = pdl.operand
+    %root = pdl.operation "mid.tail_resume"(%body, %token : !pdl.value, !pdl.value)
+    pdl.rewrite %root {
+      %callee = pdl.attribute = @EffectTailResume
+      %segments = pdl.attribute = array<i32: 2, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "llvm.call"(%body, %token : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles}
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerHandlerLoad : benefit(2) {
+    %typ = pdl.type
+    %address = pdl.operand
+    %marker = pdl.attribute = unit
+    %root = pdl.operation "llvm.load"(%address : !pdl.value) {"handler_value" = %marker} -> (%typ : !pdl.type)
+    pdl.rewrite %root {
+      %tag = pdl.attribute = [#handler_tag]
+      %load = pdl.operation "llvm.load"(%address : !pdl.value) {"tbaa" = %tag} -> (%typ : !pdl.type)
+      pdl.replace %root with %load
+    }
+  }
+
+  pdl.pattern @LowerHandlerStore : benefit(2) {
+    %value = pdl.operand
+    %address = pdl.operand
+    %marker = pdl.attribute = unit
+    %root = pdl.operation "llvm.store"(%value, %address : !pdl.value, !pdl.value) {"handler_value" = %marker}
+    pdl.rewrite %root {
+      %tag = pdl.attribute = [#handler_tag]
+      %store = pdl.operation "llvm.store"(%value, %address : !pdl.value, !pdl.value) {"tbaa" = %tag}
+      pdl.replace %root with %store
+    }
+  }
+
+  pdl.pattern @LowerPrivateRegionHandle : benefit(2) {
+    %value = pdl.operand
+    %address = pdl.operand
+    %marker = pdl.attribute = unit
+    %root = pdl.operation "llvm.store"(%value, %address : !pdl.value, !pdl.value) {"private_region" = %marker}
+    pdl.rewrite %root {
+      %tag = pdl.attribute = [#handle_tag]
+      %store = pdl.operation "llvm.store"(%value, %address : !pdl.value, !pdl.value) {"tbaa" = %tag}
+      pdl.replace %root with %store
+    }
+  }
 
   pdl.pattern @LowerWrap : benefit(1) {
   	%operand_type = pdl.type
@@ -67,7 +224,7 @@ module @patterns {
     %size = pdl.operand
     %ptr_type = pdl.type : !llvm.ptr
     %root = pdl.operation "llvm.alloca"(%size : !pdl.value) {"elem_type" = %typ_attr} -> (%ptr_type : !pdl.type)
-    pdl.apply_native_constraint "not_in_entry"(%root : !pdl.operation)
+    pdl.apply_native_constraint "can_hoist_alloca"(%root : !pdl.operation)
     pdl.rewrite %root {
       pdl.apply_native_rewrite "hoist_alloca"(%root : !pdl.operation)
     }
@@ -127,6 +284,20 @@ module @patterns {
       pdl.replace %root with (%invariant_result : !pdl.value)
     }
   }
+  pdl.pattern @LowerTypeSizeParameterized : benefit(2) {
+    %parameterization = pdl.operand
+    %typ = pdl.attribute
+    %i64 = pdl.type : i64
+    %root = pdl.operation "mid.type_size"(%parameterization : !pdl.value) {"typ" = %typ} -> (%i64 : !pdl.type)
+    pdl.rewrite %root {
+      %pair = pdl.type : !llvm.struct<(i64, i64)>
+      %layout = pdl.operation "mid.size"(%parameterization : !pdl.value) -> (%pair : !pdl.type)
+      %layout_result = pdl.result 0 of %layout
+      %position = pdl.attribute = array<i64: 0>
+      %size = pdl.operation "placeholder.extractvalue"(%layout_result : !pdl.value) {"position" = %position} -> (%i64 : !pdl.type)
+      pdl.replace %root with %size
+    }
+  }
   pdl.pattern @LowerTypeSize : benefit(1) {
     %typ_attr = pdl.attribute
     %i64_type = pdl.type : i64
@@ -152,12 +323,13 @@ module @patterns {
     %parameterization = pdl.operand
     %root = pdl.operation "mid.size"(%parameterization : !pdl.value) -> (%size_alignment_tuple : !pdl.type)
     pdl.rewrite %root {
-      %vptr = pdl.operation "llvm.load"(%parameterization : !pdl.value) -> (%ptr_type : !pdl.type)
+      %invariant = pdl.attribute = unit
+      %vptr = pdl.operation "llvm.load"(%parameterization : !pdl.value) {"invariant" = %invariant} -> (%ptr_type : !pdl.type)
       %vptr_result = pdl.result 0 of %vptr
       %indices = pdl.attribute = array<i32: 9>
       %gep = pdl.operation "llvm.getelementptr"(%vptr_result : !pdl.value) {"elem_type" = %ptr_type_attr, "rawConstantIndices" = %indices} -> (%ptr_type : !pdl.type)
       %gep_result = pdl.result 0 of %gep
-      %size_fn = pdl.operation "llvm.load"(%gep_result : !pdl.value) -> (%ptr_type : !pdl.type)
+      %size_fn = pdl.operation "llvm.load"(%gep_result : !pdl.value) {"invariant" = %invariant} -> (%ptr_type : !pdl.type)
       %size_fn_result = pdl.result 0 of %size_fn
       %callee = pdl.attribute = @size_wrapper
       %opsegsize = pdl.attribute = array<i32: 2, 0>
@@ -225,11 +397,67 @@ module @patterns {
       %gep_result = pdl.result 0 of %gep
       %unbox_fn = pdl.operation "llvm.load"(%gep_result : !pdl.value) -> (%ptr_type : !pdl.type)
       %unbox_fn_result = pdl.result 0 of %unbox_fn
-      %callee = pdl.attribute = @unbox_wrapper
+      %callee = pdl.attribute = @buffer_unbox
       %opsegsize = pdl.attribute = array<i32: 4, 0>
       %opbundlesize = pdl.attribute = array<i32>
-      %call = pdl.operation "placeholder.call"(%unbox_fn_result, %value, %parameterization, %ptr : !pdl.value, !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize}
+      %tbaa = pdl.attribute = [#program_tag]
+      %call = pdl.operation "placeholder.call"(%unbox_fn_result, %value, %parameterization, %ptr : !pdl.value, !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize, "tbaa" = %tbaa}
       pdl.replace %root with %call
+    }
+  }
+  pdl.pattern @LowerBoundUnion : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %ptr_attr = pdl.attribute = !llvm.ptr
+    %i64 = pdl.type : i64
+    %i1 = pdl.type : i1
+    %box = pdl.type : !llvm.struct<(ptr, i192)>
+    %value = pdl.operand : %ptr
+    %parameterization = pdl.operand : %ptr
+    %typ = pdl.attribute
+    %root = pdl.operation "mid.bound_union"(%value, %parameterization : !pdl.value, !pdl.value) {"typ" = %typ} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %storage = pdl.operation "mid.alloc" {"typ" = %typ} -> (%ptr : !pdl.type)
+      %storage_value = pdl.result 0 of %storage
+      %tag = pdl.operation "llvm.load"(%parameterization : !pdl.value) -> (%ptr : !pdl.type)
+      %tag_value = pdl.result 0 of %tag
+      %tag_store = pdl.operation "llvm.store"(%tag_value, %storage_value : !pdl.value, !pdl.value)
+      %payload_index = pdl.attribute = array<i32: 1>
+      %payload = pdl.operation "llvm.getelementptr"(%storage_value : !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %payload_index} -> (%ptr : !pdl.type)
+      %payload_value = pdl.result 0 of %payload
+
+      // References and native unions already include their tag; other values need it prepended.
+      %box_index = pdl.attribute = array<i32: 7>
+      %box_slot = pdl.operation "llvm.getelementptr"(%tag_value : !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %box_index} -> (%ptr : !pdl.type)
+      %box_slot_value = pdl.result 0 of %box_slot
+      %box_fn = pdl.operation "llvm.load"(%box_slot_value : !pdl.value) -> (%ptr : !pdl.type)
+      %box_fn_value = pdl.result 0 of %box_fn
+      %default_name = pdl.attribute = @_box_Default
+      %default = pdl.operation "mid.addr_of" {"global_name" = %default_name} -> (%ptr : !pdl.type)
+      %default_value = pdl.result 0 of %default
+      %union_name = pdl.attribute = @union_typ
+      %union = pdl.operation "mid.addr_of" {"global_name" = %union_name} -> (%ptr : !pdl.type)
+      %union_value = pdl.result 0 of %union
+      %box_int = pdl.operation "llvm.ptrtoint"(%box_fn_value : !pdl.value) -> (%i64 : !pdl.type)
+      %box_number = pdl.result 0 of %box_int
+      %default_int = pdl.operation "llvm.ptrtoint"(%default_value : !pdl.value) -> (%i64 : !pdl.type)
+      %default_number = pdl.result 0 of %default_int
+      %tag_int = pdl.operation "llvm.ptrtoint"(%tag_value : !pdl.value) -> (%i64 : !pdl.type)
+      %tag_number = pdl.result 0 of %tag_int
+      %union_int = pdl.operation "llvm.ptrtoint"(%union_value : !pdl.value) -> (%i64 : !pdl.type)
+      %union_number = pdl.result 0 of %union_int
+      %eq = pdl.attribute = 0 : i64
+      %reference = pdl.operation "arith.cmpi"(%box_number, %default_number : !pdl.value, !pdl.value) {"predicate" = %eq} -> (%i1 : !pdl.type)
+      %reference_value = pdl.result 0 of %reference
+      %native_union = pdl.operation "arith.cmpi"(%tag_number, %union_number : !pdl.value, !pdl.value) {"predicate" = %eq} -> (%i1 : !pdl.type)
+      %native_union_value = pdl.result 0 of %native_union
+      %tagged = pdl.operation "arith.ori"(%reference_value, %native_union_value : !pdl.value, !pdl.value) -> (%i1 : !pdl.type)
+      %tagged_value = pdl.result 0 of %tagged
+      %destination = pdl.operation "arith.select"(%tagged_value, %storage_value, %payload_value : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      %destination_value = pdl.result 0 of %destination
+      %input = pdl.operation "mid.unwrap"(%value : !pdl.value) -> (%box : !pdl.type)
+      %input_value = pdl.result 0 of %input
+      %unpack = pdl.operation "mid.unbox_call"(%input_value, %parameterization, %destination_value : !pdl.value, !pdl.value, !pdl.value)
+      pdl.replace %root with (%storage_value : !pdl.value)
     }
   }
   pdl.pattern @LowerTypeAlignment : benefit(1) {
@@ -300,6 +528,36 @@ module @patterns {
       pdl.replace %root with %call
     }
   }
+
+  pdl.pattern @LowerTrampoline : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %function = pdl.operand
+    %context = pdl.operand
+    %region = pdl.operands
+    %root = pdl.operation "mid.trampoline"(%function, %context, %region : !pdl.value, !pdl.value, !pdl.range<value>) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      // LLVM's x86-64 trampoline embeds its context pointer at byte 12.
+      // Four leading bytes align that pointer for the conservative collector.
+      %type = pdl.attribute = !llvm.array<28 x i8>
+      %storage = pdl.operation "mid.malloc"(%region : !pdl.range<value>) {"typ" = %type} -> (%ptr : !pdl.type)
+      %base = pdl.result 0 of %storage
+      %byte = pdl.attribute = i8
+      %offset = pdl.attribute = array<i32: 4>
+      %code = pdl.operation "llvm.getelementptr"(%base : !pdl.value) {"elem_type" = %byte, "rawConstantIndices" = %offset} -> (%ptr : !pdl.type)
+      %address = pdl.result 0 of %code
+      %anoint = pdl.operation "mid.anoint_trampoline"(%address : !pdl.value)
+      %init_name = pdl.attribute = "llvm.init.trampoline"
+      %init_segments = pdl.attribute = array<i32: 3, 0>
+      %bundles = pdl.attribute = array<i32>
+      %init = pdl.operation "llvm.call_intrinsic"(%address, %function, %context : !pdl.value, !pdl.value, !pdl.value) {"intrin" = %init_name, "operandSegmentSizes" = %init_segments, "op_bundle_sizes" = %bundles}
+      %adjust_name = pdl.attribute = @adjust_trampoline
+      %adjust_segments = pdl.attribute = array<i32: 1, 0>
+      %adjust = pdl.operation "llvm.call"(%address : !pdl.value) {"callee" = %adjust_name, "operandSegmentSizes" = %adjust_segments, "op_bundle_sizes" = %bundles} -> (%ptr : !pdl.type)
+      %size = pdl.attribute = 24 : i64
+      %invariant = pdl.operation "mid.invariant"(%address : !pdl.value) {"num_bytes" = %size} -> (%ptr : !pdl.type)
+      pdl.replace %root with %adjust
+    }
+  }
   pdl.pattern @LowerNext : benefit(1) {
     %operand_type = pdl.type : !llvm.ptr
     %operand = pdl.operand : %operand_type
@@ -367,18 +625,18 @@ module @patterns {
       pdl.erase %root
     }
   }
-  // snprintf(ptr str, int size, ptr format, ...);
-  pdl.pattern @LowerSnprintfDecl : benefit(1) {
-    %root = pdl.operation "mid.snprintf_decl"
+  pdl.pattern @LowerPrintString : benefit(1) {
+    %address = pdl.operand
+    %i32 = pdl.type : i32
+    %root = pdl.operation "mid.print_string"(%address : !pdl.value) -> (%i32 : !pdl.type)
     pdl.rewrite %root {
-      %snprintf_type_attr = pdl.attribute = !llvm.func<i32 (!llvm.ptr, i32, !llvm.ptr, ...)>
-      %sym_name = pdl.attribute = "snprintf"
-      %linkage = pdl.attribute = #llvm.linkage<external>
-      %memory = pdl.attribute = #llvm.memory_effects<other = none, argMem = readwrite, inaccessibleMem = readwrite>
-      %snprintf_decl = pdl.operation "llvm.func" {"sym_name" = %sym_name, "function_type" = %snprintf_type_attr, "linkage" = %linkage, "memory_effects" = %memory}
-      %with_region = pdl.apply_native_rewrite "add_region"(%snprintf_decl : !pdl.operation) : !pdl.operation
-      pdl.erase %snprintf_decl
-      pdl.erase %root
+      %callee = pdl.attribute = @puts
+      %segments = pdl.attribute = array<i32: 1, 0>
+      %bundles = pdl.attribute = array<i32>
+      %effects = pdl.attribute = #llvm.memory_effects<other = none, argMem = read, inaccessibleMem = readwrite>
+      %tag = pdl.attribute = [#buffer_tag]
+      %call = pdl.operation "llvm.call"(%address : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles, "memory_effects" = %effects, "tbaa" = %tag} -> (%i32 : !pdl.type)
+      pdl.replace %root with %call
     }
   }
   pdl.pattern @LowerPrintf : benefit(1) {
@@ -392,25 +650,8 @@ module @patterns {
       %opsegsize = pdl.attribute = array<i32: 2, 0>
       %opbundlesize = pdl.attribute = array<i32>
       %callee_type = pdl.attribute = !llvm.func<i32 (!llvm.ptr, ...)>
-      %call = pdl.operation "placeholder.call"(%format_ptr, %msg : !pdl.value, !pdl.range<value>) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize, "callee_type" = %callee_type, "var_callee_type" = %callee_type} -> (%i32_type : !pdl.type)
-      %call_result = pdl.result 0 of %call
-      pdl.replace %root with (%call_result : !pdl.value)
-    }
-  }
-  pdl.pattern @LowerSnprintf : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %i32_type = pdl.type : i32
-    %buf = pdl.operand : %ptr_type
-    %size = pdl.operand : %i32_type
-    %format_ptr = pdl.operand : %ptr_type
-    %msg = pdl.operands
-    %root = pdl.operation "mid.snprintf"(%buf, %size, %format_ptr, %msg : !pdl.value, !pdl.value, !pdl.value, !pdl.range<value>) -> (%i32_type : !pdl.type)
-    pdl.rewrite %root {
-      %callee = pdl.attribute = @snprintf
-      %opsegsize = pdl.attribute = array<i32: 4, 0>
-      %opbundlesize = pdl.attribute = array<i32>
-      %callee_type = pdl.attribute = !llvm.func<i32 (!llvm.ptr, i32, !llvm.ptr, ...)>
-      %call = pdl.operation "placeholder.call"(%buf, %size, %format_ptr, %msg : !pdl.value, !pdl.value, !pdl.value, !pdl.range<value>) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize, "callee_type" = %callee_type, "var_callee_type" = %callee_type} -> (%i32_type : !pdl.type)
+      %effects = pdl.attribute = #llvm.memory_effects<other = none, argMem = readwrite, inaccessibleMem = readwrite>
+      %call = pdl.operation "llvm.call"(%format_ptr, %msg : !pdl.value, !pdl.range<value>) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize, "var_callee_type" = %callee_type, "memory_effects" = %effects} -> (%i32_type : !pdl.type)
       %call_result = pdl.result 0 of %call
       pdl.replace %root with (%call_result : !pdl.value)
     }
@@ -430,11 +671,33 @@ module @patterns {
       %malloc_with_region = pdl.apply_native_rewrite "add_region"(%malloc_decl : !pdl.operation) : !pdl.operation
       pdl.erase %malloc_decl
 
+      %new_type = pdl.attribute = "new_type"
+      %new_type_signature = pdl.attribute = !llvm.func<ptr (ptr, i64)>
+      %new_type_decl = pdl.operation "llvm.func" {"sym_name" = %new_type, "function_type" = %new_type_signature, "linkage" = %linkage}
+      %new_type_region = pdl.apply_native_rewrite "add_region"(%new_type_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %new_type_decl
+
       %invariant_load = pdl.attribute = "invariant_load"
       %func_type_attr_invariant_load = pdl.attribute = !llvm.func<ptr (ptr)>
       %invariant_load_decl = pdl.operation "llvm.func" {"sym_name" = %invariant_load, "function_type" = %func_type_attr_invariant_load, "linkage" = %linkage}
       %invariant_load_with_region = pdl.apply_native_rewrite "add_region"(%invariant_load_decl : !pdl.operation) : !pdl.operation
       pdl.erase %invariant_load_decl
+      %buffer_region = pdl.attribute = "buffer_region"
+      %buffer_region_type = pdl.attribute = !llvm.func<ptr (ptr)>
+      %buffer_region_decl = pdl.operation "llvm.func" {"sym_name" = %buffer_region, "function_type" = %buffer_region_type, "linkage" = %linkage}
+      %buffer_region_body = pdl.apply_native_rewrite "add_region"(%buffer_region_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %buffer_region_decl
+
+      %tuple_box = pdl.attribute = "TupleBoxStorage"
+      %tuple_box_type = pdl.attribute = !llvm.func<ptr (ptr, i64, ptr)>
+      %tuple_box_decl = pdl.operation "llvm.func" {"sym_name" = %tuple_box, "function_type" = %tuple_box_type, "linkage" = %linkage}
+      %tuple_box_body = pdl.apply_native_rewrite "add_region"(%tuple_box_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %tuple_box_decl
+      %tuple_data = pdl.attribute = "TupleData"
+      %tuple_data_type = pdl.attribute = !llvm.func<ptr (ptr, i64)>
+      %tuple_data_decl = pdl.operation "llvm.func" {"sym_name" = %tuple_data, "function_type" = %tuple_data_type, "linkage" = %linkage}
+      %tuple_data_body = pdl.apply_native_rewrite "add_region"(%tuple_data_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %tuple_data_decl
 
       %free = pdl.attribute = "free"
       %func_type_attr_free = pdl.attribute = !llvm.func<void  (ptr)>
@@ -442,17 +705,43 @@ module @patterns {
       %free_with_region = pdl.apply_native_rewrite "add_region"(%free_decl : !pdl.operation) : !pdl.operation
       pdl.erase %free_decl
 
-      %create_region = pdl.attribute = "CreateRegion"
+      %create_region = pdl.attribute = "CreateLocalRegion"
       %func_type_attr_create_region = pdl.attribute = !llvm.func<ptr ()>
       %create_region_decl = pdl.operation "llvm.func" {"sym_name" = %create_region, "function_type" = %func_type_attr_create_region, "linkage" = %linkage}
       %create_region_with_region = pdl.apply_native_rewrite "add_region"(%create_region_decl : !pdl.operation) : !pdl.operation
       pdl.erase %create_region_decl
 
-      %remove_region_exact = pdl.attribute = "RemoveRegionExact"
+      %remove_region_exact = pdl.attribute = "RemoveLocalRegion"
       %func_type_attr_remove_region_exact = pdl.attribute = !llvm.func<void (ptr)>
       %remove_region_exact_decl = pdl.operation "llvm.func" {"sym_name" = %remove_region_exact, "function_type" = %func_type_attr_remove_region_exact, "linkage" = %linkage}
       %remove_region_exact_with_region = pdl.apply_native_rewrite "add_region"(%remove_region_exact_decl : !pdl.operation) : !pdl.operation
       pdl.erase %remove_region_exact_decl
+
+      %init_region_cell = pdl.attribute = "InitRegionCell"
+      %init_region_cell_type = pdl.attribute = !llvm.func<void (ptr, ptr)>
+      %init_region_cell_decl = pdl.operation "llvm.func" {"sym_name" = %init_region_cell, "function_type" = %init_region_cell_type, "linkage" = %linkage}
+      %init_region_cell_with_region = pdl.apply_native_rewrite "add_region"(%init_region_cell_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %init_region_cell_decl
+
+      %project_name = pdl.attribute = "ProjectStored"
+      %project_type = pdl.attribute = !llvm.func<void (ptr, ptr, ptr, ptr)>
+      %project_decl = pdl.operation "llvm.func" {"sym_name" = %project_name, "function_type" = %project_type, "linkage" = %linkage}
+      %project_body = pdl.apply_native_rewrite "add_region"(%project_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %project_decl
+      %init_projection_name = pdl.attribute = "InitProjection"
+      %init_projection_type = pdl.attribute = !llvm.func<void (ptr, ptr, ptr, i64)>
+      %init_projection_decl = pdl.operation "llvm.func" {"sym_name" = %init_projection_name, "function_type" = %init_projection_type, "linkage" = %linkage}
+      %init_projection_body = pdl.apply_native_rewrite "add_region"(%init_projection_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %init_projection_decl
+      %bind_projected_name = pdl.attribute = "BindProjected"
+      %bind_projected_type = pdl.attribute = !llvm.func<void (ptr, i32, ptr)>
+      %bind_projected_decl = pdl.operation "llvm.func" {"sym_name" = %bind_projected_name, "function_type" = %bind_projected_type, "linkage" = %linkage}
+      %bind_projected_body = pdl.apply_native_rewrite "add_region"(%bind_projected_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %bind_projected_decl
+      %leaf_name = pdl.attribute = "ProjectLeaf"
+      %leaf_decl = pdl.operation "llvm.func" {"sym_name" = %leaf_name, "function_type" = %project_type, "linkage" = %linkage}
+      %leaf_body = pdl.apply_native_rewrite "add_region"(%leaf_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %leaf_decl
 
       %allocate = pdl.attribute = "Allocate"
       %func_type_attr_allocate = pdl.attribute = !llvm.func<ptr (ptr, i64)>
@@ -473,6 +762,55 @@ module @patterns {
       pdl.erase %region_of_decl
 
       %set_output_region_frame = pdl.attribute = "SetOutputRegionFrame"
+      %input_group_name = pdl.attribute = "InputRegionGroup"
+      %input_group_type = pdl.attribute = !llvm.func<ptr (i32)>
+      %input_group_decl = pdl.operation "llvm.func" {"sym_name" = %input_group_name, "function_type" = %input_group_type, "linkage" = %linkage}
+      %input_group_region = pdl.apply_native_rewrite "add_region"(%input_group_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %input_group_decl
+
+      %input_cell_name = pdl.attribute = "InputRegionCell"
+      %input_cell_type = pdl.attribute = !llvm.func<ptr (ptr, i64, ptr)>
+      %input_cell_decl = pdl.operation "llvm.func" {"sym_name" = %input_cell_name, "function_type" = %input_cell_type, "linkage" = %linkage}
+      %input_cell_region = pdl.apply_native_rewrite "add_region"(%input_cell_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %input_cell_decl
+
+      %fill_cells_name = pdl.attribute = "FillRegionCells"
+      %fill_cells_type = pdl.attribute = !llvm.func<void (ptr, ptr, i64)>
+      %fill_cells_decl = pdl.operation "llvm.func" {"sym_name" = %fill_cells_name, "function_type" = %fill_cells_type, "linkage" = %linkage}
+      %fill_cells_region = pdl.apply_native_rewrite "add_region"(%fill_cells_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %fill_cells_decl
+
+      %copy_cells_name = pdl.attribute = "CopyRegionCells"
+      %copy_cells_type = pdl.attribute = !llvm.func<void (ptr, ptr, i64)>
+      %copy_cells_decl = pdl.operation "llvm.func" {"sym_name" = %copy_cells_name, "function_type" = %copy_cells_type, "linkage" = %linkage}
+      %copy_cells_region = pdl.apply_native_rewrite "add_region"(%copy_cells_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %copy_cells_decl
+
+      %copy_buffer_name = pdl.attribute = "copy_buffer"
+      %copy_buffer_type = pdl.attribute = !llvm.func<void (ptr, ptr, i64, i64)>
+      %copy_buffer_decl = pdl.operation "llvm.func" {"sym_name" = %copy_buffer_name, "function_type" = %copy_buffer_type, "linkage" = %linkage}
+      %copy_buffer_region = pdl.apply_native_rewrite "add_region"(%copy_buffer_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %copy_buffer_decl
+
+      %freeze_group_name = pdl.attribute = "FreezeRegionGroup"
+      %freeze_group_type = pdl.attribute = !llvm.func<ptr (ptr, ptr, i64)>
+      %freeze_group_decl = pdl.operation "llvm.func" {"sym_name" = %freeze_group_name, "function_type" = %freeze_group_type, "linkage" = %linkage}
+      %freeze_group_region = pdl.apply_native_rewrite "add_region"(%freeze_group_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %freeze_group_decl
+
+      %frame_name = pdl.attribute = "output_region_frame"
+      %frame_global_type = pdl.attribute = !llvm.ptr
+      %frame_unit = pdl.attribute = unit
+      %frame_address_space = pdl.attribute = 0 : i32
+      %frame_global = pdl.operation "llvm.mlir.global" {"sym_name" = %frame_name, "global_type" = %frame_global_type, "linkage" = %linkage, "thread_local_" = %frame_unit, "addr_space" = %frame_address_space}
+      %frame_global_region = pdl.apply_native_rewrite "add_region"(%frame_global : !pdl.operation) : !pdl.operation
+      pdl.erase %frame_global
+      %empty_frame_name = pdl.attribute = "empty_region_frame"
+      %empty_frame_type = pdl.attribute = !llvm.array<3 x ptr>
+      %empty_frame_global = pdl.operation "llvm.mlir.global" {"sym_name" = %empty_frame_name, "global_type" = %empty_frame_type, "constant" = %frame_unit, "linkage" = %linkage, "addr_space" = %frame_address_space}
+      %empty_frame_region = pdl.apply_native_rewrite "add_region"(%empty_frame_global : !pdl.operation) : !pdl.operation
+      pdl.erase %empty_frame_global
+
       %func_type_attr_set_output_region_frame = pdl.attribute = !llvm.func<ptr (ptr)>
       %set_output_region_frame_decl = pdl.operation "llvm.func" {"sym_name" = %set_output_region_frame, "function_type" = %func_type_attr_set_output_region_frame, "linkage" = %linkage}
       %set_output_region_frame_with_region = pdl.apply_native_rewrite "add_region"(%set_output_region_frame_decl : !pdl.operation) : !pdl.operation
@@ -496,7 +834,7 @@ module @patterns {
       pdl.erase %output_region_slot_decl
 
       %materialize_region = pdl.attribute = "MaterializeRegion"
-      %func_type_attr_materialize_region = pdl.attribute = !llvm.func<ptr (ptr)>
+      %func_type_attr_materialize_region = pdl.attribute = !llvm.func<ptr (ptr, ptr)>
       %materialize_region_decl = pdl.operation "llvm.func" {"sym_name" = %materialize_region, "function_type" = %func_type_attr_materialize_region, "linkage" = %linkage}
       %materialize_region_with_region = pdl.apply_native_rewrite "add_region"(%materialize_region_decl : !pdl.operation) : !pdl.operation
       pdl.erase %materialize_region_decl
@@ -547,6 +885,11 @@ module @patterns {
       %get_offset_decl = pdl.operation "llvm.func" {"sym_name" = %get_offset, "function_type" = %func_type_attr8, "linkage" = %linkage}
       %get_offset_with_region = pdl.apply_native_rewrite "add_region"(%get_offset_decl : !pdl.operation) : !pdl.operation
       pdl.erase %get_offset_decl
+      %field_entry_name = pdl.attribute = "field_entry"
+      %field_entry_type = pdl.attribute = !llvm.func<ptr (ptr, ptr, i64)>
+      %field_entry_decl = pdl.operation "llvm.func" {"sym_name" = %field_entry_name, "function_type" = %field_entry_type, "linkage" = %linkage}
+      %field_entry = pdl.apply_native_rewrite "add_region"(%field_entry_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %field_entry_decl
 
       %assume_offset = pdl.attribute = "assume_offset"
       %func_type_attr81 = pdl.attribute = !llvm.func<void (ptr, ptr)>
@@ -594,6 +937,31 @@ module @patterns {
       %subtype_test_decl = pdl.operation "llvm.func" {"sym_name" = %subtype, "function_type" = %func_type_attr10, "linkage" = %linkage}
       %subtype_test_with_region = pdl.apply_native_rewrite "add_region"(%subtype_test_decl : !pdl.operation) : !pdl.operation
       pdl.erase %subtype_test_decl
+
+      %type_match = pdl.attribute = "type_match"
+      %type_match_sig = pdl.attribute = !llvm.func<i1 (ptr, ptr, i1)>
+      %type_match_decl = pdl.operation "llvm.func" {"sym_name" = %type_match, "function_type" = %type_match_sig, "linkage" = %linkage}
+      %type_match_body = pdl.apply_native_rewrite "add_region"(%type_match_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %type_match_decl
+      %type_leaf = pdl.attribute = "type_leaf"
+      %type_leaf_sig = pdl.attribute = !llvm.func<i32 (ptr, ptr, i1, i1)>
+      %type_leaf_decl = pdl.operation "llvm.func" {"sym_name" = %type_leaf, "function_type" = %type_leaf_sig, "linkage" = %linkage}
+      %type_leaf_body = pdl.apply_native_rewrite "add_region"(%type_leaf_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %type_leaf_decl
+      %type_union = pdl.attribute = "type_union"
+      %type_union_decl = pdl.operation "llvm.func" {"sym_name" = %type_union, "function_type" = %type_leaf_sig, "linkage" = %linkage}
+      %type_union_body = pdl.apply_native_rewrite "add_region"(%type_union_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %type_union_decl
+      %type_value = pdl.attribute = "type_value"
+      %type_value_sig = pdl.attribute = !llvm.func<i1 (ptr, ptr)>
+      %type_value_decl = pdl.operation "llvm.func" {"sym_name" = %type_value, "function_type" = %type_value_sig, "linkage" = %linkage}
+      %type_value_body = pdl.apply_native_rewrite "add_region"(%type_value_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %type_value_decl
+      %type_rank = pdl.attribute = "type_rank"
+      %type_rank_sig = pdl.attribute = !llvm.func<i32 (ptr, ptr, ptr, ptr)>
+      %type_rank_decl = pdl.operation "llvm.func" {"sym_name" = %type_rank, "function_type" = %type_rank_sig, "linkage" = %linkage}
+      %type_rank_body = pdl.apply_native_rewrite "add_region"(%type_rank_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %type_rank_decl
       
       %subtype_wrapper = pdl.attribute = "subtype_test_wrapper"
       %func_type_attr11 = pdl.attribute = !llvm.func<i1 (ptr, i64, i64, i64, i64, ptr)>
@@ -624,6 +992,17 @@ module @patterns {
       %unbox_wrapper_decl = pdl.operation "llvm.func" {"sym_name" = %unbox_wrapper, "function_type" = %func_type_attr808, "linkage" = %linkage}
       %unbox_wrapper_with_region = pdl.apply_native_rewrite "add_region"(%unbox_wrapper_decl : !pdl.operation) : !pdl.operation
       pdl.erase %unbox_wrapper_decl
+
+      %buffer_unbox = pdl.attribute = "buffer_unbox"
+      %buffer_unbox_decl = pdl.operation "llvm.func" {"sym_name" = %buffer_unbox, "function_type" = %func_type_attr808, "linkage" = %linkage}
+      %buffer_unbox_region = pdl.apply_native_rewrite "add_region"(%buffer_unbox_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %buffer_unbox_decl
+
+      %field_load = pdl.attribute = "field_load"
+      %field_load_type = pdl.attribute = !llvm.func<ptr (ptr)>
+      %field_load_decl = pdl.operation "llvm.func" {"sym_name" = %field_load, "function_type" = %field_load_type, "linkage" = %linkage}
+      %field_load_region = pdl.apply_native_rewrite "add_region"(%field_load_decl : !pdl.operation) : !pdl.operation
+      pdl.erase %field_load_decl
 
       %behavior_wrapper = pdl.attribute = "behavior_wrapper"
       %func_type_attr834 = pdl.attribute = !llvm.func<ptr (ptr, !llvm.struct<(ptr, ptr, i64, i32, i32)>, ptr)>
@@ -688,7 +1067,9 @@ module @patterns {
       %type_size_result = pdl.result 0 of %type_size
       %indexation = pdl.operation "mid.buffer_indexation"(%receiver, %index, %type_size_result : !pdl.value, !pdl.value, !pdl.value) -> (%ptr_type : !pdl.type)
       %indexation_result = pdl.result 0 of %indexation
-      %assign = pdl.operation "mid.assign"(%alloca_result, %indexation_result : !pdl.value, !pdl.value) {"typ" = %elem_type_attr}
+      %alignment = pdl.attribute = 1 : i64
+      %tbaa = pdl.attribute = [#buffer_tag]
+      %assign = pdl.operation "mid.assign"(%alloca_result, %indexation_result : !pdl.value, !pdl.value) {"typ" = %elem_type_attr, "alignment" = %alignment, "tbaa" = %tbaa}
       pdl.replace %root with (%alloca_result : !pdl.value)
     }
   }
@@ -902,8 +1283,49 @@ module @patterns {
       %type_size_result = pdl.result 0 of %type_size
       %indexation = pdl.operation "mid.buffer_indexation"(%receiver, %index, %type_size_result : !pdl.value, !pdl.value, !pdl.value) -> (%ptr_type : !pdl.type)
       %indexation_result = pdl.result 0 of %indexation
-      %assign = pdl.operation "mid.assign"(%indexation_result, %value_ptr : !pdl.value, !pdl.value) {"typ" = %elem_type_attr}
+      %tbaa = pdl.attribute = [#buffer_tag]
+      %alignment = pdl.attribute = 1 : i64
+      %assign = pdl.operation "mid.assign"(%indexation_result, %value_ptr : !pdl.value, !pdl.value) {"typ" = %elem_type_attr, "tbaa" = %tbaa, "alignment" = %alignment}
       pdl.replace %root with %assign
+    }
+  }
+  pdl.pattern @LowerBufferCopyRange : benefit(1) {
+    %destination = pdl.operand
+    %source = pdl.operand
+    %source_index = pdl.operand
+    %destination_index = pdl.operand
+    %count = pdl.operand
+    %parameterization = pdl.operands
+    %typ = pdl.attribute
+    %root = pdl.operation "mid.buffer_copy_range"(%destination, %source, %source_index, %destination_index, %count, %parameterization : !pdl.value, !pdl.value, !pdl.value, !pdl.value, !pdl.value, !pdl.range<value>) {"typ" = %typ}
+    pdl.rewrite %root {
+      %i64 = pdl.type : i64
+      %ptr = pdl.type : !llvm.ptr
+      %width = pdl.operation "mid.type_size"(%parameterization : !pdl.range<value>) {"typ" = %typ} -> (%i64 : !pdl.type)
+      %width_result = pdl.result 0 of %width
+      %from = pdl.operation "mid.buffer_indexation"(%source, %source_index, %width_result : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      %from_result = pdl.result 0 of %from
+      %to = pdl.operation "mid.buffer_indexation"(%destination, %destination_index, %width_result : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      %to_result = pdl.result 0 of %to
+      %length = pdl.operation "llvm.load"(%count : !pdl.value) -> (%i64 : !pdl.type)
+      %length_result = pdl.result 0 of %length
+      %callee = pdl.attribute = @copy_buffer
+      %segments = pdl.attribute = array<i32: 4, 0>
+      %bundles = pdl.attribute = array<i32>
+      %copy = pdl.operation "placeholder.call"(%to_result, %from_result, %length_result, %width_result : !pdl.value, !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles}
+      pdl.replace %root with %copy
+    }
+  }
+  pdl.pattern @LowerBufferCopy : benefit(1) {
+    %source = pdl.operand
+    %destination = pdl.operand
+    %size = pdl.operand
+    %root = pdl.operation "mid.buffer_copy"(%source, %destination, %size : !pdl.value, !pdl.value, !pdl.value)
+    pdl.rewrite %root {
+      %volatile = pdl.attribute = false
+      %tbaa = pdl.attribute = [#buffer_tag]
+      %copy = pdl.operation "llvm.intr.memmove"(%destination, %source, %size : !pdl.value, !pdl.value, !pdl.value) {"isVolatile" = %volatile, "tbaa" = %tbaa}
+      pdl.replace %root with %copy
     }
   }
   pdl.pattern @LowerBufferIndexation : benefit(1) {
@@ -1010,20 +1432,10 @@ module @patterns {
     %region = pdl.attribute
     %root = pdl.operation "mid.create_buffer_dynamic"(%size, %type_size : !pdl.value, !pdl.value) {"region_id" = %region} -> (%ptr_type : !pdl.type)
     pdl.rewrite %root {
-      %load = pdl.operation "llvm.load"(%size : !pdl.value) -> (%i64_type : !pdl.type)
-      %load_result = pdl.result 0 of %load
-      %ptr_type_attr = pdl.attribute = !llvm.ptr
-      %alloca = pdl.operation "mid.alloc" {"typ" = %ptr_type_attr} -> (%ptr_type : !pdl.type)
-      %alloca_result = pdl.result 0 of %alloca
-      %malloc_size = pdl.operation "arith.muli"(%load_result, %type_size : !pdl.value, !pdl.value) -> (%i64_type : !pdl.type)
-      %malloc_size_result = pdl.result 0 of %malloc_size
-      %callee = pdl.attribute = @bump_malloc
-      %opsegsize = pdl.attribute = array<i32: 1, 0>
-      %opbundlesize = pdl.attribute = array<i32>
-      %call = pdl.operation "placeholder.call"(%malloc_size_result : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
-      %call_result = pdl.result 0 of %call
-      %store = pdl.operation "llvm.store"(%call_result, %alloca_result : !pdl.value, !pdl.value)
-      pdl.replace %root with (%alloca_result : !pdl.value)
+      %null_op = pdl.operation "llvm.mlir.zero" -> (%ptr_type : !pdl.type)
+      %null = pdl.result 0 of %null_op
+      %dynamic = pdl.operation "mid.create_buffer_dynamic"(%size, %type_size, %null : !pdl.value, !pdl.value, !pdl.value) {"region_id" = %region} -> (%ptr_type : !pdl.type)
+      pdl.replace %root with %dynamic
     }
   }
   pdl.pattern @LowerCreateRegion : benefit(1) {
@@ -1031,7 +1443,7 @@ module @patterns {
     %ptr_type = pdl.type : !llvm.ptr
     %root = pdl.operation "mid.create_region" {"reg_name" = %reg_name} -> (%ptr_type : !pdl.type)
     pdl.rewrite %root {
-      %callee = pdl.attribute = @CreateRegion
+      %callee = pdl.attribute = @CreateLocalRegion
       %opsegsize = pdl.attribute = array<i32: 0, 0>
       %opbundlesize = pdl.attribute = array<i32>
       %call = pdl.operation "placeholder.call" {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
@@ -1044,7 +1456,7 @@ module @patterns {
     %region = pdl.operand
     %root = pdl.operation "mid.remove_region"(%region : !pdl.value) {"reg_name" = %reg_name}
     pdl.rewrite %root {
-      %callee = pdl.attribute = @RemoveRegionExact
+      %callee = pdl.attribute = @RemoveLocalRegion
       %opsegsize = pdl.attribute = array<i32: 1, 0>
       %opbundlesize = pdl.attribute = array<i32>
       %call = pdl.operation "placeholder.call"(%region : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize}
@@ -1064,25 +1476,864 @@ module @patterns {
       pdl.replace %root with (%call_result : !pdl.value)
     }
   }
+  pdl.pattern @LowerWithRegion : benefit(1) {
+    // Preserve the value and replace only the payload's upper 32-bit region ID.
+    %ptr = pdl.type : !llvm.ptr
+    %i32 = pdl.type : i32
+    %bits = pdl.type : i192
+    %union = pdl.type : !llvm.struct<(ptr, i192)>
+    %source = pdl.operand : %ptr
+    %region = pdl.operand : %ptr
+    %root = pdl.operation "mid.with_region"(%source, %region : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %loaded = pdl.operation "llvm.load"(%source : !pdl.value) -> (%union : !pdl.type)
+      %value = pdl.result 0 of %loaded
+      %position = pdl.attribute = array<i64: 1>
+      %extracted = pdl.operation "llvm.extractvalue"(%value : !pdl.value) {"position" = %position} -> (%bits : !pdl.type)
+      %payload = pdl.result 0 of %extracted
+      %mask_attr = pdl.attribute = 1461501637330902918203684832716283019655932542975 : i192
+      %mask_op = pdl.operation "arith.constant" {"value" = %mask_attr} -> (%bits : !pdl.type)
+      %mask = pdl.result 0 of %mask_op
+      %kept_op = pdl.operation "arith.andi"(%payload, %mask : !pdl.value, !pdl.value) -> (%bits : !pdl.type)
+      %kept = pdl.result 0 of %kept_op
+      %callee = pdl.attribute = @RegionId
+      %segments = pdl.attribute = array<i32: 1, 0>
+      %bundles = pdl.attribute = array<i32>
+      %id_op = pdl.operation "placeholder.call"(%region : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%i32 : !pdl.type)
+      %id = pdl.result 0 of %id_op
+      %wide_op = pdl.operation "arith.extui"(%id : !pdl.value) -> (%bits : !pdl.type)
+      %wide = pdl.result 0 of %wide_op
+      %shift_attr = pdl.attribute = 160 : i192
+      %shift_op = pdl.operation "arith.constant" {"value" = %shift_attr} -> (%bits : !pdl.type)
+      %shift = pdl.result 0 of %shift_op
+      %shifted_op = pdl.operation "arith.shli"(%wide, %shift : !pdl.value, !pdl.value) -> (%bits : !pdl.type)
+      %shifted = pdl.result 0 of %shifted_op
+      %combined_op = pdl.operation "arith.ori"(%kept, %shifted : !pdl.value, !pdl.value) -> (%bits : !pdl.type)
+      %combined = pdl.result 0 of %combined_op
+      %inserted = pdl.operation "llvm.insertvalue"(%value, %combined : !pdl.value, !pdl.value) {"position" = %position} -> (%union : !pdl.type)
+      %result = pdl.result 0 of %inserted
+      %wrapped = pdl.operation "mid.wrap"(%result : !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %wrapped
+    }
+  }
   pdl.pattern @LowerSetOutputRegionFrame : benefit(1) {
     %ptr_type = pdl.type : !llvm.ptr
-    %handles = pdl.operands
-    %root = pdl.operation "mid.set_output_region_frame"(%handles : !pdl.range<value>) -> (%ptr_type, %ptr_type : !pdl.type, !pdl.type)
+    %cells = pdl.operands
+    %root = pdl.operation "mid.set_output_region_frame"(%cells : !pdl.range<value>) -> (%ptr_type : !pdl.type)
     pdl.rewrite %root {
-      %num_handles = pdl.apply_native_rewrite "count_elements"(%handles : !pdl.range<value>) : !pdl.attribute
-      %frame_type = pdl.apply_native_rewrite "array_from_size_and_type"(%num_handles, %ptr_type : !pdl.attribute, !pdl.type) : !pdl.type
+      %num_cells = pdl.apply_native_rewrite "count_elements"(%cells : !pdl.range<value>) : !pdl.attribute
+      %frame_type = pdl.apply_native_rewrite "array_from_size_and_type"(%num_cells, %ptr_type : !pdl.attribute, !pdl.type) : !pdl.type
       %frame_type_attr = pdl.apply_native_rewrite "type_to_type_attr"(%frame_type : !pdl.type) : !pdl.attribute
       %frame = pdl.operation "mid.alloc" {"typ" = %frame_type_attr} -> (%ptr_type : !pdl.type)
       %frame_result = pdl.result 0 of %frame
-      pdl.apply_native_rewrite "store_operands_in_container"(%root, %frame_type_attr, %frame_result : !pdl.operation, !pdl.attribute, !pdl.value)
-      %callee = pdl.attribute = @SetOutputRegionFrame
-      %opsegsize = pdl.attribute = array<i32: 1, 0>
-      %opbundlesize = pdl.attribute = array<i32>
-      %call = pdl.operation "placeholder.call"(%frame_result : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
-      %call_result = pdl.result 0 of %call
-      pdl.replace %root with (%call_result, %frame_result : !pdl.value, !pdl.value)
+      %store_attrs = pdl.attribute = {tbaa = [#frame_tag]}
+      pdl.apply_native_rewrite "store_operands_in_container"(%root, %frame_type_attr, %frame_result, %store_attrs : !pdl.operation, !pdl.attribute, !pdl.value, !pdl.attribute)
+      %i32_type = pdl.type : i32
+      %count = pdl.operation "arith.constant" {"value" = %num_cells} -> (%i32_type : !pdl.type)
+      %count_result = pdl.result 0 of %count
+      %one_attr = pdl.attribute = 1 : i32
+      %one = pdl.operation "arith.constant" {"value" = %one_attr} -> (%i32_type : !pdl.type)
+      %one_result = pdl.result 0 of %one
+      %last = pdl.operation "arith.subi"(%count_result, %one_result : !pdl.value, !pdl.value) -> (%i32_type : !pdl.type)
+      %last_result = pdl.result 0 of %last
+      %i64_type = pdl.type : i64
+      %wide = pdl.operation "arith.extui"(%last_result : !pdl.value) -> (%i64_type : !pdl.type)
+      %wide_result = pdl.result 0 of %wide
+      %slot = pdl.operation "mid.region_slice"(%frame_result, %wide_result : !pdl.value, !pdl.value) -> (%ptr_type : !pdl.type)
+      %slot_result = pdl.result 0 of %slot
+      %cont = pdl.operation "mid.region_load"(%slot_result : !pdl.value) -> (%ptr_type : !pdl.type)
+      %cont_result = pdl.result 0 of %cont
+      %null = pdl.operation "llvm.mlir.zero" -> (%ptr_type : !pdl.type)
+      %null_result = pdl.result 0 of %null
+      %install = pdl.operation "mid.region_install"(%frame_result, %null_result, %cont_result : !pdl.value, !pdl.value, !pdl.value) -> (%ptr_type : !pdl.type)
+      pdl.replace %root with %install
     }
   }
+  pdl.pattern @LowerEmptyOutputFrame : benefit(2) {
+    %ptr = pdl.type : !llvm.ptr
+    %root = pdl.operation "mid.set_output_region_frame" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %empty = pdl.operation "mid.region_empty" -> (%ptr : !pdl.type)
+      pdl.replace %root with %empty
+    }
+  }
+  pdl.pattern @LowerRegionOutput : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %root = pdl.operation "mid.region_output" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %index = pdl.attribute = 0 : i32
+      %field = pdl.operation "mid.region_frame_field" {"index" = %index} -> (%ptr : !pdl.type)
+      pdl.replace %root with %field
+    }
+  }
+
+  pdl.pattern @LowerRegionInputs : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %root = pdl.operation "mid.region_inputs" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %index = pdl.attribute = 1 : i32
+      %field = pdl.operation "mid.region_frame_field" {"index" = %index} -> (%ptr : !pdl.type)
+      pdl.replace %root with %field
+    }
+  }
+
+  pdl.pattern @LowerRegionContinuation : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %root = pdl.operation "mid.region_continuation" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %index = pdl.attribute = 2 : i32
+      %field = pdl.operation "mid.region_frame_field" {"index" = %index} -> (%ptr : !pdl.type)
+      pdl.replace %root with %field
+    }
+  }
+
+  pdl.pattern @LowerRegionFrameField : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i32 = pdl.type : i32
+    %index = pdl.attribute
+    %root = pdl.operation "mid.region_frame_field" {"index" = %index} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %symbol = pdl.attribute = @output_region_frame
+      %address = pdl.operation "llvm.mlir.addressof" {"global_name" = %symbol} -> (%ptr : !pdl.type)
+      %address_result = pdl.result 0 of %address
+      %tls_tag = pdl.attribute = [#active_frame_tag]
+      %loaded = pdl.operation "llvm.load"(%address_result : !pdl.value) {"tbaa" = %tls_tag} -> (%ptr : !pdl.type)
+      %frame = pdl.result 0 of %loaded
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %position = pdl.operation "arith.constant" {"value" = %index} -> (%i32 : !pdl.type)
+      %position_result = pdl.result 0 of %position
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%frame, %position_result : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %tag = pdl.attribute = [#frame_tag]
+      %value = pdl.operation "llvm.load"(%slot : !pdl.value) {"tbaa" = %tag} -> (%ptr : !pdl.type)
+      pdl.replace %root with %value
+    }
+  }
+
+  pdl.pattern @LowerRegionInput : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i32 = pdl.type : i32
+    %index = pdl.attribute
+    %root = pdl.operation "mid.region_input" {"index" = %index} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %value = pdl.operation "arith.constant" {"value" = %index} -> (%i32 : !pdl.type)
+      %value_result = pdl.result 0 of %value
+      %call_name = pdl.attribute = @InputRegionGroup
+      %call_segments = pdl.attribute = array<i32: 1, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%value_result : !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerRegionInputCell : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %group = pdl.operand
+    %index = pdl.operand
+    %fallback = pdl.operand
+    %root = pdl.operation "mid.region_input_cell"(%group, %index, %fallback : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %call_name = pdl.attribute = @InputRegionCell
+      %call_segments = pdl.attribute = array<i32: 3, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%group, %index, %fallback : !pdl.value, !pdl.value, !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerRegionEmpty : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %root = pdl.operation "mid.region_empty" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %symbol = pdl.attribute = @empty_region_frame
+      %address = pdl.operation "llvm.mlir.addressof" {"global_name" = %symbol} -> (%ptr : !pdl.type)
+      %frame = pdl.result 0 of %address
+      %call_name = pdl.attribute = @SetOutputRegionFrame
+      %call_segments = pdl.attribute = array<i32: 1, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%frame : !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerRegionSlice : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i1 = pdl.type : i1
+    %i64 = pdl.type : i64
+    %group = pdl.operand
+    %index = pdl.operand
+    %root = pdl.operation "mid.region_slice"(%group, %index : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %bits = pdl.operation "llvm.ptrtoint"(%group : !pdl.value) -> (%i64 : !pdl.type)
+      %bits_result = pdl.result 0 of %bits
+      %uniform = pdl.operation "arith.trunci"(%bits_result : !pdl.value) -> (%i1 : !pdl.type)
+      %condition = pdl.result 0 of %uniform
+      %zero_attr = pdl.attribute = 0 : i64
+      %zero = pdl.operation "arith.constant" {"value" = %zero_attr} -> (%i64 : !pdl.type)
+      %zero_result = pdl.result 0 of %zero
+      %position = pdl.operation "arith.select"(%condition, %zero_result, %index : !pdl.value, !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %position_result = pdl.result 0 of %position
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%group, %position_result : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      pdl.replace %root with (%slot : !pdl.value)
+    }
+  }
+
+  pdl.pattern @LowerRegionView : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i1 = pdl.type : i1
+    %i64 = pdl.type : i64
+    %group = pdl.operand
+    %count = pdl.operand
+    %fallback = pdl.operand
+    %root = pdl.operation "mid.region_view"(%group, %count, %fallback : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %zero_attr = pdl.attribute = 0 : i64
+      %zero = pdl.operation "arith.constant" {"value" = %zero_attr} -> (%i64 : !pdl.type)
+      %zero_result = pdl.result 0 of %zero
+      %not_equal = pdl.attribute = 1 : i64
+      %nonempty = pdl.operation "arith.cmpi"(%count, %zero_result : !pdl.value, !pdl.value) {"predicate" = %not_equal} -> (%i1 : !pdl.type)
+      %condition = pdl.result 0 of %nonempty
+      %safe = pdl.operation "arith.select"(%condition, %group, %fallback : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      %safe_result = pdl.result 0 of %safe
+      pdl.replace %root with (%safe_result : !pdl.value)
+    }
+  }
+  pdl.pattern @FoldRegionRead : benefit(2) {
+    %ptr = pdl.type : !llvm.ptr
+    %group = pdl.operand
+    %index = pdl.operand
+    %slice = pdl.operation "mid.region_slice"(%group, %index : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    %slot = pdl.result 0 of %slice
+    %root = pdl.operation "mid.region_load"(%slot : !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %read = pdl.operation "mid.region_read"(%group, %index : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %read
+    }
+  }
+
+  pdl.pattern @LowerRegionRead : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i1 = pdl.type : i1
+    %i64 = pdl.type : i64
+    %group = pdl.operand
+    %index = pdl.operand
+    %root = pdl.operation "mid.region_read"(%group, %index : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %bits = pdl.operation "llvm.ptrtoint"(%group : !pdl.value) -> (%i64 : !pdl.type)
+      %bits_result = pdl.result 0 of %bits
+      %uniform = pdl.operation "arith.trunci"(%bits_result : !pdl.value) -> (%i1 : !pdl.type)
+      %condition = pdl.result 0 of %uniform
+      %mask_attr = pdl.attribute = -2 : i64
+      %mask = pdl.operation "arith.constant" {"value" = %mask_attr} -> (%i64 : !pdl.type)
+      %mask_result = pdl.result 0 of %mask
+      %raw = pdl.operation "arith.andi"(%bits_result, %mask_result : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %raw_result = pdl.result 0 of %raw
+      %address = pdl.operation "llvm.inttoptr"(%raw_result : !pdl.value) -> (%ptr : !pdl.type)
+      %address_result = pdl.result 0 of %address
+      %zero_attr = pdl.attribute = 0 : i64
+      %zero = pdl.operation "arith.constant" {"value" = %zero_attr} -> (%i64 : !pdl.type)
+      %zero_result = pdl.result 0 of %zero
+      %position = pdl.operation "arith.select"(%condition, %zero_result, %index : !pdl.value, !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %position_result = pdl.result 0 of %position
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot = pdl.operation "llvm.getelementptr"(%address_result, %position_result : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot_result = pdl.result 0 of %slot
+      %tag = pdl.attribute = [#frame_tag]
+      %load = pdl.operation "llvm.load"(%slot_result : !pdl.value) {"tbaa" = %tag} -> (%ptr : !pdl.type)
+      pdl.replace %root with %load
+    }
+  }
+
+  pdl.pattern @LowerRegionLoad : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %group = pdl.operand
+    %root = pdl.operation "mid.region_load"(%group : !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %zero_attr = pdl.attribute = 0 : i64
+      %zero = pdl.operation "arith.constant" {"value" = %zero_attr} -> (%i64 : !pdl.type)
+      %zero_result = pdl.result 0 of %zero
+      %read = pdl.operation "mid.region_read"(%group, %zero_result : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %read
+    }
+  }
+
+  // A scalar has no storage, but generic return code may still read its root slot.
+  pdl.pattern @LowerRegionScalar : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %cell_type = pdl.type : !llvm.struct<(ptr, ptr)>
+    %root = pdl.operation "mid.region_scalar" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %schema = pdl.attribute = !llvm.struct<(ptr, ptr)>
+      %cell_op = pdl.operation "mid.alloc" {"typ" = %schema} -> (%ptr : !pdl.type)
+      %cell = pdl.result 0 of %cell_op
+      %empty_op = pdl.operation "llvm.mlir.zero" -> (%cell_type : !pdl.type)
+      %empty = pdl.result 0 of %empty_op
+      %store = pdl.operation "llvm.store"(%empty, %cell : !pdl.value, !pdl.value)
+      %table = pdl.operation "mid.region_table"(%cell : !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %table
+    }
+  }
+
+  // A tagged one-cell table broadcasts an already-coalesced destination.
+  pdl.pattern @LowerRegionUniform : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %cell = pdl.operand
+    %root = pdl.operation "mid.region_uniform"(%cell : !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %table = pdl.operation "mid.region_table"(%cell : !pdl.value) -> (%ptr : !pdl.type)
+      %table_result = pdl.result 0 of %table
+      %bits = pdl.operation "llvm.ptrtoint"(%table_result : !pdl.value) -> (%i64 : !pdl.type)
+      %bits_result = pdl.result 0 of %bits
+      %one_attr = pdl.attribute = 1 : i64
+      %one = pdl.operation "arith.constant" {"value" = %one_attr} -> (%i64 : !pdl.type)
+      %one_result = pdl.result 0 of %one
+      %tagged = pdl.operation "arith.ori"(%bits_result, %one_result : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %tagged_result = pdl.result 0 of %tagged
+      %group = pdl.operation "llvm.inttoptr"(%tagged_result : !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %group
+    }
+  }
+
+  pdl.pattern @LowerRegionSizeEmpty : benefit(2) {
+    %i64 = pdl.type : i64
+    %base = pdl.attribute
+    %root = pdl.operation "mid.region_size" {"base" = %base} -> (%i64 : !pdl.type)
+    pdl.rewrite %root {
+      %value = pdl.operation "arith.constant" {"value" = %base} -> (%i64 : !pdl.type)
+      pdl.replace %root with %value
+    }
+  }
+
+  pdl.pattern @LowerRegionSize : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %base = pdl.attribute
+    %minimum = pdl.attribute
+    %first = pdl.operand
+    %rest = pdl.operands
+    %root = pdl.operation "mid.region_size"(%first, %rest : !pdl.value, !pdl.range<value>) {"base" = %base, "minimum" = %minimum} -> (%i64 : !pdl.type)
+    pdl.rewrite %root {
+      %slot_elem = pdl.attribute = i64
+      %slot_indices = pdl.attribute = array<i32: -1>
+      %slot_op = pdl.operation "llvm.getelementptr"(%first : !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %load = pdl.operation "llvm.load"(%slot : !pdl.value) -> (%i64 : !pdl.type)
+      %value = pdl.result 0 of %load
+      %lower = pdl.operation "arith.constant" {"value" = %minimum} -> (%i64 : !pdl.type)
+      %lower_result = pdl.result 0 of %lower
+      %bound = pdl.operation "arith.maxui"(%value, %lower_result : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %bounded = pdl.result 0 of %bound
+      %tail = pdl.operation "mid.region_size"(%rest : !pdl.range<value>) {"base" = %base, "minimum" = %minimum} -> (%i64 : !pdl.type)
+      %tail_result = pdl.result 0 of %tail
+      %sum = pdl.operation "arith.addi"(%bounded, %tail_result : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      pdl.replace %root with %sum
+    }
+  }
+
+  pdl.pattern @LowerRegionSumEmpty : benefit(2) {
+    %i64 = pdl.type : i64
+    %base = pdl.attribute
+    %root = pdl.operation "mid.region_sum" {"base" = %base} -> (%i64 : !pdl.type)
+    pdl.rewrite %root {
+      %value = pdl.operation "arith.constant" {"value" = %base} -> (%i64 : !pdl.type)
+      pdl.replace %root with %value
+    }
+  }
+
+  pdl.pattern @LowerRegionSum : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %base = pdl.attribute
+    %first = pdl.operand
+    %rest = pdl.operands
+    %root = pdl.operation "mid.region_sum"(%first, %rest : !pdl.value, !pdl.range<value>) {"base" = %base} -> (%i64 : !pdl.type)
+    pdl.rewrite %root {
+      %tail = pdl.operation "mid.region_sum"(%rest : !pdl.range<value>) {"base" = %base} -> (%i64 : !pdl.type)
+      %tail_result = pdl.result 0 of %tail
+      %sum = pdl.operation "arith.addi"(%first, %tail_result : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      pdl.replace %root with %sum
+    }
+  }
+
+  pdl.pattern @LowerRegionPresent : benefit(1) {
+    %i64 = pdl.type : i64
+    %group = pdl.operand
+    %count = pdl.operand
+    %root = pdl.operation "mid.region_present"(%group, %count : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+    pdl.rewrite %root {
+      %zero_attr = pdl.attribute = 0 : i64
+      %zero_op = pdl.operation "arith.constant" {"value" = %zero_attr} -> (%i64 : !pdl.type)
+      %zero = pdl.result 0 of %zero_op
+      %i1 = pdl.type : i1
+      %address = pdl.operation "llvm.ptrtoint"(%group : !pdl.value) -> (%i64 : !pdl.type)
+      %address_result = pdl.result 0 of %address
+      %ne = pdl.attribute = 1 : i64
+      %present = pdl.operation "arith.cmpi"(%address_result, %zero : !pdl.value, !pdl.value) {"predicate" = %ne} -> (%i1 : !pdl.type)
+      %condition = pdl.result 0 of %present
+      %value = pdl.operation "arith.select"(%condition, %count, %zero : !pdl.value, !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      pdl.replace %root with %value
+    }
+  }
+
+  pdl.pattern @LowerRegionGroup : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %count = pdl.operand
+    %root = pdl.operation "mid.region_group"(%count : !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %element = pdl.attribute = !llvm.ptr
+      %alignment = pdl.attribute = 8 : i64
+      %array = pdl.operation "llvm.alloca"(%count : !pdl.value) {"elem_type" = %element, "alignment" = %alignment} -> (%ptr : !pdl.type)
+      pdl.replace %root with %array
+    }
+  }
+
+  pdl.pattern @LowerRegionTable : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %values = pdl.operands
+    %root = pdl.operation "mid.region_table"(%values : !pdl.range<value>) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %count = pdl.apply_native_rewrite "count_elements"(%values : !pdl.range<value>) : !pdl.attribute
+      %array_type = pdl.apply_native_rewrite "array_from_size_and_type"(%count, %ptr : !pdl.attribute, !pdl.type) : !pdl.type
+      %schema = pdl.apply_native_rewrite "type_to_type_attr"(%array_type : !pdl.type) : !pdl.attribute
+      %array = pdl.operation "mid.alloc" {"typ" = %schema} -> (%ptr : !pdl.type)
+      %address = pdl.result 0 of %array
+      %store_attrs = pdl.attribute = {tbaa = [#frame_tag]}
+      pdl.apply_native_rewrite "store_operands_in_container"(%root, %schema, %address, %store_attrs : !pdl.operation, !pdl.attribute, !pdl.value, !pdl.attribute)
+      pdl.replace %root with (%address : !pdl.value)
+    }
+  }
+
+  pdl.pattern @LowerRegionStore : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %target = pdl.operand
+    %index = pdl.operand
+    %value = pdl.operand
+    %root = pdl.operation "mid.region_store"(%target, %index, %value : !pdl.value, !pdl.value, !pdl.value)
+    pdl.rewrite %root {
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%target, %index : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %tag = pdl.attribute = [#frame_tag]
+      %store = pdl.operation "llvm.store"(%value, %slot : !pdl.value, !pdl.value) {"tbaa" = %tag}
+      pdl.replace %root with %store
+    }
+  }
+
+  pdl.pattern @LowerRegionCopy : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %target = pdl.operand
+    %index = pdl.operand
+    %value = pdl.operand
+    %count = pdl.operand
+    %root = pdl.operation "mid.region_copy"(%target, %index, %value, %count : !pdl.value, !pdl.value, !pdl.value, !pdl.value)
+    pdl.rewrite %root {
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%target, %index : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %call_name = pdl.attribute = @CopyRegionCells
+      %call_segments = pdl.attribute = array<i32: 3, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %copy = pdl.operation "placeholder.call"(%slot, %value, %count : !pdl.value, !pdl.value, !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles}
+      pdl.replace %root with %copy
+    }
+  }
+
+  pdl.pattern @LowerRegionFill : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %target = pdl.operand
+    %index = pdl.operand
+    %value = pdl.operand
+    %count = pdl.operand
+    %root = pdl.operation "mid.region_fill"(%target, %index, %value, %count : !pdl.value, !pdl.value, !pdl.value, !pdl.value)
+    pdl.rewrite %root {
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%target, %index : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %call_name = pdl.attribute = @FillRegionCells
+      %call_segments = pdl.attribute = array<i32: 3, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%slot, %value, %count : !pdl.value, !pdl.value, !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles}
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerForwardContinuation : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %root = pdl.operation "mid.forward_continuation" -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %null_op = pdl.operation "llvm.mlir.zero" -> (%ptr : !pdl.type)
+      %null = pdl.result 0 of %null_op
+      %cont_op = pdl.operation "mid.region_continuation" -> (%ptr : !pdl.type)
+      %cont = pdl.result 0 of %cont_op
+      %frame = pdl.operation "mid.region_install"(%null, %null, %cont : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %frame
+    }
+  }
+
+  pdl.pattern @LowerRegionInstall : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %outputs = pdl.operand
+    %inputs = pdl.operand
+    %continuation = pdl.operand
+    %root = pdl.operation "mid.region_install"(%outputs, %inputs, %continuation : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %schema = pdl.attribute = !llvm.array<3 x ptr>
+      %header = pdl.operation "mid.alloc" {"typ" = %schema} -> (%ptr : !pdl.type)
+      %frame = pdl.result 0 of %header
+      %tag = pdl.attribute = [#frame_tag]
+      %slot0_elem = pdl.attribute = !llvm.ptr
+      %slot0_indices = pdl.attribute = array<i32: 0>
+      %slot0_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %slot0_elem, "rawConstantIndices" = %slot0_indices} -> (%ptr : !pdl.type)
+      %slot0 = pdl.result 0 of %slot0_op
+      %store0 = pdl.operation "llvm.store"(%outputs, %slot0 : !pdl.value, !pdl.value) {"tbaa" = %tag}
+      %slot1_elem = pdl.attribute = !llvm.ptr
+      %slot1_indices = pdl.attribute = array<i32: 1>
+      %slot1_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %slot1_elem, "rawConstantIndices" = %slot1_indices} -> (%ptr : !pdl.type)
+      %slot1 = pdl.result 0 of %slot1_op
+      %store1 = pdl.operation "llvm.store"(%inputs, %slot1 : !pdl.value, !pdl.value) {"tbaa" = %tag}
+      %slot2_elem = pdl.attribute = !llvm.ptr
+      %slot2_indices = pdl.attribute = array<i32: 2>
+      %slot2_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %slot2_elem, "rawConstantIndices" = %slot2_indices} -> (%ptr : !pdl.type)
+      %slot2 = pdl.result 0 of %slot2_op
+      %store2 = pdl.operation "llvm.store"(%continuation, %slot2 : !pdl.value, !pdl.value) {"tbaa" = %tag}
+      %call_name = pdl.attribute = @SetOutputRegionFrame
+      %call_segments = pdl.attribute = array<i32: 1, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%frame : !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerRegionResume : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %saved = pdl.operand
+    %cont = pdl.operand
+    %root = pdl.operation "mid.region_resume"(%saved, %cont : !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %outputs_op = pdl.operation "llvm.load"(%saved : !pdl.value) -> (%ptr : !pdl.type)
+      %outputs = pdl.result 0 of %outputs_op
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: 1>
+      %slot_op = pdl.operation "llvm.getelementptr"(%saved : !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %inputs_op = pdl.operation "llvm.load"(%slot : !pdl.value) -> (%ptr : !pdl.type)
+      %inputs = pdl.result 0 of %inputs_op
+      %frame = pdl.operation "mid.region_install"(%outputs, %inputs, %cont : !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %frame
+    }
+  }
+
+  pdl.pattern @LowerRegionCapture : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %owner = pdl.operand
+    %size = pdl.operand
+    %count = pdl.attribute
+    %root = pdl.operation "mid.region_capture"(%owner, %size : !pdl.value, !pdl.value) {"count" = %count} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %i32 = pdl.type : i32
+      %count32 = pdl.operation "arith.constant" {"value" = %count} -> (%i32 : !pdl.type)
+      %count32_result = pdl.result 0 of %count32
+      %count64 = pdl.operation "arith.extui"(%count32_result : !pdl.value) -> (%i64 : !pdl.type)
+      %length = pdl.result 0 of %count64
+      %eight_attr = pdl.attribute = 8 : i64
+      %eight_op = pdl.operation "arith.constant" {"value" = %eight_attr} -> (%i64 : !pdl.type)
+      %eight = pdl.result 0 of %eight_op
+      %table_bytes_op = pdl.operation "arith.muli"(%length, %eight : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %table_bytes = pdl.result 0 of %table_bytes_op
+      %header_attr = pdl.attribute = 24 : i64
+      %header_op = pdl.operation "arith.constant" {"value" = %header_attr} -> (%i64 : !pdl.type)
+      %header = pdl.result 0 of %header_op
+      %prefix_op = pdl.operation "arith.addi"(%table_bytes, %header : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %prefix = pdl.result 0 of %prefix_op
+      %cells_bytes_op = pdl.operation "arith.muli"(%size, %header : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %cells_bytes = pdl.result 0 of %cells_bytes_op
+      %bytes_op = pdl.operation "arith.addi"(%prefix, %cells_bytes : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %bytes = pdl.result 0 of %bytes_op
+      %call_name = pdl.attribute = @Allocate
+      %call_segments = pdl.attribute = array<i32: 2, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%owner, %bytes : !pdl.value, !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      %frame = pdl.result 0 of %call
+      %table_elem = pdl.attribute = i8
+      %table_indices = pdl.attribute = array<i32: 24>
+      %table_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %table_elem, "rawConstantIndices" = %table_indices} -> (%ptr : !pdl.type)
+      %table = pdl.result 0 of %table_op
+      %null_op = pdl.operation "llvm.mlir.zero" -> (%ptr : !pdl.type)
+      %null = pdl.result 0 of %null_op
+      %field0_elem = pdl.attribute = !llvm.ptr
+      %field0_indices = pdl.attribute = array<i32: 0>
+      %field0_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %field0_elem, "rawConstantIndices" = %field0_indices} -> (%ptr : !pdl.type)
+      %field0 = pdl.result 0 of %field0_op
+      %store0 = pdl.operation "llvm.store"(%null, %field0 : !pdl.value, !pdl.value)
+      %field1_elem = pdl.attribute = !llvm.ptr
+      %field1_indices = pdl.attribute = array<i32: 1>
+      %field1_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %field1_elem, "rawConstantIndices" = %field1_indices} -> (%ptr : !pdl.type)
+      %field1 = pdl.result 0 of %field1_op
+      %store1 = pdl.operation "llvm.store"(%table, %field1 : !pdl.value, !pdl.value)
+      %field2_elem = pdl.attribute = !llvm.ptr
+      %field2_indices = pdl.attribute = array<i32: 2>
+      %field2_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %field2_elem, "rawConstantIndices" = %field2_indices} -> (%ptr : !pdl.type)
+      %field2 = pdl.result 0 of %field2_op
+      %store2 = pdl.operation "llvm.store"(%null, %field2 : !pdl.value, !pdl.value)
+      pdl.replace %root with (%frame : !pdl.value)
+    }
+  }
+
+  pdl.pattern @LowerRegionCaptureGroup : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %frame = pdl.operand
+    %source = pdl.operand
+    %count = pdl.operand
+    %offset = pdl.operand
+    %inputs = pdl.attribute
+    %root = pdl.operation "mid.region_capture_group"(%frame, %source, %count, %offset : !pdl.value, !pdl.value, !pdl.value, !pdl.value) {"inputs" = %inputs} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %i32 = pdl.type : i32
+      %count32 = pdl.operation "arith.constant" {"value" = %inputs} -> (%i32 : !pdl.type)
+      %count32_result = pdl.result 0 of %count32
+      %count64 = pdl.operation "arith.extui"(%count32_result : !pdl.value) -> (%i64 : !pdl.type)
+      %length = pdl.result 0 of %count64
+      %eight_attr = pdl.attribute = 8 : i64
+      %eight_op = pdl.operation "arith.constant" {"value" = %eight_attr} -> (%i64 : !pdl.type)
+      %eight = pdl.result 0 of %eight_op
+      %table_bytes_op = pdl.operation "arith.muli"(%length, %eight : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %table_bytes = pdl.result 0 of %table_bytes_op
+      %header_attr = pdl.attribute = 24 : i64
+      %header_op = pdl.operation "arith.constant" {"value" = %header_attr} -> (%i64 : !pdl.type)
+      %header = pdl.result 0 of %header_op
+      %prefix_op = pdl.operation "arith.addi"(%table_bytes, %header : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %prefix = pdl.result 0 of %prefix_op
+      %cells_offset_op = pdl.operation "arith.muli"(%offset, %header : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %cells_offset = pdl.result 0 of %cells_offset_op
+      %position_op = pdl.operation "arith.addi"(%prefix, %cells_offset : !pdl.value, !pdl.value) -> (%i64 : !pdl.type)
+      %position = pdl.result 0 of %position_op
+      %target_elem = pdl.attribute = i8
+      %target_indices = pdl.attribute = array<i32: -2147483648>
+      %target_op = pdl.operation "llvm.getelementptr"(%frame, %position : !pdl.value, !pdl.value) {"elem_type" = %target_elem, "rawConstantIndices" = %target_indices} -> (%ptr : !pdl.type)
+      %target = pdl.result 0 of %target_op
+      %call_name = pdl.attribute = @FreezeRegionGroup
+      %call_segments = pdl.attribute = array<i32: 3, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%target, %source, %count : !pdl.value, !pdl.value, !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerRegionCaptureStore : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i32 = pdl.type : i32
+    %frame = pdl.operand
+    %group = pdl.operand
+    %index = pdl.attribute
+    %root = pdl.operation "mid.region_capture_store"(%frame, %group : !pdl.value, !pdl.value) {"index" = %index}
+    pdl.rewrite %root {
+      %table_elem = pdl.attribute = i8
+      %table_indices = pdl.attribute = array<i32: 24>
+      %table_op = pdl.operation "llvm.getelementptr"(%frame : !pdl.value) {"elem_type" = %table_elem, "rawConstantIndices" = %table_indices} -> (%ptr : !pdl.type)
+      %table = pdl.result 0 of %table_op
+      %position_op = pdl.operation "arith.constant" {"value" = %index} -> (%i32 : !pdl.type)
+      %position = pdl.result 0 of %position_op
+      %slot_elem = pdl.attribute = !llvm.ptr
+      %slot_indices = pdl.attribute = array<i32: -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%table, %position : !pdl.value, !pdl.value) {"elem_type" = %slot_elem, "rawConstantIndices" = %slot_indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %store = pdl.operation "llvm.store"(%group, %slot : !pdl.value, !pdl.value)
+      pdl.replace %root with %store
+    }
+  }
+
+  pdl.pattern @LowerRegionAdapter : benefit(1) {
+    %name = pdl.attribute
+    %type = pdl.attribute
+    %root = pdl.operation "mid.region_adapter" {"sym_name" = %name, "function_type" = %type}
+    pdl.rewrite %root {
+      %inline = pdl.attribute = ["alwaysinline"]
+      %function = pdl.operation "func.func" {"sym_name" = %name, "function_type" = %type, "passthrough" = %inline}
+      %with_region = pdl.apply_native_rewrite "add_region"(%function : !pdl.operation) : !pdl.operation
+      pdl.apply_native_rewrite "transfer_region"(%root, %with_region : !pdl.operation, !pdl.operation)
+      pdl.erase %function
+      pdl.replace %root with %with_region
+    }
+  }
+
+  pdl.pattern @LowerTypeMatch : benefit(1) {
+    %source = pdl.operand
+    %target = pdl.operand
+    %exact = pdl.operand
+    %result_type = pdl.type
+    %root = pdl.operation "mid.type_match"(%source, %target, %exact : !pdl.value, !pdl.value, !pdl.value) -> (%result_type : !pdl.type)
+    pdl.rewrite %root {
+      %callee = pdl.attribute = @type_match
+      %segments = pdl.attribute = array<i32: 3, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "llvm.call"(%source, %target, %exact : !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%result_type : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerTypeValueMatch : benefit(1) {
+    %source = pdl.operand
+    %target = pdl.operand
+    %result_type = pdl.type
+    %root = pdl.operation "mid.type_value_match"(%source, %target : !pdl.value, !pdl.value) -> (%result_type : !pdl.type)
+    pdl.rewrite %root {
+      %callee = pdl.attribute = @type_value
+      %segments = pdl.attribute = array<i32: 2, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "llvm.call"(%source, %target : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%result_type : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerTypeRank : benefit(1) {
+    %vptr = pdl.operand
+    %source = pdl.operand
+    %declared = pdl.operand
+    %target = pdl.operand
+    %result_type = pdl.type
+    %root = pdl.operation "mid.type_rank"(%vptr, %source, %declared, %target : !pdl.value, !pdl.value, !pdl.value, !pdl.value) -> (%result_type : !pdl.type)
+    pdl.rewrite %root {
+      %callee = pdl.attribute = @type_rank
+      %segments = pdl.attribute = array<i32: 4, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "llvm.call"(%vptr, %source, %declared, %target : !pdl.value, !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%result_type : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerCoroBind : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %i32 = pdl.type : i32
+    %owner = pdl.operand
+    %start = pdl.operand
+    %function = pdl.operand
+    %values = pdl.operands
+    %entry = pdl.attribute
+    %schema = pdl.attribute
+    %function_type = pdl.attribute
+    %call_name = pdl.attribute
+    %root = pdl.operation "mid.coro_bind"(%owner, %start, %function, %values : !pdl.value, !pdl.value, !pdl.value, !pdl.range<value>) {"entry" = %entry, "schema" = %schema, "factory" = %call_name, "function_type" = %function_type} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %target = pdl.operation "mid.function_entry"(%function : !pdl.value) {"typ" = %function_type} -> (%ptr : !pdl.type)
+      %target_result = pdl.result 0 of %target
+      %address_op = pdl.operation "mid.addr_of" {"global_name" = %entry} -> (%ptr : !pdl.type)
+      %entry_address = pdl.result 0 of %address_op
+      %size_op = pdl.operation "mid.type_size" {"typ" = %schema} -> (%i64 : !pdl.type)
+      %bytes = pdl.result 0 of %size_op
+      %call_segments = pdl.attribute = array<i32: 4, 0>
+      %call_bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%owner, %entry_address, %start, %bytes : !pdl.value, !pdl.value, !pdl.value, !pdl.value) {"callee" = %call_name, "operandSegmentSizes" = %call_segments, "op_bundle_sizes" = %call_bundles} -> (%ptr : !pdl.type)
+      %state = pdl.result 0 of %call
+      %storage_name = pdl.attribute = @EffectArgs
+      %storage_segments = pdl.attribute = array<i32: 1, 0>
+      %storage_bundles = pdl.attribute = array<i32>
+      %storage = pdl.operation "placeholder.call"(%state : !pdl.value) {"callee" = %storage_name, "operandSegmentSizes" = %storage_segments, "op_bundle_sizes" = %storage_bundles} -> (%ptr : !pdl.type)
+      %destination = pdl.result 0 of %storage
+      %zero_attr = pdl.attribute = 0 : i32
+      %zero_op = pdl.operation "arith.constant" {"value" = %zero_attr} -> (%i32 : !pdl.type)
+      %zero = pdl.result 0 of %zero_op
+      %store = pdl.operation "mid.store_fields"(%destination, %zero, %target_result, %values : !pdl.value, !pdl.value, !pdl.value, !pdl.range<value>) {"schema" = %schema}
+      pdl.replace %root with (%state : !pdl.value)
+    }
+  }
+
+  pdl.pattern @LowerFunctionEntry : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %function = pdl.operand
+    %schema = pdl.attribute
+    %root = pdl.operation "mid.function_entry"(%function : !pdl.value) {"typ" = %schema} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %type = pdl.apply_native_rewrite "type_attr_to_type"(%schema : !pdl.attribute) : !pdl.type
+      %unwrap = pdl.operation "mid.unwrap"(%function : !pdl.value) -> (%type : !pdl.type)
+      %value = pdl.result 0 of %unwrap
+      %position = pdl.attribute = array<i64: 0>
+      %entry = pdl.operation "llvm.extractvalue"(%value : !pdl.value) {"position" = %position} -> (%ptr : !pdl.type)
+      pdl.replace %root with %entry
+    }
+  }
+  pdl.pattern @LowerCoroNew : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %owner = pdl.operand
+    %function = pdl.operand
+    %start = pdl.operand
+    %schema = pdl.attribute
+    %callee = pdl.attribute
+    %root = pdl.operation "mid.coro_new"(%owner, %function, %start : !pdl.value, !pdl.value, !pdl.value) {"factory" = %callee, "function_type" = %schema} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %entry = pdl.operation "mid.function_entry"(%function : !pdl.value) {"typ" = %schema} -> (%ptr : !pdl.type)
+      %entry_result = pdl.result 0 of %entry
+      %segments = pdl.attribute = array<i32: 3, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%owner, %entry_result, %start : !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%ptr : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+  pdl.pattern @LowerCoroBindHandler : benefit(1) {
+    %i32 = pdl.type : i32
+    %state = pdl.operand
+    %binding = pdl.operand
+    %index = pdl.attribute
+    %root = pdl.operation "mid.coro_bind_handler"(%state, %binding : !pdl.value, !pdl.value) {"index" = %index}
+    pdl.rewrite %root {
+      %slot = pdl.operation "arith.constant" {"value" = %index} -> (%i32 : !pdl.type)
+      %slot_result = pdl.result 0 of %slot
+      %callee = pdl.attribute = @EffectBind
+      %segments = pdl.attribute = array<i32: 3, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%state, %slot_result, %binding : !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles}
+      pdl.replace %root with %call
+    }
+  }
+  pdl.pattern @LowerStoreFieldsEmpty : benefit(2) {
+    %target = pdl.operand
+    %index = pdl.operand
+    %root = pdl.operation "mid.store_fields"(%target, %index : !pdl.value, !pdl.value)
+    pdl.rewrite %root {
+      pdl.erase %root
+    }
+  }
+
+  pdl.pattern @LowerStoreFields : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %i32 = pdl.type : i32
+    %target = pdl.operand
+    %index = pdl.operand
+    %value = pdl.operand
+    %rest = pdl.operands
+    %schema = pdl.attribute
+    %root = pdl.operation "mid.store_fields"(%target, %index, %value, %rest : !pdl.value, !pdl.value, !pdl.value, !pdl.range<value>) {"schema" = %schema}
+    pdl.rewrite %root {
+      %indices = pdl.attribute = array<i32: 0, -2147483648>
+      %slot_op = pdl.operation "llvm.getelementptr"(%target, %index : !pdl.value, !pdl.value) {"elem_type" = %schema, "rawConstantIndices" = %indices} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %slot_op
+      %one_attr = pdl.attribute = 1 : i32
+      %one_op = pdl.operation "arith.constant" {"value" = %one_attr} -> (%i32 : !pdl.type)
+      %one = pdl.result 0 of %one_op
+      %next_op = pdl.operation "arith.addi"(%index, %one : !pdl.value, !pdl.value) -> (%i32 : !pdl.type)
+      %next = pdl.result 0 of %next_op
+      %alignment = pdl.attribute = 1 : i64
+      %store = pdl.operation "llvm.store"(%value, %slot : !pdl.value, !pdl.value) {"alignment" = %alignment}
+      %tail = pdl.operation "mid.store_fields"(%target, %next, %rest : !pdl.value, !pdl.value, !pdl.range<value>) {"schema" = %schema}
+      pdl.replace %root with %tail
+    }
+  }
+
   pdl.pattern @LowerRestoreOutputRegionFrame : benefit(1) {
     %previous = pdl.operand
     %root = pdl.operation "mid.restore_output_region_frame"(%previous : !pdl.value)
@@ -1131,10 +2382,16 @@ module @patterns {
     %ptr_type = pdl.type : !llvm.ptr
     %root = pdl.operation "mid.materialize_region"(%cell : !pdl.value) -> (%ptr_type : !pdl.type)
     pdl.rewrite %root {
+      %ptr_attr = pdl.attribute = !llvm.ptr
+      %indices = pdl.attribute = array<i32: 1>
+      %slot = pdl.operation "llvm.getelementptr"(%cell : !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %indices} -> (%ptr_type : !pdl.type)
+      %slot_result = pdl.result 0 of %slot
+      %boundary = pdl.operation "llvm.load"(%slot_result : !pdl.value) -> (%ptr_type : !pdl.type)
+      %boundary_result = pdl.result 0 of %boundary
       %callee = pdl.attribute = @MaterializeRegion
-      %opsegsize = pdl.attribute = array<i32: 1, 0>
+      %opsegsize = pdl.attribute = array<i32: 2, 0>
       %opbundlesize = pdl.attribute = array<i32>
-      %call = pdl.operation "placeholder.call"(%cell : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
+      %call = pdl.operation "placeholder.call"(%cell, %boundary_result : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
       %call_result = pdl.result 0 of %call
       pdl.replace %root with (%call_result : !pdl.value)
     }
@@ -1152,21 +2409,18 @@ module @patterns {
     %tupl_type_attr = pdl.attribute
     %int_type_attr = pdl.attribute
     %ptr_type = pdl.type : !llvm.ptr
-    %i1_type = pdl.type : i1
-    %i32_type = pdl.type : i32
-    %i32_type_attr = pdl.attribute = i32
     %root = pdl.operation "mid.cttz"(%tuple : !pdl.value) {"tupl_type" = %tupl_type_attr, "int_type" = %int_type_attr} -> (%ptr_type : !pdl.type)
     pdl.rewrite %root {
       %tupl_type = pdl.apply_native_rewrite "type_attr_to_type"(%tupl_type_attr : !pdl.attribute) : !pdl.type
       %int_type = pdl.apply_native_rewrite "type_attr_to_type"(%int_type_attr : !pdl.attribute) : !pdl.type
       %false = pdl.attribute = false
-      %alloca = pdl.operation "mid.alloc" {"typ" = %i32_type_attr} -> (%ptr_type : !pdl.type)
+      %alloca = pdl.operation "mid.alloc" {"typ" = %int_type_attr} -> (%ptr_type : !pdl.type)
       %alloca_result = pdl.result 0 of %alloca
       %load = pdl.operation "llvm.load"(%tuple : !pdl.value) -> (%tupl_type : !pdl.type)
       %load_result = pdl.result 0 of %load
       %cast = pdl.operation "llvm.bitcast"(%load_result : !pdl.value) -> (%int_type : !pdl.type)
       %cast_result = pdl.result 0 of %cast
-      %cttz = pdl.operation "llvm.intr.cttz"(%cast_result : !pdl.value) {"is_zero_poison" = %false} -> (%i32_type : !pdl.type)
+      %cttz = pdl.operation "llvm.intr.cttz"(%cast_result : !pdl.value) {"is_zero_poison" = %false} -> (%int_type : !pdl.type)
       %cttz_rsult = pdl.result 0 of %cttz
       %store = pdl.operation "llvm.store"(%cttz_rsult, %alloca_result : !pdl.value, !pdl.value)
       pdl.replace %root with (%alloca_result : !pdl.value)
@@ -1478,6 +2732,19 @@ module @patterns {
       pdl.replace %root with (%result : !pdl.value)
     }
   }
+  pdl.pattern @LowerUnwrapFieldPointer : benefit(2) {
+    %ptr_type = pdl.type : !llvm.ptr
+    %operand = pdl.operand : %ptr_type
+    %tbaa = pdl.attribute = [#field_tag]
+    %root = pdl.operation "mid.unwrap"(%operand : !pdl.value) {"tbaa" = %tbaa} -> (%ptr_type : !pdl.type)
+    pdl.rewrite %root {
+      %callee = pdl.attribute = @field_load
+      %segments = pdl.attribute = array<i32: 1, 0>
+      %bundles = pdl.attribute = array<i32>
+      %load = pdl.operation "placeholder.call"(%operand : !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles, "tbaa" = %tbaa} -> (%ptr_type : !pdl.type)
+      pdl.replace %root with %load
+    }
+  }
   pdl.pattern @LowerUnwrapSimple : benefit(1) {
     %result_type = pdl.type
     %ptr_type = pdl.type : !llvm.ptr
@@ -1485,6 +2752,7 @@ module @patterns {
     %root = pdl.operation "mid.unwrap"(%operand : !pdl.value) -> (%result_type : !pdl.type)
     pdl.rewrite %root {
       %load = pdl.operation "llvm.load"(%operand : !pdl.value) -> (%result_type : !pdl.type)
+      pdl.apply_native_rewrite "copy_memory_attrs"(%root, %load : !pdl.operation, !pdl.operation)
       %result = pdl.result 0 of %load
       pdl.replace %root with (%result : !pdl.value)
     }
@@ -1627,6 +2895,8 @@ module @patterns {
       %load = pdl.operation "llvm.load"(%source : !pdl.value) {"type" = %type_attr} -> (%type : !pdl.type)
       %load_result = pdl.result 0 of %load
       %store = pdl.operation "llvm.store"(%load_result, %dest : !pdl.value, !pdl.value)
+      pdl.apply_native_rewrite "copy_memory_attrs"(%root, %load : !pdl.operation, !pdl.operation)
+      pdl.apply_native_rewrite "copy_memory_attrs"(%root, %store : !pdl.operation, !pdl.operation)
       pdl.replace %root with %store
     }
   }
@@ -1652,6 +2922,8 @@ module @patterns {
       %load = pdl.operation "llvm.load"(%value : !pdl.value) {"alignment" = %one} -> (%vector : !pdl.type)
       %load_result = pdl.result 0 of %load
       %store = pdl.operation "llvm.store"(%load_result, %target : !pdl.value, !pdl.value) {"alignment" = %one}
+      pdl.apply_native_rewrite "copy_memory_attrs"(%root, %load : !pdl.operation, !pdl.operation)
+      pdl.apply_native_rewrite "copy_memory_attrs"(%root, %store : !pdl.operation, !pdl.operation)
       pdl.replace %root with %store
     }
   }
@@ -1662,6 +2934,7 @@ module @patterns {
     %root = pdl.operation "mid.assign"(%target, %value : !pdl.value, !pdl.value) {"typ" = %type_attr}
     pdl.rewrite %root {
       %memcpy = pdl.operation "mid.memcpy"(%value, %target : !pdl.value, !pdl.value) {"type" = %type_attr}
+      pdl.apply_native_rewrite "copy_memory_attrs"(%root, %memcpy : !pdl.operation, !pdl.operation)
       pdl.replace %root with %memcpy
     }
   }
@@ -1709,24 +2982,53 @@ module @patterns {
       pdl.replace %root with %call
     }
   }
-  pdl.pattern @LowerSetOffset : benefit (1) {
+  pdl.pattern @ViewOffset : benefit (1) {
     %to_typ = pdl.attribute
     %ptr_type = pdl.type : !llvm.ptr
-    %i64_type = pdl.type : i64
     %i32_type = pdl.type : i32
-
-    %fat_ptr = pdl.operand
-    %root = pdl.operation "mid.set_offset"(%fat_ptr : !pdl.value) {"to_typ" = %to_typ}
+    %vptr_result = pdl.operand
+    %root = pdl.operation "layout.offset"(%vptr_result : !pdl.value) {"owner" = %to_typ} -> (%i32_type : !pdl.type)
     pdl.rewrite %root {
       %symbol = pdl.apply_native_rewrite "string_to_symbol"(%to_typ: !pdl.attribute) : !pdl.attribute
       %addr_of = pdl.operation "mid.addr_of" {"global_name" = %symbol} -> (%ptr_type : !pdl.type)
       %addr_of_result = pdl.result 0 of %addr_of
-      %vptr = pdl.operation "llvm.load"(%fat_ptr : !pdl.value) -> (%ptr_type : !pdl.type)
-      %vptr_result = pdl.result 0 of %vptr
       %callee = pdl.attribute = @get_offset
       %opsegsize = pdl.attribute = array<i32: 2, 0>
       %opbundlesize = pdl.attribute = array<i32>
       %call = pdl.operation "placeholder.call"(%vptr_result, %addr_of_result : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%i32_type : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+  pdl.pattern @FieldEntry : benefit(1) {
+    %owner = pdl.attribute
+    %slot = pdl.attribute
+    %ptr = pdl.type : !llvm.ptr
+    %vt = pdl.operand
+    %op = pdl.operation "layout.field_entry"(%vt : !pdl.value) {"owner" = %owner, "offset" = %slot} -> (%ptr : !pdl.type)
+    pdl.rewrite %op {
+      %i64 = pdl.type : i64
+      %symbol = pdl.apply_native_rewrite "string_to_symbol"(%owner : !pdl.attribute) : !pdl.attribute
+      %global = pdl.operation "mid.addr_of" {"global_name" = %symbol} -> (%ptr : !pdl.type)
+      %target = pdl.result 0 of %global
+      %constant = pdl.operation "llvm.mlir.constant" {"value" = %slot} -> (%i64 : !pdl.type)
+      %index = pdl.result 0 of %constant
+      %callee = pdl.attribute = @field_entry
+      %segments = pdl.attribute = array<i32: 3, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%vt, %target, %index : !pdl.value, !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%ptr : !pdl.type)
+      pdl.replace %op with %call
+    }
+  }
+  pdl.pattern @LowerSetOffset : benefit (1) {
+    %to_typ = pdl.attribute
+    %ptr_type = pdl.type : !llvm.ptr
+    %i32_type = pdl.type : i32
+    %fat_ptr = pdl.operand
+    %root = pdl.operation "mid.set_offset"(%fat_ptr : !pdl.value) {"to_typ" = %to_typ}
+    pdl.rewrite %root {
+      %vptr = pdl.operation "llvm.load"(%fat_ptr : !pdl.value) -> (%ptr_type : !pdl.type)
+      %vptr_result = pdl.result 0 of %vptr
+      %call = pdl.operation "layout.offset"(%vptr_result : !pdl.value) {"owner" = %to_typ} -> (%i32_type : !pdl.type)
       %offset = pdl.result 0 of %call
       %indices = pdl.attribute = array<i32: 0, 3>
       %fat_base_attr = pdl.attribute = !llvm.struct<(ptr, ptr, i64, i32, i32)>
@@ -1832,7 +3134,7 @@ module @patterns {
     %root = pdl.operation "mid.reunionize"(%operand : !pdl.value) {"from_typ" = %from_typ_attr, "to_typ" = %to_typ_attr, "from_typ_name" = %from_typ_name, "to_typ_name" = %to_typ_name} -> (%ptr_type : !pdl.type)
     pdl.rewrite %root {
       %smaller = pdl.apply_native_rewrite "smaller_type"(%from_typ_attr, %to_typ_attr : !pdl.attribute, !pdl.attribute) : !pdl.attribute
-      %alloca = pdl.operation "mid.alloc" {"typ" = %smaller} -> (%ptr_type : !pdl.type)
+      %alloca = pdl.operation "mid.alloc" {"typ" = %to_typ_attr} -> (%ptr_type : !pdl.type)
       %alloca_result = pdl.result 0 of %alloca
       %memcpy = pdl.operation "mid.memcpy"(%operand, %alloca_result : !pdl.value, !pdl.value) {"type" = %smaller}
       pdl.replace %root with (%alloca_result : !pdl.value)
@@ -1854,12 +3156,23 @@ module @patterns {
       %alloca_result = pdl.result 0 of %alloca
       %malloc_size = pdl.operation "arith.muli"(%load_result, %type_size : !pdl.value, !pdl.value) -> (%i64_type : !pdl.type)
       %malloc_size_result = pdl.result 0 of %malloc_size
+      %eight_attr = pdl.attribute = 8 : i64
+      %eight_op = pdl.operation "arith.constant" {"value" = %eight_attr} -> (%i64_type : !pdl.type)
+      %eight = pdl.result 0 of %eight_op
+      %total_op = pdl.operation "arith.addi"(%malloc_size_result, %eight : !pdl.value, !pdl.value) -> (%i64_type : !pdl.type)
+      %total = pdl.result 0 of %total_op
       %callee = pdl.attribute = @Allocate
       %opsegsize = pdl.attribute = array<i32: 2, 0>
       %opbundlesize = pdl.attribute = array<i32>
-      %call = pdl.operation "placeholder.call"(%region_arg, %malloc_size_result : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
+      %call = pdl.operation "placeholder.call"(%region_arg, %total : !pdl.value, !pdl.value) {"callee" = %callee, "operandSegmentSizes" = %opsegsize, "op_bundle_sizes" = %opbundlesize} -> (%ptr_type : !pdl.type)
       %call_result = pdl.result 0 of %call
-      %store = pdl.operation "llvm.store"(%call_result, %alloca_result : !pdl.value, !pdl.value)
+      %header_tag = pdl.attribute = [#buffer_header_tag]
+      %header = pdl.operation "llvm.store"(%region_arg, %call_result : !pdl.value, !pdl.value) {"tbaa" = %header_tag}
+      %byte_type = pdl.attribute = i8
+      %offset = pdl.attribute = array<i32: 8>
+      %payload_op = pdl.operation "llvm.getelementptr"(%call_result : !pdl.value) {"elem_type" = %byte_type, "rawConstantIndices" = %offset} -> (%ptr_type : !pdl.type)
+      %payload = pdl.result 0 of %payload_op
+      %store = pdl.operation "llvm.store"(%payload, %alloca_result : !pdl.value, !pdl.value)
       pdl.replace %root with (%alloca_result : !pdl.value)
     }
   }
@@ -1875,9 +3188,34 @@ module @patterns {
     pdl.rewrite %root {
       %alloca = pdl.operation "mid.alloc" {"typ" = %to_typ_attr} -> (%ptr_type : !pdl.type)
       %alloca_result = pdl.result 0 of %alloca
-      %memcpy = pdl.operation "mid.memcpy"(%operand, %alloca_result : !pdl.value, !pdl.value) {"type" = %from_typ_attr}
+      %smaller = pdl.apply_native_rewrite "smaller_type"(%from_typ_attr, %to_typ_attr : !pdl.attribute, !pdl.attribute) : !pdl.attribute
+      %memcpy = pdl.operation "mid.memcpy"(%operand, %alloca_result : !pdl.value, !pdl.value) {"type" = %smaller}
       %set_offset = pdl.operation "mid.set_offset"(%alloca_result : !pdl.value) {"to_typ" = %to_typ_name}
       pdl.replace %root with (%alloca_result : !pdl.value)
+    }
+  }
+  // The native tuple type includes padding and can be a vector. Its allocated
+  // size is a constant for LLVM, even in a separately compiled caller.
+  pdl.pattern @UnboxTuple : benefit(4) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %box = pdl.operand : %ptr
+    %tuple = pdl.attribute = "tuple_typ"
+    %typ = pdl.attribute
+    %root = pdl.operation "mid.unbox"(%box : !pdl.value) {"to_typ_name" = %tuple, "to_typ" = %typ} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %measure = pdl.operation "mid.type_size" {"typ" = %typ} -> (%i64 : !pdl.type)
+      %bytes = pdl.result 0 of %measure
+      %fn = pdl.attribute = @TupleData
+      %args = pdl.attribute = array<i32: 2, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%box, %bytes : !pdl.value, !pdl.value) {"callee" = %fn, "operandSegmentSizes" = %args, "op_bundle_sizes" = %bundles} -> (%ptr : !pdl.type)
+      %data = pdl.result 0 of %call
+      %alloc = pdl.operation "mid.alloc" {"typ" = %typ} -> (%ptr : !pdl.type)
+      %result = pdl.result 0 of %alloc
+      %volatile = pdl.attribute = false
+      %copy = pdl.operation "llvm.intr.memcpy"(%result, %data, %bytes : !pdl.value, !pdl.value, !pdl.value) {"isVolatile" = %volatile}
+      pdl.replace %root with (%result : !pdl.value)
     }
   }
   pdl.pattern @LowerUnbox : benefit(2) {
@@ -1926,7 +3264,6 @@ module @patterns {
     %root = pdl.operation "mid.prelude"
     pdl.rewrite %root {
       %printf_decl = pdl.operation "mid.printf_decl"
-      %snprintf_decl = pdl.operation "mid.snprintf_decl"
       %i32_string_name = pdl.attribute = "i32_string"
       %i64_string_name = pdl.attribute = "i64_string"
       %float_string_name = pdl.attribute = "float_string"
@@ -1958,11 +3295,127 @@ module @patterns {
       %ary_type_attr = pdl.apply_native_rewrite "type_to_type_attr"(%ary_type : !pdl.type) : !pdl.attribute
       %ary = pdl.operation "mid.alloc" {"typ" = %ary_type_attr} -> (%ptr_type : !pdl.type)
       %ary_result = pdl.result 0 of %ary
-      pdl.apply_native_rewrite "store_operands_in_container"(%root, %ary_type_attr, %ary_result : !pdl.operation, !pdl.attribute, !pdl.value)
+      %store_attrs = pdl.attribute = {}
+      pdl.apply_native_rewrite "store_operands_in_container"(%root, %ary_type_attr, %ary_result, %store_attrs : !pdl.operation, !pdl.attribute, !pdl.value, !pdl.attribute)
       // %invariant = pdl.operation "mid.invariant"(%ary_result : !pdl.value) {"num_bytes" = %num_bytes} -> (%ptr_type : !pdl.type)
       pdl.replace %root with (%ary_result : !pdl.value)
     }
   }
+
+  pdl.pattern @LowerSelfCall : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %ptr_attr = pdl.attribute = !llvm.ptr
+    %i32 = pdl.type : i32
+    %argument_type = pdl.type
+    %result_type = pdl.type
+    %vptr = pdl.operand : %ptr
+    %argument = pdl.operand : %argument_type
+    %bound = pdl.attribute
+    %offset = pdl.attribute
+    %root = pdl.operation "mid.self_call"(%vptr, %argument : !pdl.value, !pdl.value) {"bound" = %bound, "offset" = %offset} -> (%result_type : !pdl.type)
+    pdl.rewrite %root {
+      %symbol = pdl.apply_native_rewrite "string_to_symbol"(%bound : !pdl.attribute) : !pdl.attribute
+      %address = pdl.operation "mid.addr_of" {"global_name" = %symbol} -> (%ptr : !pdl.type)
+      %base = pdl.result 0 of %address
+      %get_offset = pdl.attribute = @get_offset
+      %segments = pdl.attribute = array<i32: 2, 0>
+      %bundles = pdl.attribute = array<i32>
+      %adjustment = pdl.operation "placeholder.call"(%vptr, %base : !pdl.value, !pdl.value) {"callee" = %get_offset, "operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%i32 : !pdl.type)
+      %start = pdl.result 0 of %adjustment
+      %constant = pdl.operation "llvm.mlir.constant" {"value" = %offset} -> (%i32 : !pdl.type)
+      %index = pdl.result 0 of %constant
+      %sum = pdl.operation "llvm.add"(%start, %index : !pdl.value, !pdl.value) -> (%i32 : !pdl.type)
+      %position = pdl.result 0 of %sum
+      %dynamic = pdl.attribute = array<i32: -2147483648>
+      %slot = pdl.operation "llvm.getelementptr"(%vptr, %position : !pdl.value, !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %dynamic} -> (%ptr : !pdl.type)
+      %slot_value = pdl.result 0 of %slot
+      %load = pdl.operation "llvm.load"(%slot_value : !pdl.value) -> (%ptr : !pdl.type)
+      %function = pdl.result 0 of %load
+      %call = pdl.operation "llvm.call"(%function, %argument : !pdl.value, !pdl.value) {"operandSegmentSizes" = %segments, "op_bundle_sizes" = %bundles} -> (%result_type : !pdl.type)
+      pdl.replace %root with %call
+    }
+  }
+
+  pdl.pattern @LowerClassParameters : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %ptr_attr = pdl.attribute = !llvm.ptr
+    %descriptor = pdl.operand
+    %one = pdl.attribute = array<i32: 1>
+    %root = pdl.operation "mid.class_parameters"(%descriptor : !pdl.value) -> (%ptr, %ptr : !pdl.type, !pdl.type)
+    pdl.rewrite %root {
+      %parameters = pdl.operation "llvm.getelementptr"(%descriptor : !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %one} -> (%ptr : !pdl.type)
+      %values = pdl.result 0 of %parameters
+      %null = pdl.operation "llvm.mlir.zero" -> (%ptr : !pdl.type)
+      %bound = pdl.result 0 of %null
+      pdl.replace %root with (%values, %bound : !pdl.value, !pdl.value)
+    }
+  }
+
+  pdl.pattern @LowerClassParametersArray : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %ptr_attr = pdl.attribute = !llvm.ptr
+    %i32 = pdl.type : i32
+    %values = pdl.operands
+    %dynamic = pdl.attribute = array<i32: -2147483648>
+    %root = pdl.operation "mid.class_parameters_array"(%values : !pdl.range<value>) -> (%ptr, %ptr : !pdl.type, !pdl.type)
+    pdl.rewrite %root {
+      %storage = pdl.operation "mid.parameterizations_array"(%values : !pdl.range<value>) -> (%ptr : !pdl.type)
+      %parameters = pdl.result 0 of %storage
+      %count = pdl.apply_native_rewrite "count_elements"(%values : !pdl.range<value>) : !pdl.attribute
+      %position = pdl.operation "llvm.mlir.constant" {"value" = %count} -> (%i32 : !pdl.type)
+      %offset = pdl.result 0 of %position
+      %end = pdl.operation "llvm.getelementptr"(%parameters, %offset : !pdl.value, !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %dynamic} -> (%ptr : !pdl.type)
+      %bound = pdl.result 0 of %end
+      pdl.replace %root with (%parameters, %bound : !pdl.value, !pdl.value)
+    }
+  }
+
+  pdl.pattern @LowerClassContext : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %arguments = pdl.operand
+    %parameters = pdl.operand
+    %bound = pdl.operand
+    %called_type = pdl.operand
+    %root = pdl.operation "mid.class_context"(%arguments, %parameters, %bound, %called_type : !pdl.value, !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %context = pdl.operation "mid.parameterizations_array"(%arguments, %parameters, %bound, %called_type : !pdl.value, !pdl.value, !pdl.value, !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %context
+    }
+  }
+
+  // Keep descriptor pointers scalar until specialization: LLVM cannot fold a vector load spanning relocatable array elements.
+  // Single-thread unordered loads still fold and lower to ordinary loads, without fences.
+  pdl.pattern @LowerTypeLoad : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %address = pdl.operand
+    %root = pdl.operation "mid.type_load"(%address : !pdl.value) -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %unordered = pdl.attribute = 1 : i64
+      %singlethread = pdl.attribute = "singlethread"
+      %align = pdl.attribute = 8 : i64
+      %value = pdl.operation "llvm.load"(%address : !pdl.value) {"ordering" = %unordered, "syncscope" = %singlethread, "alignment" = %align} -> (%ptr : !pdl.type)
+      pdl.replace %root with %value
+    }
+  }
+
+  pdl.pattern @LowerContextPart : benefit(1) {
+    %ptr = pdl.type : !llvm.ptr
+    %ptr_attr = pdl.attribute = !llvm.ptr
+    %i32 = pdl.type : i32
+    %context = pdl.operand
+    %index = pdl.attribute
+    %dynamic = pdl.attribute = array<i32: -2147483648>
+    %root = pdl.operation "mid.context_part"(%context : !pdl.value) {"index" = %index} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %position = pdl.operation "llvm.mlir.constant" {"value" = %index} -> (%i32 : !pdl.type)
+      %offset = pdl.result 0 of %position
+      %address = pdl.operation "llvm.getelementptr"(%context, %offset : !pdl.value, !pdl.value) {"elem_type" = %ptr_attr, "rawConstantIndices" = %dynamic} -> (%ptr : !pdl.type)
+      %slot = pdl.result 0 of %address
+      %value = pdl.operation "llvm.load"(%slot : !pdl.value) -> (%ptr : !pdl.type)
+      pdl.replace %root with %value
+    }
+  }
+
   pdl.pattern @LowerParameterizationIndexation : benefit(1) {
     %result_type = pdl.type
     %operand = pdl.operand
@@ -1981,7 +3434,8 @@ module @patterns {
     pdl.rewrite %root {
       %alloca = pdl.operation "mid.alloc" {"typ" = %typ_attr} -> (%ptr_type : !pdl.type)
       %alloca_result = pdl.result 0 of %alloca
-      pdl.apply_native_rewrite "store_operands_in_container"(%root, %typ_attr, %alloca_result : !pdl.operation, !pdl.attribute, !pdl.value)
+      %store_attrs = pdl.attribute = {}
+      pdl.apply_native_rewrite "store_operands_in_container"(%root, %typ_attr, %alloca_result, %store_attrs : !pdl.operation, !pdl.attribute, !pdl.value, !pdl.attribute)
       pdl.replace %root with (%alloca_result : !pdl.value)
     }
   }
@@ -2223,79 +3677,6 @@ module @patterns {
       pdl.replace %root with %call_indirect
     }
   }
-  pdl.pattern @LowerNew : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %i32_type = pdl.type : i32
-    %fat_base_attr = pdl.attribute = !llvm.struct<(ptr, ptr, i64, i32, i32)>
-    %num_data_fields = pdl.attribute
-    %region_id = pdl.attribute
-    %typ_attr = pdl.attribute
-    %class_name = pdl.attribute
-    %root = pdl.operation "mid.new" {"typ" = %typ_attr, "num_data_fields" = %num_data_fields, "class_name" = %class_name, "region_id" = %region_id} -> (%ptr_type : !pdl.type)
-    pdl.rewrite %root {
-      %malloc = pdl.operation "mid.malloc" {"typ" = %typ_attr} -> (%ptr_type : !pdl.type)
-      %malloc_result = pdl.result 0 of %malloc
-      %class_symbol = pdl.apply_native_rewrite "string_to_symbol"(%class_name : !pdl.attribute) : !pdl.attribute
-      %vptr = pdl.operation "mid.addr_of" {"global_name" = %class_symbol} -> (%ptr_type : !pdl.type)
-      %vptr_result = pdl.result 0 of %vptr
-      %vtable_buffer_size = pdl.apply_native_rewrite "vtable_buffer_size" : !pdl.attribute
-      %offset = pdl.operation "llvm.mlir.constant" {"value" = %vtable_buffer_size} -> (%i32_type : !pdl.type)
-      %offset_result = pdl.result 0 of %offset
-      %alloca = pdl.operation "mid.alloc" {"typ" = %fat_base_attr} -> (%ptr_type : !pdl.type)
-      %alloca_result = pdl.result 0 of %alloca
-      %indices_1 = pdl.attribute = array<i32: 0, 1>
-      %indices_3 = pdl.attribute = array<i32: 0, 3>
-      %gep0 = pdl.operation "llvm.getelementptr"(%alloca_result : !pdl.value) {"elem_type" = %fat_base_attr, "rawConstantIndices" = %indices_1} -> (%ptr_type : !pdl.type)
-      %gep0_result = pdl.result 0 of %gep0
-      %gep1 = pdl.operation "llvm.getelementptr"(%alloca_result : !pdl.value) {"elem_type" = %fat_base_attr, "rawConstantIndices" = %indices_3} -> (%ptr_type : !pdl.type)
-      %gep1_result = pdl.result 0 of %gep1
-      %store0 = pdl.operation "llvm.store"(%vptr_result, %alloca_result : !pdl.value, !pdl.value)
-      %store1 = pdl.operation "llvm.store"(%malloc_result, %gep0_result : !pdl.value, !pdl.value)
-      %store2 = pdl.operation "llvm.store"(%offset_result, %gep1_result : !pdl.value, !pdl.value)
-      pdl.replace %root with (%alloca_result : !pdl.value)
-    }
-  }
-  pdl.pattern @LowerParameterizedNew : benefit(1) {
-    %ptr_type = pdl.type : !llvm.ptr
-    %i32_type = pdl.type : i32
-    %fat_base_attr = pdl.attribute = !llvm.struct<(ptr, ptr, i64, i32, i32)>
-    %num_data_fields = pdl.attribute
-    %region_id = pdl.attribute
-    %typ_attr = pdl.attribute
-    %class_name = pdl.attribute
-    %parameterizations = pdl.operands
-    %unit = pdl.attribute = unit
-    %root = pdl.operation "mid.new"(%parameterizations : !pdl.range<value>) {"typ" = %typ_attr, "num_data_fields" = %num_data_fields, "class_name" = %class_name, "has_type_fields" = %unit, "region_id" = %region_id} -> (%ptr_type : !pdl.type)
-    pdl.rewrite %root {
-      %eight = pdl.attribute = 8
-      %num_parameterizations = pdl.apply_native_rewrite "count_elements"(%parameterizations : !pdl.range<value>) : !pdl.attribute
-      %type_fields_bytes = pdl.apply_native_rewrite "multiply"(%num_parameterizations, %eight : !pdl.attribute, !pdl.attribute) : !pdl.attribute
-      %malloc = pdl.operation "mid.malloc" {"typ" = %typ_attr} -> (%ptr_type : !pdl.type)
-      %malloc_result = pdl.result 0 of %malloc
-      %class_symbol = pdl.apply_native_rewrite "string_to_symbol"(%class_name : !pdl.attribute) : !pdl.attribute
-      %vptr = pdl.operation "mid.addr_of" {"global_name" = %class_symbol} -> (%ptr_type : !pdl.type)
-      %vptr_result = pdl.result 0 of %vptr
-      %vtable_buffer_size = pdl.apply_native_rewrite "vtable_buffer_size" : !pdl.attribute
-      %offset = pdl.operation "llvm.mlir.constant" {"value" = %vtable_buffer_size} -> (%i32_type : !pdl.type)
-      %offset_result = pdl.result 0 of %offset
-      %alloca = pdl.operation "mid.alloc" {"typ" = %fat_base_attr} -> (%ptr_type : !pdl.type)
-      %alloca_result = pdl.result 0 of %alloca
-      %indices_1 = pdl.attribute = array<i32: 0, 1>
-      %indices_3 = pdl.attribute = array<i32: 0, 3>
-      %gep0 = pdl.operation "llvm.getelementptr"(%alloca_result : !pdl.value) {"elem_type" = %fat_base_attr, "rawConstantIndices" = %indices_1} -> (%ptr_type : !pdl.type)
-      %gep0_result = pdl.result 0 of %gep0
-      %gep1 = pdl.operation "llvm.getelementptr"(%alloca_result : !pdl.value) {"elem_type" = %fat_base_attr, "rawConstantIndices" = %indices_3} -> (%ptr_type : !pdl.type)
-      %gep1_result = pdl.result 0 of %gep1
-      %store0 = pdl.operation "llvm.store"(%vptr_result, %alloca_result : !pdl.value, !pdl.value)
-      %store1 = pdl.operation "llvm.store"(%malloc_result, %gep0_result : !pdl.value, !pdl.value)
-      %store2 = pdl.operation "llvm.store"(%offset_result, %gep1_result : !pdl.value, !pdl.value)
-      %type_fields_type = pdl.apply_native_rewrite "array_from_size_and_type"(%num_parameterizations, %ptr_type : !pdl.attribute, !pdl.type) : !pdl.type
-      %type_fields_attr = pdl.apply_native_rewrite "type_to_type_attr"(%type_fields_type : !pdl.type) : !pdl.attribute
-      pdl.apply_native_rewrite "store_operands_in_container"(%root, %type_fields_attr, %malloc_result : !pdl.operation, !pdl.attribute, !pdl.value)
-      %invariant1 = pdl.operation "mid.invariant"(%malloc_result : !pdl.value) {"num_bytes" = %type_fields_bytes} -> (%ptr_type : !pdl.type)
-      pdl.replace %root with (%alloca_result : !pdl.value)
-    }
-  }
   pdl.pattern @LowerFromBuffer : benefit(1) {
     // Match the operands and types
     %bool = pdl.type : i1
@@ -2360,10 +3741,56 @@ module @patterns {
         pdl.replace %root with (%alloca_result : !pdl.value)
     }
   }
+  pdl.pattern @TupleBoxWithoutRegion : benefit(4) {
+    %ptr = pdl.type : !llvm.ptr
+    %source = pdl.operand
+    %tuple = pdl.attribute = "tuple_typ"
+    %typ = pdl.attribute
+    %to = pdl.attribute
+    %view = pdl.attribute
+    %root = pdl.operation "mid.box"(%source : !pdl.value) {"from_typ_name" = %tuple, "from_typ" = %typ, "to_typ" = %to, "to_typ_name" = %view} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %null = pdl.operation "llvm.mlir.zero" -> (%ptr : !pdl.type)
+      %region = pdl.result 0 of %null
+      %box = pdl.operation "mid.box"(%source, %region : !pdl.value, !pdl.value) {"from_typ_name" = %tuple, "from_typ" = %typ, "to_typ" = %to, "to_typ_name" = %view} -> (%ptr : !pdl.type)
+      pdl.replace %root with %box
+    }
+  }
+  pdl.pattern @BoxTuple : benefit(4) {
+    %ptr = pdl.type : !llvm.ptr
+    %i64 = pdl.type : i64
+    %source = pdl.operand
+    %region = pdl.operand
+    %tuple = pdl.attribute = "tuple_typ"
+    %typ = pdl.attribute
+    %to = pdl.attribute
+    %view = pdl.attribute
+    %root = pdl.operation "mid.box"(%source, %region : !pdl.value, !pdl.value) {"from_typ_name" = %tuple, "from_typ" = %typ, "to_typ" = %to, "to_typ_name" = %view} -> (%ptr : !pdl.type)
+    pdl.rewrite %root {
+      %alloc = pdl.operation "mid.alloc" {"typ" = %to} -> (%ptr : !pdl.type)
+      %box = pdl.result 0 of %alloc
+      %symbol = pdl.attribute = @tuple_typ
+      %address = pdl.operation "mid.addr_of" {"global_name" = %symbol} -> (%ptr : !pdl.type)
+      %tag = pdl.result 0 of %address
+      %store = pdl.operation "llvm.store"(%tag, %box : !pdl.value, !pdl.value)
+      %measure = pdl.operation "mid.type_size" {"typ" = %typ} -> (%i64 : !pdl.type)
+      %bytes = pdl.result 0 of %measure
+      %fn = pdl.attribute = @TupleBoxStorage
+      %args = pdl.attribute = array<i32: 3, 0>
+      %bundles = pdl.attribute = array<i32>
+      %call = pdl.operation "placeholder.call"(%box, %bytes, %region : !pdl.value, !pdl.value, !pdl.value) {"callee" = %fn, "operandSegmentSizes" = %args, "op_bundle_sizes" = %bundles} -> (%ptr : !pdl.type)
+      %data = pdl.result 0 of %call
+      %volatile = pdl.attribute = false
+      %copy = pdl.operation "llvm.intr.memcpy"(%data, %source, %bytes : !pdl.value, !pdl.value, !pdl.value) {"isVolatile" = %volatile}
+      %offset = pdl.operation "mid.set_offset"(%box : !pdl.value) {"to_typ" = %view}
+      pdl.replace %root with (%box : !pdl.value)
+    }
+  }
   pdl.pattern @LowerBox : benefit(2) {
     // Match the operands and types
     %ptr_type = pdl.type : !llvm.ptr
     %operand = pdl.operand : %ptr_type
+    %region = pdl.operands
     %from_typ_attr = pdl.attribute
     %from_typ_size = pdl.attribute
     %onetwentyeight = pdl.attribute = 128
@@ -2373,11 +3800,11 @@ module @patterns {
     %to_typ_name = pdl.attribute
     
     // Match the original operation
-    %root = pdl.operation "mid.box"(%operand : !pdl.value) {"from_typ" = %from_typ_attr, "to_typ" = %to_typ_attr, "from_typ_name" = %from_typ_name, "to_typ_name" = %to_typ_name, "from_typ_size" = %from_typ_size} -> (%ptr_type : !pdl.type)
+    %root = pdl.operation "mid.box"(%operand, %region : !pdl.value, !pdl.range<value>) {"from_typ" = %from_typ_attr, "to_typ" = %to_typ_attr, "from_typ_name" = %from_typ_name, "to_typ_name" = %to_typ_name, "from_typ_size" = %from_typ_size} -> (%ptr_type : !pdl.type)
     
     pdl.rewrite %root {
         // Malloc for the data content
-        %malloc = pdl.operation "mid.malloc" {"typ" = %from_typ_attr} -> (%ptr_type : !pdl.type)
+        %malloc = pdl.operation "mid.malloc"(%region : !pdl.range<value>) {"typ" = %from_typ_attr} -> (%ptr_type : !pdl.type)
         %malloc_result = pdl.result 0 of %malloc
         
         // Allocate space for the boxed structure
@@ -2415,13 +3842,14 @@ pdl.pattern @LowerBoxSmall : benefit(1) {
     // Match the operands and types
     %ptr_type = pdl.type : !llvm.ptr
     %operand = pdl.operand : %ptr_type
+    %region = pdl.operands
     %from_typ_attr = pdl.attribute
     %to_typ_attr = pdl.attribute
     %from_typ_name = pdl.attribute
     %to_typ_name = pdl.attribute
     
     // Match the original operation
-    %root = pdl.operation "mid.box"(%operand : !pdl.value) {"from_typ" = %from_typ_attr, "to_typ" = %to_typ_attr, "from_typ_name" = %from_typ_name, "to_typ_name" = %to_typ_name} -> (%ptr_type : !pdl.type)
+    %root = pdl.operation "mid.box"(%operand, %region : !pdl.value, !pdl.range<value>) {"from_typ" = %from_typ_attr, "to_typ" = %to_typ_attr, "from_typ_name" = %from_typ_name, "to_typ_name" = %to_typ_name} -> (%ptr_type : !pdl.type)
     
     pdl.rewrite %root {
         // Allocate space for the boxed structure
@@ -2441,6 +3869,17 @@ pdl.pattern @LowerBoxSmall : benefit(1) {
         
         // Copy the data directly into the boxed structure
         %memcpy = pdl.operation "mid.memcpy"(%operand, %gep0_result : !pdl.value, !pdl.value) {"type" = %from_typ_attr}
+
+        // Inline payloads have no allocation region. Its ID is outside the 16-byte payload.
+        %i32 = pdl.type : i32
+        %i32_attr = pdl.attribute = i32
+        %zero_attr = pdl.attribute = 0 : i32
+        %zero = pdl.operation "llvm.mlir.constant" {"value" = %zero_attr} -> (%i32 : !pdl.type)
+        %zero_value = pdl.result 0 of %zero
+        %region_index = pdl.attribute = array<i32: 7>
+        %region_slot = pdl.operation "llvm.getelementptr"(%alloca_result : !pdl.value) {"elem_type" = %i32_attr, "rawConstantIndices" = %region_index} -> (%ptr_type : !pdl.type)
+        %region_ptr = pdl.result 0 of %region_slot
+        %region_store = pdl.operation "llvm.store"(%zero_value, %region_ptr : !pdl.value, !pdl.value)
         
         // Set the offset for the boxed type
         %set_offset = pdl.operation "mid.set_offset"(%alloca_result : !pdl.value) {"to_typ" = %to_typ_name}

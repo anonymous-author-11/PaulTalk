@@ -1,0 +1,59 @@
+import frontend;
+import backend.bitcode;
+import scalar_tables;
+import program_args;
+import time;
+import digest.sha256;
+
+class PhaseTimes extends Frontend {
+    def report() {
+        project = @project;
+        if project is Nil { return; }
+        costs = project.lookups();
+        IO.print("candidates ${costs.calls()} ${costs.candidates()}");
+        IO.print("elaborations ${costs.fresh()} ${costs.elaboration()}");
+        IO.print("preparation ${costs.prepared()} ${costs.preparation()}");
+        IO.print("directory ${costs.hits()} ${costs.directory()}");
+        IO.print("selectors ${costs.selectors()}");
+    }
+    def compile(source : Source, name : String, main : Bool, out : Writer[u8]) -> Bool {
+        project = @project;
+        if project is Nil { err.raise("Missing source project."); }
+        unit = ModuleReader{source, @parser.grammar(), name, ModuleTypes{project}};
+        symbol : String? = nil;
+        if main { symbol = "main"; }
+        start = Clock.nanoseconds();
+        tree = @parser.parse(source);
+        parsed = Clock.nanoseconds();
+        decls = unit.declare(tree);
+        declared = Clock.nanoseconds();
+        entry = entry_point(unit, tree, symbol);
+        entered = Clock.nanoseconds();
+        routines = read_bodies(unit, decls);
+        checked = Clock.nanoseconds();
+        ir = IRWriter{out, unit.types().constants()};
+        write_ir(unit, routines, ir, entry);
+        emitted = Clock.nanoseconds();
+        IO.print("${name} ${parsed - start} ${declared - parsed} ${entered - declared}");
+        IO.print("body ${checked - entered} emit ${emitted - checked}");
+        return ir.calls();
+    }
+}
+
+args = ProgramArgs{} into Array;
+stage = Path{args.[0]};
+sources = packet((stage / "sources").to_string());
+reader = FileParser{make_parser(), DeclarationCache{Path{args.[1]}, sources.[0]}};
+frontend = PhaseTimes{reader};
+frontend.open_project(packet((stage / "imports").to_string()));
+jobs = packet(args.[2]);
+i = 0;
+while i < jobs.size() {
+    text = ModuleText{4096};
+    frontend.compile(frontend.source(jobs.[i + 1]), jobs.[i], jobs.[i + 2] == "--main", text);
+    hash = SHA256{};
+    hash.transfer(text.terminated(), 0, text.size());
+    IO.print("hash ${jobs.[i]} ${hash.hex()} ${text.size()}");
+    i = i + 4;
+}
+frontend.report();

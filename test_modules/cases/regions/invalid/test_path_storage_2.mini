@@ -1,0 +1,2 @@
+import path;
+Path{"."}.fast_join([] of TextView);

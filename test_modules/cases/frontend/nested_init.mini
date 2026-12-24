@@ -1,0 +1,25 @@
+class Leaf {
+    @value : i32
+    getter @value
+
+    def init(@value : i32) {}
+
+}
+class Child {
+    @borrowed : Leaf
+    @leaf : Leaf
+    getter @leaf
+
+    def init(@borrowed : Leaf, @leaf : Leaf) {}
+
+}
+class Root {
+    @child : Child
+    getter @child
+
+    def init(x : Leaf) { @child = Child{x, Leaf{73}}; } ~> { @child.borrowed == x }
+
+}
+
+root = Root{Leaf{11}};
+print(root.child().leaf().value());

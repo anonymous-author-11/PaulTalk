@@ -1,0 +1,16 @@
+import array;
+
+no_export BCryptHash;
+
+extern def BCryptHash(
+    algorithm : i64, secret : i64, secret_length : u32, source : Buffer[u8],
+    length : u32, digest : Buffer[u8], size : u32
+) -> i32 ~> no_alias
+
+// RFC 6455 requires SHA-1 for this handshake. Use BCRYPT_SHA1_ALG_HANDLE.
+def websocket_digest(value : String) -> Array[u8] {
+    bytes = Buffer[u8]{20};
+    status = BCryptHash(0x31, 0, 0, value.c_string(), value.byte_length() as u32, bytes, 20);
+    if status != 0 { err.raise("WebSocket handshake failed."); }
+    return Array[u8]{bytes, 20, 20};
+} ~> no_alias

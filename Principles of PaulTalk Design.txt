@@ -2,7 +2,7 @@ Principles of PaulTalk Design
 
 1. Divorce from the *declaration* aspects which are not *intrinsic* to the entity
 	- Prefer use-site specification over declaration-site specification wherever possible
-		- Whether an instance is allocated on the heap or the stack is decided at construction time
+		- [Unimplemented] Whether an instance is allocated on the heap or the stack is decided at construction time
 			- Unlike C# class / struct declaration-site choice
 			- Heap by default: reference semantics
 			- Stack by specification: value semantics
@@ -10,7 +10,7 @@ Principles of PaulTalk Design
 		- Whether a function is synchronous or asynchronous
 			- Any function can be called as a coroutine or as a function
 			- Stackful coroutines can yield from within arbitrary nesting
-		- Variance of generic types
+		- [Unimplemented] Use-site variance of generic types
 	- Whether or not a function or class is 'private' is a matter of use, not essence
 		- export / no_export lists at file scope
 		- Instead of public / private modifiers on declarations
@@ -85,9 +85,7 @@ Principles of PaulTalk Design
 		- Precompile macros rather than running an interpreter at compile-time
 
 8. Defaulting to the most common case minimizes annotation burden
-	- The default yield type when not specified is Exception | Nil
+	- Default handler list is (sched : Scheduler, err : ErrHandler)
 	- No aliasing annotations -> make conservative aliasing assumptions
 	- Aliasing annotations are inherited by overrides
-	- Default export / no_export settings
-		- Default to exporting all local declarations
-		- Default to not exporting imported declarations
+	- Default to exporting declarations unless banned by no_export

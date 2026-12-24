@@ -1,0 +1,58 @@
+import string, pair;
+
+class Item {
+    @number : i32
+    @text : String?
+    getters @number, @text
+
+    def init(@number : i32, @text : String?) {}
+
+}
+
+class Slot {
+    @item : Item
+    getter @item
+
+    def init(@item : Item) {}
+
+}
+
+class Fresh extends Slot {
+
+    def item() -> Item { return Item{73, nil}; }
+
+}
+
+class Factory[T] {
+
+    abstract def make() -> T ~> no_alias
+
+}
+
+class Items extends Factory[Item] {
+
+    def init() {}
+    def make() -> Item { return Item{91, "new"}; }
+
+}
+
+class Made[T] extends Pair[i32, T] {
+    @factory : Factory[T]
+
+    def init(@first : i32, @second : T, @factory : Factory[T]) {}
+    def second() -> T { return @factory.make(); }
+
+}
+
+def read_pair(pair : Pair[i32, Item]) {
+    item = pair.second();
+    print(item.number());
+    text = item.text();
+    if text is String { print(text.byte_at(0) as i32); }
+}
+
+def read(slot : Slot) { print(slot.item().number()); }
+
+read(Fresh{Item{1, nil}});
+read(Fresh{Item{2, "old"}});
+read_pair(Made[Item]{0, Item{2, nil}, Items{}});

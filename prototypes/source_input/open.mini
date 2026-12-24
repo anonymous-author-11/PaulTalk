@@ -1,0 +1,20 @@
+import file_system.file;
+import file_system.file_io;
+import file_system;
+import program_args;
+import time;
+
+args = ProgramArgs{} into Array;
+lines = FileSystem.read(args.[0]).lines() into Array;
+names = Array[String]{lines.size()};
+for line in lines { names.append(line.to_string()); }
+raw = args.[1] == "handle";
+start = Clock.nanoseconds();
+for name in names {
+    if raw {
+        handle = file_handle_open(name, 0);
+        if file_handle_close(handle) != 0 { err.raise("Could not close source."); }
+    }
+    else { taking file = File{name, "rb"} {} }
+}
+IO.print(Clock.nanoseconds() - start);

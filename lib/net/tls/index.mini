@@ -1,0 +1,127 @@
+import net.tcp, native, ascii;
+
+no_export native, TLSChannel, configure_peer, TLS_client_method, SSL_CTX_new, SSL_CTX_free;
+no_export SSL_CTX_set_verify, SSL_CTX_set_default_verify_paths, SSL_CTX_load_verify_file;
+no_export SSL_new, SSL_free, SSL_set_fd, SSL_get0_param, SSL_set1_host, SSL_set_connect_state;
+no_export SSL_read, SSL_write, SSL_get_error, SSL_shutdown, X509_VERIFY_PARAM_set1_ip_asc;
+no_export ERR_clear_error;
+
+extern def TLS_client_method() -> i64
+extern def SSL_CTX_new(method : i64) -> i64
+extern def SSL_CTX_free(ctx : i64)
+extern def SSL_CTX_set_verify(ctx : i64, mode : i32, callback : i64)
+extern def SSL_CTX_set_default_verify_paths(ctx : i64) -> i32
+extern def SSL_CTX_load_verify_file(ctx : i64, file : Buffer[u8]) -> i32
+extern def SSL_new(ctx : i64) -> i64
+extern def SSL_free(ssl : i64)
+extern def SSL_set_fd(ssl : i64, fd : i32) -> i32
+extern def SSL_set1_host(ssl : i64, host : Buffer[u8]) -> i32
+extern def SSL_get0_param(ssl : i64) -> i64
+extern def X509_VERIFY_PARAM_set1_ip_asc(param : i64, host : Buffer[u8]) -> i32
+extern def SSL_set_connect_state(ssl : i64)
+extern def SSL_read(ssl : i64, buffer : Buffer[u8], count : i32) -> i32
+extern def SSL_write(ssl : i64, buffer : Buffer[u8], count : i32) -> i32
+extern def SSL_get_error(ssl : i64, result : i32) -> i32
+extern def SSL_shutdown(ssl : i64) -> i32
+extern def ERR_clear_error()
+
+// A client context shares trust configuration between connections. The
+// optional PEM file replaces the default trust roots for this context only.
+class TLS extends Encryption, Resource {
+    @context : i64
+
+    def Self.new() -> Self { return Self{""}; } ~> no_alias
+
+    def init(ca_file : String) {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if ctx == 0 { err.raise("Could not create TLS context." into IOError); }
+        SSL_CTX_set_verify(ctx, 1, 0);
+        trusted = false;
+        if ca_file == "" {
+            trusted = system_roots(ctx) or SSL_CTX_set_default_verify_paths(ctx) == 1;
+        }
+        else { trusted = SSL_CTX_load_verify_file(ctx, ca_file.c_string()) == 1; }
+        if not trusted { SSL_CTX_free(ctx); }
+        if not trusted { err.raise("Could not load TLS trust roots." into IOError); }
+        @context = ctx;
+    }
+    def wrap(socket : TcpSocket, host : String) -> Transport {
+        if @context == 0 { err.raise("TLS context is closed." into IOError); }
+        fd = socket.native_handle();
+        if fd < 0 or fd > i32.max() { err.raise("Unsupported socket number." into IOError); }
+        if host.is_empty() or host.starts_with(".") or host.contains("\0") {
+            err.raise("Expected a TLS host name." into IOError);
+        }
+        ssl = SSL_new(@context);
+        if ssl == 0 { err.raise("Could not create TLS session." into IOError); }
+        ok = SSL_set_fd(ssl, fd as i32) == 1 and configure_peer(ssl, host);
+        if not ok { SSL_free(ssl); }
+        if not ok { err.raise("Could not set TLS peer identity." into IOError); }
+        SSL_set_connect_state(ssl);
+        return TLSChannel{socket, ssl};
+    }
+
+    def release() {
+        if @context == 0 { return; }
+        SSL_CTX_free(@context);
+        @context = 0;
+    }
+}
+
+def configure_peer(ssl : i64, host : String) -> bool {
+    name = host.c_string();
+    numeric = host.bytes().all((b : u8) => { b == 46 or ASCII.is_digit(b); });
+    if numeric or host.contains(":") {
+        return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name) == 1;
+    }
+    return SSL_set1_host(ssl, name) == 1 and server_name(ssl, name);
+}
+
+// OpenSSL performs the handshake on the first operation. Either direction
+// can require the opposite readiness notification during a handshake.
+class TLSChannel extends Transport {
+    @socket : TcpSocket
+    @ssl : i64
+    @failed : bool
+
+    def init(@socket : TcpSocket, @ssl : i64) { @failed = false; }
+
+    def receive(buffer : Buffer[u8], count : i32, deadline : Timer?) -> i32 {
+        return self.transfer(buffer, count, deadline, false);
+    }
+    def send(buffer : Buffer[u8], count : i32, deadline : Timer?) -> i32 {
+        return self.transfer(buffer, count, deadline, true);
+    }
+    def transfer(buffer : Buffer[u8], count : i32, deadline : Timer?, writing : bool) -> i32 {
+        if count < 0 { err.raise("Negative TLS transfer size." into IOError); }
+        if count == 0 { return 0; }
+        while true {
+            if @ssl == 0 or @failed { err.raise("TLS session is closed." into IOError); }
+            ERR_clear_error();
+            result = 0;
+            if writing { result = SSL_write(@ssl, buffer, count); }
+            else { result = SSL_read(@ssl, buffer, count); }
+            if result > 0 { return result; }
+            code = SSL_get_error(@ssl, result);
+            if code == 6 { return 0; } // SSL_ERROR_ZERO_RETURN
+            if code != 2 and code != 3 { err.raise(self.failure(code)); }
+            @socket.await(code == 3, deadline); // SSL_ERROR_WANT_WRITE
+        }
+    } ~> no_alias
+    def failure(code : i32) -> IOError {
+        @failed = true;
+        reason = peer_error(@ssl);
+        if reason is String { return "TLS certificate rejected (${reason})." into IOError; }
+        return IOError{"perform TLS IO", code};
+    } ~> no_alias
+    def close() {
+        if @ssl == 0 { return; }
+        if not @failed { SSL_shutdown(@ssl); }
+        SSL_free(@ssl);
+        @ssl = 0;
+        @socket.close();
+    }
+
+    def release() { self.close(); }
+
+}

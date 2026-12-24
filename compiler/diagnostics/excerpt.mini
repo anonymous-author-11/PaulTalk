@@ -1,0 +1,156 @@
+import text.source, unicode.utf8, text.codec;
+
+// Retain the excerpt, not a file or a reference into an aborted checking scope.
+// Line and column are source coordinates. Indentation and underlines use terminal cells.
+class Excerpt {
+    @path : String
+    @offset : i32
+    @column : i32
+    @first : CodeLine
+    @last : CodeLine?
+    getters @path, @offset, @column, @first, @last
+
+    def init(location : Location) {
+        source = location.source();
+        @path = printable(source.name());
+        (@offset, @column) = (location.start(), location.column());
+        number = location.line();
+        end = location.end();
+        text = source.line(number);
+        @first = CodeLine{number, text, location};
+        if end <= text.end_exclusive() { return; }
+        last = source.line_number(end);
+        while last > number and source.line(last).start() == end { last = last - 1; }
+        if last > number { @last = CodeLine{last, source.line(last), location}; }
+    } ~> no_alias
+
+    def Self.order(a : Excerpt?, b : Excerpt?) -> i32 {
+        if a is Nil and b is Excerpt { return 1; }
+        if a is Excerpt and b is Nil { return -1; }
+        if a is Excerpt and b is Excerpt {
+            order = a.path().compare(b.path());
+            if order != 0 { return order; }
+            return a.offset().compare(b.offset());
+        }
+        return 0;
+    } ~> no_alias
+    def digits() -> i32 {
+        last = @last;
+        if last is CodeLine { return "${last.number()}".size(); }
+        return "${@first.number()}".size();
+    }
+
+    def init(@path : String, input : Decoder) {
+        (@offset, @column) = (input.count(), input.count());
+        @first = CodeLine{input.count(), input};
+        number = input.count();
+        if number != 0 { @last = CodeLine{number, input}; }
+    }
+    def encode(out : Encoder) {
+        out.text(@path);
+        out.number(@offset);
+        out.number(@column);
+        @first.encode(out);
+        last = @last;
+        if last is CodeLine { last.encode(out); }
+        else { out.number(0); }
+    } ~> no_alias
+}
+
+class CodeLine {
+    @number : i32
+    @before : String
+    @marked : String
+    @after : String
+    @indent : i32
+    @width : i32
+    getters @number, @before, @marked, @after, @indent, @width
+
+    def init(@number : i32, text : StringView, range : Location) {
+        (@before, @marked, @after) = ("", "", "");
+        (@indent, @width) = (0, 0);
+        self.read(text, range);
+        if @width == 0 { @width = 1; }
+    } ~> no_alias
+
+    def read(text : StringView, range : Location) {
+        (start, end) = (range.start(), range.end());
+        skip = self.skip(text, start);
+        (position, column) = (text.start(), 0);
+        for cp in text.codepoints() {
+            size = cell_width(cp, column);
+            if column >= skip + 94 { break; }
+            if column >= skip { self.append(cp, size, position < start, position < end); }
+            column = column + size;
+            position = position + UTF8.encoded_width(cp);
+        }
+        if position < text.end_exclusive() { @after.extend("..."); }
+    } ~> no_alias
+
+    def skip(text : StringView, start : i32) -> i32 {
+        if start <= text.start() + 16 { return 0; }
+        (position, cells) = (text.start(), 0);
+        for cp in text.codepoints() {
+            if position >= start { break; }
+            cells = cells + cell_width(cp, cells);
+            position = position + UTF8.encoded_width(cp);
+        }
+        if cells < 68 { return 0; }
+        @before.extend("... ");
+        @indent = 4;
+        return cells - 30;
+    } ~> no_alias
+    def append(cp : i32, size : i32, before : bool, marked : bool) {
+        part = @after;
+        if marked { part = @marked; }
+        if before { part = @before; }
+        if before { @indent = @indent + size; }
+        else { if marked { @width = @width + size; } }
+        if cp == 9 { part.extend(" ".repeat(size)); }
+        else { part.append_codepoint(printable_codepoint(cp)); }
+    }
+
+    def init(@number : i32, input : Decoder) {
+        (@indent, @width) = (input.count(), input.count());
+        @before = input.text().to_string();
+        @marked = input.text().to_string();
+        @after = input.text().to_string();
+    }
+    def encode(out : Encoder) {
+        out.number(@number);
+        out.number(@indent);
+        out.number(@width);
+        out.text(@before);
+        out.text(@marked);
+        out.text(@after);
+    } ~> no_alias
+}
+
+def printable(text : Text) -> String {
+    result = String{text.byte_length()};
+    for cp in text.codepoints() { result.append_codepoint(printable_codepoint(cp)); }
+    return result;
+} ~> no_alias
+
+def printable_codepoint(cp : i32) -> i32 {
+    if cp < 32 or (cp >= 127 and cp < 160) { return 63; }
+    if cp >= 0x202a and cp <= 0x202e { return 63; }
+    if cp >= 0x2066 and cp <= 0x2069 { return 63; }
+    return cp;
+}
+
+// Common combining marks, variation selectors and wide terminal glyphs.
+def cell_width(cp : i32, column : i32) -> i32 {
+    if cp == 9 { return 4 - column % 4; }
+    if cp < 0x300 { return 1; }
+    if cp <= 0x36f or cp == 0x200d { return 0; }
+    if cp >= 0xfe00 and cp <= 0xfe0f { return 0; }
+    if cp >= 0x1100 and cp <= 0x115f { return 2; }
+    if cp >= 0x2e80 and cp <= 0xa4cf and cp != 0x303f { return 2; }
+    if cp >= 0xac00 and cp <= 0xd7a3 { return 2; }
+    if cp >= 0xf900 and cp <= 0xfaff { return 2; }
+    if cp >= 0xff01 and cp <= 0xff60 { return 2; }
+    if cp >= 0x1f300 and cp <= 0x1faff { return 2; }
+    if cp >= 0x20000 and cp <= 0x3fffd { return 2; }
+    return 1;
+}

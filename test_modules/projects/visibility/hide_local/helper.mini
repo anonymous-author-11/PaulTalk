@@ -1,0 +1,4 @@
+no_export hidden;
+
+def visible() -> i32 { return 1; }
+def hidden() -> i32 { return 2; }

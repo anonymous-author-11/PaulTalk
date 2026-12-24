@@ -1,0 +1,72 @@
+import types.value;
+import declarations.imports.spellings;
+
+// Bind an imported class's name once. Duplicate bindings stay ambiguous until
+// lookup, including duplicate exports of the same class.
+class ClassBindings {
+    @names : Spellings
+    @symbols : Spellings
+    @entries : Array[ClassBinding]
+    @expressions : ClosedTypes?
+
+    def init() {
+        @names = Spellings{};
+        @symbols = Spellings{};
+        @entries = [];
+    }
+
+    def includes(symbol : String) -> Bool { return @symbols.find(symbol) >= 0; }
+
+    def add(typ : NamedType) {
+        @expressions = nil;
+        @symbols.intern(typ.symbol());
+        id = @names.intern(typ.name());
+        if id == @entries.size() { @entries.append(ClassBinding{typ}); }
+        else { @entries.[id].duplicate(); }
+    }
+    def get(name : String) -> NamedType? {
+        id = @names.find(name);
+        if id < 0 { return nil; }
+        entry = @entries.[id];
+        if entry.ambiguous() { err.raise("Ambiguous signature type '${name}'."); }
+        return entry.typ();
+    }
+    def expressions() -> ClosedTypes {
+        cache = @expressions;
+        if cache is Nil {
+            cache = ClosedTypes{};
+            @expressions = cache;
+        }
+        return cache;
+    }
+}
+
+class ClosedTypes {
+    @names : Spellings
+    @types : Array[ValueType]
+
+    def init() {
+        @names = Spellings{};
+        @types = [];
+    }
+    def get(data : Buffer[u8], size : i32) -> ValueType? {
+        index = @names.search(data, size, false);
+        if index < 0 { return nil; }
+        return @types.[index];
+    }
+    def add(data : Buffer[u8], size : i32, typ : ValueType) {
+        index = @names.search(data, size, true);
+        if index == @types.size() { @types.append(typ); }
+        else { @types.[index] = typ; }
+    }
+}
+
+class ClassBinding {
+    @typ : NamedType
+    @ambiguous : Bool
+    getters @typ, @ambiguous
+
+    def init(@typ : NamedType) { @ambiguous = false; }
+    def duplicate() { @ambiguous = true; }
+
+}

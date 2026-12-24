@@ -1,0 +1,173 @@
+import routines.storage.guards, profiling.watched_fields;
+
+// Probes read an existing object slot. Reading a destination cell instead
+// could cause the compiler to create the very region being measured.
+class ObjectSlot {
+    @index : i32?
+    @name : String
+    getter @name
+
+    def init() { @name = "self"; }
+
+    def init(local : Variable) {
+        (@index, @name) = (local.slot(), local.name());
+    } ~> { @name == local.name }
+    def available(reader : RoutineReader) -> bool {
+        index = @index;
+        if index is Nil { return reader.signature().has_receiver(); }
+        return reader.locals().[index].typ().ir_type() == receiver_type();
+    }
+    def type(reader : RoutineReader) -> ValueType? {
+        index = @index;
+        if index is i32 { return reader.locals().[index].typ(); }
+        if reader.signature().name() == "init" { return nil; }
+        return reader.owner().typ();
+    }
+    def address(code : Emitter) -> String {
+        index = @index;
+        if index is Nil { return "%self"; }
+        return code.local_address(index);
+    }
+}
+
+class NameRegion extends Statement {
+    @object : ObjectSlot
+    @label : i32
+
+    def init(@object : ObjectSlot, @label : i32) {}
+
+    def emit(code : Emitter) -> bool {
+        address = @object.address(code);
+        label = string_address(code, @label);
+        code.out() << "func.call @NameRegion(${address}, %v${label}) : (!ptr, !ptr) -> ()\n";
+        return false;
+    }
+}
+
+// Each invocation has its own snapshot. A return or an exception can
+// bypass the end of a loop without leaving an open entry in the runtime.
+class LoopSnapshot extends Statement {
+    @object : ObjectSlot
+    @address : i32
+    @fields : WatchedFields?
+    @labels : i32
+    getter @address
+
+    def init(@object : ObjectSlot) { (@address, @labels) = (0, 0); }
+
+    def watch(fields : WatchedFields, labels : i32) {
+        (@fields, @labels) = (fields, labels);
+    }
+
+    def emit(code : Emitter) -> bool {
+        address = @object.address(code);
+        @address = code.next_value();
+        out = code.out();
+        fields = @fields;
+        width = 1;
+        if fields is WatchedFields { width = width + fields.count(); }
+        words = 2 + width * 5;
+        out << "%v${@address} = \"mid.alloc\"() {typ = !llvm.array<${words} x i64>} : () -> !ptr\n";
+        out << "func.call @BeginGrowth(${address}, %v${@address}) : (!ptr, !ptr) -> ()\n";
+        if fields is WatchedFields { fields.emit(code, address, @address, @labels); }
+        return false;
+    }
+}
+
+class CountVisit extends Statement {
+    @snapshot : LoopSnapshot
+
+    def init(@snapshot : LoopSnapshot) {}
+
+    def emit(code : Emitter) -> bool {
+        id = @snapshot.address();
+        code.out() << "func.call @CountVisit(%v${id}) : (!ptr) -> ()\n";
+        return false;
+    }
+}
+
+class MeasureGrowth extends Statement {
+    @snapshot : LoopSnapshot
+    @label : i32
+
+    def init(@snapshot : LoopSnapshot, @label : i32) {}
+
+    def emit(code : Emitter) -> bool {
+        id = @snapshot.address();
+        label = string_address(code, @label);
+        code.out() << "func.call @EndGrowth(%v${id}, %v${label}) : (!ptr, !ptr) -> ()\n";
+        return false;
+    }
+}
+
+class Survey {
+    @reader : RoutineReader
+    @module : ModuleReader
+    @bindings : Array[Pair[Variable, Allocation]]
+
+    def init(@reader : RoutineReader) {
+        @module = @reader.module();
+        @bindings = [];
+    } ~> { @module == @reader.module }
+
+    def declare(name : String, count : i32) {
+        ptr = NativeType{"ptr", "ptr", "!ptr"};
+        args = Array[ValueType].filled(count, ptr);
+        @module.declare_external(runtime_function(name, args, ValueType{0}));
+    }
+    def label(site : AllocationSite, name : String) -> i32 {
+        line = @reader.source().line_number(site.statement().start());
+        return @module.strings().intern("${@reader.source().name()}\t${name}\t${line}");
+    }
+    def binding(local : Variable, allocation : Allocation) {
+        @bindings.append(Pair{local, allocation});
+    }
+    // A callee may temporarily name storage for its caller's result.
+    // Wait for the complete escape graph before registering local owners.
+    def owners(paths : Reachability) {
+        if @bindings.is_empty() { return; }
+        for (local, allocation) in @bindings {
+            if retains_region(paths, 0, allocation.id()) { continue; }
+            self.owner(local, allocation.site());
+        }
+    }
+    def owner(local : Variable, site : AllocationSite) {
+        object = ObjectSlot{local};
+        if not object.available(@reader) { return; }
+        self.declare("NameRegion", 2);
+        label = self.label(site, local.name());
+        note = NameRegion{object, label};
+        step = site.operation();
+        if step is ResourceSite { step.body().schedule().add(0, note); }
+        else { site.block().schedule().add(site.index() + 1, note); }
+    }
+    def snapshot(object : ObjectSlot) -> LoopSnapshot {
+        snapshot = LoopSnapshot{object};
+        typ = object.type(@reader);
+        if typ is not NamedType { return snapshot; }
+        fields = WatchedFields{@module.types(), typ};
+        if fields.count() == 0 { return snapshot; }
+        ptr = NativeType{"ptr", "ptr", "!ptr"};
+        args = Array[ValueType].filled(5, ptr);
+        args.append(ValueType{32});
+        @module.declare_external(runtime_function("WatchFields", args, ValueType{0}));
+        snapshot.watch(fields, @module.strings().intern(fields.labels()));
+        return snapshot;
+    }
+    def measure(site : AllocationSite, object : ObjectSlot, name : String) {
+        loop = site.operation();
+        if loop is not LoopSite or not object.available(@reader) { return; }
+        self.declare("BeginGrowth", 2);
+        self.declare("CountVisit", 1);
+        self.declare("EndGrowth", 2);
+        snapshot = self.snapshot(object);
+        finish = MeasureGrowth{snapshot, self.label(site, name)};
+        plan = site.block().schedule();
+        plan.add(site.index(), snapshot);
+        // Sample where the proposed statement would execute. A final false
+        // test can do substantial work, but it never reaches this point.
+        body = loop.body();
+        body.schedule().add(body.steps().size(), CountVisit{snapshot});
+        plan.add(site.index() + 1, finish);
+    }
+}

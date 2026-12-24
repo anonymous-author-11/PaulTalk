@@ -1,0 +1,139 @@
+import edges;
+
+// Consecutive stack entries are a next edge and an end. A depth-first walk
+// retains declaration order for diagnostics and visits each defining file once.
+class ExportWalk {
+    @graph : ImportEdges
+    @seen : Buffer[i32]
+    @stack : Buffer[i32]
+    @hits : Array[i32]
+    @redirects : Array[ImportEdge]
+    @stamp : i32
+    @size : i32
+    getters @hits, @redirects
+
+    def init(@graph : ImportEdges, @size : i32) {
+        @seen = Buffer{@size};
+        @hits = Array{@size};
+        @redirects = [];
+        @stack = Buffer{2 * (@size + 1)};
+        @stamp = 0;
+    }
+    def search(file : i32, name : String, key : i32, exported : bool) -> i32 {
+        if @stamp == i32.max() {
+            @seen = Buffer{@size};
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+        (stamp, seen, stack) = (@stamp, @seen, @stack);
+        (first, ready, links) = (@graph.first(), @graph.ready(), @graph.links());
+        (flags, hits) = (@graph.bindings().flags(), @hits);
+        hits.clear();
+        @redirects.clear();
+        start = first.[file];
+        stack.[0] = start + 2;
+        stack.[1] = first.[file + 1];
+        if exported { stack.[0] = start; }
+        if exported { stack.[1] = start + 2; }
+        top = 2;
+        while top > 0 {
+            while top > 0 and stack.[top - 2] == stack.[top - 1] { top = top - 2; }
+            if top == 0 { break; }
+            pos = stack.[top - 2];
+            stack.[top - 2] = pos + 2;
+            filter = links.[pos + 1];
+            if filter != -1 and filter != key { continue; }
+            id = links.[pos];
+            if id < 0 and top > 2 { continue; }
+            if filter >= 0 and self.redirect(pos) { continue; }
+            if id < 0 { id = -1 - id; }
+            if seen.[id] == stamp { continue; }
+            seen.[id] = stamp;
+            if not ready.[id] { @graph.prepare(id); }
+            mask = flags.[id];
+            if (mask bit_and 0b0100) != 0 { continue; }
+            local = (mask bit_and 0b0001) != 0;
+            if local { hits.append(id); }
+            filtered = (mask bit_and 0b1000) != 0;
+            if filtered { @graph.forward(id, name, local, @redirects); }
+            if local or filtered or first.[id] + 2 == first.[id + 1] { continue; }
+            stack.[top] = first.[id] + 2;
+            stack.[top + 1] = first.[id + 1];
+            top = top + 2;
+        }
+        return hits.size();
+    }
+    def redirect(pos : i32) -> bool {
+        edge = @graph.redirects().get(pos);
+        if edge is Nil { return false; }
+        @redirects.append(edge);
+        return true;
+    }
+}
+
+class NameLookup {
+    @files : Array[ImportFile]
+    @graph : ImportEdges
+    @walk : ExportWalk
+    @cache : Map[u64, Array[Origin]]
+
+    def init(@files : Array[ImportFile], reader : HeaderReader) {
+        @graph = ImportEdges{@files, reader};
+        @walk = ExportWalk{@graph, @files.size()};
+        @cache = SwissMap{};
+    }
+    def matches(file : i32, name : String, exported : bool) -> Array[Origin] {
+        key = @graph.bindings().number(name);
+        slot = (file as u64 << 32) bit_or (key as u64);
+        if exported { slot = slot bit_or (1 as u64 << 63); }
+        prior = @cache.get(slot);
+        if prior is not Nil { return prior; }
+        @graph.bindings().select(key);
+        count = @walk.search(file, name, key, exported);
+        found = Array[Origin]{count + @walk.redirects().size()};
+        @cache.[slot] = found;
+        flags = @graph.bindings().flags();
+        for id in @walk.hits() {
+            typ = (flags.[id] bit_and 0b0010) != 0;
+            found.append(Origin{@files.get_unchecked(id).name(), name, typ});
+        }
+        if not @walk.redirects().is_empty() { self.follow(found, name, @walk.redirects().copy()); }
+        return found;
+    }
+    def follow(found : Array[Origin], name : String, redirects : Array[ImportEdge]) {
+        for edge in redirects {
+            member = edge.entity();
+            if member is Nil { member = name; }
+            more = self.matches(edge.target().index(), member, true);
+            for item in more { add_origin(found, item); }
+        }
+    }
+    def type_origin(file : i32, name : String) -> Origin? {
+        key = @graph.bindings().number(name);
+        @graph.bindings().select(key);
+        if not @graph.ready().[file] { @graph.prepare(file); }
+        flags = @graph.bindings().flags().[file];
+        if (flags bit_and 0b0010) != 0 { return Origin{@files.[file].name(), name, true}; }
+        if (flags bit_and 0b0001) != 0 { return nil; }
+        return unique_origin(self.matches(file, name, false), name, true);
+    }
+}
+
+def unique_origin(matches : Array[Origin], name : String, typ : bool) -> Origin? {
+    found : Origin? = nil;
+    for item in matches {
+        if item.is_type() != typ { continue; }
+        if found is Origin and found != item {
+            sources = "${found.module()} and ${item.module()}";
+            if typ { err.raise("Ambiguous imported type '${name}' from ${sources}."); }
+            err.raise("Ambiguous imported function '${name}' from ${sources}.");
+        }
+        found = item;
+    }
+    return found;
+}
+
+def add_origin(found : Array[Origin], item : Origin) {
+    for prior in found { if prior == item { return; } }
+    found.append(item);
+}

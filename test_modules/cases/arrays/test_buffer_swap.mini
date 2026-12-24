@@ -1,0 +1,19 @@
+import string;
+class Table[T] {
+    @rows : Buffer[T]
+
+    def init(@rows : Buffer[T])
+
+    def swap(i : i32, j : i32) {
+        value = @rows.[i];
+        @rows.[i] = @rows.[j];
+        @rows.[j] = value;
+    }
+}
+rows = Buffer[String]{2};
+rows.[0] = "a";
+rows.[1] = "bb";
+table = Table[String]{rows};
+table.swap(0, 1);
+print(rows.[0].byte_length());
+print(rows.[1].byte_length());

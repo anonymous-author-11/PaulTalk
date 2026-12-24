@@ -1,0 +1,2 @@
+print(xs[1]);
+if { print(1); }

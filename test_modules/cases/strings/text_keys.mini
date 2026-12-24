@@ -1,0 +1,71 @@
+import std;
+
+def same(left : Text, right : Text) -> bool {
+    return left == right and right == left and left.hash() == right.hash();
+}
+
+class Joined extends Text {
+    @left : String
+    @right : String
+    regions { $bytes holds (@left$elems, @right$elems) }
+
+    def init(@left : String, @right : String) {}
+    def bytes() -> Collection[u8] { return @left.bytes().chain(@right.bytes()); }
+
+    def byte_at(index : i32) -> u8 {
+        if index < @left.byte_length() { return @left.byte_at(index); }
+        return @right.byte_at(index - @left.byte_length());
+    }
+}
+
+def terminated(text : Text) -> bool {
+    buffer = text.c_string();
+    bytes = text.bytes();
+    i = 0;
+    for byte in bytes {
+        if buffer.[i] != byte { return false; }
+        i = i + 1;
+    }
+    return i == bytes.size() and i == text.byte_length() and buffer.[i] == 0;
+}
+
+IO.print("text");
+IO.print(same("", StringView{"padding", 3, 3, 0}));
+word = "a\u00e9\U0001f642\0z";
+padded = "_${word}_";
+view = StringView{padded, 1, 1 + word.byte_length(), word.char_length()};
+IO.print(same(word, view) and same(view, word.copy().to_view()));
+IO.print(word == view and view == word and not (word != view) and not (view != word));
+IO.print(word != "a\u00e9\U0001f642\0x" and word != "a\u00e9\U0001f642");
+IO.print("ab" != "ba" and "ab".hash() != "ba".hash());
+IO.print(same(Joined{"ab", "cd"}, "abcd"));
+
+IO.print("strings");
+strings = {"first": 1, "second": 2};
+strings.["first".copy()] = 3;
+IO.print(strings.size() == 2 and strings.["first"] == 3);
+strings.[word] = 4;
+IO.print(strings.[word.copy()] == 4);
+IO.print(strings.remove_or("second", -1) == 2 and not strings.has_key("second"));
+
+IO.print("views");
+views = {view: 7, "other".to_view(): 8};
+IO.print(views.[word.to_view()] == 7);
+views.[word.copy().to_view()] = 9;
+IO.print(views.size() == 2 and views.[view] == 9);
+IO.print(views.remove_or(word.to_view(), -1) == 9 and views.size() == 1);
+
+IO.print("integers");
+wide = {7: 11};
+small = {8: 12};
+IO.print(wide.[7] == 11 and small.[8] == 12);
+
+IO.print("cstring");
+IO.print(terminated(word));
+IO.print(terminated(view));
+IO.print(terminated(Joined{"ab", "cd"})
+    and (Joined{"12", "3"} into i32) == 123 and Joined{"1.", "25"}.to_f64() == 1.25);
+IO.print(terminated(""));
+copy = word.c_string();
+copy.[0] = 0;
+IO.print(word.bytes().[0] == 97);

@@ -1,0 +1,70 @@
+import array, io, options, text.output;
+
+class OtherText extends Text {
+    @text : String
+    @reads : i32
+    regions { $bytes == @text$bytes }
+    getter @reads
+
+    def init(@text : String) { @reads = 0; }
+    def bytes() -> Collection[u8] { return @text.bytes(); }
+
+    def byte_at(index : i32) -> u8 {
+        @reads = @reads + 1;
+        return @text.byte_at(index);
+    }
+
+}
+
+def held() -> TextView { return OtherText{" kept "}.trim(); } ~> no_alias
+
+def check(text : Text) {
+    if text.slice_bytes_until(1, ":") != "ab" { err.raise("Bad field."); }
+    if text.slice_bytes_until(1, ":ef") != "ab:cd" { err.raise("Bad separator."); }
+    if "|".join(text.split(":")) != " ab|cd|ef " { err.raise("Bad view offset."); }
+    pair = text.split_once(":".to_view());
+    if pair is Nil { err.raise("Missing split."); }
+    IO.print(pair.first().trim() == "ab");
+    IO.print(pair.second().trim() == "cd:ef");
+    last = text.rsplit_once(":");
+    if last is Nil { err.raise("Missing last split."); }
+    IO.print(last.first().trim() == "ab:cd");
+    IO.print(last.second().trim().to_string());
+    IO.print(text.split_once("") is Nil and text.split_once("missing") is Nil);
+}
+
+check(" ab:cd:ef ");
+check("x ab:cd:ef y".slice_bytes(1, 11));
+check(OtherText{" ab:cd:ef "});
+IO.print(" \t\r\n".trim() == "");
+IO.print(" xx ".trim_start() == "xx " and " xx ".trim_end() == " xx");
+overlap = "ababa".rsplit_once("aba");
+if overlap is Nil { err.raise("Missing overlapping match."); }
+IO.print(overlap.first() == "ab" and overlap.second() == "");
+begin OtherText{"é"}.slice_bytes_from(1) with err (e : Exception) => { IO.print("boundary"); };
+bytes = Array[u8]{9};
+output = bytes.writer();
+writer = TextWriter{output};
+writer << "é".to_view() << '!';
+output << [255, 0] of u8;
+writer << "\n";
+IO.print(bytes.size() == 6 and bytes.[3] == 255 and bytes.[4] == 0);
+writer << OtherText{"a\0b"};
+IO.print(bytes.size() == 9 and bytes.[7] == 0);
+schema = Options{}.value("jobs", 'j', "2").describe("Parallel jobs").flag("help", 'h');
+IO.print(schema.help());
+first = "one";
+parts = [first, "two"].filter((part : String) => { true; });
+IO.print(",".join(parts) == "one,two" and first == "one");
+IO.print(held());
+points = "aλb".slice_bytes(1, 3).codepoints().iterator();
+point = points.next();
+IO.print(point is i32 and point == 955 and points.next() is Nil);
+
+source = OtherText{"Aλ"};
+view = source.slice_bytes(0, 3);
+before = source.reads();
+result = "x".extend(view);
+IO.print(source.reads() - before);
+IO.print(result);
+IO.print(result.char_length());

@@ -1,0 +1,45 @@
+// Syntax coverage for the independent parser; names need not resolve.
+module sample;
+import io;
+export Box;
+no_export helper;
+alias Number = i32;
+
+extern def print(format : Buffer[u8], ...) -> i32
+
+class Box[+T] extends Parent[T] where T <: Hashable {
+    @value : T
+    @values : Array[T]
+    $items : Region[T]
+    regions { $items == @values$elems }
+    getters @value, @values
+
+    def init(@value : T) { @values = []; }
+    abstract def map[U](f : (T) -> U) -> U where U <: Hashable
+    def Self.new(value : T) -> Self { return Self{value}; }
+    def [](index : i32) -> T { return @values.[index]; }
+    def value=(value : T) { @value = value; }
+
+}
+
+def helper(n : i32) -> i32 uses (err : ErrHandler) {
+    total = 0;
+    for i in 0..n {
+        if i == 3 { continue; }
+        total = total + i * 2;
+    }
+    while total > 20 { total = total - 1; }
+    return total;
+} ~> no_alias
+
+taking file = File{"example", "wb"} {
+    begin file.write(42) with err (e : Exception) => { IO.print(e.message()); };
+}
+begin {
+    sched.yield();
+} with sched QueueScheduler{};
+values = [1, 2, 3] of i32;
+pair = (0xff, 1_000.25);
+letter = '\n';
+message = "$price $${format("inner ${Box{i32.max()}}")}: \${literal}$";
+/* Block comments may contain "quotes", ${interpolation}, and punctuation. */

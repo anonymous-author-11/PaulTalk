@@ -1,0 +1,7 @@
+import util;
+import b.box;
+value : util.Box = util.make();
+value = util.same(value);
+f = util.same;
+value = f.call(value);
+print(value.value());

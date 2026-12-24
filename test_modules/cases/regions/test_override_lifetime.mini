@@ -1,0 +1,30 @@
+import array;
+
+class Owner {
+
+    abstract def apply()
+    abstract def save(text : String)
+
+}
+
+class Action {
+    @owner : Owner
+
+    def init(@owner : Owner) {}
+    def run() { @owner.save("hello"); }
+
+}
+
+class Bag extends Owner {
+    @items : Array[String]
+
+    def init() { @items = []; }
+    def apply() { Action{self}.run(); }
+    def save(text : String) { @items.append(text); }
+    def length() -> i32 { return @items.[0].byte_length(); }
+
+}
+
+bag = Bag{};
+bag.apply();
+print(bag.length());

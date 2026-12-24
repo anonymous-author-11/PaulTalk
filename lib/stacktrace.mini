@@ -1,21 +1,67 @@
 import builtins;
 
-no_export capture_backtrace, print_backtrace;
+no_export capture_backtrace, print_backtrace, resolve_frame;
 
 extern def capture_backtrace(max_frames : i64, backtrace : Buffer[i64]) -> i64
 extern def print_backtrace(backtrace : Buffer[i64], n_frames : i64)
+extern def resolve_frame(
+    pc : i64, name : Buffer[u8], file : Buffer[u8], capacity : i32, depth : i32
+) -> i32 ~> no_alias
 
 class Stacktrace {
     @stacktrace : Buffer[i64]
     @n_frames : i64
 
     def init() {
-        @stacktrace = Buffer[i64].new(100);
-        @n_frames = capture_backtrace(100 as i64, @stacktrace);
+        @stacktrace = Buffer{Self.capacity()};
+        @n_frames = capture_backtrace(Self.capacity() as i64, @stacktrace);
     }
 
-    def print() {
-        print_backtrace(@stacktrace, @n_frames);
-    }
+    def Self.capacity() -> i32 { return 100; }
 
+    def copy_from(source : Stacktrace) {
+        i = 0;
+        count = source.size();
+        while i < count and i < Self.capacity() {
+            pc = source.address(i);
+            if pc is i64 { @stacktrace.[i] = pc; }
+            i = i + 1;
+        }
+        @n_frames = i as i64;
+    } ~> no_alias
+
+    def size() -> i32 { return @n_frames as i32; }
+    def print() { print_backtrace(@stacktrace, @n_frames); }
+
+    def address(index : i32) -> i64? {
+        if index < 0 or index >= self.size() { return nil; }
+        return @stacktrace.[index];
+    }
+}
+
+// Native symbol strings are borrowed. Reuse a single pair of scratch buffers
+// for the whole trace and decode each result before looking up the next frame.
+class NativeFrame {
+    @name : Buffer[u8]
+    @file : Buffer[u8]
+    @line : i32
+    @address : i64
+    regions { @name == @file == self }
+    getter @line
+
+    def init() {
+        @name = Buffer{1024};
+        @file = Buffer{1024};
+        @line = 0;
+        @address = 0;
+    }
+    def lookup(trace : Stacktrace, index : i32, depth : i32) -> bool {
+        address = trace.address(index);
+        if address is Nil { return false; }
+        @address = address;
+        pc = address;
+        if index > 0 { pc = pc - 1; }
+        @line = resolve_frame(pc, @name, @file, 1024, depth);
+        return @line >= 0;
+    } ~> no_alias
 }

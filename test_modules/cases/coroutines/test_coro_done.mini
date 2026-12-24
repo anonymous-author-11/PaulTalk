@@ -1,0 +1,10 @@
+import std;
+
+def once() yields i32 {
+    yield(9);
+}
+
+co = Coroutine.new(once);
+IO.print(co.call());
+IO.print(co.call());
+IO.print(co.call());

@@ -1,0 +1,16 @@
+import protocols, io;
+
+label : Named = Label{"label"};
+IO.print(label is Marker);
+show(label.text());
+key = Key{4};
+eq : Equatable[Key] = key;
+IO.print(key.hash());
+IO.print(eq == Key{4});
+IO.print(eq != Key{3});
+IO.print(Identity{}.keep[i64](4294967301 as i64));
+IO.print(Identity.text[String]("text"));
+values = [""] of Text;
+put(values, 0, "new");
+IO.print(values.[0].to_string());
+IO.print(swapped(2, 7));

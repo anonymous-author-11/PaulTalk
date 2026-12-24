@@ -1,0 +1,45 @@
+class Item {
+    @owner : Object
+    @source : Object
+    getter @source
+
+    def init(@owner : Object, @source : Object) {}
+
+}
+
+class Maker {
+
+    def init() {}
+
+    def read(owner : Object) -> Object {
+        return Item{owner, self};
+    } ~> { ret holds (self, owner) }
+}
+
+class Store {
+    @maker : Maker
+    @items : Buffer[Object]
+    regions { @items == self }
+
+    def init(@maker : Maker) { @items = Buffer{2}; }
+
+    def fill() {
+        value = @maker.read(self);
+        @items.[0] = value;
+        @items.[1] = @maker.read(self);
+    }
+    def read(index : i32) -> Object {
+        return @items.[index];
+    } ~> { ret holds self }
+}
+
+def create(index : i32) -> Object {
+    store = Store{Maker{}};
+    store.fill();
+    return store.read(index);
+}
+
+for i in 0..2 {
+    value = create(i);
+    if value is Item and value.source() is Maker { print(42); }
+}

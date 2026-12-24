@@ -1,0 +1,99 @@
+import runtime.switches;
+
+class SuspensionTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def costs() {
+        tail = TailCalls{"42\n17\n43\n99\n44\n18\n77\n45\n77\n19"};
+        @catalog.example("test_tail", "handlers/handler_tail", tail);
+        backups = Backups{"0\n64", ["1", "2", "3"], "0\n256"};
+        self.matrix("handler_backups", backups);
+    } ~> all_alias
+    def schedule() {
+        expected = Self.schedule_output();
+        path = "test_modules/cases/coroutines/coro_schedule.mini";
+        @catalog.matrix("test_coro_schedule", path, Transcript{expected});
+        @catalog.matrix("test_coro_schedule", path, Schedule{expected});
+    } ~> all_alias
+    // Each frame contributes 64 consecutive values starting at seed + 100 * frame.
+    def Self.total(depth : i32, seed : i32) -> i32 {
+        sum = 7;
+        for i in 0..(depth + 1) { sum = sum + 64 * (seed + 100 * i) + 2016; }
+        return sum;
+    }
+    def Self.schedule_output() -> String {
+        out = String{};
+        writer = TextWriter{out};
+        writer << "0\n";
+        for turn in 0..12 {
+            writer << "${Self.total(turn % 4, 1000 + turn)}\n";
+            if turn < 9 { writer << "${Self.total((turn + 2) % 5, 2000 + turn)}\n"; }
+            if turn == 8 { writer << "2\n"; }
+        }
+        writer << "1\n3";
+        return out;
+    }
+    def growth() {
+        self.matrix("coro_reuse", StackReuse{"42", ["more", "rounds"], "42"});
+        longer = [] of String;
+        for i in 0..7 { longer.append("longer"); }
+        self.matrix("coro_churn", Churn{"42", longer, "42"});
+        waits = WaitStorage{"17", ["more"], "33"};
+        @catalog.example("test_borrow_wait", "coroutines/waits", waits);
+        path = "test_modules/cases/coroutines/coro_queue.mini";
+        queue = QueueStorage{"AaBbCYX.", ["more"], "AaBbCaAbBYCX."};
+        @catalog.matrix("test_coro_queue", path, Transcript{"AaBbCYX."});
+        @catalog.matrix("test_coro_queue", path, queue);
+    } ~> all_alias
+    def handlers() {
+        self.matrix("handler_routes", Routes{"43\n99\n17"});
+        self.matrix("job_retained", Tracked{"AXBYAXBYAXBY"});
+        branch = "test_modules/cases/handlers/handler_branch.mini";
+        @catalog.matrix("test_handler_branch", branch, Measured{"7\n99\n0\n7\n42"});
+        outer = "test_modules/cases/handlers/binding_nested.mini";
+        resume = "test_modules/cases/handlers/binding_resume.mini";
+        @catalog.matrix("test_coro_binding", outer, Transcript{"RRARRBRDE"});
+        @catalog.matrix("test_coro_binding", resume, CapturedLog{"RRAXaRRBXbRDXd"});
+        self.copy_paths();
+        self.default_scheduler();
+    } ~> all_alias
+    def copy_paths() {
+        path = "test_modules/cases/handlers/handler_input.mini";
+        output = "43\n99\n3\n17";
+        @catalog.only("test_handler_input", path, true, Transcript{output});
+        for forced in [false, true] {
+            @catalog.only("test_handler_input", path, false, StackCopies{output, forced});
+        }
+        exits = "72\n7\n20\n7\n50\n99\n7\n43\n55\n64\n1\n17\n43";
+        file = "test_modules/cases/handlers/handler_exit.mini";
+        @catalog.only("test_handler_exit", file, true, Tracked{exits});
+        @catalog.only("test_handler_exit", file, false, Transcript{exits});
+        @catalog.only("test_handler_exit", file, false, Parked{exits});
+        loop = "4\n4\n-4\n-3\n-2\n-1\n17\n";
+        for i in 0..2 { loop.extend("1\n2\n3\n18\n"); }
+        loop.extend("19\n2\n2\n2\n3\n42\n17\n1\n5\n1");
+        source = "test_modules/cases/handlers/handler_loop.mini";
+        @catalog.only("test_handler_loop", source, true, Tracked{loop});
+        @catalog.only("test_handler_loop", source, false, Transcript{loop});
+    } ~> all_alias
+    def default_scheduler() {
+        path = "test_modules/cases/coroutines/default_sched.mini";
+        expected = "42\n17\n42\n99\nready\n42\ncaught\n2016\n42\n2016\nyield\nresumed\n1\n3\n2\n4";
+        @catalog.only("test_default_sched", path, false, Transcript{expected});
+        @catalog.matrix("test_default_sched", path, Tracked{expected});
+        failure = "test_modules/cases/coroutines/sched_error.mini";
+        @catalog.matrix("test_default_sched", failure, Transcript{"17\n23"});
+    } ~> all_alias
+    def matrix(name : String, example : Scenario) {
+        @catalog.example("test_${name}", "suspension/${name}", example);
+    }
+}
+
+class Parked extends Tracked {
+
+    def force_copy() -> bool { return true; }
+
+}

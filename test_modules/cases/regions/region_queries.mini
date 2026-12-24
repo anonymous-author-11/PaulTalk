@@ -1,0 +1,11 @@
+import program_args, string;
+
+def sized(text : String) -> i32 { return text.bytes().size(); }
+def direct(text : String) -> i32 { return text.byte_length(); }
+
+length = sized;
+if ProgramArgs{}.size() > 0 { length = direct; }
+text = "abc";
+print(length.call(text));
+text.extend("d");
+print(length.call(text));

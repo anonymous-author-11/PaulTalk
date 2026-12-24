@@ -1,0 +1,20 @@
+import reference;
+import class_index;
+
+class ClassDirectory extends Directory {
+    @index : class_index.ClassIndex
+    @serials : Array[i32]
+
+    def init(@imports : Imports) {
+        @index = class_index.ClassIndex{@imports};
+        @serials = [];
+    }
+    def find(candidate : Binding) -> i32 {
+        id = @index.number(candidate.typ());
+        if id == @serials.size() { @serials.append(candidate.serial()); }
+        return @serials.get_unchecked(id);
+    }
+
+    def refresh(typ : NamedType) { @index.forget(@imports.number(typ)); }
+
+}

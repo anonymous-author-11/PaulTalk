@@ -1,0 +1,3 @@
+import left, right, shared;
+
+print(combined() + first_number() + second_number());

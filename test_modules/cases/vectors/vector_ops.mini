@@ -1,0 +1,55 @@
+import io;
+
+def order() -> Tuple[4 x i32] {
+    IO.print("once");
+    return (1, 2, 3, 4);
+}
+
+a = (10, 20, 30, 40);
+a.[(0, 1)] = a.[(1, 0)];
+IO.print(a.[0]);
+IO.print(a.[1]);
+b = order().[(2, 0, 2)];
+IO.print(b.sum());
+pair = (5, true, 7.5);
+pair.[(1, 0)] = (false, 8);
+mixed = pair.[(2, 0, 1)];
+IO.print(mixed.[0] + mixed.[1] == 15.5);
+IO.print(mixed.[2]);
+
+mask = a > (4 of 15);
+other = (false, true, false, true);
+IO.print((mask bit_or other).all());
+IO.print((mask bit_xor other).count());
+IO.print(((not mask) bit_and other).first_true());
+IO.print(mask.last_true());
+IO.print(mask.select(a, 4 of 0).sum());
+none = mask bit_and (not mask);
+IO.print(none.any());
+IO.print(none.first_true());
+IO.print(none.last_true());
+IO.print((true, false, true).count());
+IO.print((true, false, false).last_true());
+IO.print([false, true].any());
+IO.print([false, true].all());
+IO.print(([] of bool).all());
+
+narrow = (-5, 2, 4, 120) as Tuple[4 x i8];
+widened = narrow + (4 of 1);
+IO.print(widened.min());
+IO.print(widened.max());
+IO.print((narrow as Tuple[4 x f32]).sum() == (121 as f32));
+unsigned = (255, 2, 3, 4) as Tuple[4 x u8];
+IO.print(unsigned.sum());
+IO.print(unsigned.min());
+IO.print(unsigned.max());
+IO.print((1, 2, 3, 4, 5).product());
+IO.print((unsigned + (4 of (0.5 as f32))).max() == (255.5 as f32));
+IO.print((255 as u8) + (0.5 as f16) == (255.5 as f16));
+IO.print((1.5 as f32) + (30000 as i16) == (30001.5 as f32));
+IO.print(((1, 2) as Tuple[2 x i16] == (1, 2)).all());
+large = 10000000000000000.0;
+IO.print((large, 1.0, -large, 1.0, 3.0).sum() == 3.0);
+IO.print((1.0, 2.0, -3.0).product() == -6.0);
+IO.print((7.0, 2.0, 6.0).min() == 2.0);
+IO.print((7.0, 2.0, 6.0).max() == 7.0);

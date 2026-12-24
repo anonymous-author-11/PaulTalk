@@ -1,0 +1,1 @@
+class A { @a : i32 forward @a }

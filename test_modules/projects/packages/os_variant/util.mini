@@ -1,0 +1,4 @@
+def answer() -> i32 { return 1; }
+
+alias Num = i32;
+class Box { @value : i32 def init(@value : i32) {} def get() -> i32 { return @value; } }

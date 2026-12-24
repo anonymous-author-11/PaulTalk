@@ -1,0 +1,93 @@
+import routines.expressions, coroutines.entry;
+
+def exchange_type(fn : Signature) -> NullableType {
+    typ = fn.yielded();
+    if typ is Nil { typ = external_class("Exception", "lib.exception"); }
+    if typ is NullableType { return typ; }
+    return NullableType{typ};
+}
+
+def coroutine_entry(r : ExpressionReader, node : Syntax) -> Signature {
+    root = r.inner(node);
+    if root is Tree and root.label() == "function_literal" {
+        value = r.infer_literal(root);
+        if value is FunctionAddress { return value.function(); }
+        r.fail(node, "A coroutine entry needs its captured type arguments.");
+    }
+    if root is Token {
+        if not r.words().is_identifier(root) {
+            r.fail(node, "The first argument of Coroutine.new must be a function.");
+        }
+        value = r.local(root.text().to_string());
+        if value is FunctionLocal and not value.function().captures_types() {
+            return value.function();
+        }
+    }
+    return r.resolve(node);
+}
+
+def new_coroutine(r : ExpressionReader, m : ModuleReader, name : String, at : Syntax) -> Result {
+    nodes = r.argument_nodes(at);
+    if nodes.is_empty() { r.fail(at, "Coroutine.new requires a function."); }
+    fn = coroutine_entry(r, nodes.[0]);
+    if fn.params().size() + 1 != nodes.size() { m.wrong_arity(at, fn, nodes.size() - 1); }
+    if fn.reference_inputs() > 1 and not fn.independent_inputs() {
+        r.fail(at, "Coroutine arguments can retain each other.");
+    }
+    args = Array[Expr]{fn.params().size()};
+    for (i, param) in fn.params().enumerate() {
+        arg = nodes.[i + 1];
+        typ = param.typ();
+        value = r.convert(arg, r.pending(arg), typ);
+        if r.argument_table(value, typ) is InputCells {
+            r.fail(arg, "Missing retained coroutine input regions.");
+        }
+        if typ is NamedType and value.typ() != typ { value = ObjectView{value, typ}; }
+        args.append(value);
+    }
+    result = fn.result();
+    outputs = m.stored_regions(result);
+    if not result.is_void() { result = r.nullable_type(at, result); }
+    exchange = exchange_type(fn);
+    state = CoroutineType{[exchange] of ValueType, exchange, result};
+    stem = name.slice_bytes(2, name.byte_length() - 1);
+    symbol = "@\"_coroutine_${stem}_${at.start()}\"";
+    m.require_vtable("nil_typ");
+    if fn.result().width() > 0 { m.require_vtable(fn.result().symbol()); }
+    entry = CoroutineEntry{symbol, fn, state, outputs};
+    slots = Array[ValueType].filled(4, PointerType{0});
+    m.declare_external(runtime_function("coroutine_local", slots, ValueType{0}));
+    return NewCoroutine{entry, args};
+}
+
+def resume(r : ExpressionReader, rec : Expr, co : CoroutineType, op : String, at : Syntax) -> Expr {
+    args = r.argument_nodes(at);
+    if op == "result" {
+        if not args.is_empty() { r.fail(at, "Coroutine.result() takes no arguments."); }
+        if co.result().is_void() { r.fail(at, "This coroutine has no return value."); }
+        result = r.nullable_type(at, co.result());
+        return CoroutineResult{rec, co, result};
+    }
+    if op != "call" { r.fail(at, "Coroutine has no method '${op}'."); }
+    if args.size() > 1 { r.fail(at, "Coroutine.call takes zero or one argument."); }
+    input : Expr? = nil;
+    if args.size() == 1 {
+        node = args.[0];
+        input = r.convert(node, r.pending(node), co.exchange());
+    }
+    return CoroutineCall{rec, co, input};
+}
+
+def read_yield(r : ExpressionReader, module : ModuleReader, fn : Signature, node : Tree) -> Expr {
+    clause = node.children().[2];
+    exchange = exchange_type(fn);
+    if clause is Tree and clause.label() == "no_expression" {
+        return CoroutineYield{nil, exchange, false};
+    }
+    at = r.tree(clause, "optional_expression").children().[0];
+    value = r.pending(at);
+    typ = value.typ();
+    exception = external_class("Exception", "lib.exception");
+    cold = typ is NamedType and conforms(module.imports(), typ, exception);
+    return CoroutineYield{r.convert(at, value, exchange), exchange, cold};
+}

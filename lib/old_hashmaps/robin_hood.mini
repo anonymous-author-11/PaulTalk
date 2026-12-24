@@ -92,7 +92,7 @@ class RobinHoodMap[K, V] extends OpenAddressMap[K, V] {
         old_entries = @entries;
         old_len = @entries_len;
 
-        @entries = Buffer[Entry[K,V]?].new(new_capacity);
+        @entries = Buffer{new_capacity};
         @entries_len = new_capacity;
         @size = 0;
         @load = 0;

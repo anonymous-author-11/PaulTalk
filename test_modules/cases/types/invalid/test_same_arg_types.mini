@@ -1,0 +1,10 @@
+class Probe {
+
+    def init() {}
+    def same[T](left : T, right : T) {}
+
+}
+def test() {
+    probe = Probe{};
+    probe.same(1, "x");
+}

@@ -1,0 +1,10 @@
+def choose(flag : bool) {
+    if flag {
+        x = missing;
+        print(x);
+        print(another);
+    } else {
+        print(unrelated);
+    }
+    print(outside);
+}

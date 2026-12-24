@@ -1,0 +1,55 @@
+import pages;
+import scalar_tables;
+import program_args;
+import file_system;
+
+class Inspection {
+    @source : Source
+    @table : Tables
+    @tree : SyntaxBuffer
+
+    def init(@source : Source, @table : Tables, @tree : SyntaxBuffer) {}
+
+    def key(node : Syntax, id : i32) {
+        data = @tree.nodes();
+        pos = id * 4;
+        (kind, start, end) = (data.[pos], data.[pos + 1], data.[pos + 2]);
+        if node.start() != start or node.end() != end { err.raise("Wrong source span."); }
+        if kind < 0 {
+            if node is not Token or node.symbol() != -1 - kind { err.raise("Wrong token."); }
+            if node.text() != @source.text().slice_bytes(start, end) { err.raise("Wrong text."); }
+            return;
+        }
+        if node is not ParsedTree or node.rule() != kind { err.raise("Wrong rule."); }
+        rule = @table.parser().grammar().rules().[kind];
+        if node.label() != rule.label() { err.raise("Wrong rule label."); }
+        if node.children().size() != @table.lengths().[kind] { err.raise("Wrong child count."); }
+    }
+    def check(node : Syntax, id : i32) {
+        self.key(node, id);
+        if node is not Tree { return; }
+        children = node.children();
+        first = @tree.nodes().[4 * id + 3];
+        for i in children.indices() { self.key(children.[i], @tree.children().[first + i]); }
+        if children.is_empty() { return; }
+        last = first + children.size() - 1;
+        self.key(children.[-1], @tree.children().[last]);
+    }
+    def run() {
+        doc = PagedDocument{@source, @table, @tree};
+        self.check(doc.root(), @tree.count() - 1);
+        for i in 0..@tree.edges() { self.check(doc.child(i), @tree.children().[i]); }
+    }
+}
+
+args = ProgramArgs{} into Array;
+language = Language{make_parser()};
+for name in args {
+    source = Source{name, FileSystem.read(name)};
+    file = ParseFile{source, language};
+    file.read();
+    tree = file.tree();
+    table = language.tables();
+    Inspection{source, table, tree}.run();
+    IO.print("${name} ${tree.count()}");
+}

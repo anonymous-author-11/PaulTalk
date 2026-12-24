@@ -1,0 +1,59 @@
+import declarations.module, classes.member_signature;
+
+// The called view supplies the result type. A complete annotation on its override
+// supplies the contract; unannotated overrides inherit the parent's contract.
+def contract_source(reader : SyntaxReader, methods : Signatures) -> Syntax {
+    return effective_method(reader, methods).source();
+}
+
+def arm_contract(r : SyntaxReader, methods : Signatures, index : i32) -> MemberSignature {
+    arm = methods.[index];
+    for i in index..methods.size() {
+        method = methods.[i];
+        if i != index and not arm.params().corresponds(method.params(), same_type) { continue; }
+        if method.supplies_contract(r) { return method; }
+    }
+    return arm;
+}
+
+def contracts(m : ModuleReader, group : Signatures) -> Signatures {
+    if group.size() == 1 and group.[0].inherited() is Nil { return group; }
+    seen = Signatures{group.size()};
+    result = Signatures{group.size()};
+    for (i, fn) in group.enumerate() {
+        if shadowed(m, fn, seen) { continue; }
+        seen.append(fn);
+        inherited = arm_contract(m, group, i);
+        if inherited.supplies_contract(m) {
+            result.append(inherited);
+            continue;
+        }
+        count = result.size();
+        excluded = fn.inherited();
+        if excluded is Signatures { result.extend(excluded); }
+        for parent in group {
+            if not fn.intercepts(m.imports(), parent) { continue; }
+            if parent.has_contract(m) { result.append(parent); }
+        }
+        if count == result.size() { result.append(fn); }
+    }
+    return result;
+}
+
+def effective_method(reader : SyntaxReader, methods : Signatures) -> MemberSignature {
+    for method in methods {
+        if method.supplies_contract(reader) { return method; }
+    }
+    return methods.[-1];
+}
+
+// A declaration shadowed by an override cannot supply the contract for a
+// call through the overriding class. Other argument signatures still can.
+def shadowed(scope : ModuleReader, method : MemberSignature, earlier : Signatures) -> bool {
+    for prior in earlier { if prior.matches(scope.imports(), method) { return true; } }
+    return false;
+}
+
+def retention_message(member : String, owner : String, input : String) -> String {
+    return "'${member}' allows '${owner}' to retain '${input}'.";
+}

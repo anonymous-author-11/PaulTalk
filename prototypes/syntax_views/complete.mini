@@ -1,0 +1,24 @@
+import reader;
+import iteration.buffer_writer;
+
+// A full semantic pass reads the parsed module. Every non-root node occupies
+// exactly one child slot, so all parents can share a single backing buffer.
+class CompleteDocument extends SyntaxDocument {
+    @views : Buffer[Syntax]
+    regions { @views == self }
+
+    def init(@source : Source, @table : Tables, @tree : SyntaxBuffer) {
+        @views = Buffer.new(@tree.edges());
+        self.build();
+    }
+    def build() {
+        count = @tree.edges();
+        output = BufferWriter[Syntax]{@views, 0, count};
+        reader = NodeReader{@source.text(), @tree, @table};
+        edges = @tree.children();
+        for i in 0..count { output.write(reader.read(self, edges.[i])); }
+    }
+
+    def child(edge : i32) -> Syntax { return @views.[edge]; }
+
+}

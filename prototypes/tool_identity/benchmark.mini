@@ -1,0 +1,22 @@
+import program_args;
+import digest.sha256;
+import text.output;
+import io;
+import time;
+
+args = ProgramArgs{} into Array;
+image = Path{args.[0]};
+sdk = Path{args.[1]};
+files = [image, sdk / "ptalk_mlir.dll", sdk / "opt.exe", sdk / "llc.exe",
+    sdk / "llvm-link.exe", sdk / "llvm-extract.exe", sdk / "ptalk-lto.exe", sdk / "llvm-ar.exe"];
+for run in 0..5 {
+    check = SHA256{};
+    for file in files {
+        start = Clock.nanoseconds();
+        digest = SHA256.digest(file);
+        elapsed = Clock.nanoseconds() - start;
+        check << digest;
+        IO.print("${run}\t${file.basename()}\t${elapsed}");
+    }
+    IO.print(check.hex());
+}

@@ -1,0 +1,146 @@
+import optimized;
+
+// Inspect frontend lowering before specialization or the vectorizer has
+// a chance to hide an expensive implementation.
+class Lowering extends Scenario {
+
+    def init() {}
+
+    def passes() -> String { return ""; }
+    abstract def inspect(test : Test, ir : Definitions) ~> { all_alias(self, ir) }
+
+    def check(test : Test, project : Project) {
+        ir = self.lower(project);
+        self.inspect(test, ir);
+    }
+    def lower(project : Project) -> Definitions {
+        project.invoke(self.frontend(project)).success("Frontend");
+        project.invoke(self.backend(project)).success("Lowering");
+        return Definitions.load(project.directory() / "out.bc", self.passes());
+    } ~> { all_alias(self, project, ret), cont holds (project, err) }
+    def frontend(project : Project) -> Command {
+        file = project.directory() / "in.mlir";
+        return project.compiler().frontend(project.source(), file);
+    }
+    def backend(project : Project) -> Command {
+        directory = project.directory();
+        command = project.compiler().command().arg("--lower");
+        return command.arg(directory / "in.mlir").arg(directory / "out.bc").arg("data_files");
+    }
+}
+
+class VectorOps extends Lowering {
+    def inspect(test : Test, ir : Definitions) {
+        ir.required("plus").expect("fadd <4 x float>");
+        wide = ir.required("widen");
+        wide.expect("sext <4 x i8>");
+        wide.expect("add <4 x i32>");
+        mixed = ir.required("mixed");
+        mixed.expect("uitofp <4 x i16>");
+        mixed.expect("fadd <4 x float>");
+        ir.required("narrow").expect("fptrunc <4 x double>");
+        ir.required("signed").expect("sitofp <4 x i32>");
+        ir.required("pick").expect("shufflevector <4 x i8>");
+        clamp = ir.required("clamp");
+        clamp.expect("icmp sgt <4 x i32>");
+        clamp.expect("and <4 x i1>");
+        clamp.expect("select <4 x i1>");
+        ir.required("total").expect("@llvm.vector.reduce.add.");
+        ir.required("lowest").expect("@llvm.vector.reduce.umin.");
+        dot = ir.required("dot");
+        dot.expect("fmul <4 x float>");
+        dot.expect("fadd <2 x float>");
+        ir.required("matches").expect("@llvm.ctpop.");
+        for name in ["load", "store", "gather", "scatter"] {
+            body = ir.required(name);
+            body.expect("@llvm.masked.${name}.");
+            if name == "gather" or name == "scatter" { body.expect("zext <4 x i8>"); }
+        }
+    }
+}
+
+class Formatting extends Lowering {
+    def inspect(test : Test, ir : Definitions) {
+        for name in ["pair", "row"] {
+            body = ir.required(name);
+            body.forbid("snprintf");
+            body.forbid("sprintf");
+        }
+    }
+}
+
+class Powers extends Lowering {
+    def inspect(test : Test, ir : Definitions) {
+        self.expansion(test, ir.required("square"), 1);
+        self.expansion(test, ir.required("eighth"), 3);
+    }
+    def expansion(test : Test, body : FunctionBody, expected : i32) {
+        test.equal(body.calls().size(), 0);
+        multiplies = 0;
+        for line in body.lines() {
+            test.require(not line.starts_with("br "), line.to_string());
+            if line.contains(" mul ") { multiplies = multiplies + 1; }
+        }
+        test.equal(multiplies, expected);
+    } ~> no_alias
+}
+
+class TypeCapture extends Lowering {
+    def check(test : Test, project : Project) {
+        ir = self.lower(project);
+        self.inspect(test, ir);
+        project.expect(test, "3\n11");
+    }
+    def inspect(test : Test, ir : Definitions) {
+        found = false;
+        for name in ir.names() {
+            if not name.contains(".count_") and not name.contains("_count_") { continue; }
+            found = true;
+            body = ir.[name];
+            body.forbid("anoint_trampoline");
+            body.forbid("adjust_trampoline");
+            body.forbid("llvm.init.trampoline");
+            body.forbid("llvm.adjust.trampoline");
+        }
+        test.require(found, "Missing generic count method.");
+    }
+}
+
+class GenericElements extends Lowering {
+    def passes() -> String {
+        return "always-inline,function(sroa,early-cse,instcombine,simplifycfg)";
+    }
+    def inspect(test : Test, ir : Definitions) {
+        for name in ["move", "group", "key"] {
+            test.require(self.checked(ir, name), "Missing ${name} in lowered bitcode.");
+        }
+    }
+    def checked(ir : Definitions, name : String) -> bool {
+        found = false;
+        for symbol in ir.names() {
+            if not self.matches(symbol, name) { continue; }
+            found = true;
+            self.check_body(ir.[symbol], name);
+        }
+        return found;
+    } ~> no_alias
+    def matches(symbol : Text, name : String) -> bool {
+        for prefix in [".", "_"] {
+            if symbol.ends_with("${prefix}${name}") { return true; }
+            if symbol.contains("${prefix}${name}_") { return true; }
+        }
+        return false;
+    } ~> no_alias
+    def check_body(body : FunctionBody, name : String) {
+        if name == "move" {
+            body.forbid("box_wrapper");
+            body.forbid("buffer_unbox");
+        }
+        if name == "group" { body.forbid_prefix("llvm.masked.gather."); }
+        if name == "key" {
+            body.forbid("InitBorrowSpec");
+            body.forbid("TrackRegionCell");
+            body.forbid("RemoveBorrowedRegion");
+        }
+    } ~> no_alias
+}

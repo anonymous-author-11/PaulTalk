@@ -1,0 +1,494 @@
+import routines.reader, routines.storage.fields, routines.storage.values;
+
+class Assignments {
+    @reader : RoutineReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @signature : Signature
+    @returns : RoutineResult
+    @locals : Locals
+
+    def init(@reader : RoutineReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+        (@signature, @returns) = (@reader.signature(), @reader.returns());
+        @locals = @reader.locals();
+    }
+    ~> { @module == @reader.module, @signature == @reader.signature, @bindings == @reader.bindings,
+        @returns == @reader.returns, @locals == @reader.locals }
+
+    def read(node : Tree, target : Syntax, scope : ControlScope?) -> Operation {
+        stmt = node.children();
+        if target is Tree and target.label() == "tuple_literal" {
+            return self.unpack(node, scope);
+        }
+        if target is Tree { return @reader.stores().write(target, stmt.[2]); }
+        if target is Token and @reader.words().is_field(target) {
+            name = @reader.field_token(target);
+            field = @reader.field(target, name);
+            fields = FieldWrites{@reader};
+            input = fields.value(field, stmt.[2]);
+            stored = fields.checked(target, field, input);
+            return FieldWrite{node, target, field, ValueSite{stmt.[2], stored}};
+        }
+        if target is Token and @reader.words().is_qualified_type(target) {
+            @reader.fail(target, "Invalid assignment target.");
+        }
+        name = self.local_name(target);
+        original = @reader.local(name);
+        storage : Variable? = nil;
+        if original is Variable { storage = @locals.[original.slot()]; }
+        expected : ValueType? = nil;
+        if storage is Variable { expected = storage.typ(); }
+        if storage is LoopLocal and storage.width() > 0 { expected = nil; }
+        private = original is Variable and original.slot() >= @bindings.names().block_start();
+        branch = @bindings.names().branch() and storage is Variable and storage.width() > 0;
+        if branch and expected is FloatType { expected = nil; }
+        infer = private or branch;
+        if infer and expected is ValueType and not self.needs_context(stmt.[2], expected) {
+            expected = nil;
+        }
+        local_name = @returns.local();
+        saved = @reader.temporary();
+        if local_name is String and local_name == name and not @signature.separate_factory() {
+            @reader.place_in(CallerResult{});
+        }
+        value = LocalValues{@reader}.read(name, stmt.[2], expected);
+        if value is MethodCall and value.output() is IndependentOutput {
+            inputs = @bindings.inputs();
+            if inputs is RoutineInputs { inputs.independent(@reader.inner(stmt.[2])); }
+        }
+        returned = local_name is String and local_name == name;
+        if returned { @reader.place_in(saved); }
+        if returned and value is MethodCall {
+            generic = value.typ().region_type() is TypeParameter and value.output() is CallerOutput;
+            if generic { @bindings.bind_storage(name, "ret"); }
+        }
+        if value is PlacedResult and not returned {
+            value = self.fresh_assignment(value, stmt.[2]);
+        }
+        if value is NullableValue { value = self.fresh_payload(value); }
+        raw = value.underlying();
+        if returned and raw is PlacedResult and raw.destination() is CallerResult {
+            @bindings.bind_storage(name, "ret");
+        }
+        if original is Nil and returned and raw is MethodCall and self.returns_owned_view(raw) {
+            @bindings.bind_storage(name, "ret");
+            value = PlacedCall{raw, ResultRoot{}};
+        }
+        if value.typ().is_void() { @reader.fail(stmt.[2], "Cannot assign a void expression."); }
+        if value is NilLiteral and original is Nil {
+            pending = NilLocal{name, @locals.size()};
+            @locals.append(pending);
+            @bindings.names().edit().append(Variable{name, pending.slot(), NilType{}});
+            return LocalWrite{node, pending, ValueSite{stmt.[2], value}};
+        }
+        if storage is LoopLocal and storage.width() > 0 and not private {
+            value = self.loop_value(storage, stmt.[2], value);
+            expected = storage.typ();
+        }
+        if storage is NilLocal and value is NilLiteral {
+            return LocalWrite{node, storage, ValueSite{stmt.[2], value}};
+        }
+        if storage is NilLocal and value.typ() is not NilType {
+            storage.promote(value.typ());
+            @module.require_vtable("nil_typ");
+            value = @reader.convert(stmt.[2], value, storage.typ());
+            expected = storage.typ();
+        }
+
+        if original is RebuiltLocal and original.rebuild(value) {
+            return LocalWrite{node, original, ValueSite{stmt.[2], value}};
+        }
+        self.check_rebind(node, original, value, scope);
+        if branch and storage is Variable and value.width() > 0 and value.typ() != storage.typ() {
+            version = Variable{name, @locals.size(), value.typ()};
+            @locals.append(version);
+            @bindings.names().shadow(name, version);
+            return LocalWrite{node, version, ValueSite{stmt.[2], value}};
+        }
+        untyped = private and expected is Nil;
+        if untyped and original is Variable and original.typ() != value.typ() {
+            @bindings.names().shadow(name, nil);
+        }
+        var = @reader.bind(stmt.[0], name, value.typ());
+        local = @locals.[var.slot()];
+        movable = self.defines(local, value);
+        planned = @reader.isolated() and not @returns.declared_result();
+        planned = planned and local_name is String and local_name == name;
+        fresh = planned and @bindings.storage(name) == "ret";
+        forward = local_name is String and local_name == name and @returns.declared_result();
+        if forward {
+            root = @reader.inner(stmt.[2]);
+            path = @reader.placement(root);
+            forward = path is String and path == "ret" or @reader.forwarded_record(value);
+            if not forward { forward = @reader.forwards_call(stmt.[2]); }
+        }
+        if not movable and not fresh and not forward { self.remember(var, value); }
+        if var is KnownLocal { @reader.replace(local); }
+        self.assigned(local, value, stmt.[2]);
+        if expected is NullableType and value is NullableValue and not value.is_empty() {
+            payload = value.value();
+            current = @reader.nullable_local(var, expected, payload);
+            @reader.replace(NarrowedLocal{current, expected.element(), local});
+        }
+        if value is UnionValue {
+            @reader.replace(NarrowedLocal{local, value.value().typ(), local});
+        }
+        return LocalWrite{node, local, ValueSite{stmt.[2], value}};
+    }
+    def loop_value(slot : LoopLocal, site : Syntax, value : Expr) -> Expr {
+        value = @reader.fit_literal(site, value, slot.typ());
+        if value.typ() == slot.typ() { return value; }
+        @module.require_vtable(slot.typ().symbol());
+        slot.widen(@reader.union_type(site, slot.typ(), value.typ()));
+        return @reader.convert(site, value, slot.typ());
+    }
+    def assigned(local : Variable, value : Expr, site : Syntax?) {
+        if local.slot() < @signature.params().size() and not local.typ().is_value() {
+            if site is Syntax { @reader.input_regions().rebind(site, local, value); }
+        }
+        self.remember_value(local, value, site);
+    }
+    def local_name(site : Syntax) -> String {
+        name = @reader.name(site);
+        if capitalized(name, 0) { @reader.fail(site, "Variables should not be capitalized."); }
+        if name != "cont" { return name; }
+        uses = @signature.handlers();
+        if uses is Handlers and uses.is_empty() { return name; }
+        err.raise(@reader.error(site, "cont is reserved for the continuation."));
+    }
+    def declare_local(node : Tree) -> LocalWrite {
+        parts = node.children();
+        name = self.local_name(parts.[0]);
+        previous = @reader.local(name);
+        if previous is Variable and previous.slot() < @bindings.names().block_start() {
+            @reader.fail(node, "Local already declared.");
+        }
+        typ = @reader.value_type(parts.[2]);
+        init = @reader.tree(parts.[3], "initializer");
+        value = self.initializer(init.children().[1], typ);
+        if value.typ() != typ { @reader.fail(node, "Wrong local initializer type."); }
+        if previous is Variable { @bindings.names().shadow(name, nil); }
+        var = @reader.bind(node, name, typ);
+        if not self.defines(var, value) { self.remember(var, value); }
+        return LocalWrite{node, var, ValueSite{init.children().[1], value}};
+    }
+    def initializer(node : Syntax, typ : ValueType) -> Expr {
+        if typ is FloatType { return CastReader{@reader}.floating(node, typ); }
+        return @reader.assignment_value(node, typ);
+    }
+
+    def check_rebind(at : Syntax, old : Variable?, value : Expr, scope : ControlScope?) {
+        if not @reader.isolated() or value.typ().is_value() { return; }
+        if scope is Nil or old is Nil { return; }
+        if scope.protects(old.slot()) { @reader.fail(at, "Loop reference may escape."); }
+    }
+
+    def unpack(stmt : Tree, scope : ControlScope?) -> TupleWrite {
+        binding = @reader.tuple_binding(stmt);
+        targets = binding.targets();
+        count = targets.size();
+        names = Array[String]{count};
+        values = Array[Expr]{count};
+        for (i, node) in targets.enumerate() {
+            target = @reader.inner(node);
+            name = @reader.target_name(target);
+            if names.contains(name) { @reader.fail(node, "Repeated tuple target '${name}'."); }
+            names.append(name);
+            input = binding.input(i);
+            if input is Syntax { values.append(self.tuple_input(name, input)); }
+        }
+        tuple : SavedOperand? = nil;
+        if binding.items() is Nil { tuple = self.unpack_value(binding, values); }
+        write = TupleWrite{stmt, binding, tuple};
+        for (i, target) in targets.enumerate() {
+            name = names.[i];
+            self.check_rebind(target, @reader.local(name), values.[i], scope);
+            input = binding.input(i);
+            source = binding.source();
+            if input is Syntax { source = input; }
+            value = ValueSite{source, values.[i]};
+            write.append(self.tuple_store(stmt, target, value, input is Syntax));
+            if tuple is Nil or values.[i].typ().is_value() { continue; }
+            local = @reader.local(names.[i]);
+            if local is LocalSlot { @reader.origin(local, tuple); }
+        }
+        return write;
+    }
+    def unpack_value(binding : TupleBinding, values : Array[Expr]) -> SavedOperand {
+        rhs = binding.source();
+        value = @reader.expression(rhs);
+        typ = value.typ();
+        count = binding.targets().size();
+        tuple = SavedOperand{value};
+        if typ is AppliedType and typ.symbol() == "lib.pair.Pair" {
+            if count != 2 { @reader.fail(rhs, "A Pair requires two targets."); }
+            self.unpack_pair(binding, tuple, values);
+            return tuple;
+        }
+        if typ is not TupleType {
+            err.raise(@reader.error(rhs, "Expected a tuple or Pair, got ${typ.display()}."));
+        }
+        @reader.check_tuple(rhs, count, typ.elements().size());
+        for i in 0..count { values.append(TupleElement{tuple, typ, i}); }
+        return tuple;
+    }
+    def unpack_pair(binding : TupleBinding, pair : SavedOperand, values : Array[Expr]) {
+        site = binding.source();
+        typ = nominal(@reader, site, pair.typ());
+        plan = @returns.escape();
+        for (i, name) in ["first", "second"].enumerate() {
+            target = @reader.target_name(binding.targets().[i]);
+            field = @reader.select_zero(typ, name);
+            result = field.slot().signature().result();
+            dest : Destination? = nil;
+            returns = result is TypeParameter and plan is ReturnedGetter and plan.returns(target);
+            if returns { dest = CallerResult{}; }
+            if field.source() is not Token { @reader.fail(site, "Missing Pair getter."); }
+            @module.check_visible(site, result);
+            values.append(@reader.results().getter_call(pair, field, dest));
+        }
+    }
+    def tuple_input(name : String, rhs : Syntax) -> Expr {
+        if name.starts_with("@") {
+            return FieldWrites{@reader}.value(@reader.field(rhs, name), rhs);
+        }
+        old = @reader.local(name);
+        if old is Nil { return LocalValues{@reader}.read(name, rhs, nil); }
+        return LocalValues{@reader}.read(name, rhs, @locals.[old.slot()].typ());
+    }
+    def tuple_store(stmt : Tree, site : Syntax, input : ValueSite, direct : bool) -> BindingWrite {
+        name = @reader.target_name(site);
+        value = input.value();
+        if value.typ().is_void() { @reader.fail(site, "Cannot assign void."); }
+        if name.starts_with("@") {
+            field = @reader.field(site, name);
+            checked = FieldWrites{@reader}.checked(site, field, value);
+            return FieldWrite{stmt, site, field, ValueSite{input.site(), checked}};
+        }
+        var = @reader.bind(site, name, value.typ());
+        local = @locals.[var.slot()];
+        if direct and not self.defines(local, value) { self.remember(local, value); }
+        if var is KnownLocal { @reader.replace(local); }
+        source : Syntax? = nil;
+        if direct { source = input.site(); }
+        self.assigned(local, value, source);
+        return LocalWrite{stmt, var, input};
+    }
+
+    // A previous assignment supplies a type only to expressions that need one.
+    def needs_context(node : Syntax, typ : ValueType) -> bool {
+        if typ is NullableType or typ is UnionType or typ is AnyType or typ is NilType {
+            return true;
+        }
+        root = @reader.ungroup(node);
+        if root is Tree and root.label() == "negative" {
+            root = @reader.ungroup(root.children().[1]);
+        }
+        if root is Token {
+            return @reader.words().integer_base(root) != 0 or root.text() == "nil";
+        }
+        if root is not Tree { return false; }
+        if typ is BufferType and constructs_buffer(root) { return true; }
+        if root.label() == "function_literal" or root.label() == "array" { return true; }
+        if root.label() != "construct" or typ is not NamedType { return false; }
+        head = @reader.inner(root.children().[0]);
+        return head is Token and (head.text() == typ.name() or head.text() == "Self");
+    }
+
+    def defines(slot : Variable, value : Expr) -> bool {
+        if slot is not LocalSlot { return false; }
+        if @reader.initializing() {
+            slot.define(value);
+            return true;
+        }
+        raw = value.underlying();
+        if raw is NullableValue and @reader.isolated() {
+            payload = raw.value();
+            if payload is Nil { return true; }
+            raw = payload.underlying();
+        }
+        if not self.matches_result(raw.typ()) { return false; }
+        if raw is Variable {
+            if not @reader.isolated() { return false; }
+            source = @locals.[raw.slot()];
+            if source is not LocalSlot or not source.movable() { return false; }
+            slot.borrows(source);
+        }
+        else {
+            if not self.can_move(raw) { return false; }
+        }
+        slot.define(raw);
+        return true;
+    }
+    // A nullable producer can use the same result cells as its payload.
+    // The return site still has to prove that the value was narrowed.
+    def matches_result(typ : ValueType) -> bool {
+        target = @signature.result();
+        if typ == target { return true; }
+        if target is NullableType { return typ == target.element(); }
+        return target is NamedType and @reader.isolated() and typ.region_type() == target;
+    }
+    def can_move(value : Expr) -> bool {
+        if value is MethodCall {
+            if @reader.isolated() and value.output() is IndependentOutput { return true; }
+            if value.typ() != @signature.result() { return false; }
+            path = value.region_path();
+            rules = @bindings.permissions();
+            return path is String and rules is Permissions and rules.returns(path);
+        }
+        if not @reader.isolated() or value is not PlacedResult { return false; }
+        if value is BufferedResult { return value.destination() is TrackedRegion; }
+        if result_object(value.typ()) is Nil { return false; }
+        return value.value().movable();
+    }
+    def returns_owned_view(call : MethodCall) -> bool {
+        sig = @signature;
+        if sig is not EffectFunction or not sig.uniform_result() { return false; }
+        receiver = call.receiver().underlying();
+        if receiver is not PlacedResult or receiver.destination() is not ResultRoot {
+            return false;
+        }
+        factory = receiver.value();
+        if factory is not ClassCall or not factory.independent() { return false; }
+        return receiver_only(@module, call);
+    }
+    def remember(target : Variable, value : Expr) {
+        slot = @locals.[target.slot()];
+        if slot is not LocalSlot { return; }
+        slot.fixed();
+        @reader.origin(slot, value);
+    }
+
+    def fresh_payload(value : NullableValue) -> Expr {
+        payload = value.value();
+        if payload is not PlacedResult { return value; }
+        return NullableValue{value.typ(), @reader.fresh_local(payload)};
+    }
+    def fresh_assignment(value : PlacedResult, site : Syntax) -> Expr {
+        inputs = @bindings.inputs();
+        if inputs is not InitializerInputs { return @reader.fresh_local(value); }
+        dest = value.destination();
+        if dest is not TrackedRegion { return @reader.fresh_local(value); }
+        (made, typ) = (value.value(), value.typ());
+        if made is BufferAllocation {
+            value.place(inputs.allocations().buffer(@reader.inner(site), dest));
+        }
+        if made is ClassCall and made.owns_storage() and typ is NamedType {
+            value.place(inputs.allocations().allocate(@reader.inner(site), dest, typ));
+        }
+        return @reader.fresh_local(value);
+    }
+
+    def remember_value(local : Variable, value : Expr, site : Syntax?) {
+        value = value.underlying();
+        (name, slot, typ) = (local.name(), local.slot(), local.typ());
+        incoming = value is Variable and value.slot() < @signature.params().size();
+        if incoming and value is Variable and not typ.is_value() {
+            path = value.name();
+            bound = @bindings.stable(path);
+            if bound { @bindings.names().replace(RegionLocal{name, slot, typ, path}); }
+        }
+        if value is RegionLocal { @reader.replace(RegionLocal{name, slot, typ, value.path()}); }
+        root = @returns.local();
+        planned = root is String and value is Variable and value.name() == root;
+        if planned and root is String and @bindings.storage(root) == "ret" {
+            @reader.replace(RegionLocal{name, slot, typ, "ret"});
+        }
+        // Remember the owner of a read independently of where it will be used.
+        if value is BufferElement or value is ElementRead or value is RetainedLocal {
+            path = value.retained_path();
+            stable = value is not BufferElement or (path is String and @bindings.stable(path));
+            if stable and path is String { @reader.replace(RetainedLocal{name, slot, typ, path}); }
+        }
+        if value is PlacedResult {
+            producer = value.value();
+            dest = value.destination();
+            fresh = producer is ClassCall and producer.fresh();
+            owns = fresh or dest is LocalPlacement;
+            if owns { @reader.replace(AllocatedLocal{name, slot, typ, dest}); }
+            factory = not owns and producer is ClassCall;
+            if factory { @reader.replace(FactoryLocal{name, slot, typ, value}); }
+            independent = producer is ClassCall and producer.owns_storage();
+            movable = dest is LocalPlacement and (producer is StringLiteral or independent);
+            if movable { @reader.replace(OwnedLocal{name, slot, typ, dest}); }
+        }
+        storage = @reader.uniform_storage(value);
+        if storage is Destination { @reader.replace(UniformLocal{name, slot, typ, storage}); }
+        if value is Field and value.typ() is BufferType and self.named_backing(value) {
+            @reader.replace(RegionLocal{name, slot, typ, value.name()});
+        }
+        if value is Field and not typ.is_value() {
+            region = self.field_region_name(value.name());
+            unbound = region is Nil and typ is NamedType and not @reader.initializing();
+            field = value.name();
+            resolve = unbound and not @bindings.stable(field);
+            if resolve { region = self.field_anchor(field); }
+            if region is String { @reader.replace(RegionLocal{name, slot, typ, region}); }
+            retained = region is Nil and typ is not BufferType;
+            exact = retained and @reader.initializing();
+            if exact { @reader.replace(RegionLocal{name, slot, typ, field}); }
+            if retained and not exact { @reader.replace(RetainedLocal{name, slot, typ, field}); }
+        }
+        if value is RegionLocal or (value is not Variable and value is not Field) {
+            path = value.region_path();
+            if path is String { @reader.replace(RegionLocal{name, slot, typ, path}); }
+        }
+        if value is PlacedResult and value.value() is BufferAllocation {
+            @reader.replace(BufferLocal{name, slot, typ, value.destination()});
+        }
+        if value is BufferLocal {
+            @reader.replace(BufferLocal{name, slot, typ, value.storage()});
+        }
+        self.remember_function(local, value);
+        remember = typ is NamedType or typ.region_type() is TypeParameter;
+        if value is MethodCall and remember and value is not GetterCall {
+            @reader.replace(MethodLocal{local, value, site});
+        }
+        if value is MethodLocal { @reader.replace(MethodLocal{local, value}); }
+        if value is PlacedResult and value.value() is Construction {
+            @reader.replace(ConstructedLocal{name, slot, typ, value});
+        }
+        if value is ConstructedLocal {
+            @reader.replace(ConstructedLocal{name, slot, typ, value.construction()});
+        }
+    }
+    def remember_function(local : Variable, value : Expr) {
+        fn : Signature? = nil;
+        if value is FunctionAddress { fn = value.function(); }
+        if value is FunctionLocal {
+            @reader.replace(value.at(local));
+            return;
+        }
+        if value is PlacedResult {
+            made = value.value();
+            if made is CapturedFunction { fn = made.function(); }
+        }
+        if fn is Nil { return; }
+        bound = FunctionLocal{local.name(), local.slot(), local.typ(), fn};
+        if value is PlacedResult { bound.capture(value); }
+        @reader.replace(bound);
+    }
+
+    def named_backing(field : Field) -> bool {
+        return @reader.backing_slot(field, "") is i32;
+    }
+    def field_region_name(name : String) -> String? {
+        allowed = @bindings.permissions();
+        if allowed is Nil { return nil; }
+        for rule in allowed.rules() {
+            if rule is not Equality { continue; }
+            other = rule.other(name);
+            if other is String and other.starts_with("$") { return other; }
+        }
+        return nil;
+    }
+    def field_anchor(name : String) -> String? {
+        for rule in class_bindings(@module, @reader.owner()).allowed() {
+            if rule is not Equality { continue; }
+            path = rule.other(name);
+            if path is String and path != name { return path; }
+        }
+        return nil;
+    }
+}

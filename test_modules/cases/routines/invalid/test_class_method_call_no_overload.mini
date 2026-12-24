@@ -1,0 +1,4 @@
+class Test {}
+def test() {
+    Test.method_does_not_exist(); // No overload
+}

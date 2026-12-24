@@ -1,0 +1,74 @@
+import file_system, iteration.buffer_writer;
+
+// LLVM emits classic little-endian COFF. A layout we don't recognize
+// goes back to the ordinary single-module object writer.
+class UnknownLayout extends Exception {}
+
+class BinaryWriter extends GrowingWriter[u8] {
+
+    def Self.read(path : Path) -> Self {
+        taking file = File{path, "rb"} {
+            count = file.size();
+            data = Buffer[u8]{count};
+            if not file.read_exact(0, data, count) { err.raise("Incomplete object."); }
+            return Self{data, count, count};
+        }
+    } ~> no_alias
+
+    def range(start : i32, count : i32) {
+        if start < 0 or count < 0 or start > @size - count { err.raise(UnknownLayout{}); }
+    }
+    def reserve(count : i32) -> i32 {
+        start = @size;
+        self.reserve_extra(count);
+        @size = @size + count;
+        return start;
+    }
+    def append(data : BinaryWriter, start : i32, count : i32) -> i32 {
+        data.range(start, count);
+        offset = self.reserve(count);
+        @buffer.copy_from(data.buffer(), start, offset, count);
+        return offset;
+    } ~> no_alias
+    def append(data : BinaryWriter) -> i32 {
+        return self.append(data, 0, data.size());
+    } ~> no_alias
+
+    def byte(at : i32) -> i32 {
+        self.range(at, 1);
+        return @buffer.[at] as i32;
+    }
+    def string_length(at : i32) -> i32 {
+        self.range(at, 0);
+        end = at;
+        while end < @size and @buffer.[end] != 0 { end = end + 1; }
+        if end == @size { err.raise(UnknownLayout{}); }
+        return end - at;
+    }
+    def field16(at : i32) -> i32 {
+        self.range(at, 2);
+        return (@buffer.[at] as i32) bit_or ((@buffer.[at + 1] as i32) << 8);
+    }
+    def field32(at : i32) -> i32 {
+        return self.field16(at) bit_or (self.field16(at + 2) << 16);
+    }
+    def field16(at : i32, value : i32) {
+        self.range(at, 2);
+        @buffer.[at] = value as u8;
+        @buffer.[at + 1] = (value >> 8) as u8;
+    }
+    def field32(at : i32, value : i32) {
+        self.field16(at, value);
+        self.field16(at + 2, value >> 16);
+    }
+    def adjust(at : i32, delta : i32) {
+        self.field32(at, self.field32(at) + delta);
+    }
+    def emit(value : i32) {
+        pos = self.reserve(4);
+        self.field32(pos, value);
+    }
+    def save(path : Path) {
+        taking file = File{path, "wb"} { file.writer().write_block(@buffer, 0, @size); }
+    } ~> no_alias
+}

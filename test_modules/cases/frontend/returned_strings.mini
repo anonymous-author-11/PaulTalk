@@ -1,0 +1,46 @@
+import string_calls, named_width, io;
+
+class Edit extends StringTextWriter {
+
+    def init() { @output = String{}; }
+
+    def <<(source : Text) -> Self {
+        if source is String { source.append('!'); }
+        return self;
+    }
+}
+
+first = forwarded(8);
+second = forwarded(64);
+second.append('!');
+IO.print(first);
+IO.print(second);
+
+plain = receiver_type();
+other = receiver_type();
+other.append('!');
+plain.append('?');
+IO.print(other);
+IO.print(plain);
+
+a = Width{0}.ir_type();
+b = Width{32}.ir_type();
+b.append('!');
+IO.print(a);
+IO.print(b);
+text = String{};
+show(TextWriter{text}, i32.min());
+show_pair(Edit{}, TextWriter{text}, Width{16});
+IO.print(text);
+
+def widen(value : Width) {
+    value.widen();
+    IO.print(value.width());
+    IO.print(value.name());
+    IO.print(value.ir_type());
+}
+
+named = NamedWidth{"Byte", "byte_type"};
+widen(named);
+IO.print(grow(named));
+IO.print(named.symbol());

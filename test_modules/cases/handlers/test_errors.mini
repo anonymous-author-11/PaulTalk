@@ -1,0 +1,89 @@
+import std;
+import unicode.utf8;
+import unicode.utf16;
+import unicode.unicode;
+begin {
+    a = [1];
+    a.[1];
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is OutOfBounds);
+};
+begin {
+    args = ProgramArgs{};
+    args.[args.size()];
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is OutOfBounds);
+};
+begin {
+    m = {1:2};
+    m.[0];
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is KeyNotFound);
+};
+begin {
+    bytes = "a".bytes();
+    bytes.[1];
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is OutOfBounds);
+};
+begin {
+    bytes = "a".bytes();
+    bytes.slice(0, 2);
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is OutOfBounds);
+};
+begin {
+    bytes = "abc".bytes();
+    bytes.[Range{0, 2}.step(2)];
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidSliceRange);
+};
+begin {
+    StringBytes{"é", 1, 2}.validate();
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+begin {
+    String.from_bytes([0xFF as u8]);
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+begin {
+    UTF8Decoder{[0xFF as u8].iterator()}.next();
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+begin {
+    UTF8Encoder{Array[u8]{}.writer()}.write(0x110000);
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+begin {
+    UTF16DecoderLE{[0 as u8, 0xDC as u8].iterator()}.next();
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+begin {
+    UTF16EncoderLE{Array[u8]{}.writer()}.write(0x110000);
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+begin {
+    ScalarValidator{[0xD800 as i32].iterator()}.next();
+    IO.print(false);
+} with err (e : Exception) => {
+    IO.print(e is InvalidUnicodeError);
+};
+IO.print(42);

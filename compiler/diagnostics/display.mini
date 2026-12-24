@@ -1,0 +1,98 @@
+import issue, text.output, file_system;
+
+class Palette {
+    @error : String
+    @guide : String
+    @help : String
+    @bold : String
+    @reset : String
+    getters @error, @guide, @help, @bold, @reset
+
+    def init(color : bool) {
+        (@error, @guide, @help) = ("", "", "");
+        (@bold, @reset) = ("", "");
+        if color {
+            @error = "\u001b[1;91m";
+            @guide = "\u001b[1;36m";
+            @help = "\u001b[1;32m";
+            @bold = "\u001b[1m";
+            @reset = "\u001b[0m";
+        }
+    }
+}
+
+class Display {
+    @out : TextWriter
+    @ink : Palette
+    @directory : String
+
+    def init(@out : TextWriter, color : bool) {
+        @ink = Palette{color};
+        @directory = FileSystem.current_dir().to_string();
+        if not @directory.ends_with("/") { @directory.append('/'); }
+    }
+
+    def render(e : Exception, limit : i32) {
+        if e is Rejected { self.errors(e.issues(), limit); }
+        else { self.error(Issue{e}); }
+    } ~> no_alias
+    def errors(issues : Array[Issue], limit : i32) {
+        issues.sort();
+        count = 0;
+        for i in issues.indices() {
+            issue = issues.[i];
+            if i > 0 and issues.[i - 1].compare(issue) == 0 { continue; }
+            count = count + 1;
+            if count > limit { break; }
+            if count > 1 { @out << "\n"; }
+            self.error(issue);
+        }
+        if count <= limit { return; }
+        self.label("note", @ink.guide());
+        @out << "Reached the error limit (${limit}). Use --max-errors to show more.\n";
+    } ~> no_alias
+    def error(issue : Issue) {
+        self.label("error", @ink.error());
+        @out << @ink.bold() << issue.primary().text() << @ink.reset() << "\n";
+        primary = issue.primary().site();
+        if primary is Excerpt { self.excerpt(primary, @ink.error()); }
+        for note in issue.notes() {
+            self.label("note", @ink.guide());
+            @out << note.text() << "\n";
+            related = note.site();
+            if related is Excerpt { self.excerpt(related, @ink.guide()); }
+        }
+        help = issue.help();
+        if help is String {
+            self.label("help", @ink.help());
+            @out << help << "\n";
+        }
+    } ~> no_alias
+
+    def label(name : String, color : String) {
+        @out << color << name << @ink.reset() << ": ";
+    } ~> no_alias
+    def excerpt(site : Excerpt, color : String) {
+        (first, last) = (site.first(), site.last());
+        margin = " ".repeat(site.digits());
+        path = site.path().remove_prefix(@directory);
+        @out << margin << @ink.guide() << "--> " << @ink.reset() << path << ":";
+        @out.number(first.number()) << ":";
+        @out.number(site.column()) << "\n";
+        @out << @ink.guide() << margin << " |\n" << @ink.reset();
+        self.line(first, margin, color);
+        if last is not CodeLine { return; }
+        if last.number() > first.number() + 1 {
+            @out << @ink.guide() << margin << " | ...\n" << @ink.reset();
+        }
+        self.line(last, margin, color);
+    } ~> no_alias
+    def line(row : CodeLine, margin : String, color : String) {
+        number = "${row.number()}";
+        @out << @ink.guide() << " ".repeat(margin.size() - number.size()) << number << " | ";
+        @out << @ink.reset() << row.before() << color << row.marked() << @ink.reset();
+        @out << row.after() << "\n" << @ink.guide() << margin << " | " << @ink.reset();
+        @out << " ".repeat(row.indent()) << color << "^" << "~".repeat(row.width() - 1);
+        @out << @ink.reset() << "\n";
+    } ~> no_alias
+}

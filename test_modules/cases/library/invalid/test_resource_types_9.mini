@@ -1,0 +1,2 @@
+class Resource { def init() uses () {} def acquire() uses () {} def release() uses () {} }
+class Test { @x : i32 def init(first : bool) { taking r = Resource{} { if first { @x = 1; } } } }

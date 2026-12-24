@@ -1,0 +1,5 @@
+import range;
+def test() {
+    x : f64 = 5.0;
+    r = x...10; // Invalid range arg type
+}

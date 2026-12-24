@@ -1,0 +1,22 @@
+import diagnostic;
+import io;
+
+class Reporter extends ErrHandler {
+    def report(e : SourceError) {
+        source = e.source();
+        if source is Source { IO.print(source.name()); }
+        IO.print(e.start());
+        IO.print(e.end());
+        IO.print(e.detail().to_string());
+    } ~> no_alias
+
+    def raise(e : Exception) { if e is SourceError { self.report(e); } }
+
+}
+
+diagnostic = Diagnostic{Source{"sample", "abcde"}};
+begin {
+    diagnostic.fail(Token{0, "bc", 1, 3}, "expected digit");
+    IO.print("unexpected return");
+} with err Reporter{};
+IO.print("continued");

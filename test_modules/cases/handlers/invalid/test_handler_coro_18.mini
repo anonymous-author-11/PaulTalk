@@ -1,0 +1,1 @@
+class Step {} def bad(next : Step) uses (step : Step) { begin {} with step next; } ~> no_alias

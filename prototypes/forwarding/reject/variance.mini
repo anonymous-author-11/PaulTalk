@@ -1,0 +1,20 @@
+class Animal {}
+class Dog extends Animal {}
+class Cat extends Animal {}
+
+class Source[+T] {
+    @value : T
+    getter @value
+
+    def init(@value : T)
+
+}
+
+class Editor extends Source[Animal] {
+    @source : Source[Animal]
+    forwards @source
+
+    def init(@source : Source[Animal])
+    def replace(value : Animal) { @value = value; } ~> { @value == value }
+
+}

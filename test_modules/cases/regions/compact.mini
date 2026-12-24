@@ -1,0 +1,109 @@
+import array, io, io.chunk_writer, resource;
+
+class Node {
+    @value : i32
+    @next : Node?
+    getters @value, @next
+
+    def init(@value : i32) {}
+    def cycle() { @next = self; } ~> { @next == self }
+
+    def advance(by : i32) -> i32 {
+        @value = @value + by;
+        return @value;
+    }
+}
+
+class Batch extends Resource {
+    @nodes : Array[Node]
+    @bytes : Buffer[u8]
+    getters @nodes, @bytes
+
+    def init(count : i32) {
+        @nodes = Array{count};
+        @bytes = Buffer{128};
+        for i in 0..count { @nodes.append(Node{i}); }
+    }
+
+    def release() { IO.print(@bytes.[3] as i32); }
+
+}
+
+def run() {
+    taking batch = Batch{1024} {
+        (nodes, bytes) = (batch.nodes(), batch.bytes());
+        node = nodes.[17];
+        node.cycle();
+        compact batch;
+        node.advance(1);
+        bytes.[3] = 42;
+        compact batch;
+        other = batch.nodes().[17].next();
+        if other is Node { IO.print(other.value()); }
+        IO.print(nodes.[1023].value());
+    }
+}
+
+def retained() {
+    items = [] of Node;
+    item = Node{34};
+    items.append(item);
+    compact items;
+    item.advance(1);
+    IO.print(items.[0].value());
+    compact items;
+    IO.print(item.advance(1));
+}
+
+def numbers() {
+    data = Buffer[i32]{128};
+    data.[50] = 71;
+    another = data;
+    compact data;
+    another.[50] = another.[50] + 1;
+    IO.print(data.[50]);
+}
+
+class Pending[T] {
+    @items : Buffer[T]
+
+    def init(count : i32) { @items = Buffer{count}; }
+
+}
+
+def vacancies() {
+    jobs = Buffer[Coro]{128};
+    compact jobs;
+    queue = Pending[Coro]{128};
+    compact queue;
+}
+
+def tally(limit : Node) {
+    counter = Node{0};
+    sum = 0;
+    for i in 0..5 {
+        if sum >= limit.value() { compact counter; }
+        sum = sum + counter.advance(i);
+    }
+    IO.print(sum);
+}
+
+def interior(offset : i32) {
+    bytes = Buffer[u8]{64};
+    bytes.[offset] = 26;
+    view = bytes_at(bytes, offset);
+    compact bytes;
+    view.[0] = view.[0] + 1;
+    view = bytes;
+    compact bytes;
+    view.[offset] = view.[offset] + 1;
+    IO.print(bytes.[offset] as i32);
+}
+
+run();
+retained();
+numbers();
+vacancies();
+tally(Node{2});
+interior(16);
+interior(17);

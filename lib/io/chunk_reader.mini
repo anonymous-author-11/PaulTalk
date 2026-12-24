@@ -1,0 +1,49 @@
+import reader, math;
+
+// A read can wait for the first byte. Once it arrives, offer the whole
+// available prefix before waiting for more, even on an open-ended stream.
+class ChunkReader extends Reader[u8], ClosableIterator[u8], BulkIterator[u8] {
+    @buffer : Buffer[u8]
+    @cursor : i32
+    @filled : i32
+
+    abstract def available() -> i32 ~> no_alias
+
+    def next() -> u8? {
+        if self.available() == 0 { return nil; }
+        value = @buffer.[@cursor];
+        @cursor = @cursor + 1;
+        return value;
+    }
+
+    def scan(out : Writer[u8], stop : (u8) -> bool, limit : ReadLimit) -> u8? {
+        while limit.remaining() > 0 and self.available() > 0 {
+            count = @filled - @cursor;
+            if limit.remaining() < count as i64 { count = limit.remaining() as i32; }
+            size = 0;
+            while size < count and not stop.call(@buffer.[@cursor + size]) { size = size + 1; }
+            limit.consume(size, size < count);
+            if size > 0 { out.write_block(@buffer, @cursor, size); }
+            @cursor = @cursor + size;
+            if size < count { return self.next(); }
+        }
+        return nil;
+    }
+    def read_some(output : Writer[u8], limit : i32) -> i32 {
+        if limit <= 0 { return 0; }
+        count = Math.min(limit, self.available());
+        if count == 0 { return 0; }
+        output.write_block(@buffer, @cursor, count);
+        @cursor = @cursor + count;
+        return count;
+    } ~> { output$dest holds $nxt }
+    def copy_to(output : Writer[u8], limit : i32) -> i32 {
+        total = 0;
+        while total < limit {
+            count = self.read_some(output, limit - total);
+            if count == 0 { break; }
+            total = total + count;
+        }
+        return total;
+    }
+}

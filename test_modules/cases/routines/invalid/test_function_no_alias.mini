@@ -1,0 +1,9 @@
+class Box {
+
+    def init() {}
+
+}
+
+def alias(left : Box, right : Box) {
+    right = left;
+} ~> no_alias

@@ -1,0 +1,92 @@
+import native, io.error, string, resource, address.Address;
+import io.event_state.{event_control, event_control_drop, native_words};
+
+no_export event_control, event_control_drop, native_words;
+
+class Socket extends Resource {
+    @handle : i64
+    @open : bool
+    @control : i64
+
+    def is_open() -> bool { return @open; }
+
+    def native_handle() -> i64 {
+        if not @open { err.raise("Socket is closed." into IOError); }
+        return @handle;
+    }
+
+    def native_event() -> i64 {
+        return socket_event(self.control());
+    }
+
+    // The socket and each outstanding wait hold one reference. A closed
+    // socket can be distinguished from a newly reused OS handle.
+    def control() -> i64 {
+        if @control != 0 { return @control; }
+        handle = self.native_handle();
+        @control = event_control();
+        native_words(@control).[0] = handle;
+        return @control;
+    }
+    def observe() -> i64 {
+        control = self.control();
+        state = native_words(control);
+        state.[2] = state.[2] + 1;
+        return control;
+    } ~> no_alias
+    def forget() -> i64 {
+        if @control == 0 { return 0; }
+        state = native_words(@control);
+        state.[3] = 0;
+        event = state.[1];
+        event_control_drop(@control);
+        @control = 0;
+        return event;
+    }
+
+    def local_port() -> i32 { return socket_local_port(self.native_handle()); }
+
+    def local_address() -> Address {
+        return Address{socket_local_address(self.native_handle())};
+    } ~> no_alias
+
+    def blocking(enabled : bool) {
+        handle = self.native_handle();
+        event = 0 as i64;
+        if @control != 0 { event = native_words(@control).[1]; }
+        if enabled and event != 0 { socket_event_detach(handle); }
+        socket_blocking(handle, enabled);
+        if not enabled and event != 0 { socket_event_attach(handle, event); }
+    }
+
+    // Transfer the native socket without closing it or dropping its Winsock reference.
+    def take_handle() -> i64 {
+        handle = self.native_handle();
+        if @control != 0 and native_words(@control).[1] != 0 { socket_event_detach(handle); }
+        event = self.forget();
+        if event != 0 { socket_event_close(event); }
+        @open = false;
+        return handle;
+    }
+
+    def close() {
+        if not @open { return; }
+        event = self.forget();
+        if event != 0 {
+            taking socket = self { socket_event_close(event); }
+            return;
+        }
+        @open = false;
+        socket_close(@handle);
+    }
+
+    def release() { self.close(); }
+
+}
+
+def socket_event(control : i64) -> i64 {
+    state = native_words(control);
+    if state.[3] == 0 { err.raise("Socket is closed." into IOError); }
+    if state.[1] == 0 { state.[1] = socket_event_open(state.[0]); }
+    return state.[1];
+}

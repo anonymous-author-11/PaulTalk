@@ -1,0 +1,77 @@
+class Item {
+    @value : i64
+    def init(value : i64) uses () { @value = value; }
+    def value() -> i64 uses () { return @value; }
+}
+
+class Parent {
+    def init() uses () {}
+    def take(value : Item, tail : i64) -> i64 uses () { return value.value() + tail; }
+    def result(value : Item) -> Item uses () { return value; }
+    def fresh(value : Item) -> Item uses () { return Item{value.value()}; } ~> no_alias
+    def Self.pick(value : Item) -> Item uses () { return value; }
+}
+
+class Extended extends Parent {
+    def take(value : i32, tail : i64) -> i64 uses () { return (value as i64) + tail + 2; }
+    def result(value : i32) -> i32 uses () { return value + 1; }
+    def fresh(value : i32) -> i32 uses () { return value + 1; }
+}
+
+class Replaced extends Parent {
+    def take(value : Item, tail : i64) -> i64 uses () { return value.value() + tail + 1; }
+    def take(value : i32, tail : i64) -> i64 uses () { return (value as i64) + tail + 2; }
+    def result(value : Item) -> Item uses () { return value; }
+    def result(value : i32) -> i32 uses () { return value + 1; }
+    def fresh(value : Item) -> Item uses () { return Item{value.value() + 1}; }
+    def fresh(value : i32) -> i32 uses () { return value + 1; }
+    def Self.pick(value : Item) -> Item uses () { return value; }
+    def Self.pick(value : i32) -> i32 uses () { return value + 1; }
+}
+
+class Built extends Item {
+    def init(value : Item) uses () { @value = value.value(); }
+}
+
+class Broad extends Parent {
+    def result(value : Object) -> i32 uses () { return 17; }
+}
+
+class Wide extends Parent {
+    def take(value : Item, tail : i64) -> i64 uses () { return value.value() + tail + 1; }
+    def take(value : Tuple[8 x i64], tail : i64) -> i64 uses () { return tail; }
+}
+
+class Generic extends Parent {
+    def take[T](value : T, tail : i64) -> i64 uses () where T <: i32 {
+        return tail + sizeof(T);
+    }
+}
+
+def parent_take(receiver : Parent, value : Item) -> i64 uses () {
+    return receiver.take(value, 1);
+}
+def child_take(receiver : Extended, value : Item) -> i64 uses () {
+    return receiver.take(value, 1);
+}
+def parent_result(receiver : Parent, value : Item) -> Item uses () {
+    return receiver.result(value);
+}
+def child_result(receiver : Extended, value : Item) -> Item uses () {
+    return receiver.result(value);
+}
+def parent_fresh(receiver : Parent, value : Item) -> Item uses () { return receiver.fresh(value); }
+~> no_alias
+class Factory[T] where T <: Parent {
+    def Self.pick(value : Item) -> Item uses () { return T.pick(value); }
+}
+
+class FloatParent {
+    def init() uses () {}
+    def take(value : f64) -> f64 uses () { return value + 0.5; }
+}
+class FloatChild extends FloatParent {
+    def take(value : f64) -> f64 uses () { return value + 1.5; }
+    def take(value : i32) -> i32 uses () { return value + 1; }
+}
+def float_take(receiver : FloatParent) -> f64 uses () { return receiver.take(1.5); }

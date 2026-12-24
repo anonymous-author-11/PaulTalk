@@ -1,0 +1,109 @@
+import declarations.files, file_system;
+
+// All requests in a project use the same immutable sources and target-selected edges.
+def project_imports(parser : FileParser, catalog : Array[String]) -> ModuleFiles {
+    graph = ImportGraph{parser};
+    files = ModuleFiles{graph, parser.words()};
+    modules = files.modules();
+    i = 0;
+    while i < catalog.size() and catalog.[i] == "--origin" {
+        if i + 2 >= catalog.size() { err.raise("Incomplete project module."); }
+        id = escape_symbol(catalog.[i + 1]);
+        path = catalog.[i + 2];
+        if modules.get(id) is Declarations { err.raise("Duplicate project module '${id}'."); }
+        graph.file(id, path);
+        modules.append(ClassFile{Source{path, ""}, "", id, files});
+        i = i + 3;
+    }
+    while i < catalog.size() {
+        if catalog.[i] == "--variant" {
+            graph.[escape_symbol(catalog.[i + 1])].variants().append(catalog.[i + 2]);
+            i = i + 3;
+            continue;
+        }
+        if catalog.[i] != "--binding" { err.raise("Invalid project import."); }
+        next = add_import(graph, catalog, i);
+        target = imported(modules, escape_symbol(catalog.[i + 3]));
+        modules.bind(escape_symbol(catalog.[i + 1]), catalog.[i + 2], target);
+        i = next;
+    }
+    default_handler_files(files);
+    return files;
+}
+
+def read_imports(parser : FileParser, args : Array[String]) -> ModuleFiles {
+    if args.size() < 2 {
+        err.raise(
+            "Usage: frontend id source [binding id source]... [--scope importer imported]...");
+    }
+    graph = ImportGraph{parser};
+    name = escape_symbol(args.[0]);
+    graph.file(name, args.[1]);
+    files = ModuleFiles{graph, parser.words()};
+    imports = files.modules();
+    // An imported generic can refer back to a class in the source being compiled.
+    imports.append(ClassFile{Source{args.[1], ""}, "", name, files});
+    i = 2;
+    if args.size() > 2 and args.[2] == "--main" { i = 3; }
+    while i < args.size() {
+        if args.[i] == "--scope" or args.[i] == "--class" { break; }
+        if args.[i] == "--binding" { break; }
+        if i + 2 >= args.size() { err.raise("Incomplete source-file binding."); }
+        path = args.[i + 2];
+        graph.file(escape_symbol(args.[i + 1]), path);
+        if args.[i] == "--origin" {
+            file = ClassFile{Source{path, ""}, "", escape_symbol(args.[i + 1]), files};
+            imports.append(file);
+            i = i + 3;
+            continue;
+        }
+        source = SourceFile{path, source_text(path)};
+        tree = parser.load(source).tree();
+        id = escape_symbol(args.[i + 1]);
+        module = ImportedModule{source, args.[i], id, files};
+        module.read(tree);
+        imports.append(module);
+        imports.bind(escape_symbol(args.[0]), args.[i], module);
+        i = i + 3;
+    }
+    while i < args.size() {
+        if i + 2 >= args.size() { err.raise("Incomplete declaration binding."); }
+        if args.[i] == "--binding" {
+            i = add_import(graph, args, i);
+            continue;
+        }
+        owner = imported(imports, args.[i + 1]);
+        if args.[i] == "--class" { owner.link_class(args.[i + 2]); }
+        else {
+            if args.[i] != "--scope" { err.raise("Expected a declaration scope edge."); }
+            owner.link(imported(imports, args.[i + 2]));
+        }
+        i = i + 3;
+    }
+    default_handler_files(files);
+    return files;
+}
+
+def add_import(graph : ImportGraph, args : Indexed[String], i : i32) -> i32 {
+    if i + 5 >= args.size() { err.raise("Incomplete import binding."); }
+    entity : String? = nil;
+    rename : String? = nil;
+    if not args.[i + 4].is_empty() { entity = args.[i + 4]; }
+    if not args.[i + 5].is_empty() { rename = args.[i + 5]; }
+    spec = ImportSpec{args.[i + 2], entity, rename};
+    graph.bind(escape_symbol(args.[i + 1]), spec, escape_symbol(args.[i + 3]));
+    return i + 6;
+}
+
+def import_arguments(args : Array[String]) {
+    if args.size() < 2 or args.[-2] != "--inputs" { return; }
+    path = args.[-1];
+    args.truncate(args.size() - 2);
+    args.extend(packet(path));
+}
+
+def packet(path : String) -> Array[String] {
+    args = [] of String;
+    for word in FileSystem.read_text(Path{path}).split("\0") { args.append(word.to_string()); }
+    return args;
+}

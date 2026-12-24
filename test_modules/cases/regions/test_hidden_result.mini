@@ -1,0 +1,23 @@
+class Entry {}
+class Source {
+    @name : String
+    getter @name
+
+    def init(@name : String)
+
+}
+class Leaf extends Entry {
+    @source : Source
+    getter @source
+
+    def init(@source : Source)
+
+}
+
+def copy(value : Entry | Source) -> Entry {
+    if value is Entry { return value; }
+    return Leaf{Source{value.name()}};
+}
+
+item = copy(Source{"abc"});
+if item is Leaf { print(item.source().name()); }

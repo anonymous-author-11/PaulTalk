@@ -1,0 +1,14 @@
+import listings;
+
+def named(value : Object) -> bool { return value is Named; }
+
+employee = Employee{9, "Ada"};
+entry = Listing{employee};
+record = StaffRecord{employee};
+IO.print(entry.name());
+entry.name() = "Grace";
+IO.print(record.name());
+IO.print(record.number());
+IO.print(record.salary());
+IO.print(named(record));
+IO.print(named(entry));

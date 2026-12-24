@@ -1,0 +1,103 @@
+import frontend, backend.link, scalar_tables, project.cache;
+
+// The source tree stays fixed during a batch. Share text and parsed declarations
+// by full path. Each project records its own inputs and pending header writes.
+class ReaderFactory {
+    @language : Language
+    @rules : InterfaceRules
+    @directory : Path
+    @version : String
+    @index : CacheDirectory
+    @sources : NameIndex[SourceFile]
+    @files : NameIndex[ModuleInterface]
+    getter @directory
+
+    def init(@directory : Path, @version : String, limit : i32) {
+        parser = make_parser();
+        @language = Language{parser};
+        @language.error_limit() = limit;
+        @rules = InterfaceRules{parser.grammar()};
+        FileSystem.create_dirs(@directory);
+        @index = CacheDirectory{@directory, 512};
+        @sources = NameIndex{};
+        @files = NameIndex{};
+    } ~> all_alias
+
+    def cache(stage : Path) -> DeclarationCache {
+        return DeclarationCache{@directory, @version, stage / "interface", @index};
+    }
+    def reader(cache : DeclarationCache) -> FileParser {
+        reader = FileParser{@language, @rules, cache};
+        reader.share(@files, @sources);
+        return reader;
+    } ~> all_alias
+}
+
+class ModuleFormat {
+    @output : ModuleOutput
+    @key : String
+    getters @output, @key
+
+    def init(link : NativeLink, options : LoweringOptions, digest : SHA256) {
+        @output = link.modules(options, digest);
+        @key = digest.hex();
+    } ~> all_alias
+}
+
+class BuildSession {
+    @tools : Toolchain
+    @target : Target
+    @lowering : LoweringOptions
+    @readers : ReaderFactory?
+    @program : ModuleFormat?
+    @object : ModuleFormat?
+    @directories : NameIndex[DirectoryContents]
+    getters @tools, @target
+
+    def init(request : BuildRequest) {
+        args = request.options();
+        home = Environment.get("PTALK_HOME");
+        if home is Nil { home = "."; }
+        here = FileSystem.current_dir();
+        sdk = here / args.get_or("sdk", home);
+        data = sdk / "data_files";
+        runtime = here / args.get_or("runtime-dir", data.to_string());
+        @tools = Toolchain{sdk, runtime};
+        @tools.cache(request.directory());
+        @target = @tools.target(request.triple());
+        @lowering = LoweringOptions{data, request.debug(), request.uses_heap()};
+        @directories = NameIndex{};
+    } ~> all_alias
+    def search(entry : Path) -> SourceSearch {
+        return SourceSearch.for_entry(@tools.home() / "lib", entry, @directories);
+    } ~> all_alias
+
+    def cache_key() -> SHA256 {
+        key = SHA256{};
+        writer = TextWriter{key};
+        writer << @target.triple() << "\0";
+        if @lowering.debug() { writer << "debug"; }
+        writer << @tools.identity();
+        for name in @lowering.files() { key << SHA256.digest(@lowering.directory() / name); }
+        writer << @tools.mlir_digest();
+        return key;
+    }
+    // Object files and executables can use different lowering and link inputs.
+    def format(link : NativeLink, object : bool) -> ModuleFormat {
+        saved = @program;
+        if object { saved = @object; }
+        if saved is ModuleFormat { return saved; }
+        format = ModuleFormat{link, @lowering, self.cache_key()};
+        if object { @object = format; }
+        else { @program = format; }
+        return format;
+    } ~> all_alias
+    def readers(request : BuildRequest) -> ReaderFactory {
+        previous = @readers;
+        if previous is ReaderFactory { return previous; }
+        directory = request.directory() / "headers";
+        readers = ReaderFactory{directory, @tools.identity(), request.error_limit()};
+        @readers = readers;
+        return readers;
+    } ~> all_alias
+}

@@ -1,0 +1,30 @@
+import io;
+
+class Choice {
+
+    def init() {}
+
+    def step(value : i32, continuation : Coro) {
+        scratch = Buffer[i32]{4};
+        scratch.[0] = value;
+        if value > 0 {
+            IO.print(scratch.[0]);
+            continuation.call();
+        }
+        IO.print(scratch.[0]);
+    } ~> no_alias
+}
+
+def work(value : i32) uses also (step : Choice) {
+    buffer = Buffer[i32]{1};
+    buffer.[0] = 99;
+    step.step(value);
+    IO.print(buffer.[0]);
+} ~> no_alias
+choice = Choice{};
+begin {
+    work(7);
+    work(0);
+    IO.print(999);
+} with step choice;
+IO.print(42);

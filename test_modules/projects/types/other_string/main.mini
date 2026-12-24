@@ -1,0 +1,2 @@
+import pkg.text;
+value : pkg.text.String = 1 as pkg.text.String;

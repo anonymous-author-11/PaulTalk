@@ -1,0 +1,199 @@
+import io, scheduler;
+
+class Resource {
+    @tag : i32
+    def init(@tag : i32) uses () {}
+    def acquire() uses () { print(@tag); }
+    def release() uses () { print(-@tag); }
+}
+
+class Immediate {
+    def init() uses () {}
+    def pause(next : Coro) uses () {
+        taking held = Resource{2} {
+            next.call();
+            print(20);
+        }
+    } ~> no_alias
+}
+
+class Saved {
+    @next : Coro?
+    getter @next
+    def init() uses () { @next = nil; }
+    def pause(next : Coro) uses () { @next = next; }
+}
+
+begin {
+    taking held = Resource{1} {
+        step.pause();
+        print(10);
+    }
+} with step Immediate{};
+print(30);
+
+first = Saved{};
+second = Saved{};
+begin {
+    taking held = Resource{3} {
+        step.pause();
+        print(31);
+    }
+} with step first;
+begin {
+    taking held = Resource{4} {
+        step.pause();
+        print(41);
+    }
+} with step second;
+print(40);
+pending = first.next();
+if pending is Coro { pending.call(); }
+pending = second.next();
+if pending is Coro { pending.call(); }
+print(50);
+
+begin err.raise("done") with err (e : Exception) => { IO.print(60); };
+
+class Stop {
+    def init() uses () {}
+    def stop() uses () { print(70); }
+}
+begin {
+    begin {
+        taking held = Resource{7} { step.pause(); }
+    } with step Immediate{};
+    stop.stop();
+} with stop Stop{};
+
+class Pending extends Scheduler {
+    @next : Coro?
+    getter @next
+    def init() { @next = nil; }
+    def yield(next : Coro) { @next = next; } ~> { @next == next }
+    def wait(condition : Waitable, next : Coro) {
+        condition.wait();
+        @next = next;
+    } ~> { @next == next }
+}
+
+class Pausing {
+    def init() uses () {}
+    def acquire() uses () { print(91); }
+    def release() {
+        print(911);
+        sched.yield();
+        print(-91);
+    }
+}
+
+queue = Pending{};
+begin {
+    taking outside = Resource{92}, held = Pausing{} { print(90); }
+} with sched queue;
+print(95);
+next = queue.next();
+if next is Coro { next.call(); }
+print(96);
+
+def capture(saved : Saved) {
+    taking outside = Resource{8} {
+        begin {
+            step.pause();
+            print(80);
+        } with step saved;
+    }
+} ~> { saved == saved.next }
+later = Saved{};
+capture(later);
+print(81);
+pending = later.next();
+if pending is Coro { pending.call(); }
+print(82);
+
+last = Saved{};
+begin {
+    begin {
+        step.pause();
+        stop.stop();
+    } with step last;
+    taking caller = Resource{9} {
+        pending = last.next();
+        if pending is Coro { pending.call(); }
+    }
+} with stop Stop{};
+
+aborted = Saved{};
+cleanup = Pending{};
+begin {
+    begin {
+        step.pause();
+        stop.stop();
+    } with step aborted;
+    begin {
+        taking caller = Pausing{} {
+            suspended = aborted.next();
+            if suspended is Coro { suspended.call(); }
+        }
+    } with sched cleanup;
+    print(97);
+    suspended = cleanup.next();
+    if suspended is Coro { suspended.call(); }
+} with stop Stop{};
+print(98);
+
+for nested in 0..2 {
+    inner = Saved{};
+    outer = Saved{};
+    begin {
+        begin {
+            step.pause();
+            stop.stop();
+        } with step inner;
+        begin {
+            step.pause();
+            job = inner.next();
+            if nested == 0 and job is Coro { job.call(); }
+            if nested != 0 and job is Coro { taking held = Resource{11} { job.call(); } }
+        } with step outer;
+        taking held = Resource{10} {
+            job = outer.next();
+            if job is Coro { job.call(); }
+        }
+    } with stop Stop{};
+}
+print(100);
+
+class Forwarder extends ErrHandler {
+    def init() uses () { @catch_fn = (e : Exception) => {}; }
+    def raise(e : Exception) {
+        print(110);
+        err.raise(e);
+    } ~> no_alias
+}
+
+def resume_stop() {
+    saved = Saved{};
+    begin {
+        step.pause();
+        err.raise("stop");
+    } with step saved;
+    taking caller = Resource{13} {
+        pending = saved.next();
+        if pending is Coro { pending.call(); }
+    }
+    print(999);
+}
+
+def forward() {
+    taking outside = Resource{12} {
+        begin resume_stop() with err Forwarder{};
+        print(121);
+    }
+}
+taking outside = Resource{12} {
+    begin resume_stop() with err (e : Exception) => { IO.print(110); };
+    print(121);
+}
+begin forward() with err (e : Exception) => { IO.print(70); };
+print(122);

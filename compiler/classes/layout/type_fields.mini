@@ -1,0 +1,76 @@
+import types.module_types;
+
+// A class exposes the type arguments of every ancestor. A repeated argument keeps
+// its first accessor name and its last position in the object's layout.
+class InheritedArgument {
+    @pattern : ValueType
+    @actual : ValueType
+    @slot : i32
+    @formal : i32?
+    @sign : i32
+    getter @pattern
+
+    def init(@pattern : ValueType, @actual : ValueType, @slot : i32, @formal : i32?, @sign : i32) {}
+
+    def field(types : ModuleTypes, owner : String) -> TypeSlot {
+        name = "${owner}_${@slot}";
+        info = describe(types, @actual);
+        pattern = info;
+        if @pattern != @actual { pattern = describe(types, @pattern); }
+        if pattern is ConstantDescriptor {
+            if info is not ConstantDescriptor { err.raise("Missing constant type argument."); }
+            return FixedSlot{name, @actual, @formal, info, @sign};
+        }
+        return TypeSlot{name, @actual, @formal, info, @sign};
+    }
+}
+
+class TypeFields {
+    @entries : Array[InheritedArgument]
+    @count : i32
+
+    def init()  {
+        @entries = [];
+        @count = 0;
+    }
+
+    def add(pattern : ValueType, actual : ValueType, formal : i32?, sign : i32) {
+        ordinal = @count;
+        @count = ordinal + 1;
+        for (i, entry) in @entries.enumerate() {
+            if entry.pattern() != pattern { continue; }
+            @entries.remove_at(i);
+            @entries.append(entry);
+            return;
+        }
+        @entries.append(InheritedArgument{pattern, actual, ordinal, formal, sign});
+    }
+    def view(pattern : ClassScope, applied : ClassScope, direct : bool) {
+        head = pattern.typ();
+        if head is not AppliedType { return; }
+        typ = applied.typ();
+        if typ is not AppliedType { err.raise("Missing ancestor type arguments."); }
+        signs = parameter_signs(pattern, pattern.node());
+        for (i, p) in head.arguments().enumerate() {
+            formal : i32? = nil;
+            if direct { formal = i; }
+            self.add(p, typ.arguments().[i], formal, signs.[i]);
+        }
+    }
+    def append_to(types : ModuleTypes, owner : NamedType, fields : Fields) {
+        own = types.selectors(owner);
+        raw = declared_class(own.module(), own.declaration(), owner);
+        patterns = types.specialization(raw).views();
+        actuals = types.specialization(owner).views();
+        for symbol in own.order(owner.symbol()) {
+            self.view(patterns.[symbol], actuals.[symbol], symbol == owner.symbol());
+        }
+        name = owner.name();
+        module = owner.qualified().module();
+        if module is String and module == "lib.builtins" {
+            native = primitive_type(name);
+            if native is ValueType { name = primitive_prefix(native); }
+        }
+        for entry in @entries { fields.append(entry.field(types, name)); }
+    }
+}

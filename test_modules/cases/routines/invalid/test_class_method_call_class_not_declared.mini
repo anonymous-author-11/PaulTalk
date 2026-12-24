@@ -1,0 +1,3 @@
+def test() {
+    NonExistentClass.staticMethod(); // Class not declared
+}

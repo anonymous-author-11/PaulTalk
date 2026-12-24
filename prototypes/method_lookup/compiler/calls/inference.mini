@@ -1,0 +1,187 @@
+import calls.lookup;
+
+// The native argument table ends with method parameters that cannot be read
+// from a value parameter. Every implementation using the slot must agree.
+class ExplicitLookup extends MemberLookup {
+    @types : Array[ValueType]
+    @tail : Array[ValueType]?
+    @facts : TypeBounds?
+
+    def init(@scope : ModuleReader, @owner : NamedType, @types : Array[ValueType]) {}
+    def under(facts : TypeBounds?) { @facts = facts; }
+    def contextual() -> Bool { return true; }
+
+    def add_method(group : Signatures, view : ClassScope, method : MethodDecl) {
+        parts = method.node().children();
+        header = view.tree(parts.[4], "method_types").children().[1];
+        terms = view.comma_list(header, "identifier_list", "more_identifiers");
+        if terms.size() != @types.size() { view.fail(header, "Wrong method type argument count."); }
+        view.tree(parts.[9], "no_yields");
+        names = Array[String]{terms.size()};
+        for term in terms { names.append(view.name(term)); }
+        applied = MethodScope{@scope, view, names};
+        for (i, name) in names.enumerate() { applied.bind(terms.[i], name, @types.[i]); }
+        if not applied.permits(parts.[11], @facts) {
+            view.fail(parts.[11], "Unsatisfied method bound.");
+        }
+        group.append(MemberTypes{applied, view, names}.read(method, @owner));
+        args = view.parameter_nodes(method.params(), true);
+        tail = [] of ValueType;
+        for (i, name) in names.enumerate() {
+            if not input_parameter(view, args, name) { tail.append(@types.[i]); }
+        }
+        old = @tail;
+        if old is Array[ValueType] { check_type_arguments(old, tail); }
+        @tail = tail;
+    }
+    def resolve(name : String, arity : i32) -> SelectedMember {
+        return self.typed_slot(name, arity, true);
+    }
+    def typed_slot(name : String, arity : i32, concrete : Bool) -> SelectedMember {
+        layout = @scope.selectors(@owner);
+        methods = self.group(layout, name, arity);
+        if concrete and name.starts_with("Self.") { self.require_concrete(methods); }
+        method = methods.[0];
+        imports = @scope.imports();
+        for other in methods {
+            if not method.matches(imports, other) { err.raise("Incompatible generic overloads."); }
+            if not method.same_erasure(other) { err.raise("Incompatible generic method ABI."); }
+        }
+        sig = InstanceSignature{"", "", name, method.params(), method.result()};
+        sig.require(method.handlers());
+        slot = GenericSlot{sig, layout.slot(name, arity), method.erased(), method.erased_result()};
+        tail = @tail;
+        if tail is Nil { err.raise("Missing method type arguments."); }
+        types = Array[Descriptor]{tail.size()};
+        for typ in tail { types.append(@scope.descriptor(typ)); }
+        slot.specialize(types);
+        return SelectedMember{slot, contract_source(@scope, methods), @owner};
+    }
+}
+
+def input_parameter(scope : ClassScope, args : Array[Syntax], name : String) -> Bool {
+    for arg in args {
+        node = scope.tree(scope.inner(arg), "parameter");
+        if mentions_parameter(node.children().[2], name) { return true; }
+    }
+    return false;
+}
+
+def mentions_parameter(node : Syntax, name : String) -> Bool {
+    if node is Token { return node.text() == name; }
+    if node is Tree {
+        for child in node.children() { if mentions_parameter(child, name) { return true; } }
+    }
+    return false;
+}
+
+def check_type_arguments(left : Array[ValueType], right : Array[ValueType]) {
+    if left.size() != right.size() { err.raise("Incompatible result parameter counts."); }
+    for (i, t) in left.enumerate() {
+        if t != right.[i] { err.raise("Incompatible result parameters."); }
+    }
+}
+
+// Match an unapplied class against its constructor parameters, including the
+// declaring view when a generic initializer is inherited.
+class ClassInference {
+    @scope : ModuleReader
+    @head : NamedType
+    @layout : Selectors
+    @inputs : CallInputs
+    @chosen : AppliedType?
+
+    def init(@scope : ModuleReader, @head : NamedType, @layout : Selectors, @inputs : CallInputs) {}
+
+    def find(name : String) -> AppliedType? {
+        @chosen = nil;
+        for symbol in @layout.order(@head.symbol()) {
+            // Class symbols contain one separator between the name and its module.
+            end = symbol.index_of("$");
+            if end is Nil { err.raise("Expected a qualified class."); }
+            typ = NamedType{ClassName{symbol.slice_bytes(0, end).to_string(), symbol}};
+            self.search(typ, name);
+        }
+        return @chosen;
+    }
+    def search(typ : NamedType, name : String) {
+        module = @scope.class_source(typ);
+        cls = module.class_node(typ.name());
+        if cls is Nil { err.raise("Missing constructor declaration."); }
+        params = formal_names(module, cls);
+        if params.is_empty() { return; }
+        view = ClassScope{module, cls, typ, params};
+        node = cls.children().[8];
+        while node is Tree and node.label() != "no_methods" {
+            at = node;
+            node = node.children().[0];
+            if at.label() != "method" { continue; }
+            method = MethodDecl{at};
+            target = method.name(module);
+            if method.is_static() { target = "Self.${target}"; }
+            if target == name { self.candidate(view, method, params); }
+        }
+    }
+    def candidate(view : ClassScope, method : MethodDecl, names : Array[String]) {
+        formals = view.parameter_nodes(method.params(), true);
+        values = @inputs.values();
+        if formals.size() != values.size() { return; }
+        view.tree(method.node().children().[4], "no_method_types");
+        bindings = MethodScope{@scope, view, names};
+        nodes = Array[Syntax]{formals.size()};
+        for (i, formal) in formals.enumerate() {
+            param = view.inner(formal);
+            if param is not Tree { err.raise("Expected a parameter declaration."); }
+            node = param.children().[2];
+            bindings.match_argument(node, values.[i]);
+            nodes.append(node);
+        }
+        types = bindings.arguments();
+        if types is Nil { return; }
+        for (i, node) in nodes.enumerate() {
+            value = values.[i];
+            expected = bindings.value_type(node);
+            if not self.accepts(value, expected) { return; }
+        }
+        parent = bound_application(view.typ(), types);
+        args = @layout.infer(parent);
+        if args is Nil { return; }
+        target = bound_application(@head, args);
+        found = @scope.specialization(target).views().get(parent.symbol());
+        if found is Nil or found.typ() != parent { return; }
+        if not satisfies_bounds(found, method.node().children().[11]) { return; }
+        @scope.application(@inputs.site(), target);
+        prior = @chosen;
+        if prior is AppliedType and prior != target {
+            @scope.fail(@inputs.site(), "Cannot infer a unique instance of '${@head.name()}'.");
+        }
+        @chosen = target;
+    }
+    def accepts(value : Expr, expected : ValueType) -> Bool {
+        if value is CallbackArgument {
+            fn = value.declaration();
+            return expected is FunctionType and fn is Signature and expected.accepts(fn);
+        }
+        actual = value.typ();
+        if actual is FunctionType and expected is FunctionType {
+            return actual.same_signature(expected);
+        }
+        return accepts_value(@scope.imports(), actual, expected);
+    }
+}
+
+def infer_class(scope : ModuleReader, head : NamedType, inputs : CallInputs) -> NamedType {
+    if not unapplied(scope, head) { return head; }
+    layout = scope.selectors(head);
+    inference = ClassInference{scope, head, layout, inputs};
+    typ = inference.find("Self.new");
+    if typ is Nil { typ = inference.find("init"); }
+    if typ is AppliedType { return typ; }
+    scope.fail(inputs.site(), "Cannot infer type arguments for '${head.name()}'.");
+}
+
+def unapplied(scope : ModuleReader, head : NamedType) -> Bool {
+    if head is AppliedType or head is ReceiverType { return false; }
+    params = scope.selectors(head).declaration().children().[2];
+    return params is Tree and params.label() != "no_type_parameters";
+}

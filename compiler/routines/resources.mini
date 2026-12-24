@@ -1,0 +1,370 @@
+import calls.lookup, ir.iteration, calls.site, calls.handler, routines.cleanup;
+import routines.storage.locals, calls.construction, calls.function.DirectCall;
+import frames.constructor;
+
+// A scheduler may retain a notifier passed to it as an argument.
+class ResourceAllocation extends Destination {
+    @value : PlacedResult
+    @handlers : Handlers?
+    @owner : String?
+    @cells : ArgumentCells?
+    @confined : bool
+    @fixed : bool
+    @target : Destination?
+    getters @owner, @confined, @value
+
+    def init(@value : PlacedResult, @handlers : Handlers?, @cells : ArgumentCells?) {
+        @confined = false;
+        @fixed = false;
+    }
+
+    def confine() { @confined = true; }
+    def keep_local() { @fixed = true; }
+
+    def retain(name : String, handlers : Handlers?) -> bool {
+        if @confined or @fixed or @target is Destination { return false; }
+        initial = effective_handlers(@handlers);
+        active = effective_handlers(handlers);
+        i = handler_index(initial, name);
+        j = handler_index(active, name);
+        if i is Nil { return false; }
+        if j is Nil { return false; }
+        if initial.[i].region_name() != active.[j].region_name() { return false; }
+        owner = @owner;
+        if owner is String and name != owner {
+            err.raise("The resource has two independent retaining handlers.");
+        }
+        @owner = name;
+        return true;
+    }
+    def store(name : String, target : Destination) -> bool {
+        if @confined or @fixed { return false; }
+        owner = @owner;
+        if owner is String { return @target is Destination and owner == name; }
+        (@owner, @target) = (name, target);
+        return true;
+    }
+    def region(code : Emitter) -> i32 {
+        target = @target;
+        if target is Destination { return target.region(code); }
+        name = @owner;
+        if name is String { return HandlerRegion{name}.region(code); }
+        return @value.destination().region(code);
+    }
+    def group(code : Emitter) -> i32? {
+        if @owner is Nil { return @value.destination().group(code); }
+        return uniform_group(code, self.region(code));
+    }
+    def with_inputs(code : Emitter, values : Array[i32]) -> i32? {
+        if @owner is Nil { return @value.destination().with_inputs(code, values); }
+        cells = @cells;
+        if cells is ArgumentCells { return cells.group(code, self, values); }
+        return self.group(code);
+    }
+}
+
+class ResourceLocal extends LocalSlot {
+    @allocation : ResourceAllocation
+    getter @allocation
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @allocation : ResourceAllocation) {
+        @origins = ValueSources{};
+    }
+}
+
+def resource_scope(m : ModuleReader, val : PlacedResult, row : Handlers?) -> ResourceAllocation? {
+    construction = val.value();
+    if construction is not Construction { return nil; }
+    typ = construction.typ();
+    if typ is not NamedType { return nil; }
+    fn = construction.slot().initializer();
+    if fn.reference_inputs() != 0 {
+        // An independent constructor needs no caller-owned field destinations.
+        if fn.independent() { return ResourceAllocation{val, row, nil}; }
+        cells = record_cells(m, typ, construction.slot());
+        if cells is ArgumentCells { return ResourceAllocation{val, row, cells}; }
+        shape = m.specialization(typ).shape();
+        if not shape.fixed() or shape.paths().size() != 1 {
+            if not fn.fields_only() { return nil; }
+            local = ResourceAllocation{val, row, nil};
+            local.keep_local();
+            return local;
+        }
+    }
+    if not fn.reads_only() { return nil; }
+    return ResourceAllocation{val, row, nil};
+}
+
+// Resource's public view has no generic input regions. The override adapter
+// recovers its receiver-specific inputs when dispatching release.
+class ResourceMethods {
+    @owner : NamedType
+    @acquire : ResolvedCall
+    @release : ResolvedCall
+    getters @owner, @acquire, @release
+
+    def init(@owner : NamedType, @acquire : ResolvedCall, @release : ResolvedCall) {}
+
+}
+
+def cleanup_view(scope : ModuleReader, site : Syntax, typ : NamedType) -> NamedType {
+    base = external_class("Resource", "lib.resource");
+    if conforms(scope.imports(), typ, base) { return base; }
+    views = scope.specialization(typ).views();
+    for symbol in scope.selectors(typ).order(typ.symbol()) {
+        candidate = views.[symbol].typ();
+        layout = scope.selectors(candidate);
+        if not layout.has("acquire", 0) or not layout.has("release", 0) { continue; }
+        needs_input = false;
+        for path in scope.output_paths(candidate) {
+            needs_input = needs_input or path.contains(".$");
+        }
+        if not needs_input { return candidate; }
+    }
+    owner = typ.display();
+    layout = scope.selectors(typ);
+    if not layout.has("acquire", 0) or not layout.has("release", 0) {
+        title = "'taking' requires acquire() and release() on ${owner}.";
+        if layout.has("acquire", 0) { title = "'taking' requires release() on ${owner}."; }
+        if layout.has("release", 0) { title = "'taking' requires acquire() on ${owner}."; }
+        scope.fail(site, title);
+    }
+    hint = Advice{"Implement Resource to supply the regions needed for cleanup."};
+    err.raise(Diagnostic{scope.location(site), "Cleanup of ${owner} needs an input region.", hint});
+}
+
+def resource_methods(scope : ModuleReader, site : Syntax, typ : NamedType) -> ResourceMethods {
+    typ = cleanup_view(scope, site, typ);
+    layout = scope.selectors(typ);
+    lookup = CallLookup{scope, typ, [] of Expr};
+    lookup.site() = site;
+    acquire = lookup.resolve(layout, "acquire", true);
+    release = lookup.resolve(layout, "release", true);
+    entry = acquire.signature();
+    if not entry.result().is_void() { scope.fail(site, "Expected void acquire."); }
+    cleanup = release.signature();
+    check_cleanup(scope, site, cleanup.handlers());
+    returned = cleanup.result();
+    if not scalar_result(returned) {
+        check_no_alias(scope, site, release.member().source());
+        for fn in local_region_api() { scope.declare_external(fn); }
+    }
+    scope.require_vtable(typ.symbol());
+    for fn in abort_api() { scope.declare_external(fn); }
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    leave = runtime_function("ReleaseResource", [ptr, ptr] of ValueType, ValueType{0});
+    enter = runtime_function("ResourceEnter", [ptr, ptr, ptr] of ValueType, ValueType{0});
+    for fn in [enter, leave] {
+        scope.declare_external(NativeSignature{fn.symbol(), fn.name(), fn.params(), fn.result()});
+    }
+    return ResourceMethods{typ, acquire, release};
+}
+
+def check_cleanup(scope : ModuleReader, site : Syntax, required : Handlers?) {
+    if required is Nil or required.is_empty() { return; }
+    allowed = default_handlers();
+    for effect in required {
+        if effect.slot(allowed) is i32 { continue; }
+        name = effect.name();
+        title = "Resource cleanup cannot supply handler '${name}' to release().";
+        note = "Cleanup can run after this block exits. Only err and sched are available.";
+        scope.explain(site, title, Advice{note, nil});
+    }
+}
+
+class ResourceScope extends ControlScope {
+    @record : i32
+    @methods : ResourceMethods
+    @name : String
+    @storage : RoutineScope?
+    getters @methods, @record
+
+    def init(@outer : ControlScope?, @methods : ResourceMethods, @name : String) { @record = 0; }
+
+    // A continuation can keep this taking block after its enclosing routine
+    // returns. Put fresh resource storage under the same delimiter as release.
+    def storage() -> Destination {
+        owner = RoutineScope{nil, ExpressionRegion{}};
+        @storage = owner;
+        return owner.storage().select();
+    }
+    def storage(region : BlockStorage) {
+        @storage = RoutineScope{nil, region.select()};
+    }
+    def prepare(code : Emitter) {
+        owner = @storage;
+        if owner is RoutineScope { owner.enter(code); }
+    }
+    def enter(code : Emitter, raw : i32, source : ValueType) {
+        receiver = object_view(code, raw, source.ir_type(), @methods.owner().symbol());
+        params = descriptor_array(code, [] of i32);
+        site = CallSite{code, receiver, params};
+        site.invoke(@methods.acquire().member().slot(), [] of i32, true);
+        release = @methods.release().member().slot();
+        handlers = cleanup_handlers(code, release.signature().handlers());
+        frame = forward_continuation(code);
+        record = CleanupRecord{@name, receiver_type()};
+        code.out().define(ResourceCleanup{record, release});
+        @record = record.enter(code, handlers, receiver);
+        restore_output(code, frame);
+    }
+    def finish(code : Emitter) {
+        release_record(code, @record);
+        owner = @storage;
+        if owner is RoutineScope { owner.finish(code); }
+    }
+}
+
+def cleanup_handlers(code : Emitter, required : Handlers?) -> i32 {
+    have = effective_handlers(code.handlers());
+    allowed = default_handlers();
+    bindings = Array[i32].filled(allowed.size(), null_binding(code));
+    for effect in effective_handlers(required) {
+        i = required_slot(allowed, effect);
+        bindings.[i] = effect_binding(code, required_slot(have, effect));
+    }
+    return effect_frame(code, bindings);
+}
+
+class ResourceBlock extends Statement {
+    @scope : ResourceScope
+    @local : Variable
+    @value : Expr
+    @body : Array[Statement]
+
+    def init(@scope : ResourceScope, @local : Variable, @value : Expr, @body : Array[Statement]) {}
+
+    def emit(code : Emitter) -> bool {
+        @scope.prepare(code);
+        raw = @value.emit(code);
+        typ = @local.typ();
+        @scope.enter(code, raw, @value.typ());
+        bound = raw;
+        if typ is NamedType {
+            bound = object_view(code, raw, @value.typ().ir_type(), typ.symbol());
+        }
+        code.store_local(@local.slot(), bound, typ.ir_type());
+        if emit_block(code, @body) { return true; }
+        @scope.finish(code);
+        return false;
+    }
+}
+
+// A callee can suspend this routine. Its private region follows the continuation
+// until the routine exits or its continuation is cancelled.
+class RoutineScope extends ControlScope {
+    @storage : ExpressionRegion
+    @record : i32
+    getter @storage
+
+    def init(@outer : ControlScope?, @storage : ExpressionRegion) { @record = 0; }
+
+    def enter(code : Emitter) {
+        @storage.enter(code, true);
+        if not @storage.owned() { return; }
+        handle = @storage.allocated_handle(code);
+        zero = null_binding(code);
+        out = code.out();
+        @record = code.next_value();
+        out << "%live${@record} = llvm.icmp \"ne\" %v${handle}, %v${zero} : !ptr\n";
+        out << "%v${@record} = scf.if %live${@record} -> (!ptr) {\n";
+        out << "llvm.call @HoldLocalRegion(%v${handle}) : (!ptr) -> ()\n";
+        record = CleanupRecord{"ReleaseLocalScope", "!ptr"}.enter(code, zero, handle);
+        out << "scf.yield %v${record} : !ptr\n} else {\nscf.yield %v${zero} : !ptr\n}\n";
+    }
+    def finish(code : Emitter) {
+        if not @storage.used() or not @storage.owned() { return; }
+        out = code.out();
+        out << "scf.if %live${@record} {\n";
+        action = code.next_value();
+        out << "%v${action} = llvm.mlir.addressof @ReleaseLocalScope : !ptr\n";
+        out << "llvm.call @ReleaseResource(%v${@record}, %v${action}) : (!ptr, !ptr) -> ()\n}\n";
+    }
+}
+
+class ResourceCleanup extends IRDefinition {
+    @record : CleanupRecord
+    @method : MethodSlot
+
+    def init(@record : CleanupRecord, @method : MethodSlot) {}
+
+    def emit(out : IRWriter) {
+        out << "func.func @\"${@record.name()}\"(%record: !ptr) {\n";
+        out << "%captured = llvm.getelementptr %record[0, 8, 0] ";
+        out << ": (!ptr) -> !ptr, ${@record.schema()}\n";
+        code = Emitter{out, 0};
+        value = code.next_value();
+        out << "%v${value} = llvm.load %captured : !ptr -> ${@record.payload()}\n";
+        self.release(code, value);
+        out << "func.return\n}\n";
+    }
+    def release(code : Emitter, value : i32) {
+        params = descriptor_array(code, [] of i32);
+        call = CallSite{code, value, params};
+        if scalar_result(@method.signature().result()) {
+            call.invoke(@method, [] of i32, false);
+            return;
+        }
+        // A discarded allocation lives for this release, including any suspension.
+        scope = RoutineScope{nil, ExpressionRegion{}};
+        storage = scope.storage().select();
+        scope.enter(code);
+        frame = install_output(code, output_group(code, storage));
+        call.invoke(@method, [] of i32, false);
+        restore_output(code, frame);
+        scope.finish(code);
+    }
+}
+
+def local_region_api() -> Array[Signature] {
+    api = abort_api();
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    args = [ptr] of ValueType;
+    none = ValueType{0};
+    for name in ["ResourceLeave", "HoldLocalRegion", "ReleaseLocalScope"] {
+        fn = runtime_function(name, args, none);
+        api.append(NativeSignature{fn.symbol(), fn.name(), fn.params(), none});
+    }
+    enter = runtime_function("ResourceEnter", [ptr, ptr, ptr] of ValueType, none);
+    api.append(NativeSignature{enter.symbol(), enter.name(), enter.params(), none});
+    leave = runtime_function("ReleaseResource", [ptr, ptr] of ValueType, none);
+    api.append(NativeSignature{leave.symbol(), leave.name(), leave.params(), none});
+    return api;
+}
+
+def private_routine(sig : Signature) -> bool {
+    if sig.has_context() or not scalar_result(sig.result()) { return false; }
+    for param in sig.params() { if param.typ().width() == 0 { return false; } }
+    return true;
+}
+
+class PrivateBody extends Statement {
+    @scope : RoutineScope
+    @body : Array[Statement]
+
+    def init(@scope : RoutineScope, @body : Array[Statement]) {}
+
+    def emit(code : Emitter) -> bool {
+        @scope.enter(code);
+        stopped = emit_block(code, @body);
+        if not stopped { @scope.finish(code); }
+        return stopped;
+    }
+}
+
+def private_body(scope : RoutineScope, body : Array[Statement], vars : Locals) -> Array[Statement] {
+    count = 0;
+    for stmt in body.reversed() {
+        if stmt is not Evaluation { break; }
+        call = stmt.call();
+        if call is not DirectCall or not call.outside_scope(vars) { break; }
+        count = count + 1;
+    }
+    scoped = PrivateBody{scope, body};
+    if count == 0 { return [scoped] of Statement; }
+    tail = body.pop(count);
+    result = Array[Statement]{count + 1};
+    result.append(scoped);
+    result.extend(tail);
+    return result;
+}

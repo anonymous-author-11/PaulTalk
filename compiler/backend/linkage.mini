@@ -1,0 +1,67 @@
+import backend.llvm, spellings;
+
+// The importer and the remaining library must agree on names, including
+// those of private functions. Restore their linkage after reuniting the two.
+class LibraryLinkage {
+    @names : Spellings
+    @linkage : Array[i32]
+
+    def init() {
+        @names = Spellings{};
+        @linkage = [];
+    }
+    // Let LLVM follow main and any entry point referenced from another
+    // module. A call through the library can be the sole use of a helper.
+    def Self.keep_entries(entry : LLVMModule, library : LLVMModule) {
+        main = entry.function("main");
+        fn = LLVMGetFirstFunction(entry.handle());
+        while fn != 0 {
+            value = fn;
+            fn = LLVMGetNextFunction(fn);
+            if value == main or LLVMIsDeclaration(value) != 0 { continue; }
+            if LLVMGetLinkage(value) != 0 or LLVMGetComdat(value) != 0 { continue; }
+            if library.function(entry.name(value)) != 0 { continue; }
+            LLVMSetVisibility(value, 0);
+            LLVMSetLinkage(value, 8);
+        }
+        entry.run("globaldce");
+    }
+    def expose(program : LLVMModule) {
+        size = Buffer[i64]{1};
+        for value in program.globals() { self.promote(value, size); }
+        program.run("strip-dead-debug-info,strip-dead-prototypes");
+    }
+    // A later optimizer sees just one part. It cannot discard a definition
+    // whose callers may all be in other parts. Keep duplicate merging legal.
+    def Self.preserve(program : LLVMModule) {
+        for value in program.globals() { Self.preserve(value, LLVMGetLinkage(value)); }
+    }
+    def Self.preserve(value : i64, linkage : i32) {
+        if linkage == 2 { LLVMSetLinkage(value, 5); } // linkonce -> weak
+        if linkage == 3 { LLVMSetLinkage(value, 6); } // linkonce_odr -> weak_odr
+    }
+    def promote(value : i64, size : Buffer[i64]) {
+        linkage = LLVMGetLinkage(value);
+        Self.preserve(value, linkage);
+        if linkage != 8 and linkage != 9 { return; } // internal, private
+        name = LLVMGetValueName2(value, size);
+        if size.[0] > 0 {
+            @names.insert(name, size.[0] as i32);
+            @linkage.append(linkage);
+        }
+        LLVMSetLinkage(value, 0);
+        LLVMSetVisibility(value, 1);
+    } ~> no_alias
+    def restore(program : LLVMModule) {
+        size = Buffer[i64]{1};
+        for value in program.globals() {
+            if LLVMGetLinkage(value) != 0 or LLVMIsDeclaration(value) != 0 { continue; }
+            name = LLVMGetValueName2(value, size);
+            if size.[0] == 0 { continue; }
+            id = @names.find(name, size.[0] as i32);
+            if id < 0 { continue; }
+            LLVMSetVisibility(value, 0);
+            LLVMSetLinkage(value, @linkage.[id]);
+        }
+    }
+}

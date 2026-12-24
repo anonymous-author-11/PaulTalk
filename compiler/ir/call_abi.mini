@@ -1,0 +1,201 @@
+import text.codec, spellings, checksums.keys, types.value;
+
+// Everything a dispatch operation needs to know about the machine arguments.
+class DispatchSlot {
+
+    abstract def arity() -> i32
+    abstract def argument_ir(index : i32) -> String
+    abstract def argument_symbol(index : i32) -> String
+    abstract def dispatch_payload(index : i32) -> String?
+    abstract def result_ir() -> String
+
+}
+
+// A call has a fixed machine signature, even when a selector chooses
+// between implementations with different source-level types.
+class CallShape {
+    @types : i32
+    @allocates : bool
+    @getter_context : bool
+    @has_output : bool
+    @receiver_output : bool
+    getters @types, @allocates, @getter_context, @has_output, @receiver_output
+    setters @allocates, @getter_context, @has_output, @receiver_output
+
+    def init(input : Decoder) {
+        @allocates = input.number() == 1;
+        @getter_context = input.number() == 1;
+        @has_output = input.number() == 1;
+        @receiver_output = input.number() == 1;
+        @types = input.count();
+    } ~> no_alias
+
+    def init(@types : i32) {
+        @allocates = false;
+        @getter_context = false;
+        @has_output = false;
+        @receiver_output = false;
+    }
+    // The first three operands are the receiver (or descriptor), the
+    // selector record (or allocator), and the method or initializer slot.
+    def context_start() -> i32 {
+        if @has_output { return 4; }
+        return 3;
+    }
+    def arguments_start() -> i32 {
+        if @getter_context { return self.context_start() + 1 + @types; }
+        return self.context_start() + @types;
+    }
+    def encode(abi : DispatchSlot) -> String {
+        out = Encoder{};
+        write_flag(out, @allocates);
+        write_flag(out, @getter_context);
+        write_flag(out, @has_output);
+        write_flag(out, @receiver_output);
+        out.number(@types);
+        out.text(abi.result_ir());
+        out.number(abi.arity());
+        for i in 0..abi.arity() {
+            out.text(abi.argument_ir(i));
+            payload = abi.dispatch_payload(i);
+            write_flag(out, payload is String);
+            if payload is String { out.text(payload); }
+            else { out.text(abi.argument_symbol(i)); }
+        }
+        return out.data();
+    } ~> no_alias
+}
+
+def write_flag(out : Encoder, value : bool) {
+    if value { out.number(1); }
+    else { out.number(0); }
+}
+
+class CallSymbol {
+    @name : String
+    @params : String
+    @result : String
+    getters @name, @params, @result
+
+    def init(key : String) {
+        input = Decoder{key};
+        signature = SharedSlot{input};
+        @name = call_symbol(key);
+        @params = ", ".join(signature.arguments());
+        @result = signature.result().copy();
+    } ~> no_alias
+
+    def declare(out : TextWriter) {
+        out << "llvm.func x86_regcallcc " << @name << "(" << @params << ")";
+        if @result != "()" { out << " -> " << @result; }
+        out << "\n";
+    }
+}
+
+// A new method precedes the inherited selectors in the vtable. Numbering
+// them from the end keeps their callers stable across that edit.
+class SelectorLimits {
+
+    abstract def limit(owner : ValueType) -> i32
+
+}
+
+// Each independently cached module records the signatures it needs. Only
+// the final link needs to generate their shared implementations.
+class CallImports {
+    @signatures : Spellings
+    @symbols : Array[CallSymbol]
+    @owners : Spellings
+    @defined : Spellings
+    @selectors : SelectorLimits
+
+    def init(@selectors : SelectorLimits) {
+        @signatures = Spellings{};
+        @symbols = [];
+        @owners = Spellings{};
+        @defined = Spellings{};
+    }
+
+    def offset(owner : ValueType, slot : i32) -> i32 {
+        @owners.insert(owner.symbol());
+        return slot - @selectors.limit(owner);
+    }
+    def define(out : TextWriter, typ : ValueType, id : u64) {
+        name = typ.symbol();
+        @defined.insert(name);
+        limit = @selectors.limit(typ);
+        out << "llvm.mlir.global constant @\"_selectors_${name}\"(";
+        out << "dense<[${id as i64}, ${limit}]> : tensor<2xi64>) : !llvm.array<2 x i64>\n";
+    }
+    def symbol(key : String) -> CallSymbol {
+        index = @signatures.intern(key);
+        if index == @symbols.size() { @symbols.append(CallSymbol{key}); }
+        return @symbols.[index];
+    } ~> { ret holds @symbols$elems }
+    def declare(out : TextWriter) {
+        for i in 0..@owners.size() {
+            owner = @owners.name(i);
+            if @defined.find(owner) >= 0 { continue; }
+            out << "llvm.mlir.global constant @\"_selectors_${owner}\"() : !llvm.array<2 x i64>\n";
+        }
+        for symbol in @symbols { symbol.declare(out); }
+    }
+    def requests() -> String {
+        out = Encoder{};
+        for i in 0..@signatures.size() { out.text(@signatures.name(i)); }
+        return out.data();
+    } ~> no_alias
+}
+
+def call_symbol(key : String) -> String { return "@__pt_invoke_${KeyWriter.text(key)}"; }
+~> no_alias
+
+class CallParameter {
+    @type : String
+    @payload : String?
+    @symbol : String
+    getters @type, @payload, @symbol
+
+    def init(input : Decoder) {
+        @type = input.text().to_string();
+        tagged = input.number() == 1;
+        @symbol = "";
+        if tagged { @payload = input.text().to_string(); }
+        else { @symbol = input.text().to_string(); }
+    } ~> no_alias
+}
+
+class SharedSlot extends DispatchSlot {
+    @shape : CallShape
+    @parameters : Array[CallParameter]
+    @result_ir : String
+    getters @shape, @result_ir
+
+    def init(input : Decoder) {
+        @shape = CallShape{input};
+        @result_ir = input.text().to_string();
+        n = input.count();
+        @parameters = Array{n};
+        for i in 0..n { @parameters.append(CallParameter{input}); }
+    } ~> no_alias
+
+    def arguments() -> Array[String] {
+        types = Array[String]{@shape.arguments_start() + self.arity()};
+        if @shape.allocates() { types.append("!ptr"); }
+        else { types.append(receiver_type()); }
+        types.append("!ptr").append("i32");
+        for i in 3..@shape.arguments_start() { types.append("!ptr"); }
+        for i in 0..self.arity() { types.append(self.argument_ir(i)); }
+        return types;
+    }
+    def result() -> String {
+        if @shape.allocates() { return receiver_type(); }
+        return self.result_ir();
+    }
+
+    def arity() -> i32 { return @parameters.size(); }
+    def argument_ir(index : i32) -> String { return @parameters.[index].type(); }
+    def argument_symbol(index : i32) -> String { return @parameters.[index].symbol(); }
+    def dispatch_payload(index : i32) -> String? { return @parameters.[index].payload(); }
+
+}

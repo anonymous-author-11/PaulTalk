@@ -1,0 +1,3 @@
+def test() {
+    continue; // Continue outside loop
+}

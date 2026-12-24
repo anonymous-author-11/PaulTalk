@@ -1,0 +1,5 @@
+clang_rt.builtins-x86_64.lib is LLVM compiler-rt 19 for Windows x86-64,
+from the Visual Studio 2022 LLVM toolchain. It supplies compiler-generated
+arithmetic helpers such as __udivti3. The linker extracts only needed members.
+
+License: compiler-rt-LICENSE.txt (Apache 2.0 with LLVM exceptions).

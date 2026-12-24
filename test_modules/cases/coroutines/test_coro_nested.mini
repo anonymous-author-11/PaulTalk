@@ -1,0 +1,23 @@
+import std;
+
+def inner(n : i32) -> i32 yields i32 {
+    yield(n);
+    yield(n + 1);
+    return n + 2;
+}
+
+def outer(n : i32) -> i32 yields i32 {
+    co = Coroutine.new(inner, n);
+    yield(co.call());
+    yield(co.call());
+    co.call();
+    result = co.result();
+    if result is i32 { return result; }
+    return 0;
+}
+
+co = Coroutine.new(outer, 5);
+IO.print(co.call());
+IO.print(co.call());
+co.call();
+IO.print(co.result());

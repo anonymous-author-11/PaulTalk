@@ -1,0 +1,117 @@
+import resource;
+import string;
+
+extern def mlirContextCreate() -> i64
+extern def mlirContextDestroy(context : i64)
+extern def mlirContextSetAllowUnregisteredDialects(context : i64, allow : Bool)
+extern def mlirDialectRegistryCreate() -> i64
+extern def mlirDialectRegistryDestroy(registry : i64)
+extern def mlirRegisterAllDialects(registry : i64)
+extern def mlirContextAppendDialectRegistry(context : i64, registry : i64)
+extern def mlirRegisterAllLLVMTranslations(context : i64)
+extern def mlirRegisterAllPasses()
+extern def ptalkRegisterPasses()
+extern def ptalkParseBytes(context : i64, data : Buffer[u8], size : i64) -> i64
+extern def mlirModuleGetOperation(module_handle : i64) -> i64
+extern def mlirModuleGetBody(module_handle : i64) -> i64
+extern def mlirModuleDestroy(module_handle : i64)
+extern def mlirBlockAppendOwnedOperation(block : i64, operation : i64)
+extern def mlirBlockGetFirstOperation(block : i64) -> i64
+extern def mlirOperationGetNextInBlock(operation : i64) -> i64
+extern def mlirOperationRemoveFromParent(operation : i64)
+extern def mlirOperationVerify(operation : i64) -> Bool
+extern def ptalkAttribute(context : i64, spelling : Buffer[u8]) -> i64
+extern def ptalkGetAttribute(operation : i64, name : Buffer[u8]) -> i64
+extern def ptalkSetAttribute(operation : i64, name : Buffer[u8], value : i64)
+extern def ptalkRemoveAttribute(operation : i64, name : Buffer[u8])
+extern def ptalkRename(operation : i64, replacements : i64)
+extern def mlirPassManagerCreate(context : i64) -> i64
+extern def mlirPassManagerDestroy(manager : i64)
+extern def mlirPassManagerEnableVerifier(manager : i64, enabled : Bool)
+extern def mlirPassManagerGetAsOpPassManager(manager : i64) -> i64
+extern def ptalkParsePipeline(manager : i64, text : Buffer[u8]) -> Bool
+extern def mlirPassManagerRunOnOp(manager : i64, operation : i64) -> i8
+extern def ptalkCompilePatterns(pattern_module : i64, metadata : i64) -> i64
+extern def ptalkCompileRewrites(pattern_module : i64) -> i64
+extern def mlirApplyPatternsAndFoldGreedily(module : i64, patterns : i64, config : i64) -> i8
+extern def ptalkDestroyPatterns(patterns : i64)
+extern def ptalkLower(operation : i64, patterns : i64)
+
+class MLIRContext extends Resource {
+    @handle : i64
+    getter @handle
+
+    def init() {
+        @handle = mlirContextCreate();
+        mlirContextSetAllowUnregisteredDialects(@handle, true);
+        registry = mlirDialectRegistryCreate();
+        mlirRegisterAllDialects(registry);
+        mlirContextAppendDialectRegistry(@handle, registry);
+        mlirDialectRegistryDestroy(registry);
+        mlirRegisterAllLLVMTranslations(@handle);
+    }
+    def parse(text : String) -> i64 {
+        result = ptalkParseBytes(@handle, text.c_string(), text.byte_length() as i64);
+        if result == 0 { err.raise("Could not parse MLIR."); }
+        return result;
+    } ~> no_alias
+    def attribute(text : String) -> i64 {
+        result = ptalkAttribute(@handle, text.c_string());
+        if result == 0 { err.raise("Invalid MLIR attribute: ${text}"); }
+        return result;
+    } ~> no_alias
+
+    def release() { mlirContextDestroy(@handle); }
+
+}
+
+class PassManager extends Resource {
+    @handle : i64
+    @stages : String
+
+    def init(context : MLIRContext, @stages : String) {
+        @handle = mlirPassManagerCreate(context.handle());
+        mlirPassManagerEnableVerifier(@handle, false);
+        text = "builtin.module(${@stages})";
+        manager = mlirPassManagerGetAsOpPassManager(@handle);
+        valid = ptalkParsePipeline(manager, text.c_string());
+        if not valid { err.raise("Invalid passes: ${@stages}"); }
+    }
+    def run(module_handle : i64) {
+        if mlirPassManagerRunOnOp(@handle, mlirModuleGetOperation(module_handle)) == 0 {
+            err.raise("MLIR passes failed: ${@stages}");
+        }
+    }
+
+    def release() { mlirPassManagerDestroy(@handle); }
+
+}
+
+class MLIRModule extends Resource {
+    @handle : i64
+    getter @handle
+
+    def init(context : MLIRContext, text : String) { @handle = context.parse(text); }
+    def operation() -> i64 { return mlirModuleGetOperation(@handle); }
+    def body() -> i64 { return mlirModuleGetBody(@handle); }
+    def first() -> i64 { return mlirBlockGetFirstOperation(self.body()); }
+    def release() { mlirModuleDestroy(@handle); }
+
+    def append(child : i64) {
+        mlirBlockAppendOwnedOperation(self.body(), mlirModuleGetOperation(child));
+    }
+    def run_with(child : MLIRModule, passes : PassManager) {
+        taking attached = NestedModule{self, child} { passes.run(@handle); }
+    }
+}
+
+// Restore the child's ownership before either module is destroyed, including on error.
+class NestedModule extends Resource {
+    @parent : MLIRModule
+    @child : MLIRModule
+
+    def init(@parent : MLIRModule, @child : MLIRModule) {}
+    def acquire() { @parent.append(@child.handle()); }
+    def release() { mlirOperationRemoveFromParent(@child.operation()); }
+
+}

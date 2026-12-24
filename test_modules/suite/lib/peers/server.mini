@@ -1,0 +1,70 @@
+import runner.project, net, net.native.socket_open, resources, text.lines, unicode;
+
+class Echo extends Resource {
+    @child : Process
+
+    def init(host : String, clients : i32, bytes : i32, fragment : i32, delay : i32) {
+        command = Command{Process.current_executable().to_string()};
+        command.arg("--echo").arg(host).arg("${clients}").arg("${bytes}");
+        @child = command.arg("${fragment}").arg("${delay}").capture_stdout().spawn();
+    } ~> all_alias
+
+    def port() -> i32 {
+        input = @child.stdout();
+        line = LineReader{UTF8Decoder{input}}.next();
+        if line is Nil { err.raise("Echo server closed before announcing a port."); }
+        return line into i32;
+    }
+
+    def finish() { @child.wait(5000).check(); }
+    def release() { @child.release(); }
+
+}
+
+// Reserve a port without listening. This prevents another test from binding
+// the port between selecting it and checking that connect fails.
+class ReservedPort extends Socket {
+    def init(host : String) {
+        address = Address{host, 0};
+        @handle = socket_open(address.native_family(), 1);
+        address.bind(@handle);
+        @open = true;
+        @control = 0;
+    }
+}
+
+// The connection-timeout cases require a pending connect. Keep every client
+// alive until the test finishes, including the one that fills the backlog.
+class Backlog extends Resource {
+    @listener : TcpListener
+    @clients : Resources
+    @host : String
+
+    def init(@host : String) {
+        @clients = Resources{};
+        @listener = TcpListener{@host, 0, 1};
+    }
+
+    def port() -> i32 { return @listener.local_port(); }
+
+    def fill() {
+        address = Address{@host, self.port()};
+        for i in 0..16 {
+            socket = TcpSocket{address};
+            @clients.add(socket);
+            if socket.connected() { continue; }
+            if not Self.ready(socket) { return; }
+            socket.finish_connect();
+        }
+        err.raise("The loopback backlog never filled.");
+    } ~> all_alias
+    def Self.ready(socket : TcpSocket) -> bool {
+        taking events = Selector{1} {
+            events.set(0, socket, true);
+            return events.wait(100) != 0;
+        }
+    }
+    def release() {
+        taking listener = @listener { @clients.release(); }
+    }
+}

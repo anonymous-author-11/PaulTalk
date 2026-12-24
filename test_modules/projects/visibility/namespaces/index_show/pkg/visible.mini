@@ -1,0 +1,1 @@
+def visible() -> i32 { return 1; }

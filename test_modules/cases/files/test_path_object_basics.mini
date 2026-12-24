@@ -1,0 +1,15 @@
+import std;
+
+normalized = Path{"./foo//bar/../baz.txt"};
+
+IO.print(normalized.to_string());
+IO.print(normalized.is_absolute());
+IO.print(normalized.basename());
+IO.print(normalized.dirname().to_string());
+IO.print(normalized.stem());
+
+ext = normalized.extension();
+IO.print(ext);
+
+joined = normalized.dirname().join("qux.log");
+IO.print(joined.to_string());

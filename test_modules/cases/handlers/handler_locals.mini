@@ -1,0 +1,90 @@
+import io;
+
+class Choice {
+    @mode : i32
+    @pending : Coro?
+    getters @mode
+    setters @mode
+
+    def init(@mode : i32) { @pending = nil; }
+
+    def stop() {}
+
+    def step(continuation : Coro) {
+        if @mode == 1 { continuation.call(); }
+        if @mode >= 2 { @pending = continuation; }
+    } ~> { @pending == continuation }
+
+    def take() -> Coro? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+def work(value : Buffer[i32], transfer : bool) uses also (step : Choice) {
+    if transfer { step.step(); }
+    IO.print(value.[0]);
+} ~> { step.pending == cont }
+
+def run(mode : i32) {
+    choice = Choice{mode};
+    outer = Buffer[i32]{1};
+    outer.[0] = 80 + mode;
+    saved = Buffer[Buffer[i32]]{1};
+    begin {
+        if mode == 4 { step.stop(); }
+        IO.print(outer.[0]);
+        scratch = Buffer[i32]{1};
+        scratch.[0] = 3;
+        IO.print(scratch.[0]);
+        begin {
+            buffer = Buffer[i32]{1};
+            buffer.[0] = 40 + mode;
+            saved.[0] = buffer;
+            work(buffer, mode >= 0);
+            IO.print(buffer.[0] + 1);
+        } with spare choice;
+    } with step choice;
+    pending = choice.take();
+    if mode == 2 {
+        if pending is Coro { pending.call(); }
+    }
+    if mode != 4 { IO.print(saved.[0].[0] + 100); }
+    IO.print(50 + mode);
+} ~> { cont holds err }
+
+def update(value : Buffer[i32]) uses also (stop : Choice) {
+    value.[0] = 43;
+    stop.stop();
+} ~> no_alias
+
+def change() {
+    value = Buffer[i32]{4};
+    value.[0] = 41;
+    value.[1] = 7;
+    choice = Choice{0};
+    begin {
+        value.[0] = 42;
+        stop.stop();
+    } with stop choice;
+    IO.print(value.[0]);
+    begin update(value) with stop choice;
+    IO.print(value.[0]);
+    IO.print(value.[1]);
+    IO.print(value.[3]);
+    other = Choice{7};
+    begin {
+        other.mode() = 8;
+        stop.stop();
+    } with stop choice;
+    IO.print(other.mode());
+} ~> { cont holds err }
+
+run(-1);
+run(0);
+run(1);
+run(2);
+run(3);
+run(4);
+change();

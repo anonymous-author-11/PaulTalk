@@ -1,0 +1,109 @@
+import routines.resources;
+import strings.globals;
+
+def compaction_api() -> Array[Signature] {
+    ptr = NativeType{"ptr", "ptr", "!ptr"};
+    none = ValueType{0};
+    enable = runtime_function("EnableCompaction", [ptr] of ValueType, none);
+    args = [ptr, ptr, ValueType{32}, ValueType{32}] of ValueType;
+    return [enable, runtime_function("CompactRegion", args, none)];
+}
+
+// Give the defining expression a fresh region before evaluating any of its
+// operands. The handle stays valid across successive compactions.
+class MovableRegion extends BlockStorage {
+    // Field and element placements can point through several result slots.
+    // A movable allocation supplies the same handle for all of those slots.
+    def owns(dest : Destination?) -> bool {
+        if dest is Nil { return false; }
+        if dest is LocalPlacement { return self.owns(dest.chosen()); }
+        if dest is ResultRegion { return self.owns(dest.result()); }
+        return self.same_root(dest);
+    }
+    def enter(code : Emitter, eager : bool) {
+        @spec = borrow_spec(code);
+        self.allocate(code);
+        id = self.region(code);
+        code.out() << "func.call @EnableCompaction(%v${id}) : (!ptr) -> ()\n";
+    }
+}
+
+// An object carries its own type. Unboxed values such as Buffer[T] need the
+// descriptor from the caller, even when the runtime can see the buffer.
+class RootSlot {
+    @slot : i32
+    @descriptor : Descriptor?
+    getter @slot
+
+    def init(@slot : i32, @descriptor : Descriptor?) {}
+
+    def write(code : Emitter, table : i32, index : i32) {
+        address = code.local_address(@slot);
+        value = self.type_info(code);
+        root_entry(code, table, index * 2, address);
+        root_entry(code, table, index * 2 + 1, "%v${value}");
+    }
+    def type_info(code : Emitter) -> i32 {
+        descriptor = @descriptor;
+        if descriptor is Descriptor { return descriptor.emit(code); }
+        return null_binding(code);
+    }
+}
+
+def root_entry(code : Emitter, table : i32, index : i32, value : String) {
+    out = code.out();
+    id = code.next_value();
+    out << "%v${id} = llvm.getelementptr %v${table}[${index}] : (!ptr) -> !ptr, !ptr\n";
+    out << "llvm.store ${value}, %v${id} : !ptr, !ptr\n";
+}
+
+// A taking block also keeps a copy of its receiver for release on every exit.
+class Compaction extends Statement {
+    @region : MovableRegion?
+    @roots : Array[RootSlot]
+    @cleanup : ResourceScope?
+    @label : i32?
+    getter @roots
+
+    def init(capacity : i32) { @roots = Array{capacity}; }
+
+    def label(module : ModuleReader, key : String) {
+        @label = module.strings().intern(key);
+        ptr = NativeType{"ptr", "ptr", "!ptr"};
+        args = [ptr, ptr, ValueType{32}, ValueType{32}, ptr] of ValueType;
+        module.declare_external(runtime_function("MeasureCompact", args, ValueType{0}));
+    }
+
+    def bind(region : MovableRegion, cleanup : ResourceScope?) {
+        (@region, @cleanup) = (region, cleanup);
+    }
+    def emit(code : Emitter) -> bool {
+        region = @region;
+        if region is Nil { err.raise("Unresolved compaction."); }
+        handle = region.region(code);
+        (held, cleanup) = (0, @cleanup);
+        if cleanup is ResourceScope { held = 1; }
+        count = @roots.size() + held;
+        out = code.out();
+        table = code.next_value();
+        entries = count * 2;
+        out << "%v${table} = \"mid.alloc\"() {typ = !llvm.array<${entries} x ptr>} : () -> !ptr\n";
+        for (i, local) in @roots.enumerate() { local.write(code, table, i); }
+        if cleanup is ResourceScope {
+            root_entry(code, table, entries - 2, "%capture${cleanup.record()}");
+            root_entry(code, table, entries - 1, "%v${null_binding(code)}");
+        }
+        (length, holds) = (code.next_value(), code.next_value());
+        out << "%v${length} = arith.constant ${count} : i32\n";
+        out << "%v${holds} = arith.constant ${held} : i32\n";
+        inputs = "%v${handle}, %v${table}, %v${length}, %v${holds}";
+        label = @label;
+        if label is i32 {
+            site = string_address(code, label);
+            out << "func.call @MeasureCompact(${inputs}, %v${site}) ";
+            out << ": (!ptr, !ptr, i32, i32, !ptr) -> ()\n";
+        }
+        else { out << "func.call @CompactRegion(${inputs}) : (!ptr, !ptr, i32, i32) -> ()\n"; }
+        return false;
+    }
+}

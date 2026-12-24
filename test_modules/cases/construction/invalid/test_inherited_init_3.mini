@@ -1,0 +1,12 @@
+class Parent {
+
+    def init() {}
+    def copy() -> Self { return Self{}; }
+
+}
+class Child extends Parent {
+    @text : String
+
+    def init(@text : String) {}
+
+}

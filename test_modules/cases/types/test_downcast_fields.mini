@@ -1,0 +1,7 @@
+class Row { @value : Object? def init() {} }
+class Nested extends Row { @next : Row? getter @next def init(@next : Row?) {} }
+
+def has_next(row : Row) -> bool { return row is Nested and row.next() is Row; }
+
+if has_next(Nested{Row{}}) { print(1); }
+if not has_next(Row{}) { print(2); }

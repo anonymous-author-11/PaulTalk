@@ -1,0 +1,12 @@
+import std;
+
+def pause() {
+    IO.print(1);
+    yield();
+    IO.print(2);
+}
+
+co = Coroutine.new(pause);
+first = co.call();
+IO.print(first is Nil);
+co.call();

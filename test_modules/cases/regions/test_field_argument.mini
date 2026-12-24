@@ -1,0 +1,16 @@
+import io;
+class Holder {
+    @text : String
+    getter @text
+
+    def init() { @text = "old"; }
+    def keep(@text : String) {} ~> no_alias
+
+}
+// Exercise the caller with its own temporary region.
+
+def update(holder : Holder) { holder.keep("saved"); } ~> no_alias
+
+holder = Holder{};
+update(holder);
+IO.print(holder.text());

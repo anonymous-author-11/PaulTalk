@@ -1,0 +1,61 @@
+import io;
+
+alias Packet = Tuple[i64, i64, i32];
+
+class Provider[T] {
+    @value : T
+
+    def init(@value : T) {}
+
+    def get(continuation : Coro[T]) {
+        self.supply(@value, continuation);
+    } ~> { continuation$input == @value }
+
+    def supply[U](value : U, continuation : Coro[U]) {
+        continuation.call(value);
+    } ~> { continuation$input == value }
+
+    def forward(value : T, continuation : Coro[T]) {
+        continuation.call(value);
+    } ~> { continuation$input == value }
+}
+
+class Fixed extends Provider[i32] {
+    def small(continuation : Coro[i32]) {
+        self.forward(-42 as i8, continuation);
+    } ~> no_alias
+}
+
+def length() -> i32 uses also (text : Provider[String]) {
+    word = text.get();
+    return word.length();
+} ~> no_alias
+
+number = Provider[i32]{42};
+begin {
+    value = number.get();
+    IO.print(value + 1);
+} with number number;
+
+fixed = Fixed{64};
+begin IO.print(fixed.get()) with fixed fixed;
+begin IO.print(fixed.small()) with fixed fixed;
+
+text = Provider[String]{"generic"};
+begin IO.print(length()) with text text;
+begin {
+    value = text.get();
+    IO.print(value);
+} with text text;
+
+packet = Provider[Packet]{(10 as i64, 20 as i64, 30)};
+begin {
+    value = packet.get();
+    IO.print(value.[0] + value.[1] + value.[2] as i64);
+} with packet packet;
+
+begin {
+    value = number.supply("inferred");
+    IO.print(value);
+} with number number;
+IO.print(17);

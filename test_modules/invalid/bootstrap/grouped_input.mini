@@ -1,0 +1,19 @@
+class Item {
+
+    def borrowed() -> Item { return self; } ~> { ret == self }
+
+}
+
+class Store {
+
+    def keep(value : Item) {} ~> no_alias
+
+}
+
+class Child extends Store {
+    @saved : Item?
+    regions { all_alias(@saved) }
+
+    def keep(value : Item) { @saved = value.borrowed(); }
+
+}

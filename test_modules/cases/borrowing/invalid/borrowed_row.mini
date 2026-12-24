@@ -1,0 +1,10 @@
+import array;
+
+class Rows {
+    @values : Array[Array[String]]
+
+    def init(input : String) {
+        @values = [];
+        @values.append([input]);
+    } ~> no_alias
+}

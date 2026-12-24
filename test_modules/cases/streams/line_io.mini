@@ -1,0 +1,144 @@
+import io, array, text.lines, io.pipe, io.loop;
+import file_system, program_args, unicode.utf8, unicode.utf16;
+
+def check(text : String, expected : Collection[String]) -> bool {
+    views = text.lines().iterator();
+    reader = text.codepoints().iterator() into LineReader;
+    for wanted in expected {
+        view = views.next();
+        line = reader.next();
+        if view is Nil or line is Nil { return false; }
+        if view != wanted or line != wanted { return false; }
+    }
+    return views.next() is Nil and reader.next() is Nil and reader.next() is Nil;
+}
+
+class Counted extends Iterator[i32] {
+    @source : Iterator[i32]
+    @reads : i32
+    getter @reads
+
+    def init(@source : Iterator[i32]) { @reads = 0; }
+
+    def next() -> i32? {
+        @reads = @reads + 1;
+        return @source.next();
+    }
+}
+
+IO.print("endings");
+IO.print(check("", [] of String));
+IO.print(check("abc", ["abc"]));
+IO.print(check("abc\n", ["abc"]));
+IO.print(check("\n", [""]));
+IO.print(check("abc\n\n", ["abc", ""]));
+IO.print(check("a\r\nb\rc\n", ["a", "b", "c"]));
+IO.print(check("\r\r\n\n", ["", "", ""]));
+IO.print(check(" \t\n\t ", [" \t", "\t "]));
+IO.print(check("a\vb\fc\u0085d\u2028e\u2029f", ["a", "b", "c", "d", "e", "f"]));
+IO.print(check("\u03b1\r\n\U0001f642", ["\u03b1", "\U0001f642"]));
+
+IO.print("views");
+text = "\u03b1\nb";
+lines = text.lines();
+views = lines.iterator();
+first = views.next();
+if first is Nil { err.raise("Missing view."); }
+second = views.next();
+text.extend("tail");
+IO.print(first == "\u03b1" and first.byte_length() == 2 and first.char_length() == 1);
+IO.print(first is StringView and second is StringView and second.start() == 3 and second == "b");
+for round in 0..2 {
+    count = 0;
+    for line in lines { count = count + 1; }
+    IO.print(count == 2);
+}
+
+IO.print("lookahead");
+source = Counted{"a\r\nb".codepoints().iterator()};
+reader = source into LineReader;
+line = reader.next();
+IO.print(line is String and line == "a" and source.reads() == 2);
+line = reader.next();
+IO.print(line is String and line == "b");
+IO.print(reader.next() is Nil);
+
+class Pausing extends Iterator[u8] {
+    @source : Iterator[u8]
+    @reads : i32
+
+    def init(@source : Iterator[u8]) { @reads = 0; }
+
+    def next() -> u8? {
+        @reads = @reads + 1;
+        if @reads == 2 { sched.yield(); }
+        return @source.next();
+    }
+}
+
+def read_pair(reader : LineReader) {
+    first = reader.next();
+    second = reader.next();
+    IO.print(first is String and first == "\u03b1");
+    IO.print(second is String and second == "last");
+    IO.print(reader.next() is Nil);
+}
+
+IO.print("suspension");
+taking queue = QueueScheduler{} {
+    bytes = Pausing{"\u03b1\r\nlast".bytes().iterator()};
+    reader = bytes into UTF8Decoder into LineReader;
+    values = Array[String]{};
+    begin values.writer().write_from(reader) with sched queue;
+    IO.print(not queue.is_empty());
+    queue.run();
+    IO.print(values.size() == 2 and values.[0] == "\u03b1" and values.[1] == "last");
+}
+
+IO.print("utf16");
+bytes = Array[u8]{};
+encoder = bytes.writer() into UTF16EncoderLE;
+encoder.write_from("\u03b1\r\nlast".codepoints());
+read_pair(bytes.iterator() into UTF16DecoderLE into LineReader);
+
+IO.print("file");
+taking file = File{ProgramArgs{}.[0], "wb+"} {
+    file.write("\u03b1\r\nlast");
+    lines = file.lines();
+    for round in 0..2 {
+        values = Array[String]{}.extend(lines);
+        IO.print(values.size() == 2 and values.[0] == "\u03b1" and values.[1] == "last");
+    }
+}
+
+IO.print("pipe");
+taking pipe = Pipe{}, loop = EventLoop{} {
+    reader = pipe.input() into UTF8Decoder into LineReader;
+    begin read_pair(reader) with sched loop;
+    pipe.output().write_from("\u03b1\r\nlast".bytes());
+    pipe.output().close();
+    loop.run();
+}
+
+IO.print("malformed");
+begin {
+    taking pipe = Pipe{} {
+        pipe.output().write('a' as u8);
+        pipe.output().write(0xFF);
+        reader = pipe.input() into UTF8Decoder into LineReader;
+        reader.next();
+        IO.print(false);
+    }
+} with err (e : Exception) => { IO.print(e is InvalidUnicodeError); };
+
+IO.print("cancel");
+taking pipe = Pipe{}, loop = EventLoop{} {
+    pipe.output().write('a' as u8);
+    reader = pipe.input() into UTF8Decoder into LineReader;
+    begin {
+        reader.next();
+        IO.print(false);
+    } with sched loop;
+    loop.close();
+    IO.print(loop.is_empty());
+}

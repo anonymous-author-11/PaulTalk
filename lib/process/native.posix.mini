@@ -1,72 +1,143 @@
-import array;
-import io.pipe;
-import types;
+import array, io.pipe, resource, spawn, types;
 
-no_export array, io.pipe, types;
-no_export fork, execvp, waitpid, _exit, memset, dup2, close, ptalk_errno, restore_sigpipe, redirect;
+no_export spawn, Actions, pointers, waitpid, memset, ptalk_errno, kill;
+no_export posix_spawnp, posix_spawn_file_actions_init, posix_spawn_file_actions_destroy;
+no_export posix_spawn_file_actions_adddup2, posix_spawn_file_actions_addclose;
+no_export posix_spawn_file_actions_addchdir_np, posix_spawnattr_init, posix_spawnattr_destroy;
+no_export posix_spawnattr_setsigdefault, posix_spawnattr_setflags;
+no_export sigemptyset, sigaddset;
 
-extern def fork() -> i32 ~> no_alias
-extern def execvp(file : Buffer[i8], arguments : Buffer[Buffer[i8]]) -> i32 ~> no_alias
-extern def waitpid(pid : i32, status : Buffer[i32], options : i32) -> i32 ~> no_alias
-extern def _exit(status : i32) ~> no_alias
-extern def memset(destination : Buffer[Buffer[i8]], value : i32, size : i64) -> i64 ~> no_alias
-extern def dup2(old_handle : i32, new_handle : i32) -> i32 ~> no_alias
-extern def close(handle : i32) -> i32 ~> no_alias
-extern def ptalk_errno() -> i32 ~> no_alias
-extern def restore_sigpipe() ~> no_alias
+extern def posix_spawnp(
+    pid : Buffer[i32], program : Buffer[u8], actions : Buffer[u8], attributes : Buffer[u8],
+    args : Buffer[Buffer[u8]], env : Buffer[Buffer[u8]]
+) -> i32
+extern def posix_spawn_file_actions_init(actions : Buffer[u8]) -> i32
+extern def posix_spawn_file_actions_destroy(actions : Buffer[u8]) -> i32
+extern def posix_spawn_file_actions_adddup2(actions : Buffer[u8], source : i32, target : i32) -> i32
+extern def posix_spawn_file_actions_addclose(actions : Buffer[u8], handle : i32) -> i32
+extern def posix_spawn_file_actions_addchdir_np(actions : Buffer[u8], directory : Buffer[u8]) -> i32
+extern def posix_spawnattr_init(attributes : Buffer[u8]) -> i32
+extern def posix_spawnattr_destroy(attributes : Buffer[u8]) -> i32
+extern def posix_spawnattr_setsigdefault(attributes : Buffer[u8], signals : Buffer[u8]) -> i32
+extern def posix_spawnattr_setflags(attributes : Buffer[u8], flags : i16) -> i32
+extern def sigemptyset(signals : Buffer[u8]) -> i32
+extern def sigaddset(signals : Buffer[u8], signal : i32) -> i32
+extern def waitpid(pid : i32, status : Buffer[i32], options : i32) -> i32
+extern def memset(destination : Buffer[Buffer[u8]], value : i32, size : i64) -> i64
+extern def ptalk_errno() -> i32
+extern def kill(pid : i32, signal : i32) -> i32
 
-def redirect(pipe : Pipe?, target : i32) {
-    if pipe is not Pipe { return; }
-    source = pipe.output().native_handle();
-    other = pipe.input().native_handle();
-    if target == 0 {
-        source = pipe.input().native_handle();
-        other = pipe.output().native_handle();
+class Actions extends Resource {
+    @actions : Buffer[u8]
+    @attributes : Buffer[u8]
+
+    def init() {
+        @actions = spawn_actions();
+        @attributes = spawn_attributes();
+        Self.check(posix_spawn_file_actions_init(@actions));
+        code = posix_spawnattr_init(@attributes);
+        if code != 0 { posix_spawn_file_actions_destroy(@actions); }
+        Self.check(code);
     }
-    source_handle = source as i32;
-    other_handle = other as i32;
-    if source_handle != target and dup2(source_handle, target) < 0 { _exit(126); }
-    if source_handle != target { close(source_handle); }
-    if other_handle != target { close(other_handle); }
-} ~> no_alias
 
-class NativeProcess {
+    def Self.check(code : i32) {
+        if code != 0 { err.raise("Process setup failed with error ${code}." into ProcErr); }
+    }
+
+    def directory(path : String) {
+        Self.check(posix_spawn_file_actions_addchdir_np(@actions, path.c_string()));
+    } ~> no_alias
+
+    def redirect(pipe : Pipe?, target : i32) {
+        if pipe is not Pipe { return; }
+        source = pipe.output().native_handle() as i32;
+        other = pipe.input().native_handle() as i32;
+        if target == 0 {
+            source = pipe.input().native_handle() as i32;
+            other = pipe.output().native_handle() as i32;
+        }
+        Self.check(posix_spawn_file_actions_adddup2(@actions, source, target));
+        if source != target { Self.check(posix_spawn_file_actions_addclose(@actions, source)); }
+        if other != target { Self.check(posix_spawn_file_actions_addclose(@actions, other)); }
+    } ~> no_alias
+
+    def start(program : String, args : Args, env : Env) -> i32 {
+        signals = spawn_signals();
+        Self.check(sigemptyset(signals));
+        Self.check(sigaddset(signals, 13));
+        Self.check(posix_spawnattr_setsigdefault(@attributes, signals));
+        Self.check(posix_spawnattr_setflags(@attributes, 4));
+        arguments = [program.c_string()];
+        for arg in args { arguments.append(arg.c_string()); }
+        argv = pointers(arguments);
+        envp = pointers(env);
+        pid = Buffer[i32]{1};
+        code = posix_spawnp(pid, program.c_string(), @actions, @attributes, argv, envp);
+        if code != 0 { err.raise("posix_spawnp failed with error ${code}." into ProcErr); }
+        return pid.[0];
+    } ~> no_alias
+
+    def release() {
+        posix_spawnattr_destroy(@attributes);
+        posix_spawn_file_actions_destroy(@actions);
+    }
+}
+
+def pointers(values : Env) -> Buffer[Buffer[u8]] {
+    count = values.size() + 1;
+    result = Buffer[Buffer[u8]]{count};
+    memset(result, 0, count as i64 * 8);
+    for (index, value) in values.enumerate() { result.[index] = value; }
+    return result;
+} ~> { ret holds values$elems }
+
+class NativeProcess extends Resource {
     @handle : i64
     @pid : i32
+    @done : bool
+    @exit_code : i32
 
-    def init(program : String, args : Array[String], input : Pipe?, output : Pipe?, err : Pipe?) {
-        @handle = 0 as i64;
-        size = args.size() + 2;
-        argv = Buffer[Buffer[i8]].new(size);
-        memset(argv, 0, (size as i64) * 8);
-        argv.[0] = program.c_string();
-        for (index, argument) in args.enumerate() { argv.[index + 1] = argument.c_string(); }
-        @pid = fork();
-        if @pid < 0 {
-            code = ptalk_errno();
-            if input is Pipe { input.close(); }
-            if output is Pipe { output.close(); }
-            if err is Pipe { err.close(); }
-            yield(ProcessError{"fork failed with error ${code}."});
+    getter @done
+
+    def init(program:String, args:Args, dir:String, env:Env, input:Pipe?, out:Pipe?, error:Pipe?) {
+        @handle = 0;
+        @done = false;
+        @exit_code = 0;
+        taking actions = Actions{} {
+            actions.directory(dir);
+            actions.redirect(input, 0);
+            actions.redirect(out, 1);
+            actions.redirect(error, 2);
+            @pid = actions.start(program, args, env);
         }
-        if @pid != 0 { return; }
-
-        redirect(input, 0);
-        redirect(output, 1);
-        redirect(err, 2);
-        restore_sigpipe();
-        execvp(argv.[0], argv);
-        _exit(127);
     }
 
+    def wait_handle() -> i64 { return @pid as i64; }
+
     def wait() -> i32 {
-        status = Buffer[i32].new(1);
+        if @done { return @exit_code; }
+        status = Buffer[i32]{1};
         result = waitpid(@pid, status, 0);
         while result < 0 and ptalk_errno() == 4 { result = waitpid(@pid, status, 0); }
-        if result != @pid { yield(ProcessError{"waitpid failed with error ${ptalk_errno()}."}); }
+        if result != @pid {
+            err.raise("waitpid failed with error ${ptalk_errno()}." into ProcErr);
+        }
         raw = status.[0];
         signal = raw bit_and 0x7F;
-        if signal != 0 { return 128 + signal; }
-        return (raw >> 8) bit_and 0xFF;
-    } ~> no_alias
+        @exit_code = (raw >> 8) bit_and 0xFF;
+        if signal != 0 { @exit_code = 128 + signal; }
+        @done = true;
+        return @exit_code;
+    }
+
+    def kill() {
+        if @done { return; }
+        if kill(@pid, 9) < 0 {
+            code = ptalk_errno();
+            if code != 3 { err.raise("kill failed with error ${code}." into ProcErr); }
+        }
+        self.wait();
+    }
+
+    def release() { self.kill(); }
 }

@@ -1,0 +1,181 @@
+import types.function;
+import calls.generic_slot;
+import frames.destination;
+import ir.buffer.wrap_operand;
+import frames.inputs.captures;
+
+class JobEntry {
+    @name : String
+    @type : FunctionType
+    @inputs : CapturedInputs
+    getters @name, @type, @inputs
+
+    def init(@name : String, @type : FunctionType, @inputs : CapturedInputs) {}
+
+    def argument_ir(i : i32) -> String {
+        if @type.erased().[i] { return erased_ir(); }
+        return @type.inputs().[i].typ().ir_type();
+    }
+    def schema() -> String {
+        fields = Array[String]{@type.inputs().size() + 1};
+        fields.append("ptr");
+        for i in 0..@type.inputs().size() {
+            fields.append(self.argument_ir(i).remove_prefix("!llvm.").to_string());
+        }
+        if not @inputs.is_empty() { fields.append("ptr"); }
+        return "!llvm.struct<(${", ".join(fields)})>";
+    }
+    def emit(out : TextWriter) {
+        uses = effective_handlers(@type.handlers()).size();
+        frame = "!llvm.array<${uses} x ptr>";
+        out << "llvm.func hidden @\"_coro_start_${@name}\"(%job: !ptr) ";
+        out << "attributes {passthrough = [\"alwaysinline\"]} {\n";
+        out << "%frame = \"mid.alloc\"() {typ = ${frame}} : () -> !ptr\n";
+        out << "%empty = llvm.mlir.zero : ${frame}\n";
+        out << "llvm.store %empty, %frame : ${frame}, !ptr\n";
+        out << "llvm.call @EffectStart(%job, %frame) : (!ptr, !ptr) -> ()\n";
+        out << "llvm.return\n}\n";
+        if @type.inputs().is_empty() { return; }
+        self.emit_entry(out);
+    }
+    def emit_entry(out : TextWriter) {
+        out << "llvm.func hidden @\"_coro_entry_${@name}\"(%job: !ptr) ";
+        out << "attributes {passthrough = [\"alwaysinline\"]} {\n";
+        out << "%args = llvm.call @EffectArgs(%job) : (!ptr) -> !ptr\n";
+        schema = self.schema();
+        out << "%target = llvm.load %args {alignment = 1 : i64} : !ptr -> !ptr\n";
+        args = Array[String]{@type.inputs().size()};
+        types = Array[String]{@type.inputs().size()};
+        for i in 0..@type.inputs().size() {
+            typ = self.argument_ir(i);
+            out << "%slot${i} = llvm.getelementptr %args[0, ${i + 1}] ";
+            out << ": (!ptr) -> !ptr, ${schema}\n";
+            out << "%v${i} = llvm.load %slot${i} {alignment = 1 : i64} : !ptr -> ${typ}\n";
+            args.append("%v${i}");
+            types.append(typ);
+        }
+        framed = not @inputs.is_empty();
+        if framed {
+            out << "%saved = llvm.getelementptr %args[0, ${args.size() + 1}] ";
+            out << ": (!ptr) -> !ptr, ${schema}\n";
+            out << "%frame = llvm.load %saved {alignment = 1 : i64} : !ptr -> !ptr\n";
+            out << "%cont = \"mid.region_continuation\"() : () -> !ptr\n";
+            out << "%prior = \"mid.region_resume\"(%frame, %cont)";
+            out << " : (!ptr, !ptr) -> !ptr\n";
+        }
+        out << "llvm.call %target(";
+        out.separated(args, ", ") << ") : !ptr, (";
+        out.separated(types, ", ") << ") -> ()\n";
+        if framed { out << "\"mid.restore_output_region_frame\"(%prior) : (!ptr) -> ()\n"; }
+        out << "llvm.return\n}\n";
+    }
+}
+
+class NewJob extends Result {
+    @entry : JobEntry
+    @function : Expr
+    @arguments : Array[Expr]
+    getters @entry, @function, @arguments
+
+    def init(@entry : JobEntry, @function : Expr, @arguments : Array[Expr]) {}
+    def typ() -> ValueType { return CoroType{}; }
+    def width() -> i32 { return 0; }
+
+    def captures(name : String) -> Bool {
+        return handler_index(effective_handlers(@entry.type().handlers()), name) is i32;
+    }
+    def local_arguments() -> Bool {
+        for arg in @arguments { if arg.underlying() is not Variable { return false; } }
+        return true;
+    }
+    def emit_at(code : Emitter, dest : Destination) -> i32 {
+        fn = @function;
+        raw = 0;
+        if fn is Result { raw = fn.emit_at(code, dest); }
+        else { raw = fn.emit(code); }
+        function = wrap_operand(code, raw, @entry.type().ir_type());
+        owner = dest.region(code);
+        id = code.next_value();
+        out = code.out();
+        out << "%start${id} = llvm.mlir.addressof @\"_coro_start_${@entry.name()}\" : !ptr\n";
+        if @arguments.is_empty() {
+            out << "%job${id} = \"mid.coro_new\"(%v${owner}, %v${function}, %start${id}) ";
+            out << "{function_type = !llvm.struct<(ptr)>} : ";
+            out << "(!ptr, !ptr, !ptr) -> !ptr\n";
+        }
+        else { self.bind(code, owner, function, id); }
+        uses = effective_handlers(@entry.type().handlers());
+        have = effective_handlers(code.handlers());
+        for j in 0..uses.size() {
+            i = uses.size() - 1 - j;
+            effect = uses.[i];
+            index = required_slot(have, effect);
+            binding = effect_binding(code, index);
+            out << "\"mid.coro_bind_handler\"(%job${id}, %v${binding}) {index = ${i} : i32} ";
+            out << ": (!ptr, !ptr) -> ()\n";
+        }
+        return coroutine_value(code, id, owner, [] of i32);
+    }
+    def bind(code : Emitter, owner : i32, function : i32, id : i32) {
+        operands = Array[String]{@arguments.size()};
+        types = Array[String]{@arguments.size()};
+        type = @entry.type();
+        values = Array[i32]{@arguments.size()};
+        for (i, arg) in @arguments.enumerate() {
+            value = arg.emit(code);
+            values.append(value);
+            typ = type.inputs().[i].typ();
+            if type.erased().[i] { value = pack_value(code, typ, value, erased_ir()); }
+            operands.append(", %v${value}");
+            types.append(", ${@entry.argument_ir(i)}");
+        }
+        if not @entry.inputs().is_empty() {
+            saved = @entry.inputs().save(code, owner, values);
+            operands.append(", %v${saved}");
+            types.append(", !ptr");
+        }
+        out = code.out();
+        out << "%job${id} = \"mid.coro_bind\"(%v${owner}, %start${id}, %v${function}";
+        out.separated(operands, "") << ") {entry = @\"_coro_entry_${@entry.name()}\", schema = ";
+        out << @entry.schema() << ", function_type = !llvm.struct<(ptr)>} : ";
+        out << "(!ptr, !ptr, !ptr";
+        out.separated(types, "") << ") -> !ptr\n";
+    }
+}
+
+def coroutine_value(code : Emitter, id : i32, owner : i32, regions : Array[i32]) -> i32 {
+    fat = receiver_type();
+    out = code.out();
+    out << "%ct${id} = llvm.mlir.addressof @coro_typ : !ptr\n";
+    out << "%off${id} = arith.constant 10 : i32\n";
+    if regions.is_empty() { out << "%in${id} = arith.constant 0 : i64\n"; }
+    else {
+        out << "%inputs${id} = \"mid.malloc\"(%v${owner})";
+        out << " {typ = !llvm.array<${regions.size()} x ptr>} ";
+        out << ": (!ptr) -> !ptr\n";
+        for (i, region) in regions.enumerate() {
+            out << "%cin${id}_${i} = llvm.getelementptr %inputs${id}[${i}]";
+            out << " : (!ptr) -> !ptr, !ptr\n";
+            out << "llvm.store %v${region}, %cin${id}_${i} : !ptr, !ptr\n";
+        }
+        out << "%in${id} = llvm.ptrtoint %inputs${id} : !ptr to i64\n";
+    }
+    out << "%rid${id} = llvm.call @RegionId(%v${owner}) : (!ptr) -> i32\n";
+    out << "%c${id}_0 = llvm.mlir.undef : ${fat}\n";
+    out << "%c${id}_1 = llvm.insertvalue %ct${id}, %c${id}_0[0] : ${fat}\n";
+    out << "%c${id}_2 = llvm.insertvalue %job${id}, %c${id}_1[1] : ${fat}\n";
+    out << "%c${id}_3 = llvm.insertvalue %in${id}, %c${id}_2[2] : ${fat}\n";
+    out << "%c${id}_4 = llvm.insertvalue %off${id}, %c${id}_3[3] : ${fat}\n";
+    result = code.next_value();
+    out << "%v${result} = llvm.insertvalue %rid${id}, %c${id}_4[4] : ${fat}\n";
+    return result;
+}
+
+
+def job_api(out : TextWriter) {
+    out << "llvm.func @EffectStart(!ptr, !ptr)\n";
+    out << "llvm.func @EffectNew(!ptr, !ptr, !ptr) -> !ptr\n";
+    out << "llvm.func @EffectNewBound(!ptr, !ptr, !ptr, i64) -> !ptr\n";
+    out << "llvm.func @EffectArgs(!ptr) -> !ptr\n";
+    out << "llvm.func @EffectBind(!ptr, i32, !ptr)\n";
+}

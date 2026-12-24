@@ -1,0 +1,25 @@
+import path, time.timestamp, system;
+no_export symlink;
+no_export utimensat;
+
+extern def utimensat(folder : i32, path : Buffer[u8], times : Buffer[i64], flags : i32) -> i32
+
+def set_modified(path : Path, time : Timestamp) {
+    times = Buffer[i64]{4};
+    times.[0] = time.seconds();
+    times.[1] = time.nanoseconds() as i64;
+    times.[2] = times.[0];
+    times.[3] = times.[1];
+    here = -100;
+    if host_system() == "darwin" { here = -2; }
+    if utimensat(here, path.to_string().c_string(), times, 0) != 0 {
+        err.raise("Could not set timestamp of ${path}.");
+    }
+}
+
+extern def symlink(target : Buffer[u8], name : Buffer[u8]) -> i32
+
+def test_link(link : Path, target : Path) -> bool {
+    if symlink(target.to_string().c_string(), link.to_string().c_string()) == 0 { return true; }
+    err.raise("Could not create the test symlink.");
+}

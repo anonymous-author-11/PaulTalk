@@ -1,0 +1,265 @@
+import routines.reader;
+
+// Resolve the right-hand side with the type and lifetime required by its use.
+class LocalValues {
+    @reader : RoutineReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @signature : Signature
+    @returns : RoutineResult
+
+    def init(@reader : RoutineReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+        (@signature, @returns) = (@reader.signature(), @reader.returns());
+    }
+    ~> { @module == @reader.module, @signature == @reader.signature, @bindings == @reader.bindings,
+        @returns == @reader.returns }
+
+    def read(name : String, node : Syntax, expected : ValueType?) -> Expr {
+        plan = @returns.escape();
+        root = @reader.inner(node);
+        (fn, local) = (@signature, @returns.local());
+        returned = local is String and local == name;
+        if returned and fn is CoroFactory { return @reader.returned_coro(root, fn); }
+        if returned and fn is BorrowedBuffer and returns_in_continuation(fn.effects()) {
+            return @reader.expression_in(node, CurrentContinuation{});
+        }
+        if expected is Nil and root is Token {
+            if root.text() == "self" { return @reader.read_self(root, true); }
+            known = self.local_factory_address(name, root, node);
+            if known is FunctionAddress { return known; }
+        }
+        record = root is Tree and (root.label() == "call" or constructs_object(root));
+        if expected is Nil and plan is ReturnedGetter and plan.local() == name and record {
+            if root is Tree { return self.returned_record(root, plan); }
+        }
+        if expected is Nil {
+            planned = self.planned_local(name, node);
+            if planned is Expr { return planned; }
+        }
+        result = fn.result();
+        fresh = root is Tree and @reader.constructs_receiver(root);
+        if root is Tree { fresh = fresh or constructs_object(root) or root.label() == "array"; }
+        if returned and fresh and result is NamedType and @returns.declared_result() {
+            return @reader.object_value(root, result, CallerResult{});
+        }
+        if returned and result is NullableType and @returns.declared_result() {
+            payload = result.element();
+            root = @reader.inner(node);
+            made = root is Tree and constructs_object(root);
+            dest = CallerResult{};
+            if payload is NamedType and made { return @reader.object_value(node, payload, dest); }
+        }
+        if returned and @signature.separate_factory() and result is ReceiverType {
+            return @reader.object_value(node, result, DynamicSelf{});
+        }
+        own = returned and @reader.isolated() and not @returns.declared_result();
+        if own and result is NamedType {
+            value = @reader.object_value(node, result, CallerResult{});
+            if root is not Tree or not constructs_object(root) { return value; }
+            @bindings.bind_storage(name, "ret");
+            // Keep the constructed type for local calls. Conversion belongs at return.
+            return value.underlying();
+        }
+        fields = @returns.fields();
+        if fields is ResultFields {
+            placed = @reader.views().placed_local(name, node, fields);
+            if placed is Expr { return placed; }
+        }
+        return @reader.assignment_value(node, expected);
+    }
+    def local_factory_address(name : String, token : Token, rhs : Syntax) -> FunctionAddress? {
+        if not @reader.words().is_identifier(token) { return nil; }
+        target = token.text().to_string();
+        if @reader.local(target) is Variable { return nil; }
+        if @reader.handler(token) is HandlerType { return nil; }
+        fn = @module.find_function(token, target);
+        if fn is not CoroFactory { return nil; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return nil; }
+        if not inputs.references().calls_only(name, @reader.inner(rhs)) { return nil; }
+        return FunctionAddress{callback_type(fn), fn.symbol(), fn};
+    }
+    def returned_record(node : Tree, plan : ReturnedGetter) -> Expr {
+        value = @reader.expression(node);
+        fresh = false;
+        if value is PlacedResult {
+            made = value.value();
+            fresh = made is Construction;
+        }
+        if not fresh and (value is not MethodCall or value.output() is not CallerOutput) {
+            return value;
+        }
+        record = result_object(value.typ());
+        if record is Nil or not @module.selectors(record).has(plan.field(), 0) { return value; }
+        member = @reader.select_zero(record, plan.field());
+        if member.source() is not Token { return value; }
+        field = member.slot().signature().result();
+        if field != @signature.result().region_type() { return value; }
+        if not plan.observed_only(@module, record) { return value; }
+        if value is MethodCall and not self.independent_field(value, plan.field()) {
+            return value;
+        }
+        if field is not NamedType and not plan.separate(@module, record) { return value; }
+        storage = @reader.temporary();
+        if storage is Nil {
+            storage = @bindings.routine_region();
+            @reader.place_in(storage);
+        }
+        if storage is not ExpressionRegion { return value; }
+        dest : Destination = ReturnedFieldFrame{@module, record, plan.field(), storage.select()};
+        if field is NamedType {
+            mapped = plan.map(@module, record, field, storage.select());
+            if mapped is Nil { return value; }
+            dest = mapped;
+        }
+        if value is PlacedResult {
+            made = value.value();
+            if made is not Construction { return value; }
+            result = @reader.class_calls().field_record(node, made, dest);
+            if result is Nil { return value; }
+            plan.place();
+            return result;
+        }
+        plan.place();
+        if value is MethodCall { return PlacedCall{value, dest}; }
+        return value;
+    }
+    def independent_field(call : MethodCall, field : String) -> bool {
+        if call.output() is IndependentOutput { return true; }
+        receiver = call.receiver();
+        owner = receiver.typ();
+        source = receiver.region_path();
+        if owner is not NamedType or source is Nil { return false; }
+        use = call.invocation();
+        if use is Nil { return false; }
+        args = use.inputs().nodes();
+        group = use.call().feasible(@module.imports());
+        allowed = @bindings.permissions();
+        cls = @reader.enclosing_class();
+        if allowed is Nil and cls is ClassDef {
+            term = inherited_contract(@module, cls, @signature);
+            if term is Nil { return false; }
+            rules = RegionClause{@module, term}.rules();
+            if rules is Nil { return false; }
+            rules.extend(class_bindings(@module, cls).allowed());
+            allowed = Permissions{rules, SwissSet[String]{}};
+        }
+        if allowed is Nil { return false; }
+        for method in contracts(@module, group) {
+            site = method.source();
+            if site is not Tree { return false; }
+            rules = MethodDecl{site}.regions(@module).rules();
+            if rules is Nil { return false; }
+            proof = @reader.effect_context(source, allowed.rules());
+            @reader.bind_inputs(proof, args, method.params());
+            if not proof.retains_field(rules, field) { return false; }
+        }
+        return true;
+    }
+
+    def planned_local(name : String, node : Syntax) -> Expr? {
+        members = @returns.members();
+        if members is ReturnedLocals and members.fields().has_key(name) {
+            p = members.fields().[name];
+            buffer = p.typ() is BufferType and makes_buffer(@reader, node);
+            if buffer { return self.result_buffer(members, name, node); }
+            record = @reader.records().result_member(p, members.owner(), node);
+            place = "ret.${field_spelling(p.name())}";
+            if record is Expr { @bindings.bind_storage(name, place); }
+            return record;
+        }
+        owner = @reader.enclosing_class();
+        if owner is Nil and makes_buffer(@reader, node) {
+            inputs = @bindings.inputs();
+            scratch = inputs is RoutineInputs and inputs.scratch(@reader, name, node);
+            if scratch { return self.private_buffer(node); }
+        }
+        if owner is not ClassDef or not @signature.has_receiver() or @reader.initializing() {
+            return nil;
+        }
+        if not makes_buffer(@reader, node) { return nil; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return nil; }
+        region = replaced_buffer(@module, owner, inputs.references(), name);
+        if region is Nil {
+            if @signature.separate_factory() { return nil; }
+            scratch = inputs.scratch(@reader, name, node);
+            if not scratch { return self.passed_buffer(inputs, name, node); }
+            return self.private_buffer(node);
+        }
+        saved = @reader.temporary();
+        @reader.place_in(ReceiverStorage{stored_region(@module, owner.typ(), ".${region}")});
+        value = @reader.expression(node);
+        @reader.place_in(saved);
+        @bindings.bind_storage(name, region);
+        return value;
+    }
+    def private_buffer(node : Syntax) -> Expr {
+        value = @reader.expression(node);
+        typ = value.typ();
+        if value is not PlacedResult or typ is not BufferType { return value; }
+        if typ.element().is_value() { return value; }
+        return PlacedResult{value.value(), @bindings.routine_region().select()};
+    }
+    def passed_buffer(inputs : RoutineInputs, name : String, node : Syntax) -> Expr? {
+        perms = @bindings.permissions();
+        refs = inputs.references();
+        if perms is Nil or refs.writes(name) != 1 { return nil; }
+        call = refs.first_argument(name);
+        if call is Nil { return nil; }
+        head = @reader.tree(@reader.inner(call.children().[0]), "member");
+        receiver = @reader.inner(head.children().[0]);
+        if receiver is not Token or receiver.text() != "self" { return nil; }
+        owner = @reader.owner().typ();
+        args = @reader.argument_nodes(call.children().[2]);
+        key = @reader.name(head.children().[2]);
+        layout = @module.selectors(owner);
+        family = @module.specialization(owner).declarations(layout, "${key}/${args.size()}");
+        if family.size() != 1 or family.[0].second().size() != 1 { return nil; }
+        path = self.buffer_holder(MethodDecl{family.[0].second().[0]}, args, name);
+        if path is Nil { return nil; }
+        storage = @reader.named_storage(path, perms);
+        if storage is Nil { return nil; }
+        @bindings.bind_storage(name, path);
+        return @reader.expression_in(node, storage);
+    }
+    def buffer_holder(method : MethodDecl, args : Nodes, name : String) -> String? {
+        laws = method.regions(@reader).rules();
+        if laws is Nil { return nil; }
+        proof = @reader.effect_context("self", [] of RegionRelation);
+        nodes = @reader.parameter_nodes(method.params(), true);
+        names = Array[String]{nodes.size()};
+        for (i, node) in nodes.enumerate() {
+            formal = @reader.tree(@reader.inner(node), "parameter");
+            names.append(@reader.name(formal.children().[0]));
+            proof.bind(names.[i], @reader.region_name(args.[i]));
+        }
+        for (i, arg) in args.enumerate() {
+            token = @reader.inner(arg);
+            if token is not Token or token.text() != name { continue; }
+            formal = names.[i];
+            owner = retained_argument(laws, formal);
+            if owner is String { return proof.path(owner); }
+        }
+        return nil;
+    }
+    def result_buffer(members : ReturnedLocals, name : String, node : Syntax) -> Expr {
+        p = members.fields().[name];
+        path = ".${field_spelling(p.name())}";
+        saved = @reader.temporary();
+        if p.name().starts_with("$") {
+            collection = @returns.local();
+            if collection is Nil { err.raise("Missing returned collection."); }
+            receiver = @reader.local(collection);
+            if receiver is Nil { @module.fail(node, "The collection must precede its buffer."); }
+            backing = stored_region(@module, members.owner(), path);
+            if receiver is Variable { @reader.place_in(ObjectStorage{receiver, backing}); }
+        }
+        else { @reader.place_in(members.buffer_region(@module, path)); }
+        value = @reader.expression(node);
+        @reader.place_in(saved);
+        @bindings.bind_storage(name, "ret${path}");
+        return value;
+    }
+}

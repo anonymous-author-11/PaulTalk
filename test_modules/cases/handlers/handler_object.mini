@@ -1,0 +1,66 @@
+import io;
+
+class Item {
+    @value : i32
+    getters @value
+    def init(@value : i32) {}
+}
+
+class Box {
+    @value : Item?
+    getters @value
+    setters @value
+    def init() { @value = nil; }
+}
+
+class Prompt {
+    @item : Item
+    @text : String
+    @pending : Coro?
+
+    def init(@item : Item, @text : String) { @pending = nil; } ~> no_alias
+
+    def get(continuation : Coro[Item]) {
+        continuation.call(@item);
+    } ~> { continuation$input == @item }
+
+    def word(continuation : Coro[String]) {
+        continuation.call(@text);
+    } ~> { continuation$input == @text }
+
+    def fresh(continuation : Coro[Item]) {
+        item = Item{7};
+        continuation.call(item);
+    } ~> no_alias
+
+    def wait(continuation : Coro) {
+        @pending = continuation;
+    } ~> { @pending == continuation }
+
+    def take() -> Coro? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+}
+
+def work(box : Box) uses also (prompt : Prompt) {
+    item = prompt.get();
+    text = prompt.word();
+    fresh = prompt.fresh();
+    box.value() = item;
+    prompt.wait();
+    IO.print(item.value());
+    IO.print(text);
+    IO.print(fresh.value());
+} ~> { prompt.pending == cont, box.value == prompt.item, prompt.text == prompt.text.bytes }
+
+prompt = Prompt{Item{42}, "retained"};
+box = Box{};
+begin work(box) with prompt prompt;
+IO.print(5);
+pending = prompt.take();
+if pending is Coro { pending.call(); }
+item = box.value();
+if item is Item { IO.print(item.value()); }
+IO.print(17);

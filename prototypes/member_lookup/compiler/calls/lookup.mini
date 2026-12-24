@@ -1,0 +1,701 @@
+import calls.members;
+import calls.callback;
+import strings.value;
+import classes.family;
+import calls.construction;
+
+class CallLookup extends MemberLookup {
+    @actuals : Array[Expr]
+    @callbacks : Bool
+    @facts : TypeBounds?
+    getter @actuals
+
+    def init(@scope : ModuleReader, @owner : NamedType, @actuals : Array[Expr]) {
+        @callbacks = false;
+        for arg in @actuals { if arg is CallbackArgument { @callbacks = true; } }
+    }
+
+    def under(facts : TypeBounds?) { @facts = facts; }
+    def contextual() -> Bool { return @callbacks; }
+
+    def inferred(applied : MethodScope, site : Syntax) -> Bool {
+        applied.check_inferred(site);
+        return true;
+    }
+    def only_argument() -> ValueType? {
+        if @actuals.size() == 1 { return @actuals.[0].typ(); }
+        return nil;
+    }
+    def resolve(at : Selectors, name : String, check : Bool) -> ResolvedCall {
+        group = self.group(at, name, @actuals.size());
+        selected = self.choose(at, name, group, check);
+        return ResolvedCall{selected, group, @actuals};
+    }
+    def choose(at : Selectors, name : String, group : Signatures, check : Bool) -> SelectedMember {
+        arity = @actuals.size();
+        ordinary = not name.starts_with("Self.");
+        if not ordinary and check { self.require_concrete(group); }
+        if same_signature(group, @scope.imports()) { return self.direct(at, name, group); }
+        if arity == 1 { self.convert_union(group); }
+        arg = self.only_argument();
+        scalar = arity == 1 and arg is ValueType and arg.width() > 0;
+        if @callbacks { err.raise("The overloads require different callback signatures."); }
+        if mixed_results(group) {
+            selected = self.mixed_result(group);
+            return self.packed(at.slot(name, arity), name, group, selected);
+        }
+        if ordinary and arity == 1 and not scalar and reference_result(group.[0].result()) {
+            if name == "init" { return self.initializers(at, arity); }
+            if arg is Nil { err.raise("Unsupported overload: ${name}."); }
+            offset = at.slot(name, arity);
+            if group.[0].result().width() > 0 { return self.scalar_slot(group, name, offset, arg); }
+            if arg is NamedType { return self.overload(group, name, offset, arg); }
+            chosen = self.applicable(group, @actuals);
+            return self.packed(offset, name, group, chosen);
+        }
+        chosen = exact_scalar(group, arg, name.starts_with("Self."));
+        if chosen is Nil { chosen = self.applicable(group, @actuals); }
+        return self.packed(at.slot(name, arity), name, group, chosen);
+    }
+    def convert_union(group : Signatures) {
+        value = @actuals.[0];
+        source = self.domain(value.typ());
+        if source is not UnionType or source.left().width() <= 0 or source.right().width() <= 0 {
+            return;
+        }
+        left = self.promoted_member(group, source.left());
+        right = self.promoted_member(group, source.right());
+        target = UnionType{left, right};
+        if source == target and value.typ() is not TypeParameter { return; }
+        @scope.require_vtable(source.left().symbol());
+        @scope.require_vtable(left.symbol());
+        @scope.require_vtable(right.symbol());
+        @actuals.[0] = ScalarUnionArgument{value, source, target};
+    }
+    def promoted_member(group : Signatures, typ : ValueType) -> ValueType {
+        for method in group {
+            if accepts_value(@scope.imports(), typ, method.params().[0].typ()) { return typ; }
+        }
+        method = widened_overload(group, typ);
+        if method is MemberSignature { return method.params().[0].typ(); }
+        return typ;
+    }
+    def handler_slot(at : Selectors, key : String, arms : Signatures, co : CoroType) -> MethodSlot {
+        if same_signature(arms, @scope.imports()) { return self.direct(at, key, arms).slot(); }
+        actuals = @actuals.copy();
+        actuals.append(Operand{co, 0});
+        chosen = self.applicable(arms, actuals);
+        return self.packed(at.slot(key, actuals.size()), key, arms, chosen).slot();
+    }
+    def applicable(group : Signatures, args : Array[Expr]) -> MemberSignature {
+        chosen : MemberSignature? = nil;
+        for method in group { if self.accepts(group, method, args) { chosen = method; } }
+        if chosen is Nil and args.size() == 1 { chosen = widened_overload(group, args.[0].typ()); }
+        if chosen is Nil and self.covers(group, args, 0) { return combined_signature(group, args); }
+        if chosen is Nil {
+            site = MethodDecl{@scope.tree(group.[0].source(), "method")};
+            types = Array[String]{args.size()};
+            for value in args { types.append(value.typ().name()); }
+            err.raise("No overload of '${site.name(@scope)}' accepts (${", ".join(types)}).");
+        }
+        for method in group {
+            if method.result() == chosen.result() { continue; }
+            if not self.overlaps(method, args) { continue; }
+            for arg in args { if arg.width() == 0 { err.raise("Different dynamic results."); } }
+        }
+        return chosen;
+    }
+    def mixed_result(group : Signatures) -> MemberSignature {
+        best : MemberSignature? = nil;
+        for fn in group {
+            if not self.accepts(group, fn, @actuals) { continue; }
+            if best is Nil or self.refines(fn, best) { best = fn; }
+        }
+        if best is Nil and not self.covers(group, @actuals, 0) {
+            err.raise("No overload covers these arguments.");
+        }
+        first = group.[0];
+        if best is MemberSignature { first = best; }
+        result = first.result();
+        for fn in group {
+            if not self.overlaps(fn, @actuals) or fn.result() == result { continue; }
+            if best is MemberSignature and self.refines(best, fn) { continue; }
+            result = UnionType{result, fn.result()};
+        }
+        params = Array[Variable]{@actuals.size()};
+        for (i, p) in first.params().enumerate() {
+            params.append(Variable{p.name(), i, @actuals.[i].typ()});
+        }
+        row = MemberSignature{first.source(), params, result, first.erased()};
+        row.require(first.handlers());
+        return row;
+    }
+    def refines(a : MemberSignature, b : MemberSignature) -> Bool {
+        for (i, param) in a.params().enumerate() {
+            target = b.params().[i].typ();
+            if not accepts_value(@scope.imports(), param.typ(), target) { return false; }
+        }
+        return true;
+    }
+    def initializes(choice : InitChoice) -> Bool {
+        group = choice.methods();
+        for (i, method) in group.enumerate() {
+            if choice.allowed().[i] or not self.overlaps(method, @actuals) { continue; }
+            if not self.shadowed_initializer(choice, method) { return false; }
+        }
+        return true;
+    }
+    def shadowed_initializer(choice : InitChoice, method : MemberSignature) -> Bool {
+        group = choice.methods();
+        for (i, other) in group.enumerate() {
+            if not choice.allowed().[i] or not self.accepts(group, other, @actuals) { continue; }
+            if self.refines(other, method) { return true; }
+        }
+        return false;
+    }
+    def accepts(group : Signatures, method : MemberSignature, args : Array[Expr]) -> Bool {
+        for (i, arg) in args.enumerate() {
+            formal = method.params().[i].typ();
+            if accepts_value(@scope.imports(), arg.typ(), formal) { continue; }
+            if not widens(arg.typ(), formal) { return false; }
+            common = common_parameter(group, i);
+            if common is Nil or common != formal { return false; }
+        }
+        return true;
+    }
+    def overlaps(method : MemberSignature, args : Array[Expr]) -> Bool {
+        for (i, arg) in args.enumerate() {
+            formal = method.params().[i].typ();
+            typ = arg.typ();
+            accepts = accepts_value(@scope.imports(), typ, formal) or widens(typ, formal);
+            if typ.is_value() and not accepts { return false; }
+            boxed = typ is NamedType and formal.is_value();
+            if boxed and not satisfies(@scope.imports(), formal, typ) { return false; }
+        }
+        return true;
+    }
+
+    // Every combination admitted by the static argument types needs a matching arm.
+    def covers(group : Signatures, args : Array[Expr], i : i32) -> Bool {
+        if i == args.size() { return not group.is_empty(); }
+        arms = [] of ValueType;
+        type_arms(self.domain(args.[i].typ()), arms);
+        for arm in arms {
+            matching = self.matching(group, i, arm);
+            if matching.is_empty() or not self.covers(matching, args, i + 1) { return false; }
+        }
+        return true;
+    }
+    def domain(typ : ValueType) -> ValueType {
+        facts = @facts;
+        if typ is not TypeParameter or facts is Nil { return typ; }
+        for bound in facts.bounds(typ) { if bound is UnionType { return bound; } }
+        return typ;
+    }
+    def matching(group : Signatures, index : i32, arm : ValueType) -> Signatures {
+        matching = Array[MemberSignature]{group.size()};
+        for method in group {
+            param = method.params().[index].typ();
+            fits = accepts_value(@scope.imports(), arm, param) or widens(arm, param);
+            if fits { matching.append(method); }
+        }
+        return matching;
+    }
+
+    def packed(at : i32, name : String, arms : Signatures, fn : MemberSignature) -> SelectedMember {
+        sig = InstanceSignature{"", "", name, fn.params(), fn.result()};
+        sig.require(fn.handlers());
+        slot = packed_slot(@scope, arms, sig, at);
+        return SelectedMember{slot, fn.source(), @owner};
+    }
+
+    def add_method(group : Signatures, view : ClassScope, method : MethodDecl) {
+        parts = method.node().children();
+        types = parts.[4];
+        if types is Tree and types.label() == "no_method_types" and not @callbacks {
+            header = self.header(view, method);
+            valid = self.available(header, view, @facts);
+            if valid { self.include(group, view, header); }
+            else { self.inherit_unavailable(group, view, method); }
+            return;
+        }
+        params = view.parameter_nodes(method.params(), true);
+        view.tree(parts.[9], "no_yields");
+        names = [] of String;
+        if types is Tree and types.label() == "method_types" {
+            list = view.comma_list(types.children().[1], "identifier_list", "more_identifiers");
+            for item in list { names.append(view.name(item)); }
+        }
+        applied = MethodScope{@scope, view, names};
+        for (i, param) in params.enumerate() {
+            if i == @actuals.size() { break; }
+            decl = view.tree(view.inner(param), "parameter").children();
+            applied.match_argument(decl.[2], @actuals.[i]);
+        }
+        if not self.inferred(applied, method.node()) { return; }
+        if not applied.permits(parts.[11], @facts) {
+            view.fail(parts.[11], "Unsatisfied method bound.");
+        }
+        group.append(MemberTypes{applied, view, names}.read(method, @owner));
+    }
+    def overload(group : Signatures, name : String, at : i32, arg : NamedType) -> SelectedMember {
+        for arm in group {
+            if arm.params().[0].typ() is NamedType { continue; }
+            return self.packed(at, name, group, self.applicable(group, @actuals));
+        }
+        result = group.[0].result();
+        types = Array[NamedType]{group.size()};
+        selected = narrowest_match(@scope.imports(), group, arg);
+        determined = selected is MemberSignature;
+        if selected is MemberSignature { result = selected.result(); }
+        generic = false;
+        separate : Bool? = nil;
+        inherited = MemberLookup{@scope, @owner};
+        for method in group {
+            decl = MethodDecl{@scope.tree(method.source(), "method")};
+            node = decl.result();
+            generic = generic or decl.generic();
+            if self_return(@scope, node) { return inherited.overload(group, name, at, arg); }
+            isolated = not determined and result is NamedType and separate_result(@scope, decl);
+            if separate is Bool and separate != isolated { @scope.fail(node, "Mixed contracts."); }
+            separate = isolated;
+            if method.erased_result() { @scope.fail(node, "Unsupported erased overload result."); }
+            if not determined { result = common_result(@scope, result, method.result()); }
+            if method.erased().[0] { @scope.fail(node, "Unsupported erased overload."); }
+            formal = nominal(@scope, node, method.params().[0].typ());
+            types.append(formal);
+            if not conforms(@scope.imports(), arg, formal) { continue; }
+            if selected is Nil { selected = method; }
+        }
+        if selected is Nil { err.raise("No overload of '${name}' accepts '${arg.name()}'."); }
+        abi = arg;
+        boxed = true;
+        if generic { check_generic_overload(@scope, group, types); }
+        for typ in types {
+            if generic { break; }
+            if not covers(@scope, typ, types) { continue; }
+            abi = typ;
+            boxed = false;
+        }
+        params = [Variable{selected.params().[0].name(), 0, abi}];
+        sig = InstanceSignature{"", "", name, params, result};
+        sig.require(selected.handlers());
+        slot = GenericSlot{sig, at, [boxed], false};
+        return SelectedMember{slot, selected.source(), @owner};
+    }
+}
+
+class CallInputs {
+    @site : Syntax
+    @nodes : Array[Syntax]
+    @values : Array[Expr]
+    @selection : ResolvedCall?
+    getters @site, @nodes, @values, @selection
+    setter @selection
+
+    def init(@site : Syntax) {
+        @nodes = [];
+        @values = [];
+    }
+
+    def init(@site : Syntax, @nodes : Array[Syntax], @values : Array[Expr]) {}
+
+    def methods(lookup : MemberLookup, layout : Selectors, name : String) -> Signatures {
+        call = @selection;
+        if call is ResolvedCall { return call.methods(); }
+        return lookup.group(layout, name, @nodes.size());
+    }
+    def empty_input(params : Locals, name : String) -> Bool {
+        for (i, param) in params.enumerate() {
+            if param.name() != name { continue; }
+            arg = @values.[i];
+            return arg.typ() is NilType or arg is NullableValue and arg.is_empty();
+        }
+        return false;
+    }
+    def retains_nothing(rules : RegionRules?, params : Locals) -> Bool {
+        if rules is Nil { return false; }
+        for rule in rules {
+            if rule is not Retention or not self.empty_input(params, rule.right()) { return false; }
+        }
+        return true;
+    }
+}
+
+// Resolve method-local parameters in the declaring class's already-applied view.
+class MethodScope extends DeclarationReader {
+    @base : ClassScope
+    @params : Array[String]
+    @scope : ModuleReader
+    @bindings : Map[String, ValueType]
+
+    regions { @source == @base.source, @grammar == @base.grammar }
+
+    def init(@scope : ModuleReader, @base : ClassScope, @params : Array[String]) {
+        @bindings = SwissMap[String, ValueType]{};
+        (@source, @grammar) = (@base.source(), @base.grammar());
+    }
+
+    def derives(typ : NamedType, base : NamedType) -> Bool { return @base.derives(typ, base); }
+
+    def erased(node : Syntax) -> Bool {
+        root = self.inner(node);
+        if root is Token and @bindings.has_key(root.text().to_string()) { return true; }
+        return @base.erased(node);
+    }
+    def named_type(node : Syntax, name : String, arity : i32, trail : Array[String]) -> ValueType {
+        typ = @bindings.get(name);
+        if typ is Nil { return @base.named_type(node, name, arity, trail); }
+        if arity != 0 { self.fail(node, "A method parameter does not take type arguments."); }
+        return typ;
+    }
+    def read_parameter(node : Syntax, index : i32) -> Variable {
+        decl = self.tree(self.inner(node), "parameter").children();
+        name = self.name(decl.[0]);
+        return Variable{name, index, self.value_type(decl.[2])};
+    }
+    def permits(bounds : Syntax, facts : TypeBounds?) -> Bool {
+        if bounds is Tree and bounds.label() == "no_bounds" { return true; }
+        node = self.tree(bounds, "bounds").children().[1];
+        while node is Tree {
+            parts = node.children();
+            name = parts.[-3];
+            if not self.erased(name) { self.fail(name, "Expected a bound type parameter."); }
+            actual = self.value_type(name);
+            upper = self.value_type(parts.[-1]);
+            valid = satisfies(@scope.imports(), actual, upper);
+            if facts is TypeBounds { valid = facts.proves(@scope.imports(), actual, upper); }
+            if not valid { return false; }
+            if node.label() == "bound" { return true; }
+            node = self.tree(node, "more_bounds").children().[0];
+        }
+        self.fail(bounds, "Expected a method bound.");
+    }
+    def match_callback(node : Syntax, inputs : Locals, result : ValueType) {
+        root = @base.inner(node);
+        if root is not Tree or root.label() != "function_type" { return; }
+        args = callback_parameters(@base, root);
+        if args.size() != inputs.size() { return; }
+        for (i, arg) in args.enumerate() { self.match(arg, inputs.[i].typ()); }
+        output = root.children().[3];
+        if output is Tree and output.label() == "result" {
+            self.match(output.children().[1], result);
+        }
+    }
+    def match_argument(node : Syntax, arg : Expr) {
+        if arg is not CallbackArgument {
+            self.match(node, arg.typ());
+            return;
+        }
+        root = @base.inner(node);
+        if root is not Tree or root.label() != "function_type" { return; }
+        needed = false;
+        for name in @params {
+            if not @bindings.has_key(name) and mentions(root, name) { needed = true; }
+        }
+        if not needed { return; }
+        fn = arg.declaration();
+        if fn is Signature { self.match_callback(node, fn.params(), fn.result()); }
+    }
+    def match(node : Syntax, actual : ValueType) {
+        root = @base.inner(node);
+        if root is Token {
+            name = root.text().to_string();
+            if @params.contains(name) { self.bind(root, name, actual); }
+            return;
+        }
+        if root is not Tree { return; }
+        if actual is FunctionType and root.label() == "function_type" {
+            self.match_callback(root, actual.inputs(), actual.result());
+            return;
+        }
+        if root.label() == "nullable" {
+            if actual is NullableType { actual = actual.element(); }
+            if actual is not NilType { self.match(root.children().[0], actual); }
+            return;
+        }
+        if root.label() != "generic_type" { return; }
+        params = type_arguments(@base, root);
+        name = @base.name(root.children().[0]);
+        if name == "Tuple" and actual is TupleType {
+            if params.size() != actual.elements().size() { return; }
+            for (i, t) in params.enumerate() { self.match(t, actual.elements().[i]); }
+            return;
+        }
+        if name == "Buffer" {
+            if params.size() != 1 { return; }
+            if actual is BufferType { self.match(params.[0], actual.element()); }
+            return;
+        }
+        if name == "Coro" and actual is CoroType {
+            item = actual.input_type();
+            if item is ValueType and params.size() == 1 { self.match(params.[0], item); }
+            return;
+        }
+        if actual is not NamedType { return; }
+        target = @base.named_type(root, name, params.size(), [] of String);
+        views = @scope.specialization(actual).views();
+        base = views.get(target.symbol());
+        if base is Nil and actual is AppliedType and target is NamedType {
+            self.match_subclass(params, target, actual);
+        }
+        if base is Nil { return; }
+        applied = base.typ();
+        if applied is not AppliedType { return; }
+        for (i, arg) in params.enumerate() { self.match(arg, applied.arguments().[i]); }
+    }
+    // Collection[T] can also match a runtime subtype of a statically known
+    // Iterable[String]. Its invariant parent fixes T in that overload too.
+    def match_subclass(params : Nodes, target : NamedType, actual : AppliedType) {
+        decl = @scope.specialization(actual).views().[actual.symbol()];
+        for sign in parameter_signs(decl, decl.node()) { if sign != 0 { return; } }
+        args = @scope.selectors(target).infer(actual);
+        if args is Nil or params.size() != args.size() { return; }
+        trial = bound_application(target, args);
+        view = @scope.specialization(trial).views().get(actual.symbol());
+        if view is Nil or view.typ() != actual { return; }
+        for (i, arg) in params.enumerate() { self.match(arg, args.[i]); }
+    }
+    def bind(node : Syntax, name : String, actual : ValueType) {
+        prior = @bindings.get(name);
+        if prior is ValueType and prior != actual {
+            @base.fail(node, "Conflicting arguments for method parameter '${name}'.");
+        }
+        @bindings.[name] = actual;
+    }
+    def check_inferred(site : Syntax) {
+        for name in @params {
+            if not @bindings.has_key(name) { @base.fail(site, "Cannot infer '${name}'."); }
+        }
+    }
+    def arguments() -> Array[ValueType]? {
+        types = Array[ValueType]{@params.size()};
+        for name in @params {
+            typ = @bindings.get(name);
+            if typ is Nil { return nil; }
+            types.append(typ);
+        }
+        return types;
+    }
+}
+
+// Construction may use init when no factory can be instantiated for these arguments.
+class FactoryLookup extends CallLookup {
+
+    def inferred(applied : MethodScope, site : Syntax) -> Bool {
+        return applied.arguments() is Array[ValueType];
+    }
+}
+
+class TemporaryInput extends Expr {
+    @value : Result
+    getter @value
+
+    def init(@value : Result) {}
+    def typ() -> ValueType { return @value.typ(); }
+    def width() -> i32 { return @value.width(); }
+    def emit(code : Emitter) -> i32 { return @value.emit(code); }
+
+}
+
+// When the static argument already satisfies the narrowest formal, every
+// subclass of that argument selects the same arm. The family's ABI still applies.
+def narrowest_match(imports : Imports, group : Signatures, arg : NamedType) -> MemberSignature? {
+    for method in group {
+        typ = method.params().[0].typ();
+        if typ is not NamedType or not conforms(imports, arg, typ) { continue; }
+        covers = true;
+        for arm in group { covers = covers and satisfies(imports, typ, arm.params().[0].typ()); }
+        if covers { return method; }
+    }
+    return nil;
+}
+
+// A subclass cannot inherit two different invariant applications of the same interface.
+def conflicting_input(m : ModuleReader, method : MemberSignature, values : Array[Expr]) -> Bool {
+    for (i, param) in method.params().enumerate() {
+        actual = values.[i].typ();
+        formal = param.typ();
+        if actual is not NamedType or formal is not AppliedType { continue; }
+        view = m.specialization(actual).views().get(formal.symbol());
+        if view is Nil { continue; }
+        bound = view.typ();
+        if bound is not AppliedType or bound == formal { continue; }
+        signs = parameter_signs(view.module(), view.node());
+        for (j, arg) in bound.arguments().enumerate() {
+            other = formal.arguments().[j];
+            if signs.[j] != 0 or not fixed_nominal(arg) or not fixed_nominal(other) { continue; }
+            if arg != other { return true; }
+        }
+    }
+    return false;
+}
+
+def fixed_nominal(typ : ValueType) -> Bool {
+    return typ is NamedType and typ is not AppliedType and typ is not ReceiverType;
+}
+
+def widened_overload(group : Signatures, actual : ValueType) -> MemberSignature? {
+    chosen : MemberSignature? = nil;
+    best = i32.max();
+    for method in group {
+        formal = method.params().[0].typ();
+        if not widens(actual, formal) or formal.width() >= best { continue; }
+        best = formal.width();
+        chosen = method;
+    }
+    return chosen;
+}
+
+def combined_signature(group : Signatures, args : Array[Expr]) -> MemberSignature {
+    first = group.[0];
+    for method in group {
+        if method.result() != first.result() {
+            err.raise("Different dynamic overload results.");
+        }
+    }
+    params = Array[Variable]{args.size()};
+    for (i, arg) in args.enumerate() {
+        params.append(Variable{first.params().[i].name(), i, arg.typ()});
+    }
+    sig = MemberSignature{first.source(), params, first.result(), first.erased()};
+    sig.require(first.handlers());
+    return sig;
+}
+
+def select_init(scope : ModuleReader, choice : InitChoice, inputs : CallInputs) -> MethodSlot {
+    group = choice.methods();
+    args = inputs.values();
+    lookup = CallLookup{scope, choice.owner(), args};
+    if args.size() == 1 { lookup.convert_union(group); }
+    selected = lookup.applicable(group, args);
+    if not lookup.initializes(choice) { scope.fail(inputs.site(), "Uninitialized child field."); }
+    sig = initializer_signature(selected);
+    return packed_slot(scope, group, sig, choice.offset());
+}
+
+def packed_slot(scope : ModuleReader, group : Signatures, sig : Signature, at : i32) -> MethodSlot {
+    arity = sig.params().size();
+    abis = Array[ArgumentLayout]{arity};
+    for i in 0..arity { abis.append(overload_abi(scope, group, i)); }
+    return OverloadSlot{sig, at, abis, overload_abi(scope, group, -1).ir()};
+}
+
+def mixed_results(group : Signatures) -> Bool {
+    object = false;
+    scalar = false;
+    for fn in group {
+        object = object or fn.result() is NamedType;
+        scalar = scalar or fn.result().width() > 0;
+    }
+    return object and scalar;
+}
+
+def exact_scalar(group : Signatures, arg : ValueType?, class_method : Bool) -> MemberSignature? {
+    if arg is Nil { return nil; }
+    chosen : MemberSignature? = nil;
+    different = false;
+    for method in group {
+        different = different or group.[0].result() != method.result();
+        if chosen is Nil and arg == method.params().[0].typ() { chosen = method; }
+    }
+    if not different and not class_method { return nil; }
+    return chosen;
+}
+
+def overload_abi(scope : ModuleReader, group : Signatures, index : i32) -> ArgumentLayout {
+    types = Array[ValueType]{group.size()};
+    for method in group {
+        if index < 0 and method.erased_result() { return TaggedLayout{192}; }
+        if index >= 0 and method.erased().[index] { return TaggedLayout{192}; }
+    }
+    for (i, method) in group.enumerate() {
+        if index < 0 { types.append(method.result()); }
+        if index < 0 { continue; }
+        typ = method.domain().[index].typ();
+        for j in (i + 1)..group.size() {
+            base = group.[j];
+            if not method.params().corresponds(base.params(), same_type) { continue; }
+            typ = base.domain().[index].typ();
+        }
+        types.append(typ);
+    }
+    return parameter_abi(scope.imports(), types);
+}
+
+// A covariant family may share a fat-pointer ABI and the same positional
+// return frame. Use its common declared type while dispatch remains virtual.
+def common_result(scope : ModuleReader, a : ValueType, b : ValueType) -> ValueType {
+    if a == b { return a; }
+    if a is not NamedType or b is not NamedType { err.raise("Incompatible overload results."); }
+    wide = shared_reference(scope.imports(), a, b);
+    if wide is NamedType { return wide; }
+    err.raise("Overload results need distinct native views.");
+}
+
+def separate_result(scope : ModuleReader, decl : MethodDecl) -> Bool {
+    term = decl.term(scope);
+    if term is Tree and term.label() == "no_contract" { return false; }
+    rule = scope.tree(term, "contract").children().[1];
+    if rule is Tree and rule.label() == "contract_no_alias" { return true; }
+    if rule is Tree and rule.label() == "contract_all_alias" { return false; }
+    relations = scope.tree(rule, "contract_relations").children().[1];
+    for edge in region_relations(scope, relations) {
+        if not edge.involves("ret") { continue; }
+        // Keeping inputs in the returned object's fields leaves its allocation
+        // destinations with the caller for every arm of the overload.
+        if edge is Retention and (edge.left() == "ret" or edge.left().starts_with("ret.")) {
+            continue;
+        }
+        scope.fail(rule, "Incompatible overload result regions.");
+    }
+    return true;
+}
+
+def self_return(scope : ModuleReader, node : Syntax) -> Bool {
+    if node is not Tree or node.label() != "result" { return false; }
+    root = scope.inner(node.children().[1]);
+    return root is Token and root.text() == "Self";
+}
+
+def borrows_arguments(scope : ModuleReader, group : Signatures) -> Bool {
+    for sig in group {
+        for param in sig.params() {
+            typ = param.typ();
+            if typ is UnionType or typ is NullableType { return false; }
+        }
+        site = sig.source();
+        if site is not Tree { return false; }
+        if not borrows_argument(scope, MethodDecl{site}.contract()) { return false; }
+    }
+    return true;
+}
+
+def callback_value(scope : ModuleReader, arg : CallbackArgument, formal : ValueType) -> Argument {
+    if formal is not FunctionType { err.raise("Expected a callback parameter."); }
+    value = bind_callback(scope, arg, formal);
+    return TypedArgument{value, scope.descriptor(formal)};
+}
+
+// Each declaration binds its own T. Substituting the call's T into both would
+// incorrectly turn the native union of Iterable[T1] and Collection[T2] into a fat pointer.
+def check_generic_overload(scope : ModuleReader, group : Signatures, types : Array[NamedType]) {
+    for (i, member) in group.enumerate() {
+        method = MethodDecl{scope.tree(member.source(), "method")};
+        list = scope.tree(method.node().children().[4], "method_types").children().[1];
+        name = scope.name(scope.tree(list, "identifier_list").children().[0]);
+        param = scope.parameter_nodes(method.params(), true).[0];
+        formal = scope.tree(scope.inner(param), "parameter").children().[2];
+        args = type_arguments(scope, scope.tree(scope.inner(formal), "generic_type"));
+        if args.size() != 1 or scope.name(args.[0]) != name { scope.fail(formal, "Expected T."); }
+        source = types.[i];
+        view = ClassViews{};
+        view.read(scope.imports(), source, [name]);
+        for target in types {
+            if target is not AppliedType { err.raise("Expected a generic overload."); }
+            if not view.order(source.symbol()).contains(target.symbol()) { continue; }
+            inferred = view.infer([name], target);
+            if inferred is Nil { scope.fail(formal, "Cannot infer overload parameter."); }
+        }
+    }
+}

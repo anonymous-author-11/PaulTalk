@@ -1,0 +1,75 @@
+import ir.emitter;
+import array;
+
+// Each entry names a cell in the caller's output table. A missing path takes
+// the caller's root cell, as it does in the native return adapter.
+class OutputMap {
+
+    abstract def output(code : Emitter, name : String) -> String
+    def symbolic() -> Bool { return false; }
+
+}
+
+class SlotMap extends OutputMap {
+    @slots : Array[i32]
+
+    def init(@slots : Array[i32]) {}
+
+    def output(code : Emitter, name : String) -> String { return self.emit(code.out(), name); }
+
+    def emit(out : IRWriter, name : String) -> String {
+        all_root = true;
+        for slot in @slots { all_root = all_root and slot == 0; }
+        if all_root {
+            out << "%${name} = \"mid.region_uniform\"(%root) : (!ptr) -> !ptr\n";
+            return "%${name}";
+        }
+        cells = Array[String]{@slots.size()};
+        for (i, slot) in @slots.enumerate() {
+            if slot == 0 { cells.append("%root"); }
+            if slot == 0 { continue; }
+            key = "${name}_${i}";
+            out << "%i_${key} = arith.constant ${slot} : i64\n";
+            out << "%p_${key} = \"mid.region_slice\"(%out, %i_${key}) : ";
+            out << "(!ptr, i64) -> !ptr\n";
+            out << "%c_${key} = \"mid.region_load\"(%p_${key}) : (!ptr) -> !ptr\n";
+            cells.append("%c_${key}");
+        }
+        out << "%${name} = \"mid.region_table\"(";
+        out.separated(cells, ", ") << ") : (";
+        out.pointer_types(cells.size());
+        out << ") -> !ptr\n";
+        return "%${name}";
+    }
+}
+
+class ReturnFrame {
+    @concrete : OutputMap?
+    @declared : OutputMap?
+    @receiver : FrameReceiver
+
+    def init(@concrete : OutputMap?, @declared : OutputMap?, @receiver : FrameReceiver) {}
+
+    def emit(out : IRWriter, instance : Bool) {
+        out << "%root = \"mid.region_load\"(%out) : (!ptr) -> !ptr\n";
+        concrete = "%out";
+        declared = "%out";
+        first = @concrete;
+        second = @declared;
+        code = Emitter{out, 0};
+        dynamic = first is OutputMap and first.symbolic();
+        dynamic = dynamic or second is OutputMap and second.symbolic();
+        if dynamic and instance { @receiver.bind(code, "%receiver"); }
+        if dynamic and not instance {
+            out << "%self = \"mid.context_part\"(%context) {index = 3 : i32}";
+            out << " : (!ptr) -> !ptr\n";
+            out << "%params, %end = \"mid.class_parameters\"(%self)";
+            out << " : (!ptr) -> (!ptr, !ptr)\n";
+            code = DescriptorEmitter{out, 0};
+        }
+        if first is OutputMap { concrete = first.output(code, "concrete"); }
+        if second is OutputMap { declared = second.output(code, "declared"); }
+        out << "%group = \"mid.region_table\"(%root, ${concrete}, ${declared}) ";
+        out << ": (!ptr, !ptr, !ptr) -> !ptr\n";
+    }
+}

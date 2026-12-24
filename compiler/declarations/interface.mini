@@ -1,0 +1,81 @@
+import checksums.keys, syntax.imports, declarations.outline, declarations.outline_writer;
+import declarations.references, declarations.ranges;
+
+class InterfaceSummary {
+    @fingerprint : String
+    @definitions : String
+    @tokens : i32
+    @groups : String
+    @references : LookupTerms
+    getters @fingerprint, @tokens, @definitions, @groups, @references
+
+    def init(key : String, count : i32, defs : String, parts : String, @references : LookupTerms) {
+        (@fingerprint, @tokens) = (key, count);
+        (@definitions, @groups) = (defs, parts);
+    } ~> { @fingerprint == key, @definitions == defs, @groups == parts }
+
+    def init(data : Decoder) {
+        @fingerprint = data.text().to_string();
+        @tokens = data.count();
+        @definitions = data.text().to_string();
+        @groups = data.text().to_string();
+        words = data.text().to_string();
+        @references = LookupTerms{words, data.text().to_string()};
+    }
+    def write(data : Encoder) {
+        data.text(@fingerprint);
+        data.number(@tokens);
+        data.text(@definitions);
+        data.text(@groups);
+        data.text(@references.words());
+        data.text(@references.types());
+    } ~> no_alias
+    def ranges(split : bool) -> Array[RoutineRange] {
+        if not split { return [RoutineRange{}]; }
+        return RoutineGroups.decode(@groups);
+    }
+    // Keep the directives and the type lookups used to schedule imports.
+    // The entry's declarations only matter to a client if one imports it.
+    def surface(independent : bool) -> String {
+        hash = KeyWriter{};
+        out = TextWriter{hash};
+        out << @fingerprint << @references.types() << "\0";
+        if not independent { out << @definitions; }
+        return hash.hex();
+    }
+    def queries(names : Array[i32]) -> String {
+        hash = KeyWriter{};
+        data = Encoder{};
+        data.array(names);
+        data.text(@references.types());
+        TextWriter{hash} << @fingerprint << @definitions << "\0" << data.data();
+        return hash.hex();
+    }
+}
+
+// Scheduling needs the summary. A worker resolving imported names normally
+// needs only the header and, on demand, the declaration tree.
+class ModuleInterface {
+    @header : Header
+    @data : InterfaceDecoder
+    @summary : InterfaceSummary?
+    @tree : Syntax?
+    getter @header
+
+    def init(@header : Header, @data : InterfaceDecoder, @summary : InterfaceSummary?) {}
+
+    def summary() -> InterfaceSummary {
+        known = @summary;
+        if known is InterfaceSummary { return known; }
+        value = InterfaceSummary{@data.summary()};
+        @summary = value;
+        return value;
+    }
+    def tree() -> Syntax {
+        saved = @tree;
+        if saved is Syntax { return saved; }
+        tree = @data.tree();
+        @tree = tree;
+        return tree;
+    }
+}

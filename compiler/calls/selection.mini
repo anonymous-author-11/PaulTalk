@@ -1,0 +1,223 @@
+import calls.contracts, calls.arguments.ValueSite;
+import types.union_type.empty_reference;
+
+class SelectedMember {
+    @slot : MethodSlot
+    @source : Syntax
+    @owner : NamedType
+    getters @slot, @source, @owner
+
+    def init(@slot : MethodSlot, @source : Syntax, @owner : NamedType) {}
+
+    // A slot describes the dispatch ABI. The declaration identifies the receiver.
+    def is_static() -> bool {
+        source = @source;
+        return source is Tree and MethodDecl{source}.is_static();
+    }
+}
+
+class SelectedGetter extends SelectedMember {}
+
+class ReceiverBinding {}
+
+// A temporary receiver placed in the storage of its sole argument.
+class SharedReceiver extends ReceiverBinding {
+
+    def init()
+
+}
+
+class BoundReceiverField extends ReceiverBinding {
+    @field : String
+    @input : String
+    getters @field, @input
+
+    def init(@field : String, @input : String) {}
+
+}
+
+class LocalReceiver extends ReceiverBinding {
+    @storage : Destination
+    getter @storage
+
+    def init(@storage : Destination) {}
+
+}
+
+class ReceiverPlacement extends ReceiverBinding {
+    @owner : String
+    @exact : bool
+    @locals : Array[String]?
+    getters @owner, @exact, @locals
+
+    def init(@owner : String, @exact : bool) {}
+
+    def capture(name : String) {
+        names = @locals;
+        if names is Nil { names = [] of String; }
+        names.append(name);
+        @locals = names;
+    }
+}
+
+class CallInputs {
+    @site : Syntax
+    @selector : Syntax?
+    @nodes : Array[Syntax]
+    @values : Array[Expr]
+    @selection : ResolvedCall?
+    getters @site, @nodes, @values, @selection
+    setters @selection, @selector
+
+    def init(@site : Syntax) {
+        @nodes = [];
+        @values = [];
+    }
+
+    def init(@site : Syntax, @nodes : Array[Syntax], @values : Array[Expr]) {}
+
+    def target() -> Syntax {
+        selector = @selector;
+        if selector is Syntax { return selector; }
+        return @site;
+    }
+    def input(i : i32) -> ValueSite {
+        return ValueSite{@nodes.[i], @values.[i]};
+    }
+    def selected() -> ResolvedCall {
+        call = @selection;
+        if call is ResolvedCall { return call; }
+        err.raise("The call requires a selected method.");
+    } ~> { ret == @selection }
+    def empty_input(params : Locals, name : String) -> bool {
+        for (i, param) in params.enumerate() {
+            if param.name() != name { continue; }
+            return empty_reference(@values.[i]);
+        }
+        return false;
+    }
+    def retains_nothing(rules : RegionRules?, params : Locals) -> bool {
+        if rules is Nil { return false; }
+        for rule in rules {
+            if rule is not Retention or not self.empty_input(params, rule.right()) { return false; }
+        }
+        return true;
+    }
+}
+
+class ResolvedCall {
+    @member : SelectedMember
+    @methods : Signatures
+    @arguments : Array[Expr]
+    @contracts : Signatures?
+    @placements : Map[i32, String]?
+    @borrows : Map[i32, String]?
+    @receiver : ReceiverBinding?
+    @fields : Array[String]?
+    @result_owner : String?
+    @backing : String?
+    getters @member, @methods, @arguments, @receiver, @fields, @result_owner, @backing, @placements
+
+    def init(@member : SelectedMember, @methods : Signatures, @arguments : Array[Expr])
+    def signature() -> Signature { return @member.slot().signature(); }
+    def aligned() -> bool { return @receiver is SharedReceiver; }
+    def align_receiver() { @receiver = SharedReceiver{}; }
+    def retain_receiver(owner : String) { @receiver = ReceiverPlacement{owner, false}; }
+    def place_receiver(value : ReceiverBinding) { @receiver = value; } ~> { @receiver == value }
+    def local_receiver(storage : Destination) { @receiver = LocalReceiver{storage}; }
+    def place_result(owner : String) { @result_owner = owner; } ~> { @result_owner == owner }
+    def retain_result(backing : String) { @backing = backing; } ~> { @backing == backing }
+    def retain_fields(fields : Array[String]) { @fields = fields; } ~> { @fields == fields }
+
+    // A filtered set of feasible arms can depend on the argument types.
+    // Only reuse contracts for the complete selection of this call.
+    def contracts(m : ModuleReader) -> Signatures {
+        if @methods.size() == 1 { return contracts(m, @methods); }
+        known = @contracts;
+        if known is Signatures and not self.has_exclusions() { return known; }
+        group = contracts(m, @methods);
+        @contracts = group;
+        return group;
+    }
+    // Looking up the same signature under different bounds can add an
+    // inherited contract for an arm excluded by those bounds.
+    def has_exclusions() -> bool {
+        for method in @methods { if method.inherited() is Signatures { return true; } }
+        return false;
+    }
+    def feasible(files : Imports) -> Signatures {
+        if @methods.size() == 1 { return @methods; }
+        matches = Signatures{@methods.size()};
+        for method in @methods {
+            if possible_arguments(files, method.params(), @arguments) { matches.append(method); }
+        }
+        if matches.is_empty() { return @methods; }
+        return matches;
+    }
+    def borrows_literal(m : ModuleReader, typ : ValueType) -> bool {
+        if @arguments.size() != 1 or typ is not NamedType { return false; }
+        for method in @methods {
+            if method.params().[0].typ() != typ { continue; }
+            if method.params().[0].name().starts_with("@") { return false; }
+            node = method.source();
+            if node is not Tree { return false; }
+            return borrows_argument(m, MethodDecl{node}.contract());
+        }
+        return false;
+    }
+
+    def place(inputs : Map[i32, String]?) { @placements = inputs; } ~> { @placements == inputs }
+
+    def borrow(i : i32, owner : String) {
+        borrows = @borrows;
+        if borrows is Nil { borrows = SwissMap[i32, String]{}; }
+        borrows.[i] = owner;
+        @borrows = borrows;
+    }
+    def borrowed(i : i32) -> String? {
+        borrows = @borrows;
+        if borrows is Nil { return nil; }
+        return borrows.get(i);
+    }
+    def placement(i : i32) -> String? {
+        inputs = @placements;
+        if inputs is Nil { return nil; }
+        return inputs.get(i);
+    }
+}
+
+// A runtime object can implement unrelated interfaces. A primitive argument
+// has a known list of interfaces, so an unrelated object arm cannot run.
+def possible_arguments(files : Imports, params : Locals, args : Array[Expr]) -> bool {
+    for (i, arg) in args.enumerate() {
+        actual = arg.typ();
+        formal = params.[i].typ();
+        if actual.width() > 0 and formal is NamedType and not satisfies(files, actual, formal) {
+            return false;
+        }
+        if formal.width() > 0 and actual is NamedType and not satisfies(files, formal, actual) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A stored value can keep a resource, or a named part of a call's result.
+def borrows_argument(reader : SyntaxReader, contract : Syntax) -> bool {
+    rule = contract_term(reader, contract);
+    if rule is not Tree or rule.label() != "contract" { return false; }
+    term = rule.children().[1];
+    if term is not Tree { return false; }
+    if term.label() == "contract_no_alias" { return true; }
+    if term.label() != "contract_relations" { return false; }
+    list = term.children().[1];
+    if list is not Tree or list.label() != "one_relation" { return false; }
+    eq = list.children().[0];
+    if eq is not Tree or eq.label() != "equality" { return false; }
+    tail = eq.children().[1];
+    if tail is not Tree or tail.label() != "equal_path" { return false; }
+    a = reader.inner(eq.children().[0]);
+    b = reader.inner(tail.children().[1]);
+    if a is not Token or b is not Token { return false; }
+    return (a.text() == "ret" and b.text() == "self") or (a.text() == "self" and b.text() == "ret");
+}

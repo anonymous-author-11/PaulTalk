@@ -1,0 +1,100 @@
+import classes.scope, declarations.signature, ir.emitter, frames.results.frame;
+
+class TypePattern extends TypeVisitor {
+    @code : Emitter
+    @parts : Array[i32]
+
+    def init(@code : Emitter, tag : i32, count : i32) {
+        @parts = Array{count + 2};
+        @parts.append(tag);
+    }
+
+    def visit(typ : ValueType) { @parts.append(match_type(@code, typ)); }
+
+    def address() -> i32 {
+        end = @code.next_value();
+        @code.out() << "%v${end} = llvm.mlir.zero : !ptr\n";
+        @parts.append(end);
+        return cell_table(@code, @parts);
+    }
+}
+
+def match_type(code : Emitter, typ : ValueType) -> i32 {
+    if typ is ClassParameter { return code.parameter(typ.index()); }
+    if typ is MethodParameter {
+        bound = pattern_bound(typ);
+        tag = pattern_symbol(code, "type_wildcard");
+        pattern = TypePattern{code, tag, 1};
+        pattern.visit(bound);
+        return pattern.address();
+    }
+    tag = pattern_symbol(code, typ.symbol());
+    pattern = TypePattern{code, tag, typ.child_count()};
+    if not nominal_pattern(typ) { typ.visit_children(pattern); }
+    return pattern.address();
+}
+
+def pattern_symbol(code : Emitter, symbol : String) -> i32 {
+    id = code.next_value();
+    out = code.out();
+    out.require_type(symbol);
+    out << "%v${id} = llvm.mlir.addressof @\"${symbol}\" : !ptr\n";
+    return id;
+}
+
+def pattern_bound(p : MethodParameter) -> ValueType {
+    bounds = p.bounds();
+    if bounds.is_empty() { return AnyType{}; }
+    if bounds.size() != 1 { err.raise("An overload pattern has multiple bounds."); }
+    bound = bounds.[0];
+    if bound is MethodParameter or bound.child_count() > 0 {
+        err.raise("An overload pattern requires a compound method bound.");
+    }
+    return bound;
+}
+
+def nominal_pattern(typ : ValueType) -> bool {
+    if typ is not AppliedType { return false; }
+    seen = [] of i32;
+    for p in typ.arguments() {
+        if p is not MethodParameter { return false; }
+        if not p.bounds().is_empty() or seen.contains(p.index()) { return false; }
+        seen.append(p.index());
+    }
+    return true;
+}
+
+class BoundMatcher {
+    @code : Emitter
+
+    def init(@code : Emitter) {}
+
+    def conditions(paths : ParentPaths?) -> String {
+        if paths is Nil { return "%true"; }
+        accepted = "%false";
+        for path in paths { accepted = self.combine("ori", accepted, self.path(path)); }
+        return accepted;
+    }
+    def path(test : ParentBound?) -> String {
+        matches = "%true";
+        while test is ParentBound {
+            actual = match_type(@code, test.actual());
+            upper = match_type(@code, test.upper());
+            same = self.compare("%v${actual}", "%v${upper}", "%false");
+            matches = self.combine("andi", matches, same);
+            test = test.prior();
+        }
+        return matches;
+    }
+    def combine(op : String, a : String, b : String) -> String {
+        result = "%v${@code.next_value()}";
+        @code.out() << "${result} = arith.${op} ${a}, ${b} : i1\n";
+        return result;
+    }
+    def compare(a : String, b : String, exact : String) -> String {
+        result = "%v${@code.next_value()}";
+        @code.out() << "${result} = \"mid.type_match\"(${a}, ${b}, ${exact})";
+        @code.out() << " : (!ptr, !ptr, i1) -> i1\n";
+        return result;
+    }
+}

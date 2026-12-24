@@ -1,0 +1,216 @@
+import syntax.projection;
+
+// Paths use the same spelling in a declaration and at a call site after substitution.
+class RegionRelation {
+    @left : String
+    @right : String
+    getters @left, @right
+
+    def init(@left : String, @right : String) {}
+    def with_paths(left : String, right : String) -> Self { return Self{left, right}; }
+
+    def involves(name : String) -> bool {
+        prefix = "${name}.";
+        return @left == name or @right == name or @left.starts_with(prefix)
+            or @right.starts_with(prefix);
+    } ~> no_alias
+}
+
+class Equality extends RegionRelation {
+    def other(path : String) -> String? {
+        if path == @left { return @right; }
+        if path == @right { return @left; }
+        return nil;
+    }
+
+    // a == b implies a.x.y == b.x.y for any common suffix.
+    def projects(left : String, right : String) -> bool {
+        (a, b) = (@left.byte_length(), @right.byte_length());
+        length = left.byte_length() - a;
+        if length <= 0 or length != right.byte_length() - b { return false; }
+        if not left.starts_with(@left) or not right.starts_with(@right) { return false; }
+        suffix = left.slice_bytes_from(a);
+        return suffix.starts_with(".") and suffix == right.slice_bytes_from(b);
+    }
+}
+class Retention extends RegionRelation {}
+
+def returns_in_continuation(rules : RegionRules?) -> bool {
+    if rules is Nil or rules.size() != 1 { return false; }
+    edge = rules.[0];
+    if edge is not Equality { return false; }
+    return (edge.left() == "ret" and edge.right() == "cont")
+        or (edge.left() == "cont" and edge.right() == "ret");
+}
+
+// All storage below either root belongs to the same region.
+class SharedStorage extends RegionRelation {
+    def covers(path : String) -> bool {
+        if path == @left or path == @right { return true; }
+        if @left == "self" or @right == "self" {
+            if path.starts_with("@") or path.starts_with("$") { return true; }
+        }
+        return path.starts_with("${@left}.") or path.starts_with("${@right}.");
+    }
+}
+
+alias RegionRules = Array[RegionRelation];
+
+// A view retains its input and shares one of its regions.
+def borrowed_view(rules : RegionRules?) -> Projection? {
+    if rules is Nil or rules.size() != 2 { return nil; }
+    index = 0;
+    if rules.[0] is Equality { index = 1; }
+    (hold, eq) = (rules.[index], rules.[1 - index]);
+    if hold is not Retention or hold.left() != "ret" or eq is not Equality { return nil; }
+    input = hold.right();
+    (result, source) = (eq.left(), eq.right());
+    if source.starts_with("ret.$") { (result, source) = (source, result); }
+    if not result.starts_with("ret.$") { return nil; }
+    prefix = "${input}.";
+    if input == "self" and source.starts_with("$") { prefix = ""; }
+    if not source.starts_with("${prefix}$") { return nil; }
+    field = source.remove_prefix(prefix).to_string();
+    return Projection{input, field, result.remove_prefix("ret.").to_string()};
+}
+
+def method_projection(edge : RegionRelation) -> Projection? {
+    projected = project_receiver(edge.left(), edge.right());
+    if projected is Projection { return projected; }
+    return project_receiver(edge.right(), edge.left());
+}
+
+def region_relations(r : SyntaxReader, list : Syntax) -> RegionRules {
+    items = r.comma_list(list, "one_relation", "more_relations");
+    rules = RegionRules{items.size()};
+    for item in items { append_relation(r, item, rules); }
+    return rules;
+}
+
+def append_relation(r : SyntaxReader, item : Syntax, rules : RegionRules) {
+    if item is Tree and item.label() == "alias_group" {
+        paths = region_side(r, item.children().[1]);
+        if paths.size() == 1 { rules.append(SharedStorage{paths.[0], paths.[0]}); }
+        for i in 1..paths.size() { rules.append(SharedStorage{paths.[0], paths.[i]}); }
+        return;
+    }
+    if item is Tree and item.label() == "holds" {
+        left = binding_path(r, item.children().[0]);
+        for right in region_side(r, item.children().[2]) { rules.append(Retention{left, right}); }
+        return;
+    }
+    if item is Tree and item.label() == "many_hold" {
+        right = binding_path(r, item.children().[2]);
+        for left in region_side(r, item.children().[0]) { rules.append(Retention{left, right}); }
+        return;
+    }
+    paths = equal_paths(r, item);
+    for i in 1..paths.size() { rules.append(region_equality(r, paths.[i - 1], paths.[i])); }
+}
+
+def region_equality(r : SyntaxReader, left : Syntax, right : Syntax) -> RegionRelation {
+    return Equality{binding_path(r, left), binding_path(r, right)};
+}
+
+// Graph nodes use explicit receiver paths. Diagnostics use the source spelling.
+def region_name(path : String) -> String {
+    if path.starts_with("@") { return "self.${path.remove_prefix("@")}"; }
+    if path.starts_with("$") { return "self.${path}"; }
+    return path;
+}
+
+def contract_term(r : SyntaxReader, clause : Syntax) -> Syntax {
+    return r.tree(clause, "method_contract").children().[0];
+}
+
+class RegionClause {
+    @reader : SyntaxReader
+    @term : Syntax
+
+    def init(@reader : SyntaxReader, @term : Syntax) {}
+
+    def omitted() -> bool {
+        term = @term;
+        return term is Tree and term.label() == "no_contract";
+    }
+
+    def independent() -> bool { return is_independent(@term); }
+
+    def all_alias() -> bool {
+        term = @term;
+        if term is not Tree or term.label() != "contract" { return false; }
+        rule = term.children().[1];
+        return rule is Tree and rule.label() == "contract_all_alias";
+    }
+
+    def list() -> Syntax? {
+        term = @term;
+        if term is not Tree or term.label() != "contract" { return nil; }
+        rule = term.children().[1];
+        if rule is not Tree or rule.label() != "contract_relations" { return nil; }
+        return rule.children().[1];
+    }
+    def items() -> Nodes {
+        list = self.list();
+        if list is Syntax { return @reader.comma_list(list, "one_relation", "more_relations"); }
+        err.raise(@reader.error(@term, "Expected explicit region relations."));
+    }
+    def rules() -> RegionRules? {
+        list = self.list();
+        if list is Nil { return nil; }
+        return region_relations(@reader, list);
+    }
+    // A single-line contract is already visible in the primary excerpt.
+    def relation_site(edge : RegionRelation) -> Location? {
+        if self.list() is Nil { return nil; }
+        location = @reader.location(@term);
+        if location.line() == location.source().line_number(location.end()) { return nil; }
+        for item in self.items() {
+            if item.start() < @term.start() or item.end() > @term.end() { continue; }
+            if self.matches(item, edge) { return @reader.location(item); }
+        }
+        return nil;
+    }
+    def matches(item : Syntax, edge : RegionRelation) -> bool {
+        rules = [] of RegionRelation;
+        append_relation(@reader, item, rules);
+        for rule in rules {
+            if rule is SharedStorage { continue; }
+            if (rule is Equality) != (edge is Equality) { continue; }
+            (left, right) = (region_name(rule.left()), region_name(rule.right()));
+            if left == edge.left() and right == edge.right() { return true; }
+            if rule is Equality and left == edge.right() and right == edge.left() { return true; }
+        }
+        return false;
+    }
+    def source() -> String? {
+        if self.list() is Nil { return nil; }
+        return self.result().source();
+    }
+
+    def result() -> ResultRelations { return ResultRelations{@reader, self.items()}; }
+
+    def result_owner() -> String? {
+        rules = self.rules();
+        if rules is Nil or rules.size() != 1 { return nil; }
+        edge = rules.[0];
+        if edge is Retention and edge.right() == "ret" { return edge.left(); }
+        return nil;
+    }
+    def result_only() -> bool {
+        if self.independent() { return true; }
+        rules = self.rules();
+        if rules is Nil { return false; }
+        for edge in rules {
+            if edge.left() != "ret" and not edge.left().starts_with("ret.") { return false; }
+            if edge.right() != "ret" and not edge.right().starts_with("ret.") { return false; }
+        }
+        return true;
+    } ~> all_alias
+}
+
+def is_independent(term : Syntax) -> bool {
+    if term is not Tree or term.label() != "contract" { return false; }
+    rule = term.children().[1];
+    return rule is Tree and rule.label() == "contract_no_alias";
+}

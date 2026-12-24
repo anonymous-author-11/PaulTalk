@@ -1,0 +1,131 @@
+import types.value;
+
+// Type parameters use the same boxed representation in method and class signatures.
+class TypeParameter extends ValueType {
+    @name : String
+    @origin : Spelling
+    @index : i32
+    @bounds : Array[ValueType]
+    getters @name, @origin, @index, @bounds
+
+    def init(@name : String, source : String | Spelling, @index : i32) {
+        @origin = spelling(source);
+        @width = 0;
+        @bounds = [];
+    }
+
+    def owner() -> String { return @origin.text(); }
+    def symbol() -> String { return "any_typ"; }
+    def dispatch_payload() -> String? { return "i192"; }
+    def payload_width() -> i32 { return 192; }
+    def ir_type() -> String { return "!llvm.struct<(ptr, i192)>"; }
+    def is_void() -> Bool { return false; }
+    def descriptor_base() -> String { return "${self.owner()}_${@name}_subtype"; }
+
+    def ==(other : ValueType) -> Bool {
+        return other is TypeParameter and @index == other.index() and @origin == other.origin();
+    }
+
+    def fixed_shape() -> Bool { return @origin.fixed(); }
+
+}
+
+class ClassParameter extends TypeParameter {}
+
+class AppliedType extends NamedType {
+    @arguments : Indexed[ValueType]
+    getter @arguments
+
+    def init(base : NamedType, @arguments : Indexed[ValueType]) {
+        @qualified = base.qualified();
+        (@lookup_tag, @lookup_slot) = (0 as i64, -1);
+        @width = 0;
+    } ~> { @qualified == base.qualified }
+
+    def is_class_name() -> Bool { return false; }
+
+    def fixed_shape() -> Bool {
+        args = @arguments;
+        return @qualified.fixed() and args is TypeArguments and args.fixed();
+    }
+    def argument_hint() -> i32 {
+        args = @arguments;
+        if args is TypeArguments { return args.bucket(); }
+        return 0;
+    }
+
+    def argument(i : i32) -> ValueType { return @arguments.get_unchecked(i); }
+    def child_count() -> i32 { return @arguments.size(); }
+    
+    def visit_children(visitor : TypeVisitor) {
+        for arg in @arguments { visitor.visit(arg); }
+    }
+
+    def same_shape(other : ValueType) -> Bool {
+        if other is not AppliedType { return false; }
+        (left, count) = (@arguments, @arguments.size());
+        if count != other.child_count() { return false; }
+        i = 0;
+        while i < count {
+            if not (left.get_unchecked(i) == other.argument(i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+}
+
+class TypeArguments extends Indexed[ValueType] {
+    @items : Array[ValueType]
+    @fixed : Bool
+    @bucket : i32
+    regions { $elems == @items$elems }
+    getters @fixed, @bucket
+
+    def init(args : Array[ValueType]) {
+        @items = Array{args.size()};
+        @fixed = true;
+        @bucket = 17;
+        for i in args.indices() {
+            arg = args.get_unchecked(i);
+            @items.append(arg);
+            if not arg.fixed_shape() { @fixed = false; }
+            code = arg.width();
+            if arg is NamedType { code = arg.qualified().hint(); }
+            if arg is TypeParameter { code = -1 - arg.index(); }
+            @bucket = (@bucket * 31 + code) bit_and 63;
+        }
+    } ~> { @items$elems holds args$elems }
+
+    def size() -> i32 { return @items.size(); }
+    def get_unchecked(i : i32) -> ValueType { return @items.get_unchecked(i); }
+
+}
+
+def bound_application(base : NamedType, args : Array[ValueType]) -> AppliedType {
+    return AppliedType{base, TypeArguments{args}};
+}
+
+// Self has the dynamic class of the receiver. Its bound supplies the declared members,
+// including the class arguments visible in the current method.
+class ReceiverType extends NamedType {
+    @bound : NamedType
+    getter @bound
+
+    def Self.new(bound : NamedType) -> Self {
+        return Self{bound, bound.qualified()};
+    }
+
+    def init(@bound : NamedType, @qualified : ClassName) {
+        @width = 0;
+        (@lookup_tag, @lookup_slot) = (0 as i64, -1);
+    }
+
+    def is_class_name() -> Bool { return false; }
+    def fixed_shape() -> Bool { return @bound.fixed_shape(); }
+
+    def same_shape(other : ValueType) -> Bool {
+        return other is ReceiverType and @bound == other.bound();
+    }
+
+}

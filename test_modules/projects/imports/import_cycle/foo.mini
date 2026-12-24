@@ -1,0 +1,3 @@
+import bar;
+
+def first() -> i32 { return second(); }

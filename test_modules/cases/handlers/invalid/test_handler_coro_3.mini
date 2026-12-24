@@ -1,0 +1,4 @@
+class Item {} class Sink { def step(item : Item, c : Coro) uses() {} ~> { self holds (item, c) } }
+
+def helper(item : Item) uses also (step : Sink) { step.step(item); } ~> { step holds item }
+def work(item : Item) uses also (step : Sink) { helper(item); } ~> no_alias

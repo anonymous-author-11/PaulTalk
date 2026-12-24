@@ -1,0 +1,1 @@
+import init_base; class Child extends InitBase { @text : String def init(@text : String) {} } 

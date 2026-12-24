@@ -1,0 +1,634 @@
+import routines.call_results, routines.storage.functions, routines.stores, frames.constructor;
+import frames.factory;
+
+// Resolve overloads while reading the body. Once all uses are known, choose
+// storage for their operands and check their effects in evaluation order.
+class CallChecks {
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @placement : ArgumentPlacement
+    @results : CallResults
+
+    def init(@reader : ExpressionReader, @placement : ArgumentPlacement, @results : CallResults) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+    } ~> { @module == @reader.module, @bindings == @reader.bindings }
+
+    def check() {
+        saved = CallScope{@bindings.names().variables(), @bindings.handlers(), nil};
+        saved.storage(@reader.temporary(), @reader.isolated(), @bindings.returning());
+        functions = FunctionChecks{@reader};
+        for call in @reader.graph().calls() {
+            if call is FunctionUse { self.check_function(call, functions); }
+            if call is MethodCall { self.check_method(call); }
+            if call is MemberWrite { self.check_store(call); }
+        }
+        self.enter(saved);
+    } ~> all_alias
+    def check_store(write : MemberWrite) {
+        self.enter(write.use().scope());
+        stores = StoreChecker{@reader, @placement};
+        if write is IndexedWrite { stores.check_index(write); }
+        if write is SetterWrite { stores.check_setter(write); }
+    }
+    def check_function(use : FunctionUse, functions : FunctionChecks) {
+        self.enter(use.scope());
+        @reader.require_handlers(use.site(), use.call().callee().handlers());
+        functions.check(use);
+    }
+    def check_method(method : MethodCall) {
+        use = method.invocation();
+        if use is Nil { return; }
+        self.enter(use.scope());
+        @reader.require_handlers(use.inputs().target(), method.slot().signature().handlers());
+        self.place(method, use);
+    }
+    def enter(scope : CallScope) {
+        @bindings.names().rebind(scope.variables());
+        @bindings.use_handlers(scope.handlers());
+        @bindings.returning() = scope.returning();
+        @reader.isolated() = scope.isolated();
+        @reader.place_in(scope.temporary());
+    }
+
+    def place(method : MethodCall, use : Invocation) {
+        receiver = self.place_receiver(use);
+        call = use.call();
+        fn = method.slot().signature();
+        args = @reader.arguments(fn, use.inputs().nodes(), call.arguments());
+        if @reader.temporary() is ExpressionRegion { self.share_operands(use, args, receiver); }
+        if self.requires_proof(use, receiver, args) {
+            receiver = self.check_retention(use, receiver, args);
+        }
+        method.operands(receiver, args);
+        cells = @reader.argument_table(receiver, receiver.typ());
+        use.bind_receiver(cells, self.keeps_receiver(use, receiver));
+    }
+    def share_operands(use : Invocation, args : CallArgs, receiver : Expr) {
+        for (i, arg) in args.enumerate() {
+            if arg is not TypedArgument or not @reader.expression_local(arg) { continue; }
+            rule = ArgumentRegion{@module, use.call(), i, use.inputs().nodes().[i]};
+            if rule.shares_receiver() { @reader.share_temporary(arg, receiver); }
+        }
+    }
+    def requires_proof(use : Invocation, receiver : Expr, args : CallArgs) -> bool {
+        check = use.checks_effects() and self.checks_inputs(receiver, args);
+        if @reader.is_entry() { return check; }
+        // A literal gets its contract from the callback type. An explicit
+        // no_alias callback already requests a proof through checks_inputs.
+        named = @reader.signature() is not LiteralSignature;
+        call = use.call();
+        // A handler can keep the receiver just as it can keep an argument.
+        // Default input aliasing gives no permission to an outer handler.
+        if not check and named and use.checks_effects() and args.is_empty() {
+            owner = retaining_handler(@module, call.methods());
+            if owner is String { check = @placement.outer_handlers(call.signature().handlers()); }
+        }
+        for fn in call.contracts(@module) {
+            node = fn.source();
+            if node is not Tree or node.label() != "method" { continue; }
+            clause = MethodDecl{node}.regions(@reader);
+            // Default aliasing of inputs never grants the callee's continuation
+            // permission to keep them after control leaves this routine.
+            if named and not check and use.checks_effects() { check = self.captures(fn, clause); }
+            implicit = clause.omitted() and call.signature().implicit_aliases();
+            if not implicit and not clause.all_alias() { continue; }
+            @reader.input_regions().check(use, fn, receiver);
+            return check;
+        }
+        return check;
+    }
+    def captures(fn : MemberSignature, clause : RegionClause) -> bool {
+        terms = clause.list();
+        if terms is not Syntax or not mentions(terms, "cont") { return false; }
+        return @placement.outer_handlers(fn.handlers());
+    }
+    def checks_inputs(receiver : Expr, args : CallArgs) -> bool {
+        if @reader.isolated() or @reader.expression_local(receiver) { return true; }
+        for arg in args {
+            if arg is Expr and @reader.expression_local(arg) { return true; }
+        }
+        return false;
+    }
+    def keeps_receiver(use : Invocation, receiver : Expr) -> bool {
+        if receiver is not MethodCall or use.typ().is_value() { return false; }
+        output = receiver.output();
+        if output is Nil or not output.supplies_root() { return false; }
+        path = held_receiver(@reader, use.call().contracts(@module));
+        return path is String and path.is_empty();
+    }
+
+    def place_receiver(use : Invocation) -> Expr {
+        rec = use.receiver();
+        (call, inputs, to) = (use.call(), use.inputs(), use.target());
+        (at, args, actuals) = (inputs.site(), inputs.nodes(), inputs.values());
+        if rec is OwnedLocal and call.arguments().size() > 0 and @reader.calls() is CallSites {
+            self.local_borrow(rec, call);
+        }
+        if rec is FactoryLocal and actuals.size() == 1 { self.bind_factory(rec, call, inputs); }
+        if to is SharedField and rec is UniformLocal {
+            self.place_field_inputs(inputs, rec, to);
+        }
+        if to is CallerResult and rec is PlacedResult { rec = self.result_receiver(rec, call); }
+        for value in actuals {
+            if value is not FactoryArgument { continue; }
+            self.check_temporary(at, call.methods());
+            break;
+        }
+        retained : PlacedResult? = nil;
+        scoped = false;
+        protected = rec is ResourceLocal;
+        if rec is UniformLocal or (rec is AllocatedLocal and @reader.calls() is CallSites) {
+            protected = @reader.private_handler_storage(rec) is TrackedRegion;
+        }
+        if protected and @placement.captured_inputs(call.methods(), inputs, true) {
+            call.retain_receiver("cont");
+            scoped = true;
+        }
+        if args.is_empty() and (rec is ResourceLocal or rec is ConstructedLocal) {
+            owner = retaining_handler(@module, call.methods());
+            if owner is String { scoped = self.handler_receiver(rec, owner); }
+            if scoped { for fn in abort_api() { @module.declare_external(fn); } }
+        }
+        if rec is ResourceLocal and not scoped { self.place_resource(rec.allocation(), call); }
+        if rec is PlacedResult and args.is_empty() {
+            retained = self.retained_receiver(rec, call, at);
+        }
+        if retained is PlacedResult { rec = retained; }
+        if rec is PlacedResult and call.arguments().size() == 1 {
+            placed = self.shared_receiver(rec, call);
+            if placed is Expr { rec = placed; }
+            else { self.bind_result_field(rec, call); }
+        }
+        use.check_alignment(@reader.calls());
+        call.place(@placement.place_arguments(rec, call, args));
+        for literal in call.arguments() {
+            if literal is LiteralArgument { rec = literal.receiver(); }
+        }
+        if scoped or retained is PlacedResult { use.protect(); }
+        return rec;
+    }
+    def handler_receiver(rec : Expr, owner : String) -> bool {
+        if rec is ResourceLocal { return rec.allocation().retain(owner, @bindings.handlers()); }
+        if rec is not ConstructedLocal { return false; }
+        inputs = @bindings.inputs();
+        if inputs is Nil or inputs.references().installs(owner) { return false; }
+        placed = rec.construction();
+        made = placed.value();
+        if made is not Construction or not made.slot().initializer().independent() { return false; }
+        dest = placed.destination();
+        if dest is TrackedRegion or dest is InputResult or dest is ReceiverResult {
+            typ = rec.typ();
+            if typ is not NamedType { return false; }
+            uses = @reader.uses(inputs.references(), typ, rec.name());
+            if not uses.kept_by(owner) { return false; }
+            dest = LocalPlacement{dest};
+            placed.place(dest);
+        }
+        return dest is LocalPlacement and dest.use(owner, HandlerRegion{owner});
+    }
+    def local_borrow(rec : OwnedLocal, call : ResolvedCall) {
+        storage = rec.storage();
+        if storage is not LocalPlacement { return; }
+        references = false;
+        for arg in call.arguments() { references = references or not arg.typ().is_value(); }
+        if not references { return; }
+        if not @reader.isolated() and not @reader.returns().declared_result() { return; }
+        @reader.confine_local(rec, storage);
+        call.local_receiver(storage);
+    }
+    def place_field_inputs(inputs : CallInputs, rec : UniformLocal, field : SharedField) {
+        call = inputs.selection();
+        if call is Nil { return; }
+        decl = call.member().source();
+        if decl is not Tree or not MethodDecl{decl}.regions(@reader).omitted() { return; }
+        if not rec.place_in(field, @bindings.permissions()) { return; }
+        call.place_receiver(ReceiverPlacement{field.path(), true});
+        @reader.place_inputs(CallInputs{inputs.site(), inputs.nodes(), call.arguments()}, field);
+    }
+    def bind_factory(local : FactoryLocal, call : ResolvedCall, inputs : CallInputs) {
+        calls = @reader.calls();
+        if calls is Nil or @reader.initializing() { return; }
+        if not @reader.signature().has_receiver() { return; }
+        input = call.arguments().[0];
+        path = input.region_path();
+        if path is Nil or not path.starts_with("@") { return; }
+        if not @bindings.stable(path) { return; }
+        owner = @reader.owner().typ();
+        source = ".${field_spelling(path)}";
+        if not uniform_field(@module, owner, source) { return; }
+        argument = ArgumentRegion{@module, call, 0, inputs.nodes().[0]};
+        field = argument.owner();
+        if field is Nil or not field.starts_with("@") or field.contains(".") { return; }
+        routine = @bindings.inputs();
+        if routine is Nil { return; }
+        if not routine.references().first_call(local.name(), inputs.site()) { return; }
+        target = ".${field_spelling(field)}";
+        dest = ReceiverStorage{stored_region(@module, owner, source)};
+        if local.bind_field(@module, target, dest) {
+            call.place_receiver(BoundReceiverField{target, path});
+            calls.defer(inputs.site(), call.member().slot().signature().name());
+        }
+    }
+    def result_receiver(rec : PlacedResult, call : ResolvedCall) -> PlacedResult {
+        stored = @results.result_fields(rec, call);
+        if stored is Nil { return rec; }
+        call.retain_fields(stored.fields());
+        return PlacedResult{rec.value(), ResultRoot{}};
+    }
+    def check_temporary(at : Syntax, group : Signatures) {
+        for fn in group {
+            source = fn.source();
+            if source is not Tree { @module.fail(at, "The call may retain a temporary."); }
+            check_no_alias(@module, at, source);
+        }
+    }
+    def place_resource(allocation : ResourceAllocation, call : ResolvedCall) {
+        record = allocation.value().value();
+        if record is not Construction or @reader.calls() is Nil { return; }
+        typ = record.typ();
+        init = record.slot().initializer();
+        if typ is not NamedType or not init.fields_only() { return; }
+        holder = retaining_member(@module, call.methods());
+        if holder is Nil { return; }
+        for (i, p) in init.params().enumerate() {
+            if not holder.starts_with("${p.name()}.") { continue; }
+            input = record.args().[i];
+            if input is not TypedArgument { continue; }
+            owner = input.value().underlying();
+            if owner is not Receiver and owner is not Variable { return; }
+            (root, type) = (owner.region_path(), owner.typ());
+            if root is Nil or type is not NamedType { return; }
+            suffix = holder.remove_prefix(p.name()).to_string();
+            path = projected_path(root, suffix);
+            sources = [] of Expr;
+            for arg in record.args() { if arg is Expr { sources.append(arg); } }
+            if not @placement.retains_inputs(path, sources) { return; }
+            dest = ObjectStorage{owner, stored_region(@module, type, suffix)};
+            if allocation.store(path, dest) { call.retain_receiver(path); }
+        }
+    }
+    def retained_receiver(rec : PlacedResult, call : ResolvedCall, site : Syntax) -> PlacedResult? {
+        value = rec.value();
+        if value is not Construction { return nil; }
+        owner = retaining_handler(@module, call.methods());
+        if owner is Nil { return nil; }
+        row = @bindings.handlers();
+        allocation = resource_scope(@module, rec, row);
+        if allocation is Nil { return nil; }
+        allowed = @bindings.permissions();
+        placement = ReceiverPlacement{owner, false};
+        for input in value.args() {
+            if input is not Expr { return nil; }
+            if input.typ().is_value() { continue; }
+            arg = input;
+            if arg is TypedArgument { arg = arg.value(); }
+            arg = arg.underlying();
+            if arg is ResourceLocal and arg.allocation().retain(owner, row) { continue; }
+            if arg is Variable { arg = arg.binding(); }
+            captured = arg is JoinedLocal and self.capture_choice(arg, site, owner);
+            if captured and arg is Variable { placement.capture(arg.name()); }
+            if captured { continue; }
+            path = arg.retained_path();
+            if path is Nil or allowed is Nil { return nil; }
+            proof = @reader.effect_context("self", allowed.rules());
+            if not proof.permits(owner, path, false) { return nil; }
+        }
+        if not allocation.retain(owner, row) { return nil; }
+        call.place_receiver(placement);
+        for api in abort_api() { @module.declare_external(api); }
+        return PlacedResult{value, allocation};
+    }
+    // When the factory supplies the field from its output frame, the
+    // receiver's chosen destination also supplies that field to this call.
+    def bind_result_field(rec : PlacedResult, call : ResolvedCall) {
+        if @reader.calls() is Nil or call.receiver() is ReceiverBinding { return; }
+        storage = rec.destination();
+        if storage is not ReceiverResult and storage is not InputResult { return; }
+        made = rec.value();
+        if made is not ClassCall { return; }
+        typ = rec.typ();
+        if typ is not NamedType { return; }
+        field = retained_by(@module, call.contracts(@module), 0, "");
+        if field is Nil or not self.local_slot(made, typ, field) { return; }
+        owner = "self";
+        if storage is InputResult { owner = @reader.signature().params().[storage.slot()].name(); }
+        path = region_name(field).remove_prefix("self").to_string();
+        call.place_receiver(BoundReceiverField{path, owner});
+    }
+    def shared_receiver(rec : PlacedResult, call : ResolvedCall) -> Expr? {
+        arg = call.arguments().[0];
+        if arg is not Variable or arg.typ() is not NamedType { return nil; }
+        made = rec.value();
+        if made is Construction {
+            if not self.shares_input(rec, call, arg) { return nil; }
+        } else {
+            if made is not ClassCall or not made.fresh() or not @reader.isolated() { return nil; }
+            if not self.shares_result(rec, call, arg) { return nil; }
+        }
+        // The argument can retain the receiver just as the receiver can
+        // retain the argument. Allocate it in the argument's region.
+        call.align_receiver();
+        backing = StoredRegion{[] of FieldAccess, nil, false};
+        return PlacedResult{made, ObjectStorage{arg, backing}};
+    }
+    def shares_result(rec : PlacedResult, call : ResolvedCall, arg : Variable) -> bool {
+        allowed = @bindings.permissions();
+        path = arg.region_path();
+        if allowed is Nil or path is Nil { return false; }
+        if not CallRelations{"self", allowed.rules()}.shares(path, path) { return false; }
+        if not allowed.stable(path) and @reader.calls() is Nil and not @reader.original_input(arg) {
+            return false;
+        }
+        typ = rec.typ();
+        if typ is not NamedType { return false; }
+        proof = CallRelations{path, allowed.rules()};
+        proof.bind("ret", path);
+        for fn in call.contracts(@module) {
+            proof.bind(fn.params().[0].name(), path);
+            if not proof.accepts(@module, typ, fn) { return false; }
+        }
+        return true;
+    }
+    def check_retention(use : Invocation, rec : Expr, args : CallArgs) -> Expr {
+        (call, inputs, typ, to) = (use.call(), use.inputs(), use.owner(), use.target());
+        group = call.methods();
+        if to is Nil and @reader.temporary() is TrackedRegion {
+            if local_result(@module, group) { return rec; }
+        }
+        if self.uniform_call(rec, call, typ, to) { return rec; }
+        if args.size() == 1 and self.private_write(rec, use, args.[0]) { return rec; }
+        placed = call.placements();
+        if placed is Placements and permits_placement(@module, typ, group, placed) { return rec; }
+        if @placement.allows_call(rec, group, inputs.nodes(), "") { return rec; }
+        if rec is Field and self.shares_field(rec, call) { return rec; }
+        if rec is ResourceLocal and rec.allocation().confined() {
+            region = @bindings.routine_region();
+            if @placement.scoped_inputs(inputs.values(), region) { return rec; }
+        }
+        if rec is PlacedResult {
+            view = self.buffer_receiver(rec, group, inputs.nodes());
+            if view is PlacedResult { return view; }
+        }
+        if self.private_receiver(rec, inputs.site(), group) { return rec; }
+        viable = call.feasible(@module.imports());
+        if @placement.captured_inputs(viable, inputs, rec is ResourceLocal) { return rec; }
+        audits = @reader.calls();
+        local = to is Nil or (to is TrackedRegion and to.owned());
+        if audits is Nil and local and temporary_result(@module, typ, viable) { return rec; }
+        MemberLookup{@module, typ}.check_effects(use.site(), use.name(), viable, audits);
+        return rec;
+    }
+    def shares_input(rec : PlacedResult, call : ResolvedCall, input : Variable) -> bool {
+        made = rec.value();
+        if made is not Construction or made.slot().initializer().reference_inputs() > 0 {
+            return false;
+        }
+        if not @reader.expression_local(rec) or not @reader.original_input(input) { return false; }
+        if not scalar_result(call.signature().result()) { return false; }
+        for method in call.contracts(@module) {
+            node = method.source();
+            if node is not Tree or node.label() != "method" { return false; }
+            if not MethodDecl{node}.regions(@module).omitted() { return false; }
+        }
+        return true;
+    }
+    def capture_choice(local : JoinedLocal, site : Syntax, owner : String) -> bool {
+        incoming = local.existing().retained_path();
+        allowed = @bindings.permissions();
+        if incoming is Nil or allowed is Nil or not allowed.stable(incoming) { return false; }
+        proof = @reader.effect_context("self", allowed.rules());
+        if not proof.permits(owner, incoming, false) { return false; }
+        value = local.fresh().construction();
+        ctor = value.value();
+        typ = value.typ();
+        if ctor is not Construction or typ is not NamedType { return false; }
+        if ctor.slot().signature().reference_inputs() != 0 { return false; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return false; }
+        refs = inputs.references();
+        if refs.installs(owner) { return false; }
+        if not @reader.uses(refs, typ, local.name()).captured(site) { return false; }
+        value.place(HandlerRegion{owner});
+        return true;
+    }
+    def uniform_call(rec : Expr, call : ResolvedCall, typ : NamedType, to : Destination?) -> bool {
+        if to is Nil { to = @reader.temporary(); }
+        storage = @reader.uniform_storage(rec);
+        if storage is Nil or to is Nil or not storage.same_root(to) { return false; }
+        rules = [SharedStorage{"self", "ret"}] of RegionRelation;
+        proof = CallRelations{"self", rules};
+        if not @reader.same_storage(call.arguments(), to) { return false; }
+        for fn in call.contracts(@module) {
+            for p in fn.params() { proof.bind(p.name(), "self"); }
+            if not proof.accepts(@module, typ, fn) { return false; }
+        }
+        return true;
+    }
+    // A factory may borrow one field while the caller supplies another.
+    // Check the slot that will actually keep the argument, through ret == self.
+    def private_write(rec : Expr, invocation : Invocation, input : Argument) -> bool {
+        if input is not TypedArgument { return false; }
+        call = invocation.call();
+        typ = rec.typ();
+        if typ is not NamedType { return false; }
+        while rec is MethodCall {
+            use = rec.invocation();
+            if use is Nil or not returns_receiver(@module, use.call().methods()) { return false; }
+            rec = rec.receiver();
+            if rec.typ() != typ { return false; }
+        }
+        if rec is ConstructedLocal { rec = rec.construction(); }
+        if rec is not PlacedResult { return false; }
+        storage = rec.destination();
+        if storage is not TrackedRegion or not storage.owned() { return false; }
+        group = call.contracts(@module);
+        owner = retained_by(@module, group, 0, "");
+        if owner is Nil or not self.local_slot(rec.value(), typ, owner) { return false; }
+        value = input.value().underlying();
+        // A retained output uses the collection's region for the whole result.
+        if value is ElementRead and value.call().output() is RetainedOutput {
+            value = value.collection();
+        }
+        rules = [Equality{"ret", "self"}, Retention{owner, "input"}] of RegionRelation;
+        for method in group {
+            proof = CallRelations{"self", rules};
+            proof.bind(method.params().[0].name(), "input");
+            if not proof.accepts(@module, typ, method) { return false; }
+        }
+        if @placement.scoped_input(value, storage) { return true; }
+        inputs = @bindings.inputs();
+        if inputs is Nil or value is not ConstructedLocal { return false; }
+        if invocation.inputs().nodes().size() != 1 { return false; }
+        local = LocalRetention{@reader, storage, inputs.references()};
+        return local.keep(value, invocation.inputs().nodes().[0]);
+    }
+    def local_slot(record : Result, typ : NamedType, owner : String) -> bool {
+        if record is Construction {
+            return record.slot().signature().reference_inputs() == 0 and owner.starts_with("$");
+        }
+        if record is not ClassCall { return false; }
+        path = region_name(owner).remove_prefix("self").to_string();
+        i = @module.specialization(typ).shape().paths().index_of(path);
+        return i is i32 and record.owns_slot(i);
+    }
+    def shares_field(field : Field, call : ResolvedCall) -> bool {
+        args = call.arguments();
+        allowed = @bindings.permissions();
+        if args.size() != 1 or allowed is Nil { return false; }
+        arg = args.[0];
+        if arg is not AllocatedLocal { return false; }
+        target = arg.storage();
+        name = field.name();
+        if target is not LocalPlacement or not allowed.stable(name) { return false; }
+        owner = field.typ();
+        if owner is not NamedType { return false; }
+        proof = @reader.effect_context(name, allowed.rules());
+        if not proof.shares(name, name) { return false; }
+        proof.bind("ret", name);
+        for fn in call.contracts(@module) {
+            if fn.params().size() != 1 { return false; }
+            proof.bind(fn.params().[0].name(), name);
+            if not proof.accepts(@module, owner, fn) { return false; }
+        }
+        stored = stored_region(@module, @reader.owner().typ(), ".${field_spelling(name)}");
+        return target.use(name, ReceiverStorage{stored});
+    }
+    def buffer_receiver(rec : PlacedResult, group : Signatures, args : Nodes) -> PlacedResult? {
+        made = rec.value();
+        allowed = @bindings.permissions();
+        if @reader.enclosing_class() is Nil { return nil; }
+        if made is not Construction or allowed is Nil or args.is_empty() {
+            return nil;
+        }
+        typ = made.typ();
+        if typ is not NamedType or not scalar_result(group.[0].result()) { return nil; }
+        path = wrapper_buffer(@module, made, typ);
+        if path is Nil or not path.starts_with("@") or path.contains(".") { return nil; }
+        if not allowed.stable(path) { return nil; }
+        field = @reader.field(args.[0], path);
+        if field.typ() is not BufferType { return nil; }
+        layout = @module.specialization(@reader.owner().typ());
+        index = @reader.backing_slot(field, "");
+        if index is Nil { return nil; }
+        backing = layout.paths().[index].remove_prefix(".").to_string();
+        rules = allowed.rules().copy();
+        view = @module.specialization(typ);
+        groups = view.groups();
+        for key in view.shape().parts() {
+            if key.is_empty() { continue; }
+            rules.append(Equality{"!receiver${key}", backing});
+        }
+        for i in 1..view.paths().size() { if groups.root(i) == groups.root(0) { return nil; } }
+        for fn in contracts(@module, group) {
+            proof = @reader.effect_context("!receiver", rules);
+            proof.bind("ret", "");
+            if not @placement.bind_args(proof, fn.params(), args, allowed) { return nil; }
+            if not proof.accepts(@module, typ, fn) { return nil; }
+        }
+        stored = stored_region(@module, @reader.owner().typ(), ".${backing}");
+        width = @module.types().region_width(view.shape(), nil);
+        frame = BackedRecord{rec.destination(), ReceiverStorage{stored}, width};
+        return PlacedResult{made, frame};
+    }
+    def private_receiver(rec : Expr, site : Syntax, methods : Signatures) -> bool {
+        cls = @reader.enclosing_class();
+        if cls is not ClassDef or rec is not ConstructedLocal { return false; }
+        placed = rec.construction();
+        value = placed.value();
+        if value is not Construction or placed.destination() is not TrackedRegion { return false; }
+        typ = value.typ();
+        if typ is not NamedType or typ is ReceiverType { return false; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return false; }
+        if not inputs.references().consumed(rec.name(), site) { return false; }
+        initializer = value.slot().initializer();
+        if not initializer.fields_only() { return false; }
+        return private_effects(@module, typ, initializer, methods);
+    }
+}
+
+// Storing a fresh record in an outer local also keeps the record's inputs.
+// Check their lifetimes before moving any of the allocations.
+class LocalRetention {
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @refs : References
+    @owner : TrackedRegion
+    @records : Array[PlacedResult]
+    @inputs : Array[LocalPlacement]
+
+    def init(@reader : ExpressionReader, @owner : TrackedRegion, @refs : References) {
+        @module = @reader.module();
+        @records = [];
+        @inputs = [];
+    } ~> { @module == @reader.module }
+    def keep(value : ConstructedLocal, at : Syntax) -> bool {
+        if not self.record(value, at) { return false; }
+        for record in @records { record.place(@owner); }
+        for input in @inputs { input.confine(@owner); }
+        return true;
+    }
+    // A previous write can leave a retained reference outside the constructor
+    // tree. Moving just the record in that case would leave the reference behind.
+    def isolated(local : Variable, at : Syntax, storage : LoopStorage) -> bool {
+        typ = local.typ();
+        if typ is not NamedType { return false; }
+        token = @module.inner(at);
+        if token is not Token or token.text() != local.name() { return false; }
+        return @reader.uses(@refs, typ, local.name()).isolated(token, storage.loop());
+    }
+    def record(local : ConstructedLocal, at : Syntax) -> bool {
+        value = local.construction();
+        (dest, made, typ) = (value.destination(), value.value(), value.typ());
+        if dest is not LoopStorage or not dest.owned() or not dest.within(@owner) { return false; }
+        if not self.isolated(local, at, dest) { return false; }
+        if made is not Construction or typ is not NamedType { return false; }
+        if not MemberLookup{@module, typ}.private_initializer(made.slot().initializer()) {
+            return false;
+        }
+        write = @refs.definition(local.name());
+        if write is Nil { return false; }
+        node = write.value();
+        if node is not Tree or not constructs_object(node) { return false; }
+        args = @module.argument_nodes(node.children().[2]);
+        if args.size() != made.args().size() { return false; }
+        for (i, arg) in made.args().enumerate() {
+            if argument_type(arg).is_value() { continue; }
+            if arg is not TypedArgument { return false; }
+            if not self.input(arg.value().underlying(), args.[i]) { return false; }
+        }
+        @records.append(value);
+        return true;
+    }
+    def input(value : Expr, at : Syntax) -> bool {
+        if survives(value, @owner) { return true; }
+        if value is ConstructedLocal { return self.record(value, at); }
+        if value is not UniformLocal { return false; }
+        dest = value.storage();
+        if dest is not LocalPlacement or dest.owner() is String { return false; }
+        lifetime = value.lifetime();
+        if lifetime is not LoopStorage or not lifetime.owned() { return false; }
+        if not self.isolated(value, at, lifetime) { return false; }
+        if @refs.definition(value.name()) is Nil { return false; }
+        if not lifetime.within(@owner) { return false; }
+        @inputs.append(dest);
+        return true;
+    }
+}
+
+def wrapper_buffer(m : ModuleReader, made : Construction, typ : NamedType) -> String? {
+    init = made.slot().initializer();
+    if init.reference_inputs() != 1 or not init.fields_only() { return nil; }
+    for (i, p) in init.params().enumerate() {
+        if p.typ() is not BufferType { continue; }
+        field = ".${field_spelling(p.name())}";
+        shape = m.specialization(typ).shape();
+        for path in shape.parts() {
+            if not path.is_empty() and not path.starts_with(".$") and path != field { return nil; }
+        }
+        arg = made.args().[i];
+        if arg is Expr { return arg.region_path(); }
+    }
+    return nil;
+}

@@ -1,0 +1,289 @@
+import lr.parser, syntax.tables.{Vocabulary, NameTokens};
+import diagnostics.issue, diagnostics.suggestions, ascii;
+
+alias Nodes = Array[Syntax];
+
+def same_declarations(a : Syntax, b : Syntax) -> bool {
+    if a is Token and b is Token { return a.symbol() == b.symbol() and a.text() == b.text(); }
+    if a is not Tree or b is not Tree { return false; }
+    if a is ParsedTree and b is ParsedTree {
+        if a.rule() != b.rule() { return false; }
+    }
+    else { if a.label() != b.label() { return false; } }
+    if a.label() == "block" { return true; }
+    return a.children().corresponds(b.children(), same_declarations);
+}
+
+def capitalized(name : String, start : i32) -> bool {
+    byte = name.byte_at(start);
+    return byte >= 65 and byte <= 90;
+}
+
+class SyntaxReader {
+    @source : Source
+    @words : Vocabulary
+    getters @source, @words
+
+    def init(@source : Source, @words : Vocabulary) {}
+
+    def location(node : Syntax) -> Location {
+        text = @source.text();
+        start = Math.min(node.start(), text.byte_length());
+        end = Math.min(node.end(), text.byte_length());
+        while end > start and ASCII.is_whitespace(text.byte_at(end - 1)) { end = end - 1; }
+        return @source.location(start, end);
+    } ~> { ret.source == @source }
+
+    def error(node : Syntax, message : String) -> SourceError {
+        if node.end() > @source.text().byte_length() {
+            err.raise("While compiling ${@source.name()}: ${message}");
+        }
+        site = self.location(node);
+        return @source.error(site.start(), site.end(), message);
+    } ~> { ret.source == @source, ret.message == message }
+    def fail(node : Syntax, message : String) {
+        err.raise(self.error(node, message));
+    } ~> no_alias
+    def explain(node : Syntax, message : String, advice : Advice) {
+        err.raise(Diagnostic{self.location(node), message, advice});
+    } ~> no_alias
+    def suggestion(node : Syntax, message : String, names : Suggestions) -> Diagnostic {
+        return Diagnostic{self.location(node), message, Advice{names.help()}};
+    }
+    def duplicate(node : Syntax, prior : Syntax, kind : String) {
+        name = self.spelling(node);
+        note = Advice{"First declared here.", self.location(prior)};
+        self.explain(node, "Duplicate ${kind} '${name}'.", note);
+    }
+    def field_declaration(node : Syntax, name : String) -> Syntax? {
+        while node is Tree and node.label() != "no_fields" {
+            field = node.children().[1];
+            if self.spelling(field) == name { return field; }
+            node = node.children().[0];
+        }
+        return nil;
+    }
+
+    def tree(node : Syntax, label : String) -> Tree {
+        if node is Tree { if node.label() == label { return node; } }
+        if node is Tree { self.fail(node, "Expected '${label}', found '${node.label()}'."); }
+        err.raise(self.error(node, "Expected '${label}', found a token."));
+    }
+
+    def inner(node : Syntax) -> Syntax {
+        while node is Tree {
+            if node.children().size() != 1 { return node; }
+            node = node.children().[0];
+        }
+        return node;
+    }
+
+    def ungroup(node : Syntax) -> Syntax {
+        root = self.inner(node);
+        while root is Tree and root.label() == "parenthesized" {
+            root = self.inner(root.children().[1]);
+        }
+        return root;
+    }
+
+    // Only a construction through Self can require an initializer from a
+    // subclass. Keep this test common to outlines and inheritance checks.
+    def constructs_self(body : Syntax) -> bool {
+        pending = [body] of Syntax;
+        while not pending.is_empty() {
+            node = pending.pop();
+            if node is not Tree { continue; }
+            if node.label() == "construct_self" { return true; }
+            if node.label() == "into" and self.is_self(node.children().[2]) { return true; }
+            if node.label() == "call" and self.calls_self_new(node) { return true; }
+            pending.extend(node.children());
+        }
+        return false;
+    }
+    def calls_self_new(call : Tree) -> bool {
+        head = self.inner(call.children().[0]);
+        if head is not Tree or head.label() != "member" { return false; }
+        return self.is_self(head.children().[0]) and self.name(head.children().[2]) == "new";
+    }
+    def is_self(node : Syntax) -> bool {
+        root = self.inner(node);
+        return root is Token and root.text() == "Self";
+    }
+
+    def spelling(node : Syntax) -> String {
+        token = self.inner(node);
+        if token is Token { return token.text().to_string(); }
+        if token is Tree { self.fail(token, "Expected one token, found '${token.label()}'."); }
+        err.raise(self.error(node, "Expected a single token."));
+    }
+
+    def magnitude(token : Token, base : i32) -> u128 {
+        digits = token.text();
+        if base != 10 { digits = digits.slice_bytes_from(2); }
+        value = digits.replace("_", "").parse_int[u128](base);
+        if value is u128 { return value; }
+        err.raise(self.error(token, "Integer literal exceeds 128 bits."));
+    }
+
+    def name(node : Syntax) -> String {
+        leaf = self.inner(node);
+        if leaf is Token {
+            if @words.is_name(leaf) { return leaf.text().to_string(); }
+        }
+        err.raise(self.error(node, "Expected a name."));
+    }
+
+    def target_name(node : Syntax) -> String {
+        target = self.inner(node);
+        if target is Token and @words.is_field(target) {
+            return target.text().to_string();
+        }
+        return self.name(target);
+    }
+
+    def comma_list(node : Syntax, first : String, more : String) -> Array[Syntax] {
+        values = [] of Syntax;
+        while node is Tree and node.label() == more {
+            values.append(node.children().[2]);
+            node = node.children().[0];
+        }
+        values.append(self.tree(node, first).children().[0]);
+        return values.reverse();
+    }
+
+    def no_arguments(args : Syntax, name : String) {
+        if args is Tree and args.label() == "no_expressions" { return; }
+        self.fail(args, "${name}() takes no arguments.");
+    }
+    def argument_nodes(list : Syntax) -> Nodes {
+        if list is Tree and list.label() == "expressions" {
+            return self.comma_list(list.children().[0], "one_expression", "more_expressions");
+        }
+        self.tree(list, "no_expressions");
+        return [] of Syntax;
+    }
+
+    def parameter_nodes(node : Syntax, method : bool) -> Array[Syntax] {
+        if node is Tree and node.label() == "no_parameters" { return [] of Syntax; }
+        if node is Tree and node.label() == "no_method_parameters" { return [] of Syntax; }
+        label = "parameters";
+        first = "first_parameter";
+        more = "more_parameters";
+        if method { label = "method_parameters"; }
+        if method { first = "first_method_parameter"; }
+        if method { more = "more_method_parameters"; }
+        list = self.tree(node, label).children().[0];
+        return self.comma_list(list, first, more);
+    }
+
+    def tuple_items(node : Syntax) -> Nodes {
+        parts = self.tree(self.inner(node), "tuple_literal").children();
+        rest = self.comma_list(parts.[3], "one_expression", "more_expressions");
+        items = Array[Syntax]{rest.size() + 1};
+        return items.append(parts.[1]).extend(rest);
+    }
+
+    def tuple_binding(stmt : Tree) -> TupleBinding {
+        targets = self.tuple_items(stmt.children().[0]);
+        source = self.inner(stmt.children().[2]);
+        if source is Tree and source.label() == "tuple_literal" {
+            items = self.tuple_items(source);
+            self.check_tuple(source, targets.size(), items.size());
+            return TupleBinding{targets, source, items};
+        }
+        return TupleBinding{targets, source, nil};
+    }
+    def check_tuple(at : Syntax, count : i32, size : i32) {
+        if count == size { return; }
+        self.fail(at, "Cannot unpack a tuple of ${size} elements into ${count} targets.");
+    }
+
+    def statements(node : Syntax) -> Array[Syntax] {
+        result = [] of Syntax;
+        if node is Tree and node.label() == "resource_block" { node = node.children().[0]; }
+        if node is Tree and node.label() == "next_resource" { return result.append(node); }
+        if node is Tree and node.label() == "block" { node = node.children().[1]; }
+        if node is Tree and (node.label() == "no_statements" or node.label() == "no_body") {
+            return result;
+        }
+        list = self.tree(node, "statements").children().[0];
+        while list is Tree {
+            if list.label() == "first_statement" { break; }
+            more = self.tree(list, "more_statements").children();
+            result.append(more.[1]);
+            list = more.[0];
+        }
+        result.append(self.tree(list, "first_statement").children().[0]);
+        return result.reverse();
+    }
+
+    def handler_clauses(node : Syntax) -> Array[Tree] {
+        clauses = [] of Tree;
+        while node is Tree and node.label() == "bindings" {
+            clauses.append(node);
+            node = node.children().[0];
+        }
+        clauses.append(self.tree(node, "binding"));
+        return clauses.reverse();
+    }
+}
+
+class TupleBinding {
+    @targets : Nodes
+    @source : Syntax
+    @items : Nodes?
+    getters @targets, @source, @items
+
+    def init(@targets : Nodes, @source : Syntax, @items : Nodes?) {}
+
+    def input(i : i32) -> Syntax? {
+        items = @items;
+        if items is Nodes { return items.[i]; }
+        return nil;
+    }
+}
+
+def mentions(node : Syntax, name : String) -> bool {
+    if node is Token { return node.text() == name; }
+    if node is not Tree { return false; }
+    for child in node.children() { if mentions(child, name) { return true; } }
+    return false;
+}
+
+def fresh_literal(node : Syntax) -> bool {
+    return node is Tree and (node.label() == "array" or node.label() == "string");
+}
+
+def constructs_buffer(node : Tree) -> bool {
+    if node.label() != "construct" and node.label() != "construct_generic" { return false; }
+    head = node.children().[0];
+    while head is Tree { head = head.children().[0]; }
+    return head is Token and head.text() == "Buffer";
+}
+
+def constructs_object(node : Tree) -> bool {
+    if constructs_buffer(node) { return false; }
+    label = node.label();
+    return label == "construct" or label == "construct_generic" or label == "construct_self"
+        or label == "construct_qualified";
+}
+
+def object_operator(term : Tree) -> bool {
+    if term.label() == "index" { return true; }
+    return term.children().size() == 3 and scalar_operator(term.label());
+}
+
+def scalar_operator(label : Text) -> bool {
+    return label == "negative" or label == "not" or label == "is" or label == "is_not"
+        or label == "and" or label == "or" or label == "equal" or label == "not_equal"
+        or label == "less" or label == "less_equal"
+        or label == "greater" or label == "greater_equal"
+        or label == "add" or label == "subtract" or label == "multiply" or label == "divide"
+        or label == "power" or label == "modulo"
+        or label == "bit_and" or label == "bit_or" or label == "bit_xor"
+        or label == "shift_left" or label == "shift_right";
+}
+
+def resource_binding(label : Text) -> bool {
+    return label == "resource_statement" or label == "next_resource";
+}

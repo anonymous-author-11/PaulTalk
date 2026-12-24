@@ -1,0 +1,10 @@
+import string;
+
+class Names {
+    @name : String
+    @symbol : String
+    getters @name, @symbol
+
+    def init(@name : String, @symbol : String) {}
+
+}

@@ -1,0 +1,107 @@
+import mlir;
+import file_system;
+
+class Lowering extends Resource {
+    @context : MLIRContext
+    @patterns : i64
+    @rewrites : i64
+    @outline : MLIRModule
+    @passes : LoweringPasses
+    getter @context
+
+    def init(@context : MLIRContext, directory : Path, debug : Bool) {
+        @passes = LoweringPasses{@context, debug};
+        rewrites = @context.parse(FileSystem.read(directory / "patterns.mlir"));
+        @rewrites = ptalkCompileRewrites(rewrites);
+        @outline = MLIRModule{@context, FileSystem.read(directory / "outline.mlir")};
+        rules = @context.parse(FileSystem.read(directory / "lowering.mlir"));
+        op = mlirModuleGetOperation(rules);
+        metadata = ptalkGetAttribute(op, "ptalk.metadata".c_string());
+        @patterns = ptalkCompilePatterns(rules, metadata);
+    } ~> { all_alias(directory) }
+    def apply(unit : MLIRModule, child : i64, calls : Bool) {
+        unit.append(child);
+        ptalkLower(unit.operation(), @patterns);
+        if calls { self.outline(unit, child); }
+        self.rewrite(unit);
+        self.convert(unit);
+        if not mlirOperationVerify(unit.operation()) { err.raise("Invalid lowered MLIR."); }
+    }
+    def outline(unit : MLIRModule, child : i64) {
+        names = [] of i64;
+        identity = "ptalk.outline_identity".c_string();
+        symbol = "sym_name".c_string();
+        op = mlirBlockGetFirstOperation(mlirModuleGetBody(child));
+        while op != 0 {
+            name = ptalkGetAttribute(op, symbol);
+            if name != 0 { names.append(op); }
+            if name != 0 { ptalkSetAttribute(op, identity, name); }
+            op = mlirOperationGetNextInBlock(op);
+        }
+        unit.run_with(@outline, @passes.outline());
+        @passes.deduplicate().run(child);
+        for function in names { ptalkRemoveAttribute(function, identity); }
+    }
+    def rewrite(unit : MLIRModule) {
+        names = "{mid.addressof=\"placeholder.addressof\",mid.global=\"placeholder.global\"}";
+        self.rename(unit, names);
+        if mlirApplyPatternsAndFoldGreedily(unit.handle(), @rewrites, 0) == 0 {
+            err.raise("MLIR rewriting did not converge.");
+        }
+        names = "{placeholder.call=\"llvm.call\",placeholder.extractvalue=\"llvm.extractvalue\"}";
+        self.rename(unit, names);
+    }
+    def convert(unit : MLIRModule) {
+        @passes.functions().run(unit.handle());
+        names = "{placeholder.global=\"llvm.mlir.global\",";
+        names.extend("placeholder.addressof=\"llvm.mlir.addressof\"}");
+        self.rename(unit, names);
+        @passes.dialects().run(unit.handle());
+        self.rename(unit, "{immarg.constant=\"llvm.mlir.constant\"}");
+    }
+    def rename(unit : MLIRModule, names : String) {
+        ptalkRename(unit.operation(), @context.attribute(names));
+    }
+    def release() {
+        @passes.release();
+        @outline.release();
+        ptalkDestroyPatterns(@rewrites);
+        ptalkDestroyPatterns(@patterns);
+    }
+}
+
+class LoweringPasses extends Resource {
+    @outline : PassManager
+    @deduplicate : PassManager
+    @functions : PassManager
+    @dialects : PassManager
+    getters @outline, @deduplicate, @functions, @dialects
+
+    def init(context : MLIRContext, debug : Bool) {
+        @outline = PassManager{context, "transform-interpreter"};
+        @deduplicate = PassManager{context, "duplicate-function-elimination"};
+        passes = "convert-func-to-llvm";
+        if not debug {
+            canon = "canonicalize{region-simplify=aggressive}";
+            loops = "loop-invariant-code-motion,loop-invariant-subset-hoisting,cse";
+            passes = "${canon},sroa,lift-cf-to-scf,${canon},sccp,${loops},";
+            passes.extend("control-flow-sink,convert-func-to-llvm");
+        }
+        @functions = PassManager{context, passes};
+        passes = "convert-scf-to-cf,convert-vector-to-llvm,convert-to-llvm";
+        if not debug {
+            passes = "convert-scf-to-cf,convert-arith-to-llvm,convert-func-to-llvm,";
+            passes.extend("convert-index-to-llvm,finalize-memref-to-llvm,convert-cf-to-llvm,");
+            passes.extend("convert-ub-to-llvm,convert-vector-to-llvm");
+        }
+        @dialects = PassManager{context, "${passes},reconcile-unrealized-casts"};
+    }
+
+    def release() {
+        @dialects.release();
+        @functions.release();
+        @deduplicate.release();
+        @outline.release();
+    }
+
+}

@@ -1,0 +1,178 @@
+import checksums.keys, file_system, declarations.interface, environment, digest.sha256;
+import process, resources, project.cache_directory, syntax.source_file;
+import name_index, swiss.swiss_map;
+
+// Multiple frontend workers can discover the same interface concurrently.
+// Publish immutable entries addressed by the text from which they were parsed.
+class DeclarationCache {
+    @directory : Path
+    @version : String
+    @pending : Path
+    @index : CacheDirectory
+    @outgoing : Map[String, String]?
+    @incoming : ManifestReader?
+    regions { all_alias(@directory) }
+    getter @directory
+    setter @incoming
+
+    def Self.new(directory : Path, version : String, pending : Path) -> Self {
+        // The header count is unknown until imports resolve. Bound the
+        // scan even when one directory contains many old compiler builds.
+        return Self{directory, version, pending, CacheDirectory{directory, 512}};
+    }
+
+    def init(@directory : Path, @version : String, @pending : Path, @index : CacheDirectory)
+
+    def name(checksum : String) -> String {
+        // One filename identifies both the reader and the source it parsed.
+        hash = KeyWriter{};
+        TextWriter{hash} << @version << checksum;
+        return "${hash.hex()}.interface";
+    }
+
+    // A parallel build gives the workers newly parsed declarations in one
+    // manifest. Publish their normal cache entries while the workers run.
+
+    def defer() { @outgoing = SwissMap[String, String]{}; }
+
+    def store(source : SourceFile, file : ModuleInterface, outline : String) {
+        name = self.name(source.checksum());
+        text = DeclarationEntry{file, outline}.encode();
+        batch = @outgoing;
+        if batch is Map[String, String] { batch.[name] = text; }
+        else { self.publish(name, text); }
+    }
+    def publish(name : String, text : String) {
+        FileSystem.write(@pending, text);
+        FileSystem.publish_if_absent(@pending, @directory / name);
+    }
+    def manifest(sources : Indexed[SourceFile]) -> String {
+        data = Encoder{};
+        data.text(@version);
+        data.number(sources.size());
+        for source in sources {
+            data.text(source.name());
+            data.text(source.checksum());
+        }
+        batch = @outgoing;
+        if batch is Nil { return data.data(); }
+        for (name, text) in batch {
+            data.text(name);
+            data.text(text);
+        }
+        return data.data();
+    }
+    def check(source : SourceFile) {
+        batch = @incoming;
+        if batch is ManifestReader { batch.check(source); }
+    }
+    def flush() {
+        batch = @outgoing;
+        if batch is Nil { return; }
+        for (name, text) in batch { self.publish(name, text); }
+        @outgoing = nil;
+    } ~> all_alias
+    def reader(source : SourceFile) -> Decoder? {
+        name = self.name(source.checksum());
+        entries = @incoming;
+        if entries is ManifestReader {
+            data = entries.reader(name);
+            if data is Decoder { return data; }
+        }
+        path = @index.full_name(name);
+        if path is Nil { return nil; }
+        return Decoder{FileSystem.read_text(path)};
+    }
+    def lookup(source : SourceFile, table : Tables) -> ModuleInterface? {
+        data = self.reader(source);
+        if data is Nil { return nil; }
+        spelling = data.text();
+        module : String? = nil;
+        if not spelling.is_empty() { module = spelling.to_string(); }
+        header = Header{module};
+        for name in data.texts() { header.locals().insert(name.to_string()); }
+        for name in data.texts() { header.types().insert(name.to_string()); }
+        for name in data.texts() { header.aliases().insert(name.to_string()); }
+        for name in data.texts() { header.exports().insert(name.to_string()); }
+        for name in data.texts() { header.hide(name.to_string()); }
+        entry = InterfaceDecoder{data, table, source};
+        entry.split();
+        return ModuleInterface{header, entry, nil};
+    }
+}
+
+// Each entry is a bounded view of the manifest. The same header may be
+// requested repeatedly, so each lookup supplies a fresh cursor.
+class ManifestReader {
+    @input : Decoder
+    @checks : NameIndex[String]
+    @entries : NameIndex[Decoder]
+
+    def init(data : String) {
+        @input = Decoder{data};
+        @checks = NameIndex{};
+        @entries = NameIndex{};
+    }
+    def open(directory : Path, pending : Path) -> DeclarationCache {
+        cache = DeclarationCache{directory, @input.text().to_string(), pending};
+        for i in 0..@input.count() {
+            path = @input.text();
+            @checks.[path] = @input.text().to_string();
+        }
+        while not @input.done() {
+            name = @input.text();
+            @entries.[name] = @input.record();
+        }
+        cache.incoming() = self;
+        return cache;
+    }
+    def check(source : SourceFile) {
+        digest = @checks.get(source.name());
+        if digest is String and source.checksum() != digest {
+            err.raise("Source changed during compilation: ${source.name()}");
+        }
+    }
+    def reader(name : String) -> Decoder? {
+        entry = @entries.get(name);
+        if entry is Nil { return nil; }
+        return entry.copy();
+    }
+}
+
+class DeclarationEntry {
+    @module : ModuleInterface
+    @outline : String
+
+    def init(@module : ModuleInterface, @outline : String) {}
+
+    def encode() -> String {
+        data = Encoder{};
+        header = @module.header();
+        module = header.module();
+        if module is String { data.text(module); }
+        else { data.text(""); }
+        self.names(data, header.locals());
+        self.names(data, header.types());
+        self.names(data, header.aliases());
+        self.names(data, header.exports());
+        self.names(data, header.hidden());
+        data.number(@outline.byte_length());
+        @module.summary().write(data);
+        return data.data().extend(@outline);
+    }
+    def names(data : Encoder, names : Set[String]) {
+        data.number(names.size());
+        for name in names { data.text(name); }
+    }
+}
+
+def declaration_cache(owners : Resources) -> DeclarationCache? {
+    directory = Environment.get("PTALK_DECL_CACHE");
+    if directory is Nil { return nil; }
+    root = Path{directory};
+    FileSystem.create_dirs(root);
+    image = SHA256.digest(Process.current_executable());
+    stage = TempDir{root};
+    owners.add(stage);
+    return DeclarationCache{root, SHA256{image}.hex(), stage.path() / "interface"};
+}

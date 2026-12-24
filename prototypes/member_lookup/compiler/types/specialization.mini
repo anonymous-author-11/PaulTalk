@@ -1,0 +1,118 @@
+import classes.layout.regions;
+import classes.member_signature;
+import classes.member_cache;
+import classes.dispatch.selectors;
+import frames.access;
+import frames.groups;
+import swiss.swiss_map;
+
+class Specialization {
+    @catalog : ClassCatalog
+    @typ : NamedType
+    @shapes : RegionShapes
+    @shape : RegionShape?
+    @views : Map[String, ClassScope]?
+    @members : MemberCache
+    @fields : InstanceFields
+    @groups : RegionGroups?
+    @storage : StorageGroups?
+    getters @typ, @members, @fields, @storage
+
+    def init(@catalog : ClassCatalog, @typ : NamedType, @shapes : RegionShapes) {
+        @members = MemberCache{};
+        @fields = InstanceFields{};
+    }
+
+    def paths() -> Array[String] {
+        return self.shape().paths();
+    }
+    def declarations(layout : Selectors, name : String, arity : i32) -> MemberDeclarations {
+        return self.family(layout, name, arity).declarations();
+    }
+    def family(layout : Selectors, name : String, arity : i32) -> MemberFamily {
+        saved = @members.family(name, arity);
+        if saved is MemberFamily { return saved; }
+        key = "${name}/${arity}";
+        order = layout.order(@typ.symbol());
+        entries = MemberDeclarations{order.size()};
+        views = self.views();
+        for symbol in order {
+            nodes = layout.family(symbol, key);
+            if nodes is Array[Tree] { entries.append(MemberGroup{views.[symbol], nodes}); }
+        }
+        family = MemberFamily{entries};
+        @members.add_family(name, arity, family);
+        return family;
+    }
+
+    def result_shape(typ : NamedType) -> RegionShape { return @shapes.get(typ); }
+    def bind_storage(layout : StorageGroups) { @storage = layout; }
+
+    def groups() -> RegionGroups {
+        saved = @groups;
+        if saved is RegionGroups { return saved; }
+        groups = region_groups(self.views(), self.paths());
+        @groups = groups;
+        return groups;
+    }
+    def shape() -> RegionShape {
+        saved = @shape;
+        if saved is RegionShape { return saved; }
+        shape = self.result_shape(@typ);
+        @shape = shape;
+        return shape;
+    }
+    def views() -> Map[String, ClassScope] {
+        saved = @views;
+        if saved is Map[String, ClassScope] { return saved; }
+        views = SwissMap[String, ClassScope]{};
+        @catalog.collect(@typ, views);
+        @views = views;
+        return views;
+    }
+}
+
+class InstanceFields {
+    @locations : Map[i32, FieldAccess]
+    @projections : Map[String, StoredRegion]
+    getters @projections, @locations
+
+    def init() {
+        @locations = SwissMap{};
+        @projections = SwissMap{};
+    }
+}
+
+class RegionShapes {
+    @entries : Map[i32, Array[ShapeEntry]]
+    @layout : FieldLayout
+    @imports : Imports
+
+    def init(@imports : Imports) {
+        @entries = SwissMap{};
+        @layout = FieldLayout{@imports};
+    }
+
+    def get(typ : NamedType) -> RegionShape {
+        if not typ.fixed_shape() { return @layout.shape(typ); }
+        key = @imports.number(typ);
+        entries = @entries.get_or_insert_with(key, (id : i32) => { [] of ShapeEntry; });
+        for item in entries { if item.first().same_shape(typ) { return item.second(); } }
+        shape = @layout.shape(typ);
+        entries.append(ShapeEntry{typ, shape});
+        return shape;
+    }
+}
+
+alias ShapeEntry = Pair[NamedType, RegionShape];
+
+def field_access(view : ClassScope, field : Tree, slot : i32) -> FieldAccess {
+    parts = field.children();
+    node = view.inner(parts.[3]);
+    declared = view.value_type(node);
+    abi = declared.ir_type();
+    if node is Tree and node.label() == "nullable" { node = node.children().[0]; }
+    if view.erased(node) { abi = erased_argument(); }
+    name = field_spelling(view.spelling(parts.[1])).to_string();
+    return FieldAccess{view.typ(), name, slot, declared, abi};
+}

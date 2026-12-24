@@ -3,31 +3,31 @@ import error;
 no_export error;
 no_export QueryPerformanceCounter, QueryPerformanceFrequency, Sleep, GetLastError;
 
-extern def QueryPerformanceCounter(counter : Buffer[i64]) -> i32 ~> no_alias
-extern def QueryPerformanceFrequency(frequency : Buffer[i64]) -> i32 ~> no_alias
-extern def Sleep(milliseconds : u32) ~> no_alias
-extern def GetLastError() -> i32 ~> no_alias
+extern def QueryPerformanceCounter(counter : Buffer[i64]) -> i32
+extern def QueryPerformanceFrequency(frequency : Buffer[i64]) -> i32
+extern def Sleep(milliseconds : u32)
+extern def GetLastError() -> i32
 
 def monotonic_nanos() -> i64 {
-    counter = Buffer[i64].new(1);
-    frequency = Buffer[i64].new(1);
+    counter = Buffer[i64]{1};
+    frequency = Buffer[i64]{1};
     if QueryPerformanceCounter(counter) == 0 {
-        yield(TimeError.native("read the monotonic clock", GetLastError()));
+        err.raise(TimeErr{"read the monotonic clock", GetLastError()});
     }
     if QueryPerformanceFrequency(frequency) == 0 {
-        yield(TimeError.native("read the monotonic clock frequency", GetLastError()));
+        err.raise(TimeErr{"read the monotonic clock frequency", GetLastError()});
     }
     seconds = counter.[0] / frequency.[0];
     remainder = counter.[0] % frequency.[0];
     return seconds * 1_000_000_000 + (remainder * 1_000_000_000) / frequency.[0];
-} ~> no_alias
+}
 
 def sleep_millis(milliseconds : i64) {
-    max = (u32.max() - (1 as u32)) as i64;
+    max = (u32.max() - (1)) as i64;
     remaining = milliseconds;
     while remaining > max {
         Sleep(max as u32);
         remaining = remaining - max;
     }
     Sleep(remaining as u32);
-} ~> no_alias
+}

@@ -53,6 +53,10 @@ class CompilationTarget:
     def architecture(self):
         return self.triple.split("-", 1)[0].lower().replace("amd64", "x86_64").replace("arm64", "aarch64")
 
+    @property
+    def call_home(self):
+        return 0
+
     def utility_paths(self, data_dir: Path):
         if not self.utility_files: raise ValueError(f"Target {self.triple} has no OS utility implementation.")
         return tuple(data_dir / name for name in self.utility_files)
@@ -70,10 +74,15 @@ class WindowsTarget(CompilationTarget):
     llc_options = ("-exception-model=wineh",)
     object_suffix = ".obj"
 
+    @property
+    def call_home(self):
+        return 32 if self.architecture == "x86_64" else 0
+
     def linker_command(self, clang_path: Path, lld_path: Path, obj_path: Path, output_path: Path, backend: str):
         exe_path = output_path.parent / f"{output_path.stem}.exe"
-        libraries = ("msvcrt.lib", "legacy_stdio_definitions.lib", "Dbghelp.lib", "gc.lib")
-        return lld_path, "-flavor", "link", obj_path, f"/out:{exe_path}", "/ignore:longsections", "/debug", *libraries
+        libraries = ("msvcrt.lib", "legacy_stdio_definitions.lib", "Dbghelp.lib", "gc.lib", "Ws2_32.lib", "bcrypt.lib")
+        builtins = clang_path.parent / f"clang_rt.builtins-{self.architecture}.lib"
+        return [lld_path, "-flavor", "link", obj_path, f"/out:{exe_path}", "/ignore:longsections", "/debug", *libraries, builtins]
 
 
 class PosixTarget(CompilationTarget):
@@ -92,3 +101,7 @@ class LinuxTarget(PosixTarget):
 class DarwinTarget(PosixTarget):
     source_variants = ("darwin", "posix")
     utility_files = ("posix_utils.ll", "darwin_utils.ll")
+
+    def utility_paths(self, data_dir: Path):
+        bindings = "darwin_intel.ll" if self.architecture in ("x86_64", "x86_64h") else "darwin_apple.ll"
+        return [*super().utility_paths(data_dir), data_dir / bindings]

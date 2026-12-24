@@ -1,0 +1,34 @@
+import socket, tcp.TcpSocket, watcher.await_socket, native, io.error;
+import address.Address;
+
+class TcpListener extends Socket {
+
+    def Self.new(host : String, port : i32) -> Self { return Self{Address{host, port}, 128}; }
+
+    def Self.new(host : String, port : i32, backlog : i32) -> Self {
+        return Self{Address{host, port}, backlog};
+    }
+
+    def Self.new(address : Address) -> Self { return Self{address, 128}; }
+
+    def init(address : Address, backlog : i32) {
+        if backlog < 1 { err.raise("Listener backlog must be positive." into IOError); }
+        @handle = address.listen(backlog);
+        @open = true;
+        @control = 0;
+    }
+
+    def try_accept() -> TcpSocket? {
+        handle = socket_accept(self.native_handle());
+        if handle is Nil { return nil; }
+        return TcpSocket{handle};
+    }
+
+    def accept() -> TcpSocket {
+        while true {
+            socket = self.try_accept();
+            if socket is TcpSocket { return socket; }
+            await_socket(self, false);
+        }
+    }
+}

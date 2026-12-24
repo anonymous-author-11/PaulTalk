@@ -1,0 +1,153 @@
+import core;
+import buffers;
+import resource;
+
+class Limiter[T] extends Iterator[T] {
+    @source : Iterator[T]
+    @remaining : i32
+
+    def init(@source : Iterator[T], @remaining : i32) {
+        if @remaining < 0 { err.raise("Negative source limit."); }
+    }
+
+    def next() -> T? {
+        if @remaining == 0 { return nil; }
+        value = @source.next();
+        if value is T { @remaining = @remaining - 1; }
+        return value;
+    }
+
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        limit = Math.min(limit, @remaining);
+        if limit == 0 { return 0; }
+        count = @source.transfer_to(output, limit);
+        @remaining = @remaining - count;
+        return count;
+    }
+}
+
+class Chainer[T] extends Iterator[T] {
+    @first : Iterator[T]
+    @second : Iterator[T]
+    @finished : Bool
+
+    def init(@first : Iterator[T], @second : Iterator[T]) { @finished = false; }
+
+    def next() -> T? {
+        if @finished { return @second.next(); }
+        value = @first.next();
+        if value is T { return value; }
+        @finished = true;
+        return @second.next();
+    }
+
+    def transfer_to(output : Writer[T], limit : i32) -> i32 {
+        if @finished { return @second.transfer_to(output, limit); }
+        count = @first.transfer_to(output, limit);
+        if count != 0 { return count; }
+        @finished = true;
+        return @second.transfer_to(output, limit);
+    }
+}
+
+class Mapper[T, U] extends Iterator[U] {
+    @source : Iterator[T]
+    @transform : (T) -> U
+
+    def init(@source : Iterator[T], @transform : (T) -> U) {}
+
+    // Retains Iterator's element fallback. The transform cannot be bypassed.
+    def next() -> U? {
+        value = @source.next();
+        if value is T { return @transform.call(value); }
+        return nil;
+    }
+}
+
+class CountingWriter[T] extends Writer[T] {
+    @output : Writer[T]
+    @count : i64
+
+    def init(@output : Writer[T]) { @count = 0; }
+    getter @count
+
+    def write(value : T) {
+        @output.write(value);
+        @count = @count + 1;
+    }
+
+    def receive(source : Iterator[T], limit : i32) -> i32 {
+        count = @output.receive(source, limit);
+        @count = @count + count as i64;
+        return count;
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        written = @output.transfer(source, start, count);
+        @count = @count + written as i64;
+        return written;
+    }
+}
+
+// Single-user buffering. release flushes; it does not close the supplied writer.
+class BufferedWriter[T] extends Writer[T], Resource {
+    @output : Writer[T]
+    @buffer : BufferWriter[T]
+    @flushing : Bool
+    @closed : Bool
+
+    def init(@output : Writer[T], capacity : i32) {
+        if capacity <= 0 { err.raise("Buffer capacity must be positive."); }
+        @buffer = BufferWriter{capacity};
+        @flushing = false;
+        @closed = false;
+    }
+
+    def acquire() {
+        if @closed { err.raise("Buffered destination is closed."); }
+        if @flushing { err.raise("Buffered destination has an interrupted flush."); }
+    }
+
+    def write(value : T) {
+        self.acquire();
+        if @buffer.remaining() == 0 { self.flush(); }
+        @buffer.write(value);
+    }
+
+    def transfer(source : Buffer[T], start : i32, count : i32) -> i32 {
+        self.acquire();
+        if @buffer.remaining() == 0 { self.flush(); }
+        return @buffer.transfer(source, start, count);
+    }
+
+    // Large transfers bypass buffering after the preceding output has been drained.
+    def receive(source : BulkIterator[T], limit : i32) -> i32 {
+        self.acquire();
+        if limit < @buffer.capacity() { return source.copy_to(self, limit); }
+        self.flush();
+        return @output.receive(source, limit);
+    }
+
+    def receive(source : BufferIterator[T], limit : i32) -> i32 {
+        self.acquire();
+        limit = Math.min(limit, source.remaining());
+        if limit < @buffer.capacity() { return source.copy_to(self, limit); }
+        self.flush();
+        return @output.receive(source, limit);
+    }
+
+    def flush() {
+        self.acquire();
+        if @buffer.size() == 0 { return; }
+        @flushing = true;
+        @output << @buffer.iterator();
+        @buffer.clear();
+        @flushing = false;
+    }
+
+    def release() {
+        if @closed { return; }
+        if not @flushing { self.flush(); }
+        @closed = true;
+    }
+}

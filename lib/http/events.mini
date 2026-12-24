@@ -1,0 +1,51 @@
+import headers, text.output, io.buffered_writer;
+
+no_export line_break;
+
+def line_break(byte : u8) -> bool { return byte == 13 or byte == 10; }
+
+// Only data is exposed. Comments and other SSE fields are ignored.
+class EventReader extends Iterator[String] {
+    @input : Reader[u8]
+    @skip_lf : bool
+    @first : bool
+
+    def init(@input : Reader[u8]) { (@skip_lf, @first) = (false, true); }
+
+    def line() -> String? {
+        bytes = Array[u8]{64};
+        end = @input.read_until(bytes.writer(), line_break, 8192);
+        if @skip_lf and end is u8 and end == 10 and bytes.is_empty() {
+            end = @input.read_until(bytes.writer(), line_break, 8192);
+        }
+        if end is Nil { return nil; }
+        @skip_lf = end == 13;
+        text = String.from_bytes(bytes);
+        if not @first { return text; }
+        @first = false;
+        return text.remove_prefix("\uFEFF").to_string();
+    } ~> no_alias
+    def next() -> String? {
+        data = String{};
+        seen = false;
+        while true {
+            text = self.line();
+            if text is Nil { return nil; }
+            if text.is_empty() and seen { return data; }
+            if text != "data" and not text.starts_with("data:") { continue; }
+            if seen { data.append('\n'); }
+            if text != "data" { data.extend(text.remove_prefix("data:").remove_prefix(" ")); }
+            seen = true;
+            if data.byte_length() > 16384 { err.raise("Event exceeds 16 KiB." into IOError); }
+        }
+    } ~> no_alias
+}
+
+def send_event(output : BufferedWriter[u8], value : Text) {
+    text = value;
+    if text.contains("\r") { text = text.replace("\r\n", "\n").replace("\r", "\n"); }
+    writer = TextWriter{output};
+    for part in text.split("\n") { writer << "data: " << part << "\n"; }
+    writer << "\n";
+    output.flush();
+}

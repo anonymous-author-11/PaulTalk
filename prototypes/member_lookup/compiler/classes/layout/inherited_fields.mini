@@ -1,0 +1,39 @@
+import classes.fields;
+import calls.generic_slot;
+
+// The child stores the concrete type. Code compiled against the generic
+// parent calls this pair of accessors using the parent's value representation.
+class InheritedField extends Field {
+    @view : ValueType
+    getter @view
+
+    def init(@name : String, @slot : i32, @typ : ValueType, @view : ValueType) {}
+
+    def access(out : IRWriter, owner : String) -> String {
+        stem = field_spelling(@name);
+        suffix = "_as_${descriptor_name(@view)}";
+        pair = "${owner}_field_${stem}${suffix}";
+        getter = "${owner}_getter_${stem}";
+        setter = "${owner}_setter_${stem}";
+        native = @typ.ir_type();
+        wide = @view.ir_type();
+        if wide != erased_ir() { err.raise("Unsupported inherited field representation."); }
+        out << "func.func @\"${getter}${suffix}\"(%self: !ptr) -> ${wide} {\n";
+        code = Emitter{out, 0};
+        value = code.next_value();
+        out << "%v${value} = func.call @\"${getter}\"(%self) : (!ptr) -> ${native}\n";
+        result = pack_value(code, @typ, value, wide);
+        out << "func.return %v${result} : ${wide}\n}\n";
+        out << "func.func @\"${setter}${suffix}\"(%self: !ptr, %arg: ${wide}) {\n";
+        ptr = code.next_value();
+        out << "%v${ptr} = \"mid.wrap\"(%arg) : (${wide}) -> !ptr\n";
+        sig = Signature{"", "", [] of Variable, @typ};
+        value = GenericSlot{sig, 0, [] of Bool, true}.unpack(code, ptr);
+        out << "func.call @\"${setter}\"(%self, %v${value}) : (!ptr, ${native}) -> ()\n";
+        out << "func.return\n}\n";
+        out << "\"mid.accessor_def\"() {meth_name = \"${pair}\", ";
+        out << "getter_name = \"${getter}${suffix}\", ";
+        out << "setter_name = \"${setter}${suffix}\"} : () -> ()\n";
+        return "@\"${pair}\"";
+    }
+}

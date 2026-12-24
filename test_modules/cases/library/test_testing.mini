@@ -1,0 +1,56 @@
+import testing;
+
+def bad() { err.raise("invalid choice"); }
+
+def arithmetic(test : Test) {
+    test.equal(6 * 7, 42);
+    test.equal("ok", "ok");
+    test.near(1.0, 1.01, 0.02);
+    test.raises("invalid", bad);
+}
+
+def nested(test : Test) {
+    test.subtest("arithmetic", arithmetic);
+    test.contains("numbers", "ber");
+}
+
+def mismatch(test : Test) { test.equal(1, 2); }
+def skipped(test : Test) { test.skip("unavailable"); }
+
+def two_failures(test : Test) {
+    test.subtest("first", mismatch);
+    test.subtest("second", mismatch);
+}
+
+class Counts extends TestReport {
+    @failed : i32
+    @skipped : i32
+    @passed : i32
+
+    def init() {
+        (@failed, @skipped, @passed) = (0, 0, 0);
+    }
+    def finish(index : i32, result : Attempt) {
+        if result.failed() {
+            @failed = @failed + result.test().issues().size();
+            return;
+        }
+        if result.test().reason() is String { @skipped = @skipped + 1; }
+        else { @passed = @passed + 1; }
+    }
+
+    def correct() -> bool { return @failed == 2 and @skipped == 1 and @passed == 1; }
+
+}
+
+suite = Suite{};
+suite.add("arithmetic", arithmetic);
+suite.add("nested", nested);
+if not suite.run(2) { err.raise("Success case failed."); }
+mixed = Suite{};
+mixed.add("failed", two_failures);
+mixed.add("skipped", skipped);
+mixed.add("last", arithmetic);
+counts = Counts{};
+if mixed.run(1, counts) { err.raise("Failed tests returned success."); }
+if counts.correct() { print("ok"); }

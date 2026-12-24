@@ -1,0 +1,83 @@
+import catalog;
+import swiss.swiss_map;
+import classes.layout.slot_order;
+
+// An edge is a parent path followed by one source-level field or region name.
+// Equal edges have the same number for the lifetime of this layout reader.
+// Frame slots omit @ on physical fields; diagnostics keep the source spelling.
+class FrameNames {
+    @segments : Catalog[String]
+    @suffixes : Array[String]
+    @children : Map[u64, i32]
+    @parents : Array[i32]
+    @parts : Array[i32]
+    @names : Array[String]
+    @order : SlotOrder?
+    @references : Map[String, Array[i32]]
+
+    def init() {
+        @segments = Catalog{};
+        @suffixes = [];
+        @children = SwissMap{};
+        @parents = [0];
+        @parts = [0];
+        @names = [""];
+        @references = SwissMap{};
+    }
+    def segment(name : String) -> i32 {
+        part = @segments.intern(name);
+        if part == @suffixes.size() { @suffixes.append(".${name.remove_prefix("@")}"); }
+        return part;
+    }
+    def child(parent : i32, part : i32) -> i32 {
+        key = (parent as u64 << 32) bit_or (part as u64);
+        known = @children.get(key);
+        if known is i32 { return known; }
+        id = @names.size();
+        @children.[key] = id;
+        @parents.append(parent);
+        @parts.append(part);
+        suffix = @suffixes.[part];
+        @names.append("${@names.[parent]}${suffix}");
+        return id;
+    }
+
+    def child(parent : i32, part : String) -> i32 { return self.child(parent, self.segment(part)); }
+    def name(id : i32) -> String { return @names.[id]; }
+
+    def ordered(paths : Set[i32]) -> Array[String] {
+        order = @order;
+        if order is Nil {
+            order = SlotOrder{};
+            @order = order;
+        }
+        for id in order.size()..@parents.size() {
+            order.append(@parents.[id], @suffixes.[@parts.[id]]);
+        }
+        return order.select(paths, @names);
+    }
+
+    def parse(path : String) -> Array[i32] {
+        previous = @references.get(path);
+        if previous is Array[i32] { return previous; }
+        parts = [] of i32;
+        for word in path.split(".") {
+            if not word.is_empty() { parts.append(self.segment(word.to_string())); }
+        }
+        @references.[path] = parts;
+        return parts;
+    }
+    def follow(parent : i32, path : String) -> i32 {
+        for part in self.parse(path) { parent = self.child(parent, part); }
+        return parent;
+    }
+    def spelling(id : i32) -> String {
+        parts = [] of String;
+        while id != 0 {
+            parts.append(@segments.[@parts.[id]]);
+            id = @parents.[id];
+        }
+        if parts.is_empty() { return ""; }
+        return ".${".".join(parts.reverse())}";
+    }
+}

@@ -1,0 +1,42 @@
+import bucket_type;
+import file_system;
+import lr.codec;
+import program_args;
+import time;
+import io;
+
+alias Operation = Tuple[i32, i32, u8];
+
+def replay(calls : Buffer[Operation], count : i32, spacing : i32) -> i64 {
+    groups = Groups{};
+    hash = 0 as i64;
+    for i in 0..count {
+        (key, file, flag) = calls.[i];
+        id = key * spacing;
+        if file >= 0 {
+            groups.add(id, (file, flag));
+            continue;
+        }
+        hash = (hash * 31) + (key as i64);
+        for fact in groups.values(id) {
+            (owner, mask) = fact;
+            hash = (hash * 31) + (owner as i64) + (mask as i64);
+        }
+    }
+    return hash;
+}
+
+args = ProgramArgs{} into Array;
+data = Decoder{FileSystem.read(args.[0])};
+count = data.count();
+calls = Buffer[Operation]{count};
+for i in 0..count {
+    (key, file, flag) = (data.count(), data.count() - 1, data.count() as u8);
+    calls.[i] = (key, file, flag);
+}
+if not data.done() { err.raise("Extra bucket operations."); }
+spacing = args.[1] into i32;
+start = Clock.nanoseconds();
+answer = replay(calls, count, spacing);
+end = Clock.nanoseconds();
+IO.print("${end-start} ${answer}");

@@ -1,0 +1,35 @@
+import queue_scheduler;
+
+extern def through_c(fn : (i32) -> i32, depth : i32, value : i32) -> i32
+
+def callback(value : i32) -> i32 {
+    sched.yield();
+    print(value);
+    sched.yield();
+    return value + 1;
+}
+
+def work(depth : i32, value : i32) {
+    result = through_c(callback, depth, value);
+    if result != value + depth + 1 { err.raise("Lost a C frame."); }
+    print(result);
+}
+
+def dispatch(value : i32) -> i32 {
+    queue = sched;
+    if queue is QueueScheduler { return value + queue.run(1); }
+    return -1;
+}
+
+queue = QueueScheduler{};
+begin {
+    queue.add(Coro{work, 1, 10});
+    queue.add(Coro{work, 63, 20});
+    queue.add(Coro{work, 4, 30});
+    if queue.run(3) != 3 { err.raise("Lost a start."); }
+    // The resumer also has C locals that must survive restoring each suspended slice.
+    for i in 0..3 {
+        if through_c(dispatch, 52, i) != 53 + i { err.raise("Lost the caller's C frame."); }
+    }
+} with sched queue;
+if queue.run() != 3 { err.raise("Lost a continuation."); }

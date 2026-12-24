@@ -8,7 +8,7 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
     abstract def insert(key : K, value : V) {} ~> { $values holds value, $keys holds key }
     abstract def remove(key : K) -> V? {}
 
-    def put(key : K, value : V) -> Bool {
+    def put(key : K, value : V) -> bool {
         self.insert(key, value);
         return true;
     }
@@ -25,11 +25,11 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
     def clear() {
         for key in self.keys() { self.remove(key); }
     }
-    def contains_key(key : K) -> Bool {
+    def contains_key(key : K) -> bool {
         value = self.get(key);
         return value is V;
     }
-    def contains(pair : Pair[K, V], eq : (Pair[K, V], Pair[K, V]) -> Bool) -> Bool {
+    def contains(pair : Pair[K, V], eq : (Pair[K, V], Pair[K, V]) -> bool) -> bool {
         key = pair.first();
         value = self.get(key);
         if value is not V { return false; }
@@ -58,7 +58,7 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
         if value is V { return value; }
         return fallback;
     }
-    def update(key : K, f : (V) -> V) -> Bool {
+    def update(key : K, f : (V) -> V) -> bool {
         value = self.get(key);
         if value is not V { return false; }
         self.insert(key, f.call(value));
@@ -78,7 +78,7 @@ class Map[K, V] extends KeyedStore[K, V, Pair[K, V]] {
     def [](key : K) -> V {
         val = self.get(key);
         if val is V { return val; }
-        yield(KeyNotFound{});
+        err.raise(KeyNotFound{});
     }
     def []=(key : K, value : V) {
         self.insert(key, value);
@@ -141,5 +141,5 @@ class MapValueIterator[K, V] extends Iterator[V] {
 
 class HashMap[K, V] extends Map[K, V] {
     // You can construct a HashMap with a hash function and an equality function
-    abstract def init(hasher: (K) -> i32, eq : (K, K) -> Bool) {}
+    abstract def init(hasher: (K) -> i32, eq : (K, K) -> bool) {}
 }

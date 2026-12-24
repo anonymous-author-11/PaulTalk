@@ -1,0 +1,25 @@
+class Source[T] {
+    $result : Region
+
+    abstract def get() -> T uses () ~> { ret == $result }
+
+}
+class Item {
+    @values : Buffer[Source[Item]]
+
+    def init(@values : Buffer[Source[Item]]) uses () {}
+
+}
+class Held extends Source[Item] {
+    @value : Item
+    regions { $result == @value }
+
+    def init(@value : Item) uses () {}
+    def get() -> Item uses () { return @value; }
+
+}
+def link(values : Buffer[Source[Item]]) -> Source[Item] uses () {
+    result = Held{Item{values}};
+    values.[0] = result;
+    return result;
+} ~> { ret holds values }

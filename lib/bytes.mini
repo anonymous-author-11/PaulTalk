@@ -1,0 +1,32 @@
+import indexed;
+
+no_export memcmp;
+
+extern def memcmp(left : Buffer[u8], right : Buffer[u8], size : i64) -> i32 ~> no_alias
+
+// As with Buffer.copy_from, both buffers must cover the requested byte count.
+def equal_bytes(left : Buffer[u8], right : Buffer[u8], count : i32) -> bool {
+    if count < 0 { err.raise("Negative byte count."); }
+    if count == 0 { return true; }
+    return memcmp(left, right, count as i64) == 0;
+} ~> no_alias
+
+// Lexicographic order, including embedded zeros and unequal lengths.
+def compare_bytes(a : Buffer[u8], left : i32, b : Buffer[u8], right : i32) -> i32 {
+    if left < 0 or right < 0 { err.raise("Negative byte count."); }
+    count = Math.min(left, right);
+    if count == 0 { return left - right; }
+    order = memcmp(a, b, count as i64);
+    if order == 0 { return left - right; }
+    return order;
+} ~> no_alias
+
+def read_u64_le(bytes : Indexed[u8], offset : i32) -> u64 {
+    if offset < 0 or offset > bytes.size() - 8 { err.raise("Expected eight bytes."); }
+    word = 0 as u64;
+    for i in 0..8 {
+        byte = bytes.get_unchecked(offset + i) as u64;
+        word = word bit_or (byte << ((8 * i) as u64));
+    }
+    return word;
+}

@@ -1,12 +1,11 @@
-import collection;
-import exception;
-import string;
+import collection, exception, string;
 
 no_export exception;
 no_export string;
 
 class KeyNotFound extends Exception {}
 
+// Nil denotes a missing key. Stored values must be non-nil.
 class Keyed[K, V, T] extends Collection[T] {
     $keys : Region
     $values : Region
@@ -15,23 +14,22 @@ class Keyed[K, V, T] extends Collection[T] {
     // Subtypes may use a more precise relation
     regions { $elems == $keys == $values }
 
-    // Should be O(1) access
     abstract def get(key : K) -> V? ~> { ret holds $values }
     abstract def keys() -> Collection[K]
     abstract def values() -> Collection[V]
 
-    def has_key(key : K) -> Bool {
-        return self.get(key) is V;
+    def has_key(key : K) -> bool {
+        return self.get(key) is not Nil;
     } ~> no_alias
 
     // Should be O(1) access
-    def [](key : K) -> V yields KeyNotFound {
-        val = self.get(key);
-        if val is V { return val; }
-        self.fail_index(key);
+    def [](key : K) -> V {
+        value = self.get(key);
+        if value is not Nil { return value; }
+        err.raise(self.index_error(key));
     } ~> { ret holds $values }
 
-    def fail_index(key : K) { yield(KeyNotFound{}); } ~> no_alias
+    def index_error(key : K) -> Exception { return KeyNotFound{}; } ~> no_alias
 
     // if .map could take a closure this would be easy to implement
     
@@ -46,16 +44,16 @@ class Keyed[K, V, T] extends Collection[T] {
 class KeyedStore[K, V, T] extends Keyed[K, V, T] {
 
     // Should be O(1) access
-    abstract def put(key : K, value : V) -> Bool {
+    abstract def put(key : K, value : V) -> bool {
     } ~> { $values holds value, $keys holds key }
 
     // Should be O(1) access
     def []=(key : K, value : V) {
         success = self.put(key, value);
-        if not success { self.fail_index(key); }
+        if not success { err.raise(self.index_error(key)); }
     } ~> { $values holds value, $keys holds key }
 
-    def []=(key : Collection[K], value : Collection[V]) yields KeyNotFound {
+    def []=(key : Collection[K], value : Collection[V]) {
         for (k, v) in key.zip(value) { self.[k] = v; }
     } ~> { $values holds value$elems, $keys holds key$elems }
 }

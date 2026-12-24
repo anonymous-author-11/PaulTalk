@@ -1,4 +1,4 @@
-import exhibits.matmul;
+import exhibits.matrix;
 
 size = 512;
 matrix1 = Matrix.new(size, size);

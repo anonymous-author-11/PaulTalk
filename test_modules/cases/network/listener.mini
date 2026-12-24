@@ -1,0 +1,55 @@
+import std, net, process, resources;
+
+def serve(listener : TcpListener) {
+    taking resources = Resources{} {
+        streams = [] of Stream;
+        for i in 0..2 {
+            stream = listener.accept() into Stream;
+            resources.add(stream);
+            streams.append(stream);
+        }
+        listener.close();
+        for stream in streams {
+            value = stream.next();
+            if value is not u8 { err.raise("Missing client byte."); }
+            stream.write((value + 1) as u8);
+        }
+    }
+}
+
+args = ProgramArgs{};
+host = args.[2];
+taking listener = TcpListener{host, 0} {
+    port = listener.local_port();
+    IO.print(port > 0 and listener.try_accept() is Nil);
+    taking events = Selector{1} {
+        events.set(0, listener, false);
+        IO.print(events.wait(0) == 0);
+    }
+    begin TcpListener{host, port} with err (e : Exception) => { IO.print(e is IOError); };
+    taking loop = EventLoop{} {
+        begin serve(listener) with sched loop;
+        IO.print(not loop.is_empty());
+        command = Command{args.[0]}.arg(args.[1]).arg("${port}").arg(host);
+        taking peer = command.spawn() {
+            loop.run();
+            IO.print(loop.is_empty() and loop.polls() > 0);
+            IO.print(peer.wait().success());
+        }
+    }
+    begin listener.try_accept() with err (e : Exception) => { IO.print(e is IOError); };
+}
+
+taking listener = TcpListener{host, 0}, loop = EventLoop{} {
+    begin {
+        listener.accept();
+        IO.print(false);
+    } with sched loop;
+    IO.print(not loop.is_empty());
+    loop.close();
+    IO.print(loop.is_empty());
+}
+
+begin TcpListener{"127.0.0.1", -1} with err (e : Exception) => { IO.print(e is IOError); };
+begin TcpListener{"invalid", 0} with err (e : Exception) => { IO.print(e is IOError); };
+begin TcpListener{"127.0.0.1", 0, 0} with err (e : Exception) => { IO.print(e is IOError); };

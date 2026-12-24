@@ -1,0 +1,148 @@
+import socket, native, io.notifier, io.error, io.event_native, array;
+import io.event_state;
+
+class SocketWatcher extends Notifier {
+    @port : i64
+
+    abstract def wait(timeout : i32) -> i32
+    abstract def signalled() -> bool
+    abstract def watch(port : i64)
+
+    def ready() -> bool {
+        if self.wait(0) > 0 { return true; }
+        if @port != 0 and self.signalled() { return self.attach(@port); }
+        return false;
+    }
+
+    def attach(port : i64) -> bool {
+        if @port != 0 and @port != port {
+            err.raise("Socket watcher is already registered with another event loop." into IOError);
+        }
+        self.detach();
+        if self.wait(0) > 0 { return true; }
+        @port = port;
+        self.watch(port);
+        // Recheck after event reset/registration so readiness during setup cannot be lost.
+        return self.wait(0) > 0;
+    }
+
+    def wait() { self.wait(-1); }
+
+}
+
+class SocketInterest extends SocketWatcher {
+    @writing : bool
+    @pending : i64
+
+    abstract def handle() -> i64
+    abstract def event() -> i64
+
+    def signalled() -> bool {
+        return @pending != 0 and event_request_ready(@pending);
+    }
+
+    def subscribe(loop : i64, index : i32) -> bool {
+        if @pending == 0 { return false; }
+        event_subscribe(@pending, loop, index);
+        return true;
+    }
+
+    def watch(port : i64) {
+        event = self.event();
+        socket_event_reset(self.handle(), event);
+        @pending = event_watch_start(port, event, @writing);
+    }
+
+    def detach() {
+        pending = @pending;
+        @pending = 0;
+        @port = 0;
+        if pending != 0 { event_watch_close(pending); }
+    }
+
+    def wait(timeout : i32) -> i32 {
+        data = poll_buffer(1);
+        if not self.register(data, 0) { return 1; }
+        return poll_wait(data, 1, timeout);
+    }
+    def register(data : Buffer[i64], index : i32) -> bool {
+        handle = self.handle();
+        if handle == -1 {
+            poll_set(data, index, -1, false);
+            return false;
+        }
+        poll_set(data, index, handle, @writing);
+        return true;
+    } ~> no_alias
+}
+
+class SingleWatcher extends SocketInterest {
+    @socket : Socket
+
+    def init(@socket : Socket, @writing : bool) {
+        @pending = 0;
+        @port = 0;
+    }
+    def handle() -> i64 {
+        if not @socket.is_open() { return -1; }
+        return @socket.native_handle();
+    }
+
+    def event() -> i64 { return @socket.native_event(); }
+
+}
+
+// The scheduler can reuse a watch after the socket has left scope. Only
+// retain the control record during the wait, including through cancellation.
+class PooledWatch extends SocketInterest {
+    @control : i64
+
+    def init() { (@control, @port, @pending, @writing) = (0, 0, 0, false); }
+
+    def set(socket : Socket, writing : bool) {
+        if @control != 0 { err.raise("Socket wait already in use." into IOError); }
+        @control = socket.observe();
+        @writing = writing;
+    } ~> no_alias
+    def handle() -> i64 {
+        if @control == 0 or native_words(@control).[3] == 0 { return -1; }
+        return native_words(@control).[0];
+    }
+
+    def event() -> i64 { return socket_event(@control); }
+
+    def close() {
+        if @control == 0 { return; }
+        self.detach();
+        event_control_drop(@control);
+        @control = 0;
+    }
+}
+
+class SocketPoller extends Scheduler {
+    $watches : Region[PooledWatch]
+    @idle : Array[PooledWatch]
+    regions { $watches == @idle$elems }
+
+    def await_socket(socket : Socket, writing : bool) {
+        watcher = self.checkout();
+        watcher.set(socket, writing);
+        taking active = watcher { sched.wait(active); }
+        @idle.append(watcher);
+    } ~> { sched holds self }
+
+    def checkout() -> PooledWatch {
+        watcher = @idle.pop();
+        if watcher is Nil { return PooledWatch{}; }
+        return watcher;
+    } ~> { ret == $watches }
+}
+
+def await_socket(socket : Socket, writing : bool) {
+    active = sched;
+    if active is SocketPoller {
+        active.await_socket(socket, writing);
+        return;
+    }
+    taking watcher = SingleWatcher{socket, writing} { watcher.await(); }
+}

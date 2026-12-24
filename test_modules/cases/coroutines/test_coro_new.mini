@@ -1,0 +1,34 @@
+extern def putchar(value : i32) -> i32 ~> no_alias
+class Step {
+    @mark : i32
+
+    def init(@mark : i32) uses () {}
+    def set_mark(value : i32) uses () { @mark = value; }
+
+    def pause(continuation : Coro) uses () {
+        putchar(@mark);
+        continuation.call();
+        putchar(@mark + 32);
+    } ~> no_alias
+}
+def work() uses (step : Step) {
+    putchar(87);
+    step.pause();
+    putchar(88);
+} ~> no_alias
+def make() -> Coro uses (step : Step) {
+    return Coro{work};
+} ~> { ret holds step }
+job = nil;
+original = Step{65};
+begin {
+    job = make();
+} with step original;
+original.set_mark(67);
+putchar(48);
+begin {
+    if job is Coro { job.call(); }
+} with step Step{66};
+putchar(49);
+direct = Coro.new(() uses () => { putchar(50); return; });
+direct.call();

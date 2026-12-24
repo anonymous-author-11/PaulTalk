@@ -1,0 +1,150 @@
+import codeview, spellings;
+
+// Only the classic COFF form from our x64 target machine reaches this path.
+// A relocation names a symbol by record number, including auxiliary records.
+class Fragment {
+    @data : BinaryWriter
+    @sections : i32
+    @symbols : i32
+    @count : i32
+    @strings : i32
+    @indices : Buffer[i32]
+    getters @data, @sections, @symbols, @count, @strings
+
+    def init(@data : BinaryWriter) {
+        if @data.field16(0) != 0x8664 or @data.field32(16) != 0 { err.raise(UnknownLayout{}); }
+        @sections = @data.field16(2);
+        @symbols = @data.field32(8);
+        @count = @data.field32(12);
+        if @count < 0 or @count > @data.size() / 18 { err.raise(UnknownLayout{}); }
+        @data.range(20, @sections * 40);
+        @data.range(@symbols, 18 * @count);
+        @strings = @symbols + 18 * @count;
+        length = @data.field32(@strings);
+        if length < 4 { err.raise(UnknownLayout{}); }
+        @data.range(@strings, length);
+        @indices = Buffer{@sections + 1};
+    }
+
+    def assign(id : i32, index : i32) { @indices.[id] = index; }
+
+    def remap(pos : i32) {
+        index = @data.field16(pos);
+        if index == 0 or index >= 0xfffe { return; }
+        if index > @sections { err.raise(UnknownLayout{}); }
+        @data.field16(pos, @indices.[index]);
+    }
+    def translate(symbols : i32, strings : i32, constants : Spellings) {
+        pos = @symbols;
+        while pos < @strings {
+            kind = @data.byte(pos + 16);
+            extra = @data.byte(pos + 17);
+            if pos + (extra + 1) * 18 > @strings { err.raise(UnknownLayout{}); }
+            if not known_symbol(kind, extra) { err.raise(UnknownLayout{}); }
+            if kind == 2 { self.constant(pos, constants); }
+            if @data.field32(pos) == 0 { @data.adjust(pos + 4, strings); }
+            self.remap(pos + 12);
+            if kind == 3 and extra != 0 { self.remap(pos + 30); } // Section definitions.
+            if kind == 105 { @data.adjust(pos + 18, symbols); } // Weak external fallback.
+            pos = pos + (extra + 1) * 18;
+        }
+        if pos != @strings { err.raise(UnknownLayout{}); }
+    } ~> no_alias
+    // LLVM can emit the same anonymous literal in more than one fragment.
+    // A public constant name may only be defined once in a COFF object.
+    def constant(pos : i32, names : Spellings) {
+        id = @data.field16(pos + 12);
+        if id == 0 or id > @sections { return; }
+        header = 20 + 40 * (id - 1);
+        flags = @data.field32(header + 36) as u32;
+        if (flags bit_and 0x1000) == 0 { return; }
+        start = pos;
+        length = 8;
+        if @data.field32(pos) == 0 {
+            index = @data.field32(pos + 4);
+            if index < 4 or index >= @data.field32(@strings) { err.raise(UnknownLayout{}); }
+            start = @strings + index;
+            length = @data.string_length(start);
+        }
+        if names.insert(bytes_at(@data.buffer(), start), length) { return; }
+        // Require read-only initialized data with no relocations, at any alignment.
+        if (flags bit_and 0xff0fffff) != 0x40001040 { err.raise(UnknownLayout{}); }
+        if @data.field16(header + 32) != 0 { err.raise(UnknownLayout{}); }
+        @data.buffer().[pos + 16] = 3;
+    } ~> no_alias
+}
+
+// File symbols carry a variable number of name records. Static symbols can
+// have one section record. Every weak external must name its fallback.
+def known_symbol(kind : i32, extra : i32) -> bool {
+    if kind == 103 { return true; }
+    if kind == 3 { return extra <= 1; }
+    if kind == 105 { return extra == 1; }
+    return extra == 0;
+}
+
+class Section {
+    @data : BinaryWriter
+    @header : i32
+    @start : i32
+    @size : i32
+    @refs : i32
+    @count : i32
+
+    def init(@data : BinaryWriter, id : i32) {
+        @header = 20 + 40 * (id - 1);
+        @start = @data.field32(@header + 20);
+        @size = @data.field32(@header + 16);
+        @refs = @data.field32(@header + 24);
+        @count = @data.field16(@header + 32);
+        if @data.byte(@header) == 47 { err.raise(UnknownLayout{}); } // Long section name.
+        if @data.field32(@header + 28) != 0 { err.raise(UnknownLayout{}); } // Legacy line records.
+        if @count == 65535 { @count = self.overflow(); }
+        if @count < 0 or @count > @data.size() / 10 { err.raise(UnknownLayout{}); }
+        @data.range(@refs, 10 * @count);
+        if @start != 0 { @data.range(@start, @size); }
+    }
+    // For extended counts the first relocation holds the record count,
+    // including the count record itself.
+    def overflow() -> i32 {
+        flags = @data.field32(@header + 36);
+        if (flags bit_and 0x01000000) == 0 { err.raise(UnknownLayout{}); }
+        return @data.field32(@refs);
+    }
+
+    def named(name : String) -> bool {
+        if name.byte_length() != 8 { return false; }
+        return equal_bytes(bytes_at(@data.buffer(), @header), name.c_string(), 8);
+    } ~> no_alias
+    def relocate(base : i32) {
+        pos = @refs;
+        if @count >= 65535 { pos = pos + 10; }
+        end = @refs + 10 * @count;
+        while pos < end {
+            @data.adjust(pos + 4, base);
+            pos = pos + 10;
+        }
+    }
+    def types(out : BinaryWriter, info : CodeView) {
+        if @count != 0 { err.raise(UnknownLayout{}); }
+        out.buffer().copy_from(@data.buffer(), @header, 60, 40);
+        info.type_records(@data, @start, @size);
+    } ~> no_alias
+    def symbols(out : BinaryWriter, info : CodeView) {
+        if @count >= 65535 { err.raise(UnknownLayout{}); }
+        out.buffer().copy_from(@data.buffer(), @header, 20, 40);
+        shift = info.symbols().size() - 4;
+        limit = info.subsections(@data, @start, @size);
+        for i in 0..@count {
+            pos = @refs + 10 * i;
+            if @data.field32(pos) >= limit { err.raise(UnknownLayout{}); }
+            @data.adjust(pos, shift);
+        }
+        info.relocations().append(@data, @refs, 10 * @count);
+    } ~> no_alias
+    def copy_to(out : BinaryWriter, header : i32) {
+        out.buffer().copy_from(@data.buffer(), @header, header, 40);
+        if @start != 0 { out.field32(header + 20, out.append(@data, @start, @size)); }
+        if @count > 0 { out.field32(header + 24, out.append(@data, @refs, @count * 10)); }
+    } ~> no_alias
+}

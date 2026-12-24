@@ -1,0 +1,4 @@
+import inner;
+export wrapper_value;
+
+def wrapper_value() -> i32 { return 1; }

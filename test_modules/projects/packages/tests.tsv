@@ -1,0 +1,5 @@
+frontend	test_namespace_folders	reject	index_ambiguous/main.mini	"Ambiguous imported function 'pkg.dup'"	"ambiguous in Folder namespace pkg."
+frontend	test_namespace_folders	reject	folder_hide/main.mini	"no public function 'hidden'"	"has no exported entity named hidden"
+frontend	test_namespace_folders	reject	folder_ambiguous/main.mini	"Ambiguous imported function 'pkg.dup'"	"ambiguous in Folder namespace pkg."
+frontend	test_namespace_imports	reject	file_folder/main.mini	"File and folder both named"	"both a file and folder exist"
+regression	test_os_variant	both	os_variant/main.mini	"2\n41\n4\n6\n17\n2147483647\n8\n9\n2147483647\n10\n13\n15"

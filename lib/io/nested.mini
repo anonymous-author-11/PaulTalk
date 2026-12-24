@@ -1,0 +1,91 @@
+import loop, event_native.event_port_poll;
+
+no_export event_port_poll;
+
+// Drain outside this loop's installation, so waits use its caller's scheduler.
+class NestedLoop extends EventLoop {
+
+    def wait(condition : Notifier, next : Coro) {
+        if condition.ready() {
+            self.add(next);
+            return;
+        }
+        @pending.append(condition);
+        @waiting.append(next);
+    }
+
+    def poll(limit : Timer?) {
+        if @pending.is_empty() or self.collect() > 0 { return; }
+        taking signal = LoopSignal{@pending, @port, limit, self.runnable()} {
+            signal.wait();
+        }
+        self.collect();
+    }
+
+    def join(limit : Timer?) {
+        self.ensure_open();
+        while not self.is_empty() {
+            expired = limit is Timer and limit.ready();
+            if expired { err.raise("Event loop deadline expired." into Timeout); }
+            self.run(@ready.size() + @yielded.size());
+            self.pause(limit);
+        }
+        expired = limit is Timer and limit.ready();
+        if expired { err.raise("Event loop deadline expired." into Timeout); }
+    } ~> { cont holds (self, limit) }
+
+    def pause(limit : Timer?) {
+        if @pending.is_empty() {
+            if self.runnable() { sched.yield(); }
+            return;
+        }
+        taking signal = LoopSignal{@pending, @port, limit, self.runnable()} {
+            sched.wait(signal);
+        }
+        self.collect();
+    } ~> { cont holds (self, limit) }
+}
+
+// Register all sources on the caller's port; a ready local job requests a nonblocking turn.
+class LoopSignal extends Notifier {
+    @sources : Array[Notifier]
+    @port : Port
+    @limit : Timer?
+    @immediate : bool
+
+    def init(@sources : Array[Notifier], @port : Port, @limit : Timer?, @immediate : bool) {}
+
+    def ready() -> bool {
+        if @immediate { return true; }
+        limit = @limit;
+        if limit is Timer and limit.ready() { return true; }
+        for source in @sources { if source.ready() { return true; } }
+        return false;
+    }
+
+    def attach(port : i64) -> bool {
+        for source in @sources { source.attach(port); }
+        if @immediate { event_port_poll(port, 0); }
+        return self.ready();
+    }
+
+    def poll_timeout() -> i32 {
+        if @immediate { return 0; }
+        timeout = -1;
+        limit = @limit;
+        if limit is Timer { timeout = limit.poll_timeout(); }
+        for source in @sources {
+            delay = source.poll_timeout();
+            if delay >= 0 and (timeout < 0 or delay < timeout) { timeout = delay; }
+        }
+        return timeout;
+    }
+
+    def wait() {
+        if @port.watch(self) { return; }
+        while not self.ready() { @port.poll(self.poll_timeout()); }
+    }
+
+    def detach() { for source in @sources { source.detach(); } }
+
+}

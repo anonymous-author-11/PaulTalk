@@ -1,0 +1,41 @@
+import collection;
+
+// The order of a sequence is part of its value.
+class Sequence[T] extends
+    Collection[T],
+    (Equatable[Sequence[T]] where T <: Equatable[T]),
+    (Hashable where T <: Hashable)
+{
+
+    def ==(other : Sequence[T]) -> bool where T <: Equatable[T] {
+        return self.corresponds(other, (left : T, right : T) => { left == right; });
+    }
+
+    def hash() -> i32 where T <: Hashable {
+        hash = 0;
+        for item in self { hash = hash * 31 + item.hash(); }
+        return hash.hash();
+    }
+
+    def starts_with(prefix : Sequence[T]) -> bool where T <: Equatable[T] {
+        return self.matches(0, prefix);
+    } ~> no_alias
+
+    def ends_with(suffix : Sequence[T]) -> bool where T <: Equatable[T] {
+        return self.matches(self.size() - suffix.size(), suffix);
+    } ~> no_alias
+
+    def matches(start : i32, part : Sequence[T]) -> bool where T <: Equatable[T] {
+        if start < 0 or start > self.size() - part.size() { return false; }
+        source = self.iterator();
+        while start > 0 {
+            source.next();
+            start = start - 1;
+        }
+        for item in part {
+            value = source.next();
+            if value is Nil or value != item { return false; }
+        }
+        return true;
+    } ~> no_alias
+}

@@ -1,0 +1,56 @@
+import reexports;
+
+class ExportWalk {
+    @graph : Reexports
+    @first : Buffer[i32]
+    @links : Buffer[i32]
+    @ready : Buffer[Bool]
+    @flags : Buffer[u8]
+    @seen : Buffer[i32]
+    @hits : Array[i32]
+    @stamp : i32
+    @size : i32
+    getter @hits
+
+    def init(@graph : Reexports, @size : i32) {
+        (@first, @links, @ready) = (@graph.first(), @graph.links(), @graph.ready());
+        @flags = @graph.bindings().flags();
+        @seen = Buffer.new(@size);
+        @hits = Array{@size};
+        @stamp = 0;
+    } ~> { @first == @graph.first, @links == @graph.links,
+           @ready == @graph.ready, @flags == @graph.bindings.flags }
+    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+        if @stamp == i32.max() {
+            @seen = Buffer.new(@size);
+            @stamp = 0;
+        }
+        @stamp = @stamp + 1;
+        @hits.clear();
+        if exported { self.visit(file, name, key); }
+        else { self.imports(file, name, key, true); }
+        return @hits.size();
+    }
+    def imports(file : i32, name : String, key : i32, direct : Bool) {
+        (pos, end) = (@first.[file] + 2, @first.[file + 1]);
+        while pos < end {
+            (target, filter) = (@links.[pos], @links.[pos + 1]);
+            pos = pos + 2;
+            if filter >= 0 and filter != key { continue; }
+            if target < 0 and not direct { continue; }
+            if target < 0 { target = -1 - target; }
+            self.visit(target, name, key);
+        }
+    }
+    def visit(file : i32, name : String, key : i32) {
+        if @seen.[file] == @stamp { return; }
+        @seen.[file] = @stamp;
+        if not @ready.[file] { @graph.prepare(file); }
+        mask = @flags.[file];
+        if (mask bit_and 4) != 0 { return; }
+        local = (mask bit_and 1) != 0;
+        if (mask bit_and 8) != 0 { @graph.check(file, name, local); }
+        if local { @hits.append(file); }
+        else { self.imports(file, name, key, false); }
+    }
+}

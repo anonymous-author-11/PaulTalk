@@ -1,0 +1,78 @@
+import journal, io;
+
+// The runner compares text but saves the original bytes, including invalid UTF-8.
+class StreamLog extends Sink[u8] {
+    @bytes : Array[u8]
+    regions { $dest == @bytes$elems }
+    getter @bytes
+
+    def init() { @bytes = []; }
+    def drain(source : Iterator[u8]) { @bytes.writer().drain(source); }
+    def is_empty() -> bool { return @bytes.is_empty(); }
+    def text() -> String { return String.from_bytes(@bytes); }
+    def lossy() -> String { return String.from_bytes_lossy(@bytes); }
+
+    def save(path : Path) {
+        taking file = File{path, "wb"} { file.writer().write_from(@bytes); }
+    }
+}
+
+class Capture {
+    @output : StreamLog
+    @errors : StreamLog
+    @input : Iterator[u8]
+    @limit : Timer?
+    @journal : Journal?
+    @serial : i32
+    @build : bool
+    @code : i32
+    @elapsed : i64
+    regions { all_alias(@journal) }
+    getters @output, @errors, @code, @elapsed
+
+    def init(timeout : i64) {
+        if timeout > 0 { @limit = Timer{timeout}; }
+        @output = StreamLog{};
+        @errors = StreamLog{};
+        @input = Array[u8]{}.iterator();
+        (@serial, @build) = (0, false);
+        (@code, @elapsed) = (-1, 0);
+    }
+
+    def log(journal : Journal, serial : i32, build : bool) {
+        (@journal, @serial, @build) = (journal, serial, build);
+    } ~> { @journal == journal }
+
+    def feed(text : String) { @input = text.bytes().iterator(); } ~> all_alias
+    def text() -> String { return @output.text(); }
+    def diagnostics() -> String { return @errors.lossy(); }
+
+    def record(code : i32, elapsed : i64, diagnostics : String) {
+        (@code, @elapsed) = (code, elapsed);
+        @errors.drain(diagnostics.bytes().iterator());
+    }
+    def run(command : Command) {
+        failure = ErrorCapture{};
+        self.before(command);
+        start = Clock.nanoseconds();
+        begin {
+            result = command.run(@input, @output, @errors, @limit);
+            @code = result.code();
+        } with err failure;
+        @elapsed = Clock.nanoseconds() - start;
+        self.after();
+        error = failure.error();
+        if error is Exception { err.raise(error); }
+    } ~> { cont holds (self, err) }
+    def before(command : Command) {
+        journal = @journal;
+        if journal is Journal { journal.launch(command, @serial, @build); }
+    } ~> no_alias
+    def after() {
+        journal = @journal;
+        if journal is Journal { journal.finish(@serial, @build, @code, @elapsed); }
+    } ~> no_alias
+    def success(label : String) {
+        if @code != 0 { err.raise("${label} exited with status ${@code}.\n${self.diagnostics()}"); }
+    } ~> { all_alias(self) }
+}

@@ -1,0 +1,86 @@
+import options, file_system, digest.sha256;
+
+extern def ptalkHardwareThreads() -> i32
+
+class BuildRequest {
+    @entry : Path
+    @output : Path
+    @directory : Path
+    @options : Arguments
+    @error_limit : i32
+    getters @entry, @output, @directory, @error_limit, @options
+
+    def init(@entry : Path, @output : Path, @directory : Path, @options : Arguments) {
+        if @entry == @output { err.raise("Output would overwrite the input: ${@entry}"); }
+        limit = @options.["max-errors"].parse_int[i32]();
+        if limit is not i32 or limit < 1 { err.raise("--max-errors needs a positive integer."); }
+        @error_limit = limit;
+    }
+
+    def debug() -> bool { return @options.has("debug"); }
+    def native_release() -> bool { return not self.debug() and not @options.has("target"); }
+    def triple() -> String { return @options.get_or("target", ""); }
+    def allocator() -> String { return @options.["backend"]; }
+    def uses_heap() -> bool { return @options.["backend"] != "region"; }
+    def intermediates() -> String? { return @options.get("save-temps"); }
+    def keep_intermediates() -> bool { return @options.has("save-temps"); }
+    def emit_bitcode() -> bool { return @options.has("emit-bitcode"); }
+    def bitcode() -> Path { return FileSystem.current_dir() / @options.["emit-bitcode"]; }
+    ~> { all_alias(ret, @options) }
+    def profiling() -> bool { return @options.has("profile-regions"); }
+
+    // A trailing separator makes a directory match only its descendants.
+    def profile() -> String? {
+        name = @options.get("profile-regions");
+        if name is Nil { return nil; }
+        if self.uses_heap() { err.raise("--profile-regions requires the region backend."); }
+        path = FileSystem.current_dir() / name;
+        entry = FileSystem.get_entry(path);
+        if entry is DirEntry { return "${path}/"; }
+        if entry is FileEntry { return path.to_string(); }
+        err.raise("No such profiling scope: ${path}");
+    }
+
+    def object() -> bool {
+        name = @output.basename();
+        return name.ends_with(".o") or name.ends_with(".obj");
+    } ~> { all_alias(@output) }
+    def check_source() {
+        if self.emit_bitcode() { self.check_bitcode(); }
+        selected = FileSystem.get_entry(@entry);
+        if selected is Nil { err.raise("No such source file: ${@entry}"); }
+        if selected is DirEntry { err.raise("Expected a file, got a directory: ${@entry}"); }
+    }
+    def check_bitcode() {
+        file = self.bitcode();
+        if self.debug() { err.raise("--emit-bitcode requires a release build."); }
+        if self.keep_intermediates() { err.raise("Select --emit-bitcode or --save-temps."); }
+        if file == @entry or file == @output {
+            err.raise("Bitcode needs a separate output file: ${file}");
+        }
+    }
+    def jobs() -> i32 {
+        requested = @options.get("jobs");
+        if requested is Nil { return Math.max(1, Math.min(ptalkHardwareThreads(), 8)); }
+        count = requested.parse_int[i32]();
+        if count is not i32 or count < 1 { err.raise("--jobs needs a positive integer."); }
+        return count;
+    }
+    def libraries() -> Indexed[String] {
+        inputs = @options.positionals();
+        return inputs.slice_from(1);
+    }
+    def Self.new(args : Arguments) -> Self {
+        here = FileSystem.current_dir();
+        inputs = args.positionals();
+        if inputs.is_empty() { err.raise("Missing input file. Try 'paultalk compile --help'."); }
+        backend = args.["backend"];
+        if backend != "region" and backend != "bump" and backend != "gc" {
+            err.raise("Unknown backend '${backend}'. Choose region, bump or gc.");
+        }
+        entry = here / inputs.[0];
+        output = here / args.get_or("output", entry.stem().to_string());
+        return Self{entry, output, here / args.["build-dir"], args};
+    }
+}
+

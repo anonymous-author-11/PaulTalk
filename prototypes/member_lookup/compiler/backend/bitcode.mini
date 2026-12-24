@@ -1,0 +1,36 @@
+import lowering;
+import llvm;
+import byte_builder;
+
+// The MLIR parser borrows the terminated bytes for the duration of the call.
+class ModuleText extends ByteBuilder {
+    def terminated() -> Buffer[u8] {
+        self.reserve(1);
+        @buffer.[@size] = 0;
+        return @buffer;
+    } ~> { ret == @buffer }
+}
+
+class Backend {
+    @lower : Lowering
+
+    def init(@lower : Lowering) {}
+
+    def write(text : String, path : Path) {
+        self.save(@lower.context().parse(text), text.contains("ptalk.call"), path);
+    }
+    def write(text : ModuleText, calls : Bool, path : Path) {
+        child = ptalkParseBytes(@lower.context().handle(), text.terminated(), text.size() as i64);
+        if child == 0 { err.raise("Could not parse generated MLIR."); }
+        self.save(child, calls, path);
+    }
+    def save(child : i64, calls : Bool, path : Path) {
+        // LLVM assigns names to identified types within a context. Give each
+        // output its own context so the previous worker job cannot change its bitcode.
+        taking unit = MLIRModule{@lower.context(), "module @ir {}"}, llvm = LLVMContext{} {
+            @lower.apply(unit, child, calls);
+            llvm.write(unit, path);
+        }
+    }
+}
+

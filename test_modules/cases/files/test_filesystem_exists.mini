@@ -1,0 +1,13 @@
+import core;
+import io;
+import file_system;
+
+file_name = "files_test_exists.txt";
+if FileSystem.exists(file_name) { FileSystem.remove(file_name); }
+IO.print(FileSystem.exists(file_name));
+
+FileSystem.write(file_name, "ok");
+IO.print(FileSystem.exists(file_name));
+
+FileSystem.remove(file_name);
+IO.print(FileSystem.exists(file_name));

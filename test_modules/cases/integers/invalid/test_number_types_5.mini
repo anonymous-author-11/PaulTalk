@@ -1,0 +1,1 @@
+def narrow(x : f64) -> f32 { return x; }

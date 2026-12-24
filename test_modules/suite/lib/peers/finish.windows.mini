@@ -1,0 +1,8 @@
+import exception;
+
+no_export shutdown;
+extern def shutdown(socket : i64, how : i32) -> i32
+
+def finish_writing(socket : i64) {
+    if shutdown(socket, 1) != 0 { err.raise("TCP half-close failed."); }
+}

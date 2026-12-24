@@ -1,0 +1,4 @@
+import array;
+class Other { def init() {} }
+class Item { def init() {} }
+bad = [Item{}, Other{}] of Item;

@@ -1,0 +1,3 @@
+import listings;
+
+def salary(entry : Listing) -> i32 { return entry.salary(); }

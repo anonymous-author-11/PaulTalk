@@ -1,0 +1,51 @@
+import string, io.error;
+
+// Absolute HTTP endpoints. Preserve the escaped path and query on the wire.
+class URL {
+    @text : String
+    @secure : bool
+    @authority : String
+    @host : String
+    @port : i32
+    @target : String
+    getters @text, @secure, @authority, @host, @port, @target
+
+    def init(@text : String) {
+        for b in @text.bytes() {
+            if b > 32 and b < 127 and b != 92 and b != 35 { continue; }
+            err.raise("Expected an escaped URL without a fragment." into IOError);
+        }
+        @secure = @text.starts_with("https://");
+        if not @secure and not @text.starts_with("http://") {
+            err.raise("Expected http:// or https://." into IOError);
+        }
+        first = 7;
+        if @secure { first = 8; }
+        rest = @text.slice_bytes_from(first);
+        end = rest.index_of_any("/?");
+        if end is Nil { end = rest.byte_length(); }
+        @authority = rest.slice_bytes(0, end).to_string();
+        @target = rest.slice_bytes_from(end).to_string();
+        if not @target.starts_with("/") { @target = "/${@target}"; }
+        host : TextView = @authority.slice_bytes_from(0);
+        @port = 80;
+        if @secure { @port = 443; }
+        parts = @authority.rsplit_once(":");
+        if parts is Pair[TextView, TextView] and not @authority.ends_with("]") {
+            host = parts.first();
+            @port = parts.second() into i32;
+        }
+        bracketed = host.starts_with("[") and host.ends_with("]");
+        if host.contains(":") != bracketed {
+            err.raise("An IPv6 URL needs square brackets." into IOError);
+        }
+        if bracketed {
+            host = host.remove_prefix("[").remove_suffix("]");
+        }
+        @host = host.to_string();
+        if @host.contains("[") or @host.contains("]") { err.raise("Invalid host." into IOError); }
+        if @host.is_empty() or @host.contains("@") or @port < 1 or @port > 65535 {
+            err.raise("Expected a host and valid port without credentials." into IOError);
+        }
+    }
+}

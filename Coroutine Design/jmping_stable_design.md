@@ -313,8 +313,9 @@ Let C be the caller and Y the coroutine.
 **First call.** `coroutine_call` saves C's parent coroutine pointers and output-region
 frame in ordinary local values, then captures C's IP/SP/frame address in the caller
 context. It records the original caller SP as Y's `home`, marks Y started, installs
-Y in TLS, and invokes its entry trampoline. The trampoline calls the source
-function with its ordinary parameters. Creating the coroutine alone does not
+Y in TLS, and invokes its entry trampoline. The trampoline builds the output-frame
+table on its native stack and calls the source function with its ordinary
+parameters. Creating the coroutine alone does not
 choose its home stack location; its first call does.
 
 **Yield.** `coroutine_yield` saves Y's IP/SP/frame address in the callee context.
@@ -709,7 +710,7 @@ The public value contains independent pointers:
 ```
 
 Stable state holds the source function, trampoline, flags, exchange, result,
-arguments, and output-region frame. Active state holds contexts, snapshots,
+arguments, region cells, and saved output-frame pointer. Active state holds contexts, snapshots,
 the home SP, state size, retention token, and allocation region.
 
 Neither record permanently points to its partner. TLS temporarily holds both.
@@ -1000,7 +1001,7 @@ The abbreviated sequence is:
 ```llvm
 call void @commit_stack(ptr %copy_sp)
 call void @displace_range(
-    ptr %active, ptr %bottom, i64 %size, ptr %current_sp)
+    ptr %active, ptr %bottom, i64 %size, ptr %current_sp, ptr @recover_caller)
 
 call void @llvm.stackrestore(ptr %copy_sp)
 call void @restore_coroutine(ptr %active)
@@ -1034,6 +1035,21 @@ It is not a target-independent guarantee of that API.
 Do not move this transfer back into the restored frame or add calls from that
 frame before the jump. The separate helper boundaries are part of the native
 stack discipline, not merely code organization.
+
+### Shared stack machinery
+
+Coroutines and returning effect continuations use the same `%coroutine_saved`
+prefix in their active records. Its accessors, snapshot allocation, displacement,
+and record-preserving copies are shared. `displace_range` receives the recovery
+entry address to install: `recover_caller` for coroutines, `effect_recover` for
+effects. It stores that address in the saved context; this adds no indirect
+ordinary call.
+
+The two native recovery entries obtain their state through their respective TLS
+records and inline `recover_stack`. The two restoration entries similarly inline
+`restore_stack`, then tail-transfer through their existing jump helpers. Keeping
+these thin entries preserves the native frame and `musttail` requirements above,
+while the copying and promoted-record preservation each have one implementation.
 
 ### Preserve stack-promoted coroutine records
 
@@ -1124,12 +1140,26 @@ co.call(value)          yield(value)             co.result()
     read exchange         read exchange
 ```
 
-The exchange type is the declared yield type unioned with Nil. Final result has
-its own optional return type and occupies a separate slot.
+The exchange type is the declared yield type unioned with `Nil`. The final result
+occupies a separate slot. For a declared return type `T`, `co.result()` has type `T | Nil`.
 
 The existing return-region ABI uses a TLS pointer to an output-handle array.
 Coroutine switching must switch it too, including when a nested ordinary function
 has installed its own frame.
+
+Runtime TLS definitions and declarations leave the TLS model to the target.
+In LLVM's x86-64 Windows lowering, explicitly requesting `localexec` accesses
+TLS array slot zero without loading the executable's `_tls_index`. That can
+write into another module's storage: even the allocator's first `current_ptr`
+store caused native environment calls to fail and could corrupt the process
+heap. Normal target-selected TLS lowering uses the assigned module index.
+This changes native TLS addressing, not the function ABI or continuation model.
+There was also an accidental linking dependency: the old `always_one` flag used
+ordinary TLS and brought in the executable's TLS support. After its removal,
+an all-`localexec` build could have an empty PE TLS directory. A native link
+probe confirms that ordinary TLS, or the old-style TLS anchor, restores that
+directory. Actual runtime variables must request valid TLS addressing themselves
+rather than depend on an unrelated flag to make slot-zero accesses work.
 
 Entry saves the caller's output-frame pointer and parent coroutine handle in
 ordinary local values, then installs the coroutine's saved frame. Leaving saves
@@ -1137,6 +1167,21 @@ the current pointer in stable state and jumps through the caller context. After
 any recovery, the resumer restores its own saved TLS values. This keeps those
 values attached to the particular call, including when later calls originate in
 different frames, without permanent parent links in either coroutine record.
+
+The deferred region cells remain in stable state, but the table of pointers to
+them is execution-frame data. The trampoline builds that table on first resume;
+stack snapshots preserve it across yields. Stable state therefore starts with a
+null frame pointer and acquires its suspended frame when yielding. Embedding
+the pointer table in stable state created a self-reference and blocked stack
+promotion after the default handler requirements added a continuation slot.
+
+That continuation slot still exists for every callable with handler requirements.
+It is seeded with the coroutine's region when the requirements can capture, the
+contract relates `cont` to anything, or the function contract is unknown. With a
+known noncapturing, unrelated contract it stays a valid deferred cell; storing
+the unused coroutine-region handle there would keep a create/remove pair alive.
+The output-frame TLS accesses use the same active-frame alias category in both
+the legacy coroutine path and the effect runtime.
 
 The current frontend conservatively equates captured argument regions and final
 output regions using scoped alias expansion. Holding them in the coroutine does
@@ -1164,23 +1209,19 @@ transfer that value to the caller using the normal coroutine mechanism.
 At the root, the current handle contains a static exception state and a null
 active pointer. `coroutine_yield_cold` recognizes that case, copies exchange into
 the root result slot, stores the exception's existing region handle in the root
-output slot, and jumps to the handler context established at startup.
+output slot, and calls the no-argument, noinline `report_uncaught` directly.
+That terminal helper resets the effect environment, prints the header, retrieves
+the current state from TLS, and passes the root's two-pointer handle to
+`report_exception`, which dispatches its reporting method. It then calls C's
+`exit(i32 1)`. The test checks status 1 as well as the report text in debug and
+release, so a crash after printing cannot pass.
 
-`setup_landing_pad` in `utils.ll` still uses a `blockaddress` for that root handler.
-It is outside the ordinary yielding-function inlining chain. The landing block
-calls the no-argument, noinline `report_uncaught`. This fresh helper prints the
-header, retrieves the current state from TLS, and passes the root's two-pointer
-handle to `report_exception`, which dispatches its reporting method. It then calls
-C's `exit(i32 1)`.
-
-Reporting directly in the startup frame failed in release: LLVM reused a TLS
-state address held in RSI since startup, although startup had returned and RSI
-had changed before the exceptional jump. The fresh helper prevents that dependency
-on expired registers or spills. The test checks status 1 as well as the report
-text in debug and release, so a crash after printing cannot pass.
-
-Avoiding source-function block addresses therefore does not mean that no
-`blockaddress` constant exists anywhere in the runtime.
+`setup_landing_pad` in `utils.ll` retains its historical name but only initializes
+runtime state, including this root coroutine handle. There is no saved startup
+context: uncaught reporting terminates the process and needs no return jump.
+Keeping the call to `report_uncaught` on the uncaught-yield path also lets LLVM
+discard the reporter and the class metadata it references in programs that never
+yield an exception. A startup landing block would retain that code unconditionally.
 
 ## 15. Layout and source map
 
@@ -1201,7 +1242,7 @@ Avoiding source-function block addresses therefore does not mean that no
 Its size is 32 bytes on the investigated target. The typed allocation is:
 
 ```text
-{ prefix, exchange, final_result, [N x output_handle], captured_arguments... }
+{ prefix, exchange, final_result, { [N x { handle, destination_bucket }] }, captured_arguments... }
 ```
 
 `CoroLayout` describes that allocation; `TypeEnvironment.coroutine_layout`
@@ -1210,7 +1251,7 @@ late i1-store/i8-load mismatch that blocked forwarding. This does not change
 PaulTalk's Bool type.
 
 The exception-root instance has physical 32-byte fat pointers for exchange/result.
-Its result starts at 64, its one output handle at 96, and total size is 104.
+Its result starts at 64, its output cell at 96, and total size is 112.
 A different boxed representation previously disagreed with the generated reporter.
 
 ### Active record

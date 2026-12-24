@@ -1,0 +1,43 @@
+import io;
+class Prompt {
+    @pending : Coro[i32]?
+
+    def init() { @pending = nil; }
+
+    def ask(continuation : Coro[i32]) {
+        @pending = continuation;
+    } ~> { @pending == continuation }
+    def take() -> Coro[i32]? {
+        pending = @pending;
+        @pending = nil;
+        return pending;
+    } ~> { ret == @pending }
+    def ready(continuation : Coro[bool]) {
+        continuation.call(true);
+        IO.print(98);
+    } ~> no_alias
+    def answer(value : i32, continuation : Coro[i32]) {
+        continuation.call(value);
+        IO.print(value + 100);
+    } ~> no_alias
+}
+def ask() -> i32 uses also (prompt : Prompt) {
+    return prompt.ask();
+} ~> { prompt.pending == cont }
+def work() uses also (prompt : Prompt) {
+    first = ask();
+    second = ask();
+    IO.print(first + second);
+    IO.print(prompt.ready());
+    first = prompt.answer(first + second);
+    second = prompt.answer(first + 1);
+    IO.print(first + second);
+} ~> { prompt.pending == cont }
+prompt = Prompt{};
+begin work() with prompt prompt;
+pending = prompt.take();
+if pending is Coro[i32] { pending.call(30); }
+IO.print(5);
+pending = prompt.take();
+if pending is Coro[i32] { pending.call(40); }
+IO.print(17);

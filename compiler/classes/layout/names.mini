@@ -1,0 +1,126 @@
+import spellings, swiss.swiss_map, classes.layout.slot_order, slots;
+
+// An edge is a parent path followed by one source-level field or region name.
+// Equal edges have the same number for the lifetime of this layout reader.
+// Frame slots omit @ on physical fields; diagnostics keep the source spelling.
+class FrameNames {
+    @segments : Spellings
+    @suffixes : Array[String]
+    @paths : FieldPaths
+    @names : Array[String]
+    @order : SlotOrder?
+    @references : Map[String, Array[i32]]
+
+    def init() {
+        @segments = Spellings{};
+        @suffixes = [];
+        @paths = FieldPaths{};
+        @names = [""];
+        @references = SwissMap{};
+    }
+    def segment(name : String) -> i32 {
+        part = @segments.intern(name);
+        if part == @suffixes.size() { @suffixes.append(".${name.remove_prefix("@")}"); }
+        return part;
+    }
+    def child(parent : i32, part : i32) -> i32 {
+        id = @paths.child(parent, part);
+        if id < @names.size() { return id; }
+        prefix = @names.get_unchecked(parent);
+        suffix = @suffixes.get_unchecked(part);
+        text = String{prefix.byte_length() + suffix.byte_length()};
+        @names.append(text.extend(prefix).extend(suffix));
+        return id;
+    }
+
+    def child(parent : i32, part : String) -> i32 { return self.child(parent, self.segment(part)); }
+    def name(id : i32) -> String { return @names.[id]; }
+
+    def ordered(paths : Array[i32]) -> Array[String] {
+        order = @order;
+        if order is Nil {
+            order = SlotOrder{};
+            @order = order;
+        }
+        for id in order.size()..@names.size() {
+            order.append(@paths.parent(id), @suffixes.get_unchecked(@paths.part(id)));
+        }
+        return order.select(paths, @names);
+    }
+
+    def parse(path : String) -> Array[i32] {
+        previous = @references.get(path);
+        if previous is Array[i32] { return previous; }
+        parts = [] of i32;
+        for word in path.split(".") {
+            if not word.is_empty() { parts.append(self.segment(word.to_string())); }
+        }
+        @references.[path] = parts;
+        return parts;
+    }
+    def follow(parent : i32, path : String) -> i32 {
+        for part in self.parse(path) { parent = self.child(parent, part); }
+        return parent;
+    }
+    def spelling(id : i32) -> String {
+        parts = [] of String;
+        while id != 0 {
+            parts.append(@segments.name(@paths.part(id)));
+            id = @paths.parent(id);
+        }
+        if parts.is_empty() { return ""; }
+        return ".${".".join(parts.reverse())}";
+    }
+}
+
+// The root sees every top-level field in the project. Lower levels hold
+// only the fields of one record, usually fewer than a dozen children.
+class FieldPaths {
+    @roots : Slots[i32]
+    @links : Buffer[i32]
+    @capacity : i32
+    @count : i32
+
+    def init() {
+        @roots = Slots{64};
+        (@capacity, @count) = (256, 1);
+        @links = Buffer{4 * @capacity};
+    }
+
+    def parent(id : i32) -> i32 { return @links.[4 * id]; }
+    def part(id : i32) -> i32 { return @links.[4 * id + 1]; }
+
+    def child(parent : i32, part : i32) -> i32 {
+        if parent == 0 {
+            known = @roots.get(part);
+            if known is i32 { return known; }
+            id = self.add(parent, part, 0);
+            @roots.[part] = id;
+            return id;
+        }
+        links = @links;
+        first = links.[4 * parent + 2];
+        id = first;
+        while id != 0 {
+            if links.[4 * id + 1] == part { return id; }
+            id = links.[4 * id + 3];
+        }
+        id = self.add(parent, part, first);
+        @links.[4 * parent + 2] = id;
+        return id;
+    }
+    def add(parent : i32, part : i32, sibling : i32) -> i32 {
+        if @count == @capacity {
+            next = Buffer[i32]{8 * @capacity};
+            next.copy_from(@links, 0, 0, 4 * @capacity);
+            @capacity = @capacity * 2;
+            @links = next;
+        }
+        id = @count;
+        @count = id + 1;
+        @links.[4 * id] = parent;
+        @links.[4 * id + 1] = part;
+        @links.[4 * id + 3] = sibling;
+        return id;
+    }
+}

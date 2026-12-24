@@ -1,0 +1,137 @@
+import types.conformance;
+
+// Keep the instantiated types for the message and the written constraint
+// for the note. Only a rejected bound needs this information.
+class BoundFailure {
+    @actual : ValueType
+    @upper : ValueType
+    @site : Location
+
+    def init(@actual : ValueType, @upper : ValueType, @site : Location) {}
+
+    def error(use : Location?, member : String) -> Diagnostic {
+        title = "'${member}' requires ${@actual.display()} <: ${@upper.display()}.";
+        if use is Location { return Diagnostic{use, title, Advice{"Bound declared here.", @site}}; }
+        tip = "Supply a type that satisfies this bound.";
+        return Diagnostic{@site, title, Advice{tip}};
+    }
+}
+
+class AbstractBound extends BoundFailure {
+    @operation : String
+
+    def init(@actual : ValueType, @upper : ValueType, @site : Location, @operation : String) {}
+
+    def error(use : Location?, member : String) -> Diagnostic {
+        name = @actual.display();
+        title = "'${member}' requires a concrete implementation of '${name}.${@operation}'.";
+        if use is Location { return Diagnostic{use, title, Advice{"Bound declared here.", @site}}; }
+        return Diagnostic{@site, title, Advice{"Supply a type implementing this class method."}};
+    }
+}
+
+// Class and method parameters obey the same constraints. A class declaration
+// additionally records each bound on its own, still-unsubstituted parameters.
+class BoundCheck {
+    @reader : DeclarationReader
+    @files : Imports
+    @facts : TypeBounds?
+
+    def init(@reader : DeclarationReader, @files : Imports, @facts : TypeBounds?) {}
+
+    def check(bounds : Syntax, declaring : String?) -> BoundFailure? {
+        if bounds is Tree and bounds.label() == "no_bounds" { return nil; }
+        node = @reader.tree(bounds, "bounds").children().[1];
+        while node is Tree {
+            failure = self.constraint(node, declaring);
+            if failure is BoundFailure { return failure; }
+            if node.label() == "bound" { return nil; }
+            node = @reader.tree(node, "more_bounds").children().[0];
+        }
+        err.raise(@reader.error(bounds, "Expected a type bound."));
+    }
+    def constraint(node : Tree, declaring : String?) -> BoundFailure? {
+        parts = node.children();
+        name = parts.[-3];
+        if not @reader.bound_operand(name) { @reader.fail(name, "Expected a type parameter."); }
+        actual = @reader.value_type(name);
+        upper = @reader.value_type(parts.[-1]);
+        own = declaring is String and actual is ClassParameter and actual.owner() == declaring;
+        if own and actual is ClassParameter and actual.name() == @reader.spelling(name) {
+            actual.bounds().append(upper);
+            return nil;
+        }
+        facts = @facts;
+        conforms = facts is TypeBounds and facts.proves(@files, actual, upper);
+        if facts is Nil { conforms = satisfies(@files, actual, upper); }
+        if conforms and actual is NamedType and upper is NamedType {
+            missing = self.missing_method(actual, upper);
+            if missing is Nil { return nil; }
+            failure = AbstractBound{actual, upper, @reader.location(node), missing};
+            return failure;
+        }
+        if conforms { return nil; }
+        last = @reader.location(parts.[-1]);
+        site = @reader.source().location(name.start(), last.end());
+        return BoundFailure{actual, upper, site};
+    }
+    def missing_method(actual : NamedType, upper : NamedType) -> String? {
+        required = class_source(@files, upper).requirements(upper.name());
+        if required.is_empty() { return nil; }
+        missing = class_source(@files, actual).requirements(actual.name());
+        for method in required { if missing.contains(method) { return method; } }
+        return nil;
+    }
+}
+
+def unmet(view : ClassScope, bounds : Syntax, facts : TypeBounds?) -> BoundFailure? {
+    if bounds is Tree and bounds.label() == "no_bounds" { return nil; }
+    return BoundCheck{view, view.module().modules(), facts}.check(bounds, nil);
+}
+
+def satisfies_bounds(view : ClassScope, bounds : Syntax) -> bool {
+    return unmet(view, bounds, nil) is Nil;
+}
+
+// A builtin has a fixed set of supertypes. Two unrelated object interfaces,
+// by contrast, can share a subclass defined in another module.
+def separate_domains(files : Imports, a : Locals, b : Locals) -> bool {
+    for (i, p) in a.enumerate() {
+        left = concrete_bound(p.typ());
+        right = concrete_bound(b.[i].typ());
+        if left is TypeParameter or right is TypeParameter { continue; }
+        if left is NullableType or right is NullableType { continue; }
+        if left is UnionType or right is UnionType { continue; }
+        if left.width() > 0 and not accepts_value(files, left, right) { return true; }
+        if right.width() > 0 and not accepts_value(files, right, left) { return true; }
+        if incompatible_results(files, left, right) { return true; }
+    }
+    return false;
+}
+
+// Even in an open hierarchy, a common descendant must be able to satisfy
+// both contracts. A parameterless method cannot return two different scalars.
+def incompatible_results(files : Imports, left : ValueType, right : ValueType) -> bool {
+    if left is not NamedType or right is not NamedType { return false; }
+    if left.symbol() == right.symbol() { return false; }
+    a = class_source(files, left);
+    b = class_source(files, right);
+    first = a.class_declaration(left.name());
+    second = b.class_declaration(right.name());
+    if first is Nil or second is Nil { return false; }
+    results = first.scalar_results(a);
+    if results.is_empty() { return false; }
+    peers = second.scalar_results(b);
+    for (name, typ) in results {
+        other = peers.get(name);
+        if other is ValueType and other != typ { return true; }
+    }
+    return false;
+}
+
+def concrete_bound(typ : ValueType) -> ValueType {
+    if typ is TypeParameter {
+        for bound in typ.bounds() { if bound.width() > 0 { return bound; } }
+    }
+    return typ;
+}

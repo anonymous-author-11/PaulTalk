@@ -1,0 +1,3 @@
+import left, right;
+
+def combined() -> i32 { return first_number() + second_number(); }

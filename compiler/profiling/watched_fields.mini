@@ -1,0 +1,44 @@
+import frames.plan, types.module_types, strings.globals;
+
+// One projection per loop input. Reuse the normal projection walker so
+// inherited fields, nil checks and generic getter ABIs agree with calls.
+class WatchedFields {
+    @plan : ProjectionPlan
+    @labels : String
+    @count : i32
+    getters @count, @labels
+
+    def init(types : ModuleTypes, typ : NamedType) {
+        paths = types.output_paths(typ);
+        @plan = ProjectionPlan{paths.size()};
+        @labels = "";
+        @count = 0;
+        if paths.size() < 2 { return; }
+        sources = types.storage(typ, paths).sources();
+        for i in 1..paths.size() {
+            source = sources.get(i);
+            if source is Nil or not self.readable(source) { continue; }
+            if not @plan.add(source, @count) { err.raise("Invalid field plan."); }
+            @labels.extend(paths.[i]).append_codepoint(0);
+            @count = @count + 1;
+        }
+    } ~> all_alias
+
+    // An arbitrary Buffer can point to native storage without a region
+    // header. Only follow object references with a known representation.
+    def readable(source : StoredRegion) -> bool {
+        if source.region() is RegionGetter or source.steps().is_empty() { return false; }
+        for step in source.steps() {
+            if step.payload() is not NamedType or step.opcode() == 0 { return false; }
+        }
+        return true;
+    }
+    def emit(code : Emitter, object : String, state : i32, strings : i32) {
+        id = @plan.addresses(code);
+        names = string_address(code, strings);
+        out = code.out();
+        out << "%fieldCount${id} = arith.constant ${@count} : i32\n";
+        out << "func.call @WatchFields(${object}, %v${state}, %paths${id}, %owners${id}, ";
+        out << "%v${names}, %fieldCount${id}) : (!ptr, !ptr, !ptr, !ptr, !ptr, i32) -> ()\n";
+    }
+}

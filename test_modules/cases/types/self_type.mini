@@ -1,0 +1,67 @@
+import io;
+
+class Base[T] {
+    @value : T
+    getter @value
+
+    def Self.new(value : T) -> Self { return Self{value, 0}; }
+    def Self.forward(value : T) -> Self { return Self.new(value); }
+    def Self.is_self(value : Base[T]) -> bool { return value is Self; }
+    def Self.identity(value : Self) -> Self { return value; }
+    def init(@value : T, ignored : i32) {}
+    def copy() -> Self { return Self.new(@value); }
+}
+
+class Child[U] extends Base[U] {
+    @extra : Buffer[i32]
+    $scratch : Region
+
+    def init(@value : U, ignored : i32) {
+        @extra = Buffer{1};
+        @extra.[0] = 99;
+    }
+    def extra() -> i32 { return @extra.[0]; }
+    def scratch() -> Buffer[i32] { return Buffer{1}; } ~> { ret == $scratch }
+}
+
+child = Child[i32].forward(42);
+IO.print(child.value());
+IO.print(child.extra());
+copy = child.copy();
+IO.print(copy is Child[i32]);
+IO.print(copy.value());
+scratch = copy.scratch();
+scratch.[0] = 17;
+IO.print(scratch.[0]);
+
+def copy_base(value : Base[i32]) -> Base[i32] { return value.copy(); }
+base = copy_base(child);
+IO.print(base is Child[i32]);
+if base is Child[i32] { IO.print(base.extra()); }
+
+class Factory {
+    def Self.make[R](value : i32) -> R where R <: Base[i32] { return R.new(value); }
+}
+other = Factory.make[Child[i32]](27);
+IO.print(other.value());
+IO.print(Child[i32].is_self(other));
+IO.print(Child[i32].is_self(Base[i32]{0}));
+IO.print(Child[i32].identity(other).value());
+
+class Swapped[A, B] extends Base[B] {}
+class Fixed extends Base[i32] {}
+IO.print(Swapped[i8, i32].forward(31).copy().value());
+IO.print(Fixed.forward(33).copy().value());
+
+class Redirect extends Base[i32] {
+    def Self.new(value : i32) -> Self { return Self{value + 1, 0}; }
+}
+IO.print(Redirect.forward(9).value());
+
+class TextBox {
+    @text : String
+    getter @text
+    def init(@text : String) {}
+    def Self.copy(text : String) -> Self { return Self{text.copy()}; }
+}
+IO.print(TextBox.copy("saved").text());

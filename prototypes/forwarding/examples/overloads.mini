@@ -1,0 +1,35 @@
+class Animal {
+
+    def init()
+
+}
+
+class Dog extends Animal {}
+class Parent {
+
+    def init()
+    def pick(value : Animal) -> i32 { return 1; }
+    def pick(value : Dog) -> i32 { return 2; }
+
+}
+
+class Concrete extends Parent {
+
+    def pick(value : Animal) -> i32 { return 3; }
+
+}
+
+class Child extends Parent {
+    @parent : Parent
+    forwards @parent
+
+    def init(@parent : Parent)
+    def pick(value : Dog) -> i32 { return 4; }
+
+}
+
+def choose(p : Parent, value : Animal) -> i32 { return p.pick(value); }
+
+child = Child{Concrete{}};
+print(choose(child, Animal{}));
+print(choose(child, Dog{}));

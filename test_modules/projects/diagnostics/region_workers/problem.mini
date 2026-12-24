@@ -1,0 +1,3 @@
+import alpha, beta;
+alpha(Box{}, Box{});
+beta(Box{}, Box{});

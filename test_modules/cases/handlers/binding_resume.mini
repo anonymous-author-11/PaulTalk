@@ -1,0 +1,55 @@
+extern def putchar(value : i32) -> i32 ~> no_alias
+class Log {
+    @mark : i32
+
+    def init(@mark : i32) uses () {}
+
+    def write(c : Coro) uses (log : Log) {
+        putchar(@mark);
+        c.call();
+        putchar(@mark + 32);
+    } ~> no_alias
+}
+
+class Relay extends Log {
+    def write(c : Coro) uses (log : Log) {
+        putchar(82);
+        log.write();
+        c.call();
+    } ~> no_alias
+}
+
+def work() uses (log : Log) {
+    log.write();
+    putchar(88);
+} ~> no_alias
+
+def make(relay : Log, outer : Log) -> Coro? uses () {
+    result = nil;
+    begin {
+        begin {
+            begin { result = Coro{work}; }
+            with log Relay{82};
+        } with log relay;
+    } with log outer;
+    return result;
+} ~> { ret holds relay, relay holds outer }
+def local() -> Coro? uses (log : Log) {
+    result = nil;
+    begin {
+        result = Coro{work};
+    } with log Relay{82};
+    return result;
+} ~> { ret holds log }
+relay = Relay{82};
+first = make(relay, Log{65});
+second = make(relay, Log{66});
+begin {
+    if first is Coro { first.call(); }
+    if second is Coro { second.call(); }
+} with log Log{67};
+third = nil;
+begin {
+    third = local();
+} with log Log{68};
+if third is Coro { third.call(); }

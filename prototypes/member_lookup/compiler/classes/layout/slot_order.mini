@@ -1,0 +1,91 @@
+import array;
+import keyed.set;
+
+// Siblings are ordered by the next UTF-8 byte. Extending a path visits only
+// its suffix. Reading a shape walks the prefixes of its selected slots.
+class SlotOrder {
+    @ends : Array[i32]
+    // First child, next sibling, parent, byte, name index, and selection count.
+    // Child and sibling links use zero as their end; the root occupies slot zero.
+    @nodes : Buffer[i32]
+    @capacity : i32
+    @used : i32
+
+    def init() {
+        @ends = [0];
+        @capacity = 256;
+        @nodes = Buffer.new(6 * @capacity);
+        @used = 1;
+    }
+
+    def size() -> i32 { return @ends.size(); }
+
+    def append(parent : i32, suffix : String) {
+        node = @ends.[parent];
+        bytes = suffix.c_string();
+        for i in 0..suffix.byte_length() { node = self.child(node, bytes.[i] as i32); }
+        // Distinct spellings such as .@field and .field can share a terminal.
+        @nodes.[node + 4] = @ends.size();
+        @ends.append(node);
+    }
+    def child(parent : i32, byte : i32) -> i32 {
+        data = @nodes;
+        link = parent;
+        node = data.[link];
+        while node != 0 and data.[node + 3] < byte {
+            link = node + 1;
+            node = data.[link];
+        }
+        if node != 0 and data.[node + 3] == byte { return node; }
+        if @used == @capacity { self.grow(); }
+        data = @nodes;
+        added = 6 * @used;
+        @used = @used + 1;
+        data.[link] = added;
+        data.[added + 1] = node;
+        data.[added + 2] = parent;
+        data.[added + 3] = byte;
+        return added;
+    }
+    def grow() {
+        limit = i32.max() / 6;
+        if @capacity == limit { err.raise("Too many region path bytes."); }
+        capacity = limit;
+        if @capacity <= limit / 2 { capacity = @capacity * 2; }
+        data = Buffer[i32].new(6 * capacity);
+        data.copy_from(@nodes, 0, 0, 6 * @used);
+        @nodes = data;
+        @capacity = capacity;
+    }
+    def mark(id : i32) {
+        data = @nodes;
+        node = @ends.[id];
+        while data.[node + 5] == 0 {
+            data.[node + 5] = 1;
+            if node == 0 { break; }
+            node = data.[node + 2];
+        }
+        node = @ends.[id] + 5;
+        data.[node] = data.[node] + 1;
+    }
+    def select(ids : Set[i32], names : Indexed[String]) -> Array[String] {
+        result = Array[String]{ids.size()};
+        for id in ids { self.mark(id); }
+        node = 0;
+        data = @nodes;
+        while true {
+            marks = data.[node + 5];
+            data.[node + 5] = 0;
+            for i in 1..marks { result.append(names.[data.[node + 4]]); }
+            child = data.[node];
+            if marks == 0 or child == 0 { child = self.following(node); }
+            if child == 0 { return result; }
+            node = child;
+        }
+    }
+    def following(node : i32) -> i32 {
+        data = @nodes;
+        while node != 0 and data.[node + 1] == 0 { node = data.[node + 2]; }
+        return data.[node + 1];
+    }
+}

@@ -1,0 +1,28 @@
+import performance.records, runner.candidate;
+
+// Pair each empty-cache self-build with an unedited rebuild in that cache.
+// Generate the parser once, before either timing. A fresh cache lives only
+// until the pair has finished.
+class CompilerTimes {
+    @compiler : Candidate
+    @clean : Benchmark
+    @warm : Benchmark
+
+    def init(@compiler : Candidate, runs : i32) {
+        @clean = Benchmark{0, runs};
+        @warm = Benchmark{0, runs};
+    }
+    def measure(log : BenchmarkLog) {
+        for i in 0..@clean.runs() {
+            taking pair = TempDir{FileSystem.current_dir()} { self.pair(pair.path()); }
+        }
+        log.record("compiler", "debug-clean", @clean, nil);
+        log.record("compiler", "debug-warm", @warm, nil);
+    } ~> all_alias
+    def pair(root : Path) {
+        cache = (root / "cache").to_string();
+        output = root / "compiler.exe";
+        @clean.record(@compiler.rebuild(cache, output, "Clean debug build"));
+        @warm.record(@compiler.rebuild(cache, output, "Unedited debug build"));
+    } ~> all_alias
+}

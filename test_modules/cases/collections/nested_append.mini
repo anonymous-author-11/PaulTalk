@@ -1,0 +1,16 @@
+import array, io;
+
+class Rows {
+    @values : Array[Array[String]]
+    getter @values
+
+    def init() {
+        @values = [];
+        @values.append(["first"]).append(["second", "third"]);
+    }
+}
+
+rows = Rows{};
+for row in rows.values() {
+    for value in row { IO.print(value); }
+}

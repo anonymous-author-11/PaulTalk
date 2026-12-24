@@ -1,0 +1,69 @@
+import indexed;
+
+// Widths and offsets are measured in bytes. Indexing validates the whole
+// range before writing. Stream reads consume the prefix on premature EOF.
+class ByteOrder {
+    @little : bool
+
+    def Self.big() -> Self { return Self{false}; }
+    def Self.little() -> Self { return Self{true}; }
+    def init(@little : bool) {}
+
+    def shift(i : i32, width : i32) -> u64 {
+        if @little { return (i * 8) as u64; }
+        return ((width - 1 - i) * 8) as u64;
+    }
+    def check(width : i32, offset : i32, size : i32) {
+        if width < 1 or width > 8 { err.raise("Expected a width of one to eight bytes."); }
+        if offset < 0 or offset > size - width { err.raise("Integer outside byte range."); }
+    }
+    def get[T](bytes : Indexed[u8], offset : i32) -> T where T <: Integer {
+        return T.from_bits(self.get(bytes, offset, T.width() / 8) as u128);
+    } ~> no_alias
+    def read[T](input : Iterator[u8]) -> T where T <: Integer {
+        return T.from_bits(self.read(input, T.width() / 8) as u128);
+    } ~> no_alias
+
+    def write(out : Writer[u8], word : u16) { self.write(out, word as u64, 2); } ~> no_alias
+    def write(out : Writer[u8], word : u32) { self.write(out, word as u64, 4); } ~> no_alias
+    def write(out : Writer[u8], word : u64) { self.write(out, word, 8); } ~> no_alias
+
+    def put(bytes : IndexedStore[u8], offset : i32, word : u16) {
+        self.put(bytes, offset, word as u64, 2);
+    } ~> no_alias
+    def put(bytes : IndexedStore[u8], offset : i32, word : u32) {
+        self.put(bytes, offset, word as u64, 4);
+    } ~> no_alias
+    def put(bytes : IndexedStore[u8], offset : i32, word : u64) {
+        self.put(bytes, offset, word, 8);
+    } ~> no_alias
+    def get(bytes : Indexed[u8], offset : i32, width : i32) -> u64 {
+        self.check(width, offset, bytes.size());
+        word = 0 as u64;
+        for i in 0..width {
+            byte = bytes.get_unchecked(offset + i) as u64;
+            word = word bit_or (byte << self.shift(i, width));
+        }
+        return word;
+    } ~> no_alias
+    def put(bytes : IndexedStore[u8], offset : i32, word : u64, width : i32) {
+        self.check(width, offset, bytes.size());
+        for i in 0..width {
+            bytes.put_unchecked(offset + i, (word >> self.shift(i, width)) as u8);
+        }
+    } ~> no_alias
+    def read(input : Iterator[u8], width : i32) -> u64 {
+        self.check(width, 0, width);
+        word = 0 as u64;
+        for i in 0..width {
+            byte = input.next();
+            if byte is Nil { err.raise("Truncated integer."); }
+            word = word bit_or ((byte as u64) << self.shift(i, width));
+        }
+        return word;
+    } ~> no_alias
+    def write(out : Writer[u8], word : u64, width : i32) {
+        self.check(width, 0, width);
+        for i in 0..width { out.write((word >> self.shift(i, width)) as u8); }
+    } ~> no_alias
+}

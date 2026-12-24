@@ -1,0 +1,17 @@
+import std;
+import paultalk_parser;
+
+src = "export pkg.types.Box; no_export pkg.secret.Box; ";
+src.extend("value : pkg.types.Box[i32] = pkg.types.Box[i32]{1};");
+tree = parse_paultalk_strict(src);
+stmts = tree.children();
+var_decl = stmts.[2];
+init = var_decl.children().[2];
+
+IO.print(stmts.[0] is ExportStmt);
+IO.print(stmts.[0].children().[0] is QualifiedName);
+IO.print(stmts.[1] is NoExportStmt);
+IO.print(var_decl is VarDecl);
+IO.print(var_decl.children().[1] is ParameterizedType);
+IO.print(init is ObjectCreation);
+IO.print(init.children().[0] is ParameterizedName);

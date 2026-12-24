@@ -1,0 +1,901 @@
+import handlers.arguments, routines.call_results, routines.indexing, routines.coroutine;
+import routines.storage.construction, calls.class_method, calls.conversion, calls.inference;
+import frames.constructor, frames.factory, handlers.construction;
+
+// Resolve initializers, factories and explicitly parameterized methods.
+// Each call reuses the selected signatures for placement and emission.
+class ClassCalls {
+    @reader : ExpressionReader
+    @module : ModuleReader
+    @bindings : LocalBindings
+    @signature : Signature
+
+    def init(@reader : ExpressionReader) {
+        (@module, @bindings) = (@reader.module(), @reader.bindings());
+        @signature = @reader.signature();
+    }
+    ~> { @module == @reader.module, @bindings == @reader.bindings, @signature == @reader.signature }
+
+    def placement() -> ArgumentPlacement { return ArgumentPlacement{@reader}; }
+    def results() -> CallResults { return CallResults{@reader, self.placement()}; }
+
+    def read(member : Tree, nodes : Syntax) -> Result {
+        target = @reader.inner(member.children().[0]);
+        name = @reader.name(member.children().[2]);
+        if target is Token {
+            param = @reader.type_parameter(target.text().to_string());
+            if param is TypeParameter { return self.type_call(param, name, nodes, nil); }
+        }
+        if name == "new" and target is Token and target.text() == "Coro" {
+            return read_coro(@reader, @module, @signature, nodes);
+        }
+        if name == "new" and target is Token and target.text() == "Coroutine" {
+            return new_coroutine(@reader, @module, @signature.symbol(), nodes);
+        }
+        if name == "new" {
+            inputs = @reader.call_inputs(nodes);
+            inputs.selector() = member.children().[2];
+            root = @reader.constructor_head(member.children().[0]);
+            return self.instance(inputs, infer_class(@module, root, inputs), false);
+        }
+        typ = @reader.called_type(member.children().[0]);
+        inputs = self.inputs(nodes);
+        inputs.selector() = member.children().[2];
+        return self.call_class_method(typ, name, inputs);
+    }
+    def call_class_method(typ : NamedType, name : String, inputs : CallInputs) -> ClassCall {
+        slot = self.select(typ, name, inputs);
+        if slot.signature().result().is_void() { self.share_arguments(typ, name, inputs); }
+        unary = inputs.values().size() == 1 and slot.signature().result() == typ;
+        if unary and self.borrowed_storage(inputs.site()) {
+            view = self.borrowed_factory(typ, inputs, slot);
+            if view is ClassCall { return view; }
+        }
+        facts : CallFacts? = nil;
+        if @reader.isolated() or (@reader.initializing() and inputs.values().is_empty()) {
+            facts = self.check_inputs(typ, name, inputs);
+        }
+        call = self.invoke(typ, inputs);
+        if facts is CallFacts { facts.apply(call, @reader.temporary()); }
+        return call;
+    }
+
+    def inputs(site : Syntax) -> CallInputs {
+        if not @reader.isolated() { return @reader.call_inputs(site); }
+        nodes = @reader.argument_nodes(site);
+        values = Array[Expr]{nodes.size()};
+        for arg in nodes {
+            root = @reader.inner(arg);
+            if root is Tree and constructs_object(root) { values.append(self.temporary(root)); }
+            else { values.append(@reader.member_argument(arg)); }
+        }
+        return CallInputs{site, nodes, values};
+    }
+    def temporary(ctor : Tree) -> Expr {
+        inputs = @reader.call_inputs(ctor.children().[2]);
+        typ = infer_class(@module, @reader.constructor_head(ctor.children().[0]), inputs);
+        count = inputs.nodes().size();
+        layout = @module.selectors(typ);
+        if layout.has("Self.new", count) { return @reader.expression(ctor); }
+        slot = self.init_slot(typ, count, inputs.site());
+        if slot is InitChoice { return @reader.expression(ctor); }
+        sig = slot.initializer();
+        lookup = MemberLookup{@module, typ};
+        if not lookup.private_initializer(sig) { return @reader.expression(ctor); }
+        for p in sig.params() {
+            if p.width() == 0 and not p.name().starts_with("@") { return @reader.expression(ctor); }
+        }
+        args = self.init_arguments(typ, sig, inputs);
+        return TemporaryInput{self.allocate(typ, slot, args)};
+    }
+
+    def typed_call(node : Tree) -> Expr {
+        parts = node.children();
+        list = @reader.tree(parts.[4], "types").children().[0];
+        terms = @reader.comma_list(list, "one_type", "more_types");
+        types = Array[ValueType]{terms.size()};
+        for term in terms { types.append(@reader.value_type(term)); }
+        name = @reader.name(parts.[2]);
+        if @reader.names_class(parts.[0]) {
+            head = @reader.inner(parts.[0]);
+            param : TypeParameter? = nil;
+            if head is Token { param = @reader.type_parameter(head.text().to_string()); }
+            if param is TypeParameter { return self.type_call(param, name, parts.[7], types); }
+            owner = @reader.called_type(parts.[0]);
+            inputs = self.inputs(parts.[7]);
+            lookup = ExplicitLookup{@module, owner, types};
+            key = "Self.${name}";
+            lookup.site() = parts.[2];
+            lookup.under(@bindings.facts());
+            selection = lookup.resolve(key, inputs.values(), true);
+            inputs.selection() = selection;
+            @bindings.record(parts.[7], key, selection);
+            check = @reader.isolated() and not self.permits_class_call(inputs);
+            if check { lookup.check_effects(node, key, selection.methods(), nil); }
+            call = self.invoke(owner, inputs);
+            result = call.typ();
+            placed = result is BufferType or reference_result(result);
+            if placed { return @reader.place(node, call); }
+            return call;
+        }
+        rec = @reader.expression(parts.[0]);
+        owner = nominal(@reader, node, rec.typ());
+        inputs = @reader.call_inputs(node, @reader.argument_nodes(parts.[7]));
+        lookup = ExplicitLookup{@module, owner, types};
+        lookup.site() = parts.[2];
+        lookup.under(@bindings.facts());
+        selection = lookup.resolve(name, inputs.values(), true);
+        inputs.selection() = selection;
+        @bindings.record(parts.[7], name, selection);
+        if @reader.isolated() { lookup.check_effects(node, name, selection.methods(), nil); }
+        return self.typed_value(inputs, rec, selection.member(), nil);
+    }
+    def inferred_call(at : Tree, rec : Expr, owner : NamedType, expected : ValueType) -> Expr {
+        name = @reader.name(at.children().[2]);
+        layout = @module.selectors(owner);
+        lookup = ConversionLookup{@module, owner, expected};
+        lookup.under(@bindings.facts());
+        call = lookup.conversion(layout, name);
+        if call is ResolvedCall {
+            if @reader.isolated() { lookup.check_effects(at, name, call.methods(), nil); }
+            return self.typed_value(CallInputs{at}, rec, call.member(), nil);
+        }
+        err.raise(@reader.error(at, "Cannot infer the result of '${name}'."));
+    }
+    def permits_class_call(inputs : CallInputs) -> bool {
+        allowed = @bindings.permissions();
+        if allowed is Nil { return false; }
+        call = inputs.selected();
+        typ = call.member().owner();
+        group = call.methods();
+        for (i, item) in group.enumerate() {
+            fn = arm_contract(@reader, group, i);
+            if not scalar_result(fn.result()) { return false; }
+            proof = @reader.effect_context("", allowed.rules());
+            proof.bind("ret", "");
+            bound = self.placement().bind_args(proof, fn.params(), inputs.nodes(), allowed);
+            if not bound { return false; }
+            if not proof.accepts(@module, typ, fn) { return false; }
+        }
+        return true;
+    }
+    def typed_value(call : CallInputs, rec : Expr, fn : SelectedMember, to : Destination?) -> Expr {
+        node = call.site();
+        slot = fn.slot();
+        args = @reader.arguments(slot.signature(), call.nodes(), call.values());
+        result = slot.signature().result();
+        @module.check_visible(node, result);
+        obj = result_object(result);
+        if fn is SelectedGetter { return self.results().getter_call(rec, fn, to); }
+        if obj is NamedType {
+            frame = self.results().binding(fn, to, obj);
+            return @reader.graph().bind(MethodCall{rec, slot, args, frame});
+        }
+        if result.region_type() is TypeParameter {
+            if to is Nil { to = @reader.result_destination(node); }
+            return @reader.graph().bind(MethodCall{rec, slot, args, CallerOutput{to}});
+        }
+        if not scalar_result(result) { @reader.fail(node, "Unsupported generic method result."); }
+        return self.results().scalar_call(rec, slot, args);
+    }
+
+    def reference(typ : NamedType) -> CalledClass {
+        if typ is ReceiverType {
+            offset = @reader.owner().table().size() - 3;
+            return CurrentClass{typ.symbol(), offset, @signature.has_receiver()};
+        }
+        return NamedClass{typ.symbol(), @module.descriptor(typ)};
+    }
+    def select(typ : NamedType, name : String, inputs : CallInputs) -> MethodSlot {
+        lookup = CallLookup{@module, typ, inputs.values()};
+        lookup.under(@bindings.facts());
+        key = "Self.${name}";
+        call = lookup.bind(key, inputs);
+        @bindings.record(inputs.site(), key, call);
+        return call.member().slot();
+    }
+    def invoke(typ : NamedType, inputs : CallInputs) -> ClassCall {
+        return self.dispatch(self.reference(typ), typ, inputs);
+    }
+    def dispatch(owner : CalledClass, typ : ValueType, args : CallInputs) -> ClassCall {
+        selected = args.selected();
+        sig = selected.signature();
+        @reader.require_handlers(args.target(), sig.handlers());
+        result = sig.result();
+        if result is ReceiverType { result = typ; }
+        @module.check_visible(args.site(), result);
+        values = @reader.arguments(sig, args.nodes(), args.values());
+        return ClassCall{owner, selected, values, result};
+    }
+
+    def type_call(p : TypeParameter, name : String, at : Syntax, types : TypeArgs?) -> ClassCall {
+        key = "Self.${name}";
+        inputs = self.inputs(at);
+        args = inputs.values();
+        bound = @reader.bound_view(p, MethodUse{at, key, args.size()});
+        layout = @module.selectors(bound);
+        lookup = CallLookup{@module, bound, args};
+        lookup.site() = at;
+        lookup.check_variance(layout, "${key}/${args.size()}");
+        call = self.resolve_bound(lookup, key, types);
+        inputs.selection() = call;
+        if @reader.isolated() { self.check_inputs(bound, name, inputs); }
+        @bindings.record(at, key, call);
+        return self.parameter_result(p, inputs);
+    }
+    def resolve_bound(lookup : CallLookup, key : String, types : TypeArgs?) -> ResolvedCall {
+        if types is Array[ValueType] {
+            typed = ExplicitLookup{@module, lookup.owner(), types};
+            typed.under(@bindings.facts());
+            return typed.resolve(key, lookup.actuals(), false);
+        }
+        lookup.under(@bindings.facts());
+        return lookup.resolve(@module.selectors(lookup.owner()), key, false);
+    }
+    def parameter_result(p : TypeParameter, inputs : CallInputs) -> ClassCall {
+        fn = inputs.selected().member();
+        owner = NamedClass{fn.owner().symbol(), @module.descriptor(p)};
+        slot = fn.slot();
+        decl = MethodDecl{@reader.tree(fn.source(), "method")};
+        if self_return(@module, decl.result()) {
+            values = @reader.arguments(slot.signature(), inputs.nodes(), inputs.values());
+            return ClassCall{owner, inputs.selected(), values, p};
+        }
+        return self.dispatch(owner, p, inputs);
+    }
+    def share_arguments(owner : NamedType, name : String, inputs : CallInputs) {
+        calls = @reader.calls();
+        args = inputs.values();
+        if calls is Nil or args.size() < 2 { return; }
+        first = args.[0].underlying();
+        if first is not MethodLocal or first.call().output() is not ReceiverOutput { return; }
+        typ = first.typ();
+        if typ is not NamedType { return; }
+        for i in 1..args.size() {
+            if args.[i].typ().is_value() { continue; }
+            if literal_text(args.[i]) is Nil { return; }
+        }
+        key = "Self.${name}";
+        lookup = MemberLookup{@module, owner};
+        layout = @module.selectors(owner);
+        if lookup.generic(layout, "${key}/${args.size()}") { return; }
+        shared = false;
+        for arm in inputs.selected().contracts(@module) {
+            site = arm.source();
+            if site is not Tree { return; }
+            clause = MethodDecl{site}.regions(@reader);
+            shared = shared or clause.omitted() or clause.all_alias();
+        }
+        if not shared { return; }
+        storage = ObjectStorage{first, stored_region(@module, typ, "")};
+        for i in 1..args.size() {
+            text = literal_text(args.[i]);
+            if text is Nil { continue; }
+            args.[i] = PlacedResult{text, storage};
+            site = @reader.inner(inputs.nodes().[i]);
+            calls.at(site).retain(RetainedStorage{first.name(), "ret"});
+        }
+    }
+
+    def construct(node : Syntax, result : NamedType, value_inputs : bool) -> Result {
+        term = @reader.inner(node);
+        if term is not Tree { err.raise("Expected a construction."); }
+        inputs = @reader.call_inputs(term.children().[2]);
+        inputs.selector() = term.children().[0];
+        return self.instance(inputs, infer_class(@module, result, inputs), value_inputs);
+    }
+    def instance(inputs : CallInputs, result : NamedType, value_inputs : bool) -> Result {
+        node = inputs.site();
+        factory = self.factory_result(result, inputs, value_inputs);
+        if factory is ClassCall { return factory; }
+        values = inputs.values();
+        slot = self.initializer(result, inputs);
+        sig = slot.initializer();
+        args = self.init_arguments(result, sig, inputs);
+        result_type = @signature.result();
+        private_locals = scalar_result(result_type) or @reader.returns().local() is String;
+        references = sig.reference_inputs() > 0;
+        needs_space = @reader.isolated() and @reader.temporary() is Nil and references;
+        check_inputs = needs_space and not private_locals and not value_inputs;
+        if check_inputs and self.placement().scoped_inputs(values, nil) {
+            private_locals = MemberLookup{@module, result}.private_initializer(sig);
+        }
+        if private_locals and needs_space { @reader.place_in(@bindings.routine_region()); }
+        private = @reader.temporary() is TrackedRegion and fresh_inputs(values);
+        space = @reader.temporary();
+        confined = @reader.isolated() and not private and space is TrackedRegion;
+        if confined and space is TrackedRegion and self.placement().scoped_arguments(args, space) {
+            private = MemberLookup{@module, result}.private_initializer(sig);
+            if not private { private = borrows_inputs(@module, result, sig); }
+        }
+        check = @reader.isolated() and not private and @reader.temporary() is TrackedRegion;
+        if check {
+            lookup = MemberLookup{@module, result};
+            if private_locals { private = lookup.private_initializer(sig); }
+            else { private = sig.reads_only(); }
+        }
+        if confined and not private and space is TrackedRegion {
+            scoped = ScopedInputs{@reader, inputs, space};
+            private = scoped.independent(sig);
+            if private { self.independent(node); }
+        }
+        strict = @reader.isolated() and not private;
+        if strict and references { @reader.fail(node, "Unproven initializer argument lifetime."); }
+        if not sig.has_receiver() or not sig.result().is_void() {
+            @reader.fail(node, "Expected an initializer.");
+        }
+        if value_inputs and references {
+            captures = @reader.initializer_storage();
+            known = captures is InitializerStorage and captures.copies(values, result, sig);
+            if not known { @reader.fail(node, "Unproven input lifetime."); }
+        }
+        return self.allocate(result, slot, args);
+    }
+    def independent(node : Syntax) {
+        sites = @reader.calls();
+        if sites is Nil { return; }
+        target = sites.at(node).creation();
+        if target is ConstructionTarget { target.independent() = true; }
+    }
+    def has_factory(typ : NamedType, inputs : CallInputs) -> bool {
+        arity = inputs.values().size();
+        if direct_initializer(@module, typ, arity, @signature) { return false; }
+        if arity == 0 { return true; }
+        values = inputs.values();
+        lookup = ImplicitLookup{@module, typ, values};
+        lookup.locate(inputs);
+        lookup.under(@bindings.facts());
+        group = lookup.candidates(@module.selectors(typ), "Self.new", arity);
+        if self.current_factory(lookup, group, inputs) { return false; }
+        for method in group {
+            if fits_factory(@module, method.params(), values) { return true; }
+        }
+        return lookup.covers(group, values, 0);
+    }
+    def factory_result(typ : NamedType, inputs : CallInputs, value_inputs : bool) -> ClassCall? {
+        @bindings.construction(inputs.site(), typ);
+        if not self.has_factory(typ, inputs) { return nil; }
+        slot = self.select(typ, "new", inputs);
+        if not fits_factory(@module, slot.signature().params(), inputs.values()) { return nil; }
+        if value_inputs { @reader.fail(inputs.site(), "Unverified factory contract."); }
+        if self.needs_projection() {
+            borrowed = self.projected_factory(typ, slot, inputs);
+            if borrowed is ClassCall { return borrowed; }
+        }
+        call = self.invoke(typ, inputs);
+        if call.typ() != typ { @reader.fail(inputs.site(), "Wrong factory result."); }
+        if @reader.isolated() {
+            self.check_inputs(typ, "new", inputs).apply(call, @reader.temporary());
+        }
+        if not @reader.isolated() and inputs.values().is_empty() {
+            method = inputs.selected().member();
+            clause = MethodDecl{@reader.tree(method.source(), "method")}.regions(@reader);
+            if clause.omitted() or clause.independent() { call.own_result(); }
+        }
+        return call;
+    }
+    def current_factory(lookup : ImplicitLookup, group : Signatures, inputs : CallInputs) -> bool {
+        fn = @signature;
+        if fn is not MethodSignature or fn.has_receiver() or fn.name() != "new" { return false; }
+        current = false;
+        other = false;
+        visible = Signatures{group.size()};
+        for method in group {
+            if shadowed(@module, method, visible) { continue; }
+            visible.append(method);
+            if not lookup.overlaps(method, inputs.values()) { continue; }
+            view = method.declaration();
+            same = view is ClassScope and view.typ().symbol() == fn.owner_symbol();
+            if same and method.params().corresponds(fn.params(), same_type) { current = true; }
+            else { other = true; }
+        }
+        if current and other {
+            @reader.fail(inputs.site(), "Construction may call the current Self.new recursively.");
+        }
+        return current;
+    }
+    // A temporary can live in the receiver or an input. A checked method
+    // still needs to know which result fields the factory takes from its arguments.
+    def needs_projection() -> bool {
+        scalar = scalar_result(@signature.result());
+        if not @reader.isolated() { return scalar and @reader.calls() is CallSites; }
+        dest = @reader.temporary();
+        return dest is TrackedRegion or dest is Nil and scalar;
+    } ~> { all_alias(@reader, @signature) }
+    def projected_factory(typ : NamedType, slot : MethodSlot, inputs : CallInputs) -> ClassCall? {
+        group = inputs.selected().methods();
+        viable = [] of MemberSignature;
+        for method in group {
+            if not conflicting_input(@module, method, inputs.values()) { viable.append(method); }
+        }
+        if viable.is_empty() or not same_signature(viable, @module.imports()) { return nil; }
+        method = effective_method(@module, viable);
+        if not method.params().corresponds(slot.signature().params(), same_type) { return nil; }
+        source = @reader.tree(method.source(), "method");
+        term = MethodDecl{source}.term(@reader);
+        rules = RegionClause{@reader, term}.rules();
+        if rules is Nil or not view_contract(rules, method.params()) { return nil; }
+        for value in inputs.values() { if value is TemporaryInput { return nil; } }
+        if not @module.specialization(typ).shape().fixed() { return nil; }
+        plan = FactoryRegions{@module, typ};
+        if not plan.bind(rules, slot, inputs.values()) { return nil; }
+        call = self.invoke(typ, inputs);
+        if call.typ() != typ { return nil; }
+        if @reader.isolated() and @reader.temporary() is Nil {
+            @reader.place_in(@bindings.routine_region());
+        }
+        storage = @reader.temporary();
+        shared = storage is TrackedRegion and @reader.same_storage(inputs.values(), storage);
+        if not shared { storage = nil; }
+        call.project(plan.cells(), storage);
+        return call;
+    }
+
+    def initializer(typ : NamedType, args : CallInputs) -> MethodSlot {
+        slot = self.init_slot(typ, args.values().size(), args.site());
+        if slot is InitChoice { return select_init(@module, slot, args); }
+        return slot;
+    }
+    def init_slot(typ : NamedType, arity : i32) -> MethodSlot {
+        return self.init_slot(typ, arity, nil);
+    }
+    def init_slot(typ : NamedType, arity : i32, site : Syntax?) -> MethodSlot {
+        sites = @reader.calls();
+        record = sites is CallSites and site is Syntax;
+        local = @module.local_class(typ.name());
+        if local is ClassDef and local.typ().symbol() == typ.symbol() {
+            native : MethodSlot? = nil;
+            if not record and typ is not AppliedType { native = local.direct_initializer(arity); }
+            if native is MethodSlot { return native; }
+            if abstract_table(local.table()) { self.abstract_class(local, site); }
+        }
+        layout = @module.selectors(typ);
+        lookup = MemberLookup{@module, typ};
+        lookup.site() = site;
+        methods = lookup.group(layout, "init", arity);
+        slot = lookup.select_group(layout, "init", methods).slot();
+        if sites is CallSites and site is Syntax { sites.at(site).initialize(typ, methods); }
+        if local is not ClassDef or local.typ().symbol() != typ.symbol() {
+            declare_allocator(@module, typ);
+        }
+        return slot;
+    }
+    def abstract_class(cls : ClassDef, site : Syntax?) {
+        title = "Cannot construct an abstract class '${cls.typ().display()}'.";
+        if site is Nil { err.raise(title); }
+        for fn in cls.table().methods() {
+            if not fn.is_abstract() { continue; }
+            @reader.explain(site, title, Advice{"Provide an implementation of ${fn.display()}."});
+        }
+        @reader.fail(site, title);
+    }
+    def init_arguments(typ : NamedType, fn : Signature, args : CallInputs) -> CallArgs {
+        @reader.require_handlers(args.target(), fn.handlers());
+        sites = @reader.calls();
+        if sites is CallSites { sites.at(args.site()).arguments(args); }
+        rules = [] of RegionRelation;
+        placed = self.place_return_fields(typ, fn, args);
+        if placed { rules = object_relations(@module, typ, "ret"); }
+        if fn.reference_inputs() >= 2 {
+            allowed = @bindings.aliases(@signature);
+            if allowed is Permissions { rules.extend(allowed.rules()); }
+            cls = @reader.enclosing_class();
+            own = @signature.has_receiver();
+            if cls is ClassDef and own { input_relations(@module, cls.typ(), "self", rules); }
+            fields = FieldParameters{fn.params()};
+            fields.check(@module, typ, args, @reader.effect_context("self", rules));
+        }
+        return @reader.arguments(fn, args.nodes(), args.values());
+    }
+    def build(typ : NamedType, slot : MethodSlot, inputs : CallInputs) -> Construction {
+        return self.allocate(typ, slot, self.init_arguments(typ, slot.signature(), inputs));
+    }
+    def allocate(typ : NamedType, slot : MethodSlot, args : CallArgs) -> Construction {
+        if typ is ReceiverType {
+            types = Array[ValueType]{args.size()};
+            for arg in args { types.append(argument_type(arg)); }
+            @module.initializers().add(@signature.symbol(), types);
+        }
+        made = Construction{typ, slot, args};
+        @reader.graph().schedule(ConstructorUse{made, self.reference(typ)});
+        return made;
+    }
+    def adapt(value : PlacedResult, layout : ConstructorLayout, slot : MethodSlot) {
+        @reader.graph().schedule(ConstructorView{value, layout, slot});
+    }
+
+    def stored_record(node : Tree, field : Variable) -> Construction? {
+        inputs = @reader.call_inputs(node.children().[2]);
+        typ = infer_class(@module, @reader.constructor_head(node.children().[0]), inputs);
+        count = inputs.values().size();
+        if not direct_initializer(@module, typ, count, @signature) { return nil; }
+        slot = self.initializer(typ, inputs);
+        fn = slot.initializer();
+        if fn.reference_inputs() > 0 {
+            if not fn.fields_only() { return nil; }
+            if not MemberLookup{@module, typ}.private_initializer(fn) { return nil; }
+            path = "ret.${field_spelling(field.name())}";
+            if not self.placement().retains_inputs(path, inputs.values()) { return nil; }
+        }
+        args = self.init_arguments(typ, fn, inputs);
+        return self.allocate(typ, slot, args);
+    }
+    def field_record(node : Tree, made : Construction, dest : Destination) -> Expr? {
+        typ = made.typ();
+        if typ is not NamedType { return nil; }
+        slot = made.slot();
+        fn = slot.initializer();
+        if fn.reference_inputs() == 0 { return PlacedResult{made, dest}; }
+        if not fn.fields_only() { return nil; }
+        site = node.children().[2];
+        nodes = @reader.argument_nodes(site);
+        values = Array[Expr]{nodes.size()};
+        for (i, p) in fn.params().enumerate() {
+            ref = not p.typ().is_value();
+            if ref and not fresh_literal(@reader.inner(nodes.[i])) { return nil; }
+            if ref and result_object(p.typ()) is Nil { return nil; }
+            values.append(self.stored_argument(typ, p, nodes.[i], dest));
+        }
+        // The original construction checked its field equations. Each fresh
+        // reference argument now uses its field's destination in the result.
+        args = @reader.arguments(fn, nodes, values);
+        return PlacedResult{self.allocate(typ, slot, args), dest};
+    }
+
+    def place_return_fields(typ : NamedType, fn : Signature, args : CallInputs) -> bool {
+        result = result_object(@signature.result());
+        if result is Nil or result != typ or @reader.calls() is Nil { return false; }
+        inputs = @bindings.inputs();
+        if inputs is Nil { return false; }
+        if not returned_construction(@reader, inputs.block(), args.site()) { return false; }
+        own = object_relations(@module, typ, "ret");
+        placed = false;
+        for (i, p) in fn.params().enumerate() {
+            if not p.name().starts_with("@") { continue; }
+            value = args.values().[i];
+            field = result_object(p.typ());
+            site = @reader.inner(args.nodes().[i]);
+            if field is Nil or value is not MethodCall or site is not Tree { continue; }
+            if site.label() != "call" { continue; }
+            suffix = ".${field_spelling(p.name())}";
+            path = "ret${suffix}";
+            if not constrains_field(own, path) { continue; }
+            root = field_region(@module, typ, suffix, 0);
+            plan = FieldPlacement{@module, typ, FieldTarget{path, root}, own};
+            placed = @reader.bind_field_call(site, value, plan) or placed;
+        }
+        return placed;
+    }
+
+    // A field can receive an independent result directly. A borrowed result
+    // must instead be justified by the caller's declared field relations.
+    def place_member(cls : NamedType, p : Variable, value : Expr, parent : Destination?) -> bool {
+        if value is MethodCall {
+            if value.output() is not IndependentOutput { return false; }
+        }
+        else {
+            if value is not PlacedResult { return false; }
+            made = value.value();
+            if not made.movable() and not fresh_input(made) { return false; }
+        }
+        (actual, formal) = (result_object(value.typ()), result_object(p.typ()));
+        if actual is Nil or formal is Nil { return false; }
+        if not conforms(@module.imports(), actual, formal) { return false; }
+        field = nested_field(@module, cls, formal, p.name());
+        if parent is Destination { field.relative_to(parent); }
+        storage : Destination = field;
+        if actual != formal { storage = ConstructorLayout{@module, actual, formal}.result(field); }
+        if value is MethodCall { value.place(storage); }
+        if value is PlacedResult { value.place(storage); }
+        return true;
+    }
+    def stored_argument(cls : NamedType, p : Variable, node : Syntax, dest : Destination) -> Expr {
+        term = @reader.inner(node);
+        typ = p.typ();
+        if term is Token and typ is NamedType and p.name().starts_with("@") {
+            self.store_local(cls, p, term, dest);
+        }
+        if term is not Tree { return @reader.member_argument(node); }
+        payload = result_object(typ);
+        if not p.name().starts_with("@") or payload is Nil { return @reader.member_argument(node); }
+        if term.label() == "call" {
+            value = @reader.member_argument(node);
+            self.place_member(cls, p, value, dest);
+            return value;
+        }
+        if not fresh_literal(term) and not constructs_object(term) {
+            return @reader.member_argument(node);
+        }
+        field = nested_field(@module, cls, payload, p.name());
+        field.relative_to(dest);
+        return @reader.object_value(node, payload, field);
+    }
+    def store_local(cls : NamedType, p : Variable, term : Token, dest : Destination) -> bool {
+        local = self.allocation(term);
+        if local is Nil { return false; }
+        value = @reader.expression(term);
+        typ = nominal(@reader, term, p.typ());
+        if value.typ() != typ { @reader.fail(term, "Missing stored value layout."); }
+        field = nested_field(@module, cls, typ, p.name());
+        field.relative_to(dest);
+        if local.use(origin_key(term), field) { return true; }
+        err.raise(@reader.error(term, "Conflicting destinations."));
+    }
+    def allocation(name : Token) -> LocalPlacement? {
+        var = @reader.local(name.text().to_string());
+        if var is Nil { return nil; }
+        var = var.binding();
+        // A method returning an independent object can supply a field
+        // through a local, just as it can when written at the call site.
+        if var is MethodLocal {
+            dest = var.call().independent_storage();
+            if dest is LocalPlacement { return dest; }
+            if dest is not TrackedRegion { return nil; }
+            place = LocalPlacement{dest};
+            var.call().place(place);
+            return place;
+        }
+        if var is not AllocatedLocal { return nil; }
+        storage = var.storage();
+        if storage is LocalPlacement { return storage; }
+        return nil;
+    }
+
+    def borrowed_storage(at : Syntax) -> bool {
+        storage = @reader.temporary();
+        if storage is Nil and @reader.isolated() { storage = @reader.result_destination(at); }
+        return storage is TrackedRegion or storage is Destination and storage.in_field();
+    }
+    def borrowed_factory(typ : NamedType, inputs : CallInputs, slot : MethodSlot) -> ClassCall? {
+        arg = inputs.values().[0];
+        if arg is TemporaryInput { return nil; }
+        source = arg.typ();
+        if source is not NamedType { return nil; }
+        if not @module.specialization(typ).shape().fixed() { return nil; }
+        group = inputs.selected().methods();
+        cells = BorrowedFactory{@module, typ, source}.cells(group, slot);
+        if cells is Nil { return nil; }
+        call = self.invoke(typ, inputs);
+        call.project(cells, nil);
+        return call;
+    }
+    def nested_conversion(typ : NamedType, inputs : CallInputs, dest : Destination) -> Expr? {
+        if dest is not CallerResult { return nil; }
+        arg = inputs.values().[0];
+        if arg is not PlacedResult or arg.shares_root(dest) { return nil; }
+        storage = arg.destination();
+        base = result_object(@signature.result());
+        if storage is not LocalPlacement or base is Nil { return nil; }
+        if not conforms(@module.imports(), typ, base) { return nil; }
+        if not direct_initializer(@module, typ, 1, @signature) { return nil; }
+        slot = self.initializer(typ, inputs);
+        fn = slot.initializer();
+        field = fn.params().[0].name();
+        if not field.starts_with("@") or not fn.fields_only() { return nil; }
+        layout = ConstructorLayout{@module, typ, base};
+        if not layout.hidden_field(field) { return nil; }
+        if not storage.use(field, ResultRegion{dest, 0}) { return nil; }
+        args = self.init_arguments(typ, fn, inputs);
+        value = PlacedResult{self.allocate(typ, slot, args), dest};
+        self.adapt(value, layout, slot);
+        return value;
+    }
+    def placed_input(inputs : CallInputs, value : Result, dest : Destination) -> CallInputs {
+        return CallInputs{inputs.site(), inputs.nodes(), [PlacedResult{value, dest}] of Expr};
+    }
+
+    def check_inputs(typ : NamedType, name : String, inputs : CallInputs) -> CallFacts {
+        return self.assess(typ, name, inputs, @reader.temporary());
+    }
+    def assess(typ : NamedType, name : String, args : CallInputs, to : Destination?) -> CallFacts {
+        private = to is ExpressionRegion and self.private_inputs(args);
+        uniform = to is TrackedRegion;
+        independent = true;
+        fresh = args.values().is_empty();
+        local_literals = to is TrackedRegion and fresh_inputs(args.values());
+        if local_literals { fresh = true; }
+        empty = CallRelations{"", [] of RegionRelation};
+        empty.bind("ret", "");
+        for method in args.selected().methods() {
+            decl = MethodDecl{@module.tree(method.source(), "method")};
+            term = decl.term(@module);
+            coro = self.check_coro_method(method, decl, args);
+            independent = independent and not coro;
+            fresh = fresh and not coro;
+            if coro { continue; }
+            if is_independent(term) { continue; }
+            laws = decl.regions(@module).rules();
+            if laws is RegionRules and self.inactive(typ, method, laws) { continue; }
+            plain = term is Tree and term.label() == "no_contract";
+            if scalar_result(method.result()) and empty.accepts(@module, typ, method) { continue; }
+            local = false;
+            if uniform and to is Destination { local = self.scoped_inputs(method, args, to); }
+            uniform = uniform and local;
+            if plain and default_independent(method) { continue; }
+            if args.retains_nothing(decl.regions(@module).rules(), method.params()) { continue; }
+            internal = private and internal_contract(@module, term, method.params());
+            internal = internal or local;
+            if fresh and (plain or decl.regions(@module).all_alias()) { internal = true; }
+            local = local_literals and internal_contract(@module, term, method.params());
+            internal = internal or local;
+            shared = @reader.shared_inputs(method.params(), args.values(), to);
+            if shared and (plain or decl.regions(@module).all_alias()) { internal = true; }
+            if shared and internal_contract(@module, term, method.params()) { internal = true; }
+            transfer = not internal and scalar_result(method.result());
+            if transfer { internal = self.placement().transfers_elements(method, args); }
+            if internal { independent = false; }
+            if internal { continue; }
+            calls = @reader.calls();
+            message = "The call to ${typ.name()}.${name} may retain its inputs.";
+            if calls is Nil { @reader.fail(args.site(), message); }
+            if calls is CallSites { calls.defer(args.site(), "Self.${name}"); }
+            independent = false;
+            fresh = false;
+        }
+        return CallFacts{independent, uniform, fresh or independent};
+    }
+    def inactive(typ : NamedType, method : MemberSignature, rules : RegionRules) -> bool {
+        result = method.result();
+        if result is ReceiverType { result = typ; }
+        return RegionUse{@module, typ, method.params(), result}.filter(rules).is_empty();
+    }
+    def check_coro_method(method : MemberSignature, decl : MethodDecl, args : CallInputs) -> bool {
+        if method.result() is not CoroType { return false; }
+        edges = decl.regions(@reader).rules();
+        if edges is Nil { return false; }
+        fn = CoroContract{method.params(), method.handlers(), edges};
+        owner = fn.owner();
+        if owner is Nil { return false; }
+        HandlerCaptures{@reader}.factory(args.site(), fn, args.values());
+        if @reader.is_entry() { return true; }
+        rules = @bindings.aliases(@signature);
+        if rules is Nil { return false; }
+        proof = @reader.effect_context("", rules.rules());
+        @reader.bind_inputs(proof, args.nodes(), method.params());
+        proof.bind("ret", proof.path(owner.name()));
+        for edge in edges {
+            if proof.allows(edge) { continue; }
+            if edge is Retention and @reader.handler_retains(proof, edge) { continue; }
+            return false;
+        }
+        return true;
+    }
+
+    def private_inputs(inputs : CallInputs) -> bool {
+        if @signature.has_context() or not @signature.independent_inputs() { return false; }
+        if not scalar_result(@signature.result()) { return false; }
+        for value in inputs.values() {
+            if value.typ().is_value() { continue; }
+            local = value is PlacedResult and value.destination() is ExpressionRegion;
+            if not local { return false; }
+        }
+        return true;
+    }
+    def scoped_inputs(fn : MemberSignature, args : CallInputs, to : Destination) -> bool {
+        decl = MethodDecl{@module.tree(fn.source(), "method")};
+        rules = decl.regions(@module).rules();
+        params = fn.params();
+        if rules is Nil { rules = shared_regions(params, fn.result(), false); }
+        return ScopedInputs{@reader, args, to}.allows(rules, params, true);
+    }
+}
+
+// A call can share storage between values already placed together.
+// For constructors the receiver is distinct and must stay out of the group.
+class ScopedInputs {
+    @reader : ExpressionReader
+    @args : CallInputs
+    @dest : Destination
+
+    def init(@reader : ExpressionReader, @args : CallInputs, @dest : Destination)
+
+    def independent(sig : InitSignature) -> bool {
+        terms = sig.terms();
+        if terms is Nil or terms.is_empty() { return false; }
+        for p in sig.params() {
+            if p.name().starts_with("@") and not p.typ().is_value() { return false; }
+        }
+        for term in terms {
+            rules = RegionClause{@reader, term}.rules();
+            if rules is Nil or not self.allows(rules, sig.params(), false) { return false; }
+        }
+        return true;
+    }
+    def allows(rules : RegionRules, params : Locals, result : bool) -> bool {
+        for rule in rules {
+            if not self.local(rule.left(), params, result) { return false; }
+            if not self.local(rule.right(), params, result) { return false; }
+            if not self.shared(rule, params) { return false; }
+        }
+        return true;
+    }
+    def local(path : String, params : Locals, result : bool) -> bool {
+        if result { return internal_path(path, params); }
+        return argument_path(path, params);
+    }
+    def shared(rule : RegionRelation, params : Locals) -> bool {
+        for (i, p) in params.enumerate() {
+            if not rule.involves(p.name()) or p.typ().is_value() { continue; }
+            value = @args.values().[i];
+            if value is StringLiteral { continue; }
+            storage = @reader.uniform_storage(value);
+            if storage is Nil or not storage.same_root(@dest) { return false; }
+        }
+        return true;
+    }
+}
+
+class CallFacts {
+    @independent : bool
+    @uniform : bool
+    @fresh : bool
+    getters @independent, @uniform, @fresh
+
+    def init(@independent : bool, @uniform : bool, @fresh : bool) {}
+
+    def apply(call : ClassCall, dest : Destination?) {
+        if @independent { call.independent_result(); }
+        if @uniform { call.storage() = dest; }
+        if @fresh { call.own_result(); }
+    }
+
+}
+
+def fits_factory(scope : ModuleReader, params : Locals, values : Array[Expr]) -> bool {
+    for (i, value) in values.enumerate() {
+        formal = params.[i].typ();
+        if value is CallbackArgument {
+            if formal is not FunctionType { return false; }
+            fn = value.named();
+            if fn is Signature and not formal.accepts(fn) { return false; }
+            continue;
+        }
+        actual = value.typ();
+        if actual == formal or widens(actual, formal) { continue; }
+        if value is IntegerLiteral and integer_parameter(formal) { continue; }
+        if accepts_value(scope.imports(), actual, formal) { continue; }
+        return false;
+    }
+    return true;
+}
+
+def fresh_inputs(values : Array[Expr]) -> bool {
+    for value in values { if value.width() == 0 and value is not StringLiteral { return false; } }
+    return true;
+}
+
+def returned_construction(r : SyntaxReader, node : Syntax, site : Syntax) -> bool {
+    if node is not Tree or node.start() > site.start() or node.end() < site.end() { return false; }
+    if node.label() == "return" {
+        expression = r.inner(r.tree(node.children().[1], "optional_expression").children().[0]);
+        if expression is not Tree or not constructs_object(expression) { return false; }
+        args = expression.children().[2];
+        if expression.start() == site.start() and expression.end() == site.end() { return true; }
+        return args.start() == site.start() and args.end() == site.end();
+    }
+    for part in node.children() { if returned_construction(r, part, site) { return true; } }
+    return false;
+}
+
+// Input and result values share the routine's private region. A relationship
+// among these operands cannot extend their lifetime beyond the routine.
+def internal_contract(r : ModuleReader, term : Syntax, params : Locals) -> bool {
+    rules = RegionClause{r, term}.rules();
+    if rules is Nil { return false; }
+    for edge in rules {
+        if not internal_path(edge.left(), params) or not internal_path(edge.right(), params) {
+            return false;
+        }
+    }
+    return true;
+}
+
+def internal_path(path : String, params : Locals) -> bool {
+    if path == "ret" or path.starts_with("ret.") { return true; }
+    return argument_path(path, params);
+}
+
+def argument_path(path : String, params : Locals) -> bool {
+    for p in params { if path == p.name() or path.starts_with("${p.name()}.") { return true; } }
+    return false;
+}

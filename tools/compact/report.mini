@@ -1,0 +1,102 @@
+import io, swiss;
+
+def amount(bytes : i64) -> String {
+    if bytes < 1024 { return "${bytes} B"; }
+    if bytes < 1048576 { return "${bytes / 1024} KiB"; }
+    tenths = (bytes * 10 + 524288) / 1048576;
+    return "${tenths / 10}.${tenths % 10} MiB";
+}
+
+// A handle can be reused. The process, slot and generation together
+// identify one lifetime. Workers need not reach a boundary together.
+class Profile {
+    @last : Map[String, i64]
+    @samples : i32
+    @skipped : i32
+    @reclaimed : i64
+    @copied : i64
+    @micros : i64
+    @moves : i32
+    @largest : i64
+    @during : i64
+    getters @samples, @skipped, @largest
+
+    def init() {
+        @last = SwissMap{};
+        (@samples, @skipped, @moves) = (0, 0, 0);
+        (@largest, @during) = (0, 0);
+        (@reclaimed, @copied, @micros) = (0, 0, 0);
+    }
+    def Self.new(log : String, copying : bool) -> Self {
+        profile = Self{};
+        for line in log.lines() {
+            if line.starts_with("compact ") { profile.record(line.words() into Array, copying); }
+        }
+        return profile;
+    }
+    def record(row : Indexed[TextView], copying : bool) {
+        if row.size() != 7 { err.raise("Incomplete compaction measurement."); }
+        region = "${row.[1]}:${row.[2]}:${row.[3]}";
+        before = row.[4] into i64;
+        after = row.[5] into i64;
+        if after == -2 {
+            @skipped = @skipped + 1;
+            return;
+        }
+        if not copying and after > 0 { err.raise("The control performed a copy."); }
+        @samples = @samples + 1;
+        size = before;
+        if before > @largest { @largest = before; }
+        if copying and after >= 0 {
+            @moves = @moves + 1;
+            if before + after > @during { @during = before + after; }
+            @reclaimed = @reclaimed + before - after;
+            @copied = @copied + after;
+            @micros = @micros + (row.[6] into i64);
+            size = after;
+        }
+        @last.[region] = size;
+    }
+
+    def regions() -> i32 { return @last.size(); }
+
+    def last_bytes() -> i64 {
+        bytes = 0 as i64;
+        for n in @last.values() { bytes = bytes + n; }
+        return bytes;
+    }
+    def compare(control : Profile) {
+        if @skipped + control.skipped() > 0 { err.raise("Some regions could not be moved."); }
+        if @samples == 0 { err.raise("The program never reached a compaction point."); }
+        if @samples != control.samples() or self.regions() != control.regions() {
+            err.raise("The runs reached different numbers of regions or boundaries.");
+        }
+        (before, after) = (control.last_bytes(), self.last_bytes());
+        IO.print("Region lifetimes: ${self.regions()}    Visits: ${@samples}    Copies: ${@moves}");
+        IO.print("Storage at last visit, summed across regions");
+        IO.print("  Without copying    ${amount(before)}");
+        IO.print("  With copying       ${amount(after)}");
+        IO.print("Largest single region at a visit");
+        IO.print("  Without copying    ${amount(control.largest())}");
+        IO.print("  During trial       ${amount(@largest)} before a decision");
+        IO.print("  During a copy      ${amount(@during)} including both copies");
+        IO.print("Total copied         ${amount(@copied)}");
+        IO.print("Total reclaimed      ${amount(@reclaimed)}");
+        IO.print("Total copy time      ${@micros / 1000}.${(@micros / 100) % 10} ms");
+        if @moves == 0 {
+            IO.print("No region reached this interval.");
+            return;
+        }
+        if @reclaimed == 0 {
+            IO.print("Skip this placement. Every byte survived.");
+            return;
+        }
+        if @during > control.largest() {
+            IO.print("During a copy this region held more data than at any control visit.");
+        }
+        if before > after {
+            percent = (100 * (before - after) + before / 2) / before;
+            IO.print("Compaction reduced storage at the last visit by ${percent}%.");
+        }
+    }
+}

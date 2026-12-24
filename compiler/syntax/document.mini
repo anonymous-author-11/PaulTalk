@@ -1,0 +1,122 @@
+import parser, iteration.buffer_writer;
+
+// Decode one node at a time when only a module header or outline is needed.
+class SyntaxDocument {
+    @nodes : NodeReader
+
+    def init(@nodes : NodeReader) {}
+    def root() -> Syntax { return self.node(@nodes.count() - 1); }
+    def node(index : i32) -> Syntax { return @nodes.read(self, index); }
+
+    def child(edge : i32) -> Syntax {
+        return @nodes.read(self, @nodes.edges().[edge]);
+    } ~> { ret holds self }
+}
+
+// Semantic passes revisit children. Every non-root node has one edge slot.
+// Populate adjacent slots together and let later reads use the stored views.
+class PagedDocument extends SyntaxDocument {
+    @views : Buffer[Syntax]
+    @loaded : Buffer[bool]
+    regions { @views == self }
+
+    def init(@nodes : NodeReader) {
+        count = @nodes.count() - 1;
+        @views = Buffer{count};
+        @loaded = Buffer{(count >> 6) + 1};
+    }
+    def child(edge : i32) -> Syntax {
+        page = edge >> 6;
+        if not @loaded.[page] { self.load(page); }
+        return @views.[edge];
+    }
+    def load(page : i32) {
+        reader = @nodes;
+        edges = reader.edges();
+        first = page << 6;
+        end = first + Math.min(64, reader.count() - 1 - first);
+        output = BufferWriter[Syntax]{@views, first, end};
+        for i in first..end { output.write(reader.read(self, edges.[i])); }
+        @loaded.[page] = true;
+    }
+}
+
+// Source syntax and saved declarations have the same node records. The
+// declaration decoder reserves the lowest signed tag for a skipped body.
+class NodeReader {
+    @text : String
+    @records : Buffer[i32]
+    @edges : Buffer[i32]
+    @count : i32
+    @lengths : Buffer[i32]
+    @labels : Buffer[Text]
+    getters @count, @edges
+
+    def init(@text : String, tree : SyntaxBuffer, table : Tables) {
+        (@records, @edges, @count) = (tree.nodes(), tree.children(), tree.count());
+        (@lengths, @labels) = (table.lengths(), table.labels());
+    } ~> { @records == tree.nodes, @edges == tree.children, @lengths == table.lengths,
+           @labels == table.labels }
+    def read(doc : SyntaxDocument, id : i32) -> Syntax {
+        pos = id * 4;
+        data = @records;
+        (kind, start, end) = (data.[pos], data.[pos + 1], data.[pos + 2]);
+        if kind == i32.min() { return OmittedStatements{start, end}; }
+        if kind < 0 {
+            return SourceToken{id, -1 - kind, @text.slice_bytes(start, end), start, end};
+        }
+        children = SyntaxChildren{doc, id, data.[pos + 3], @lengths.[kind]};
+        return ParsedTree{kind, @labels.[kind], children, start, end};
+    } ~> { ret holds (self, doc) }
+}
+
+// The parser already numbers every reduction and token. Unlike a byte range,
+// the number distinguishes nested nodes even when they cover identical text.
+class SourceToken extends Token {
+    @id : i32
+    getter @id
+
+    def init(@id : i32, @symbol : i32, @text : Text, @start : i32, @end : i32) {}
+
+}
+
+def node_id(site : Syntax) -> i32 {
+    if site is SourceToken { return site.id(); }
+    if site is Tree {
+        list = site.children();
+        if list is SyntaxChildren { return list.id(); }
+        if site is RewrittenTree { return site.id(); }
+    }
+    err.raise("Expected an operation from a source document.");
+}
+
+// A replacement inherits the source location and identity of the node it replaces.
+class RewrittenTree extends Tree {
+    @id : i32
+    getter @id
+
+    def init(source : Tree, @label : Text, @children : Indexed[Syntax]) {
+        (@start, @end) = (source.start(), source.end());
+        @id = node_id(source);
+    }
+}
+
+class OmittedStatements extends Syntax {
+
+    def init(@start : i32, @end : i32) {}
+    def write(out : TextWriter) { out << "…"; }
+
+}
+
+class SyntaxChildren extends Indexed[Syntax] {
+    @document : SyntaxDocument
+    @id : i32
+    @first : i32
+    @size : i32
+    regions { $elems == @document }
+    getters @id, @size
+
+    def init(@document : SyntaxDocument, @id : i32, @first : i32, @size : i32) {}
+    def get_unchecked(index : i32) -> Syntax { return @document.child(@first + index); }
+
+}

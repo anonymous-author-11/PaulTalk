@@ -1,0 +1,11 @@
+import array;
+
+no_export SHA1;
+
+extern def SHA1(src : Buffer[u8], size : i64, out : Buffer[u8]) -> Buffer[u8] ~> { ret == out }
+
+def websocket_digest(value : String) -> Array[u8] {
+    bytes = Buffer[u8]{20};
+    SHA1(value.c_string(), value.byte_length() as i64, bytes);
+    return Array[u8]{bytes, 20, 20};
+} ~> no_alias

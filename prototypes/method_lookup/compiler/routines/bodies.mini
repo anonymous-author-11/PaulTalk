@@ -1,0 +1,101 @@
+import routines.contracts.field_bindings;
+import routines.reader;
+
+def read_bodies(scope : ModuleReader, decls : Array[Tree]) -> Array[Routine] {
+    for cls in scope.classes() { read_methods(scope, cls); }
+    routines = Array[Routine]{decls.size()};
+    for (i, decl) in decls.enumerate() {
+        sig = scope.functions().[i];
+        routine = RoutineReader{scope, sig, nil}.read(decl);
+        plan = result_plan(scope, nil, sig, decl.children().[9]);
+        if plan is ReturnSources { routine.bind_output(plan); }
+        routines.append(routine);
+    }
+    i = 0;
+    while i < scope.calls().size() {
+        callback = scope.calls().[i];
+        i = i + 1;
+        if callback is LiteralSignature {
+            routines.append(RoutineReader{scope, callback, nil}.read(callback.literal()));
+        }
+    }
+    return routines;
+}
+
+def read_methods(scope : ModuleReader, cls : ClassDef) {
+    bind_getter_entries(scope, cls);
+    bind_return_entries(scope, cls);
+    bindings = class_bindings(scope, cls);
+    own = cls.node().children().[7];
+    declared = own is Tree and own.label() == "class_regions";
+    if declared and not cls.bases().is_empty() and not needs_init(cls.node().children().[6]) {
+        check_bound_initializers(scope, cls);
+    }
+    // Establish inherited result contracts before reading any body in this class.
+    for (i, member) in cls.members().enumerate() {
+        sig = cls.methods().[i];
+        if member is not Tree or sig.is_abstract() { continue; }
+        node = member;
+        if sig.result() is not NullableType or forwards_local(scope, MethodDecl{member}) {
+            node = returning_view(scope, cls, sig, MethodDecl{member});
+        }
+        cls.members().[i] = node;
+    }
+    for (i, sig) in cls.methods().enumerate() {
+        if sig.is_abstract() { continue; }
+        reader = RoutineReader{scope, sig, cls};
+        check = MethodBody{reader, bindings};
+        cls.routines().append(check.read(cls.members().[i]));
+    }
+}
+
+class MethodBody {
+    @reader : BodyReader
+    @bindings : BindingRules
+
+    def init(@reader : BodyReader, @bindings : BindingRules) {}
+
+    def read(node : Syntax) -> Routine {
+        (scope, sig, cls) = (@reader.module(), @reader.signature(), @reader.owner());
+        checker : FieldBindings? = nil;
+        inherited : Tree? = nil;
+        if node is Tree {
+            decl = MethodDecl{node};
+            term = decl.term(scope);
+            checker = self.fields(decl, term);
+            // Explicit relations receive a separate FieldBindings proof after type checking.
+            groups = @bindings.allowed();
+            guarded = not groups.is_empty() and decl.regions(scope).list() is Nil;
+            if guarded { @reader.check_groups(groups); }
+            implicit = term is Tree and term.label() == "no_contract" and sig.name() != "init";
+            if implicit { inherited = inherited_contract(scope, cls, sig); }
+        }
+        if checker is FieldBindings or inherited is Tree { @reader.track_calls(); }
+        body = @reader.read(node);
+        calls = @reader.calls();
+        if calls is ResolvedCalls and calls.needs_proof() and inherited is Tree and node is Tree {
+            checker = self.fields(MethodDecl{node}, inherited);
+        }
+        if checker is FieldBindings and node is Tree {
+            checker.body(cls, sig, MethodDecl{node}, @reader);
+        }
+        if calls is ResolvedCalls { calls.finish(scope); }
+        if sig is MethodSignature {
+            plan = method_sources(scope, cls.typ(), sig);
+            if plan is ReturnSources { body.bind_output(plan); }
+        }
+        return body;
+    }
+    def fields(decl : MethodDecl, term : Syntax) -> FieldBindings? {
+        (scope, sig) = (@reader.module(), @reader.signature());
+        method = method_rules(scope, @reader.owner(), sig, term);
+        init = sig.name() == "init";
+        inherited = not @bindings.allowed().is_empty() and is_independent(term);
+        if method.is_empty() and @bindings.invariants().is_empty() and not inherited {
+            if not init or not mentions(decl.body(), "=") { return nil; }
+        }
+        constraints = @bindings.with_method(method);
+        capture_permissions(scope, sig, constraints.allowed());
+        return FieldBindings{scope, constraints, method, sig};
+    }
+}

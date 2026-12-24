@@ -1,0 +1,82 @@
+import headers;
+
+no_export ChunkedBody, content_length, response_body;
+
+def content_length(text : Text, radix : i32) -> i64 {
+    for byte in text.bytes() {
+        if ASCII.digit_value(byte as i32, radix) >= 0 { continue; }
+        err.raise("Invalid HTTP length." into IOError);
+    }
+    return text.to_int[i64](radix);
+} ~> no_alias
+
+// Decoding chunks is independent of character and event boundaries.
+class ChunkedBody extends FramedReader[u8] {
+    @started : bool
+    @ended : bool
+
+    def init(@input : Reader[u8]) {
+        @remaining = 0;
+        (@started, @ended) = (false, false);
+    }
+    def available_frame() -> bool {
+        if @remaining > 0 { return true; }
+        if @ended { return false; }
+        if @started and not http_line(@input).is_empty() {
+            err.raise("Expected a chunk boundary." into IOError);
+        }
+        @started = true;
+        length = http_line(@input).slice_bytes_until(0, ";");
+        @remaining = content_length(length, 16);
+        if @remaining != 0 { return true; }
+        Headers{@input};
+        @ended = true;
+        return false;
+    }
+}
+
+// Keep the response open while reading its body.
+class Response extends Resource {
+    @stream : Stream
+    @status : i32
+    @headers : Headers
+    @body : Reader[u8]
+    getters @status, @headers, @body
+
+    def init(@stream : Stream) {
+        line = http_line(@stream);
+        if not line.starts_with("HTTP/1.1 ") and not line.starts_with("HTTP/1.0 ") {
+            err.raise("Expected an HTTP/1.x response." into IOError);
+        }
+        if line.byte_length() < 13 or line.byte_at(12) != 32 {
+            err.raise("Missing HTTP status." into IOError);
+        }
+        @status = line.slice_bytes(9, 12) into i32;
+        @headers = Headers{@stream};
+        @body = response_body(@stream, @headers);
+    } ~> all_alias
+    def expect(media : Text) {
+        if @status != 200 { err.raise("HTTP status ${@status}." into IOError); }
+        actual = @headers.get("content-type").slice_bytes_until(0, ";").trim();
+        if not actual.equals_ignore_ascii_case(media) {
+            err.raise("Expected ${media}." into IOError);
+        }
+    } ~> no_alias
+
+    def close() { @stream.close(); }
+    def release() { self.close(); }
+
+}
+
+def response_body(input : Reader[u8], headers : Headers) -> Reader[u8] {
+    coding = headers.find("transfer-encoding");
+    length = headers.find("content-length");
+    if coding is String {
+        if length is String or not coding.equals_ignore_ascii_case("chunked") {
+            err.raise("Invalid transfer coding." into IOError);
+        }
+        return ChunkedBody{input};
+    }
+    if length is Nil { return input; }
+    return LimitedReader[u8]{input, content_length(length, 10)};
+}
