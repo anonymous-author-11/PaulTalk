@@ -209,8 +209,27 @@ class InitializerFields {
     def bind(i : i32, p : Variable, source : String, abi : String) {
         typ = p.typ();
         if typ is not NamedType { err.raise("An initializer needs a named argument backing."); }
-        target = ".${field_spelling(p.name())}${source}";
+        root = ".${field_spelling(p.name())}";
+        // A whole field can supply a single region for itself and all its
+        // children. Projecting them again would overwrite the object's handle
+        // with the last child's, even for storage supplied by native code.
+        if @groups.uniform(root) {
+            if @indices.has_key(root) { return; }
+            self.bind_root(i, typ, root, abi);
+            return;
+        }
+        target = "${root}${source}";
         self.project(i, typ, Projection{p.name(), source, target}, abi);
+    }
+    def bind_root(i : i32, typ : NamedType, root : String, abi : String) {
+        slot = @groups.indices().get(root);
+        if slot is Nil { err.raise("No initializer region for ${root}."); }
+        input = @module.specialization(typ).shape();
+        mapping = FrameMapping{@module.types(), input, @shape};
+        index = @inputs.size();
+        @indices.[root] = index;
+        @inputs.append(self.input(i, typ, abi, ""));
+        self.bind_group(slot, index, "", mapping);
     }
     def project(i : i32, typ : NamedType, field : Projection, abi : String) {
         input = @module.specialization(typ).shape();

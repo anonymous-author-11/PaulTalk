@@ -72,3 +72,4 @@ regression	test_field_versions	debug	test_field_versions.mini	"41\n42\n40"	nativ
 regression	test_initial_store	debug	initial_store.mini	"17"	native
 regression	test_constructor_buffer	release	constructor_buffer.mini	"41"	native
 regression	test_parsed_return	both	parsed_return.mini	"42\n0"	native
+regression	test_invocation	both	invocation.mini	"0"	native

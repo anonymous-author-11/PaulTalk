@@ -1,0 +1,14 @@
+import program_args, io;
+
+class Invocation {
+    @args : ProgramArgs
+    regions { @args == self, all_alias(@args) }
+
+    def init(@args : ProgramArgs)
+
+    def count() -> i32 { return @args.size(); }
+
+}
+
+args = ProgramArgs{};
+IO.print(Invocation{args}.count());
