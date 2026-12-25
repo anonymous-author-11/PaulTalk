@@ -85,7 +85,7 @@ class NativeLink {
     def archive(code : ParallelCodegen, object : Path) -> Path {
         files = code.optimize(@optimizer.release_flags(code.passes().local()));
         if @request.keep_intermediates() or @request.emit_bitcode() {
-            self.link_modules(files.copy().extend(["-o", (@work / "final.bc").to_string()]));
+            self.link_modules(files, @work / "final.bc");
         }
         archive = object.with_extension(".a");
         code.archive(files, archive, self.object_flags());
@@ -120,7 +120,7 @@ class NativeLink {
         for file in files { hash << SHA256.digest(file); }
         if @request.debug() {
             out << @tools.digest(@tools.path("llvm-extract"));
-            external = @request.object() or TargetMachine.lookup(@target) == 0;
+            external = @request.object() or TargetMachine.lookup(@target.triple()) == 0;
             if external { out << @tools.digest(@tools.path("llc")); }
             return hash;
         }
@@ -168,7 +168,7 @@ class NativeLink {
         args.append(header.to_string());
         for file in files { args.append(file.to_string()); }
         args.append(entry.to_string());
-        self.link_modules(args.append("-o").append(source.to_string()));
+        self.link_modules(args, source);
         return source;
     }
     def publish(object : Path) {
@@ -180,20 +180,19 @@ class NativeLink {
         command = @target.linker(@tools, object.to_string(), output, @request.allocator());
         command.args(@request.libraries()).status().check();
     }
-    def link_modules(args : Array[String]) {
-        // Windows limits process command lines to 32K UTF-16 code units.
-        list = @work / "link.rsp";
-        write_arguments(list, args);
-        @tools.run("llvm-link", ["@${list}"]);
+    def link_modules(files : Array[String], output : Path) {
+        taking ctx = LLVMContext{}, program = ctx.module("llvm-link") {
+            for name in files { ctx.open(Path{name}).merge_into(program); }
+            program.save(output);
+        }
     }
     def object_flags() -> Array[String] {
         args = @target.codegen_flags(false);
-        args.extend(["-O=3", "-fp-contract=fast"]).extend(@cpu);
-        return args.extend(["-filetype=obj", "-mtriple=${@target.triple()}"]);
+        args.append("-fp-contract=fast").extend(@cpu);
+        return args.append("-mtriple=${@target.triple()}");
     }
     def object(input : Path, output : Path) {
-        args = self.object_flags().extend([input.to_string(), "-o", output.to_string()]);
-        @tools.run("llc", args);
+        @tools.codegen(self.object_flags(), input.to_string(), output).status().check();
     }
 }
 

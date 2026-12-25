@@ -1,4 +1,4 @@
-import frontend, callers, backend.tools, scalar_tables, io;
+import frontend, callers, backend.sdk, scalar_tables, io;
 
 class PlacementSite {
     @key : String
@@ -44,7 +44,8 @@ class Scan extends LoopObserver {
     def Self.open(home : Path, entry : Path, explain : bool) -> Self {
         library = home / "lib";
         search = SourceSearch.for_entry(library, entry, NameIndex[DirectoryContents]{});
-        tools = Toolchain{home, home / "data_files"};
+        sdk = Installation{home};
+        tools = sdk.tools(sdk.data());
         platform = tools.platform("");
         frontend = Frontend{FileParser{make_parser(), nil}};
         project = frontend.discover(search, platform.system(), entry);

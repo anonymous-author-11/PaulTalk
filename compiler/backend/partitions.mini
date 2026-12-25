@@ -159,10 +159,7 @@ class ParallelCodegen {
     def archive(inputs : Array[String], destination : Path, flags : Array[String]) {
         parts = ObjectParts{@tools, @jobs, @work}.compile(inputs, flags);
         file = @work / "program.a";
-        args = Array[String]{parts.size() + 2};
-        args.append("rcsD").append(file.to_string());
-        for part in parts { args.append(part.to_string()); }
-        @tools.run("llvm-ar", args);
+        @tools.archive(parts, file);
         FileSystem.publish_if_absent(file, destination);
     }
 }
@@ -179,8 +176,7 @@ class ObjectParts {
         commands = Array[Command]{inputs.size()};
         for (i, source) in inputs.enumerate() {
             target = @work / "${i}.o";
-            command = @tools.command("llc").args(flags).arg(source);
-            commands.append(command.arg("-o").arg(target));
+            commands.append(@tools.codegen(flags, source, target));
             outputs.append(target);
         }
         run_batches(commands, @jobs);

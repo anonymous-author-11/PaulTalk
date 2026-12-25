@@ -106,7 +106,7 @@ class DebugRuntime {
             program.save(module);
             names = FrameRoutines.discover(program);
             file = work / "frames.bc";
-            self.extract(module, names, file);
+            @tools.extract(module, names, file);
             FileSystem.publish_if_absent(file, @directory / "frames.bc");
             list = work / "frames";
             FileSystem.write(list, "\0".join(names));
@@ -138,11 +138,6 @@ class DebugRuntime {
         source.export_layout();
         source.merge_into(program);
     }
-    def extract(source : Path, names : Array[String], output : Path) {
-        args = [source.to_string()];
-        for name in names { args.append("--func=${name}"); }
-        @tools.run("llvm-extract", args.extend(["-o", output.to_string()]));
-    }
     // Expand frame operations inside the shared helpers and when producing
     // one combined object. Separate user objects call the runtime directly.
     def wrappers(ctx : LLVMContext, runtime : LLVMModule, work : Path) {
@@ -151,7 +146,7 @@ class DebugRuntime {
         fields = work / "regions.bc";
         names = ["RegionOf", "RegionId", "InputRegionGroup", "InputRegionCell"];
         names.extend(["InitRegionCell", "EnterRegionFrame", "RestoreOutputRegionFrame"]);
-        self.extract(path, names, fields);
+        @tools.extract(path, names, fields);
         source = @tools.runtime() / "wrappers.ll";
         taking wrap = ctx.open(source), regions = ctx.open(fields) {
             wrap.target(@target.triple(), @target.layout());

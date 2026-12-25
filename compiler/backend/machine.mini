@@ -34,25 +34,23 @@ class TargetMachine extends Resource {
     @handle : i64
     getter @handle
 
-    def Self.lookup(target : Target) -> i64 {
+    def Self.lookup(triple : String) -> i64 {
         if not ptalkInitializeNativeTarget() { err.raise("LLVM native target setup failed."); }
-        triple = target.triple().c_string();
         found = Buffer[i64]{1};
         error = Buffer[Buffer[u8]]{1};
-        if LLVMGetTargetFromTriple(triple, found, error) != 0 {
+        if LLVMGetTargetFromTriple(triple.c_string(), found, error) != 0 {
             LLVMDisposeMessage(error.[0]);
             return 0;
         }
         return found.[0];
     }
-    def init(target : Target, level : i32) {
-        native = Self.lookup(target);
+    def init(triple : String, level : i32) {
+        native = Self.lookup(triple);
         @handle = 0;
         if native == 0 { return; }
-        triple = target.triple().c_string();
         blank = "".c_string();
-        @handle = LLVMCreateTargetMachine(native, triple, blank, blank, level, 0, 0);
-        if @handle == 0 { err.raise("Could not create target machine for ${target.triple()}."); }
+        @handle = LLVMCreateTargetMachine(native, triple.c_string(), blank, blank, level, 0, 0);
+        if @handle == 0 { err.raise("Could not create target machine for ${triple}."); }
     }
 
     def release() { if @handle != 0 { LLVMDisposeTargetMachine(@handle); } }
@@ -68,7 +66,7 @@ class ObjectWriter extends Resource {
 
     def init(@tools : Toolchain, @target : Target, level : i32) {
         configure_llvm(@target.codegen_flags(level == 0));
-        @machine = TargetMachine{@target, level};
+        @machine = TargetMachine{@target.triple(), level};
     }
 
     def prepare(program : LLVMModule) { program.target(@target.triple(), @target.layout()); }
@@ -86,9 +84,12 @@ class ObjectWriter extends Resource {
             self.cross_compile(program, path);
             return;
         }
+        Self.emit(@machine.handle(), program, path);
+    }
+    def Self.emit(machine : i64, program : LLVMModule, path : Path) {
         error = Buffer[Buffer[u8]]{1};
         file = path.to_string().c_string();
-        failed = LLVMTargetMachineEmitToFile(@machine.handle(), program.handle(), file, 1, error);
+        failed = LLVMTargetMachineEmitToFile(machine, program.handle(), file, 1, error);
         if failed != 0 { llvm_error(error.[0]); }
     }
     def cross_compile(program : LLVMModule, path : Path) {

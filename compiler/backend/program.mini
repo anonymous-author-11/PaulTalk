@@ -88,7 +88,7 @@ class ReleaseProgram extends Resource {
     }
     def finish(input : LLVMModule, passes : ReleasePasses) -> LLVMModule {
         pipeline = "hotcoldsplit,${passes.program()}";
-        taking machine = TargetMachine{@optimizer.target(), 2} {
+        taking machine = TargetMachine{@optimizer.target().triple(), 2} {
             if machine.handle() == 0 { return self.external(input, pipeline); }
             // LLVM's option registry is process-wide. The final inliner below
             // must use its usual defaults, independent of the O3 thresholds.

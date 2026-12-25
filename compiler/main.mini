@@ -20,6 +20,10 @@ def run(args : ProgramArgs, reporter : Reporter) {
 def run_command(args : Array[String], reporter : Reporter) {
     command = args.first();
     if command is Nil { err.raise("Expected a command. Try 'paultalk compile --help'."); }
+    if command == "--version" or command == "version" {
+        IO.print("PaulTalk 0.9.0-dev");
+        return;
+    }
     if command == "--help" or command == "-h" {
         usage(compiler_options());
         return;

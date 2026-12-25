@@ -67,8 +67,7 @@ class Optimizer {
     // The global definitions are needed again after importing callees.
     def globals(input : Path) -> Path {
         data = @work / "globals.bc";
-        args = [input.to_string(), "--rfunc=.*", "--delete", "-o", data.to_string()];
-        @tools.run("llvm-extract", args);
+        @tools.globals(input, data);
         return data;
     }
     def import_calls(program : LLVMModule, plan : ReleasePipeline) -> Path {
@@ -79,9 +78,8 @@ class Optimizer {
         passes = PassGroup{self.pipeline(entry, "lto-pre-link<O3>", false), "cgscc"};
         args = [definitions.to_string(), entry.to_string(), "-"];
         args.extend(passes.parts()).extend(self.import_flags()).append("--attributor-enable=none");
-        args.extend(["-o", selected.to_string()]);
         // Both tools only read the definitions. Extract globals during import.
-        taking importer = @tools.command("ptalk-lto").args(args).spawn() {
+        taking importer = @tools.import_calls(args, selected).spawn() {
             globals = self.globals(definitions);
             importer.wait().check();
             return self.import_globals(selected, globals, plan);
@@ -139,7 +137,7 @@ class Optimizer {
     def attributes(unit : LLVMModule, pipeline : ReleasePipeline?, path : Path?) -> Path {
         name = "attributes";
         if pipeline is Nil { name = "runtime-attributes"; }
-        taking machine = TargetMachine{@target, 2} {
+        taking machine = TargetMachine{@target.triple(), 2} {
             if path is Nil { path = self.snapshot(unit, machine.handle() == 0); }
             if machine.handle() == 0 { return self.external_attributes(path, pipeline, name); }
             ptalkResetOptions();

@@ -17,7 +17,7 @@ class ReleaseModules {
         text = TextWriter{hash};
         text << target.triple() << "\0" << target.layout() << "\0";
         hash << SHA256.digest(wrappers);
-        text << tools.identity();
+        text << tools.identity() << tools.mlir_digest();
         text << tools.digest(tools.path("opt")) << tools.digest(tools.path("llvm-link"));
         cache = directory / "release_modules" / hash.hex();
         FileSystem.create_dirs(cache);
@@ -70,7 +70,7 @@ def prepare_modules(args : Array[String]) {
     wrappers = directory / "wrappers.bc";
     modules = ReleaseModules{tools, target, directory, wrappers};
     inputs = FileSystem.read_text(Path{args.[7]}).split("\0");
-    taking stage = TempDir{directory}, machine = TargetMachine{target, 2} {
+    taking stage = TempDir{directory}, machine = TargetMachine{target.triple(), 2} {
         passes : ModulePasses = ToolPasses{tools, target, wrappers};
         if machine.handle() != 0 { passes = LibraryPasses{target, wrappers, machine}; }
         result = stage.path() / "module.bc";

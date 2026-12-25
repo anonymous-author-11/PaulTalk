@@ -64,14 +64,45 @@ class Toolchain {
         status = self.command(name).args(args).status();
         if not status.success() { err.raise("${name} exited with status ${status.code()}."); }
     }
+    def extract(source : Path, names : Array[String], output : Path) {
+        args = [source.to_string()];
+        for name in names { args.append("--func=${name}"); }
+        self.run("llvm-extract", args.extend(["-o", output.to_string()]));
+    }
+    def globals(source : Path, output : Path) {
+        args = [source.to_string(), "--rfunc=.*", "--delete", "-o", output.to_string()];
+        self.run("llvm-extract", args);
+    }
+    def import_calls(args : Array[String], path : Path) -> Command {
+        return self.command("ptalk-lto").args(args).arg("-o").arg(path);
+    }
+    def archive(parts : Indexed[Path], file : Path) {
+        args = Array[String]{parts.size() + 2};
+        args.append("rcsD").append(file.to_string());
+        for part in parts { args.append(part.to_string()); }
+        self.run("llvm-ar", args);
+    }
+    def codegen(flags : Array[String], source : String, output : Path) -> Command {
+        cmd = self.command("llc").args(flags).arg("-O=3").arg("-filetype=obj");
+        return cmd.arg(source).arg("-o").arg(output);
+    }
+    def windows_link(input : String, output : Path, target : Target, backend : String) -> Command {
+        args = ["-flavor", "link", input, "/out:${output}", "/ignore:longsections", "/debug"];
+        args.extend(["msvcrt.lib", "legacy_stdio_definitions.lib", "Dbghelp.lib", "Ws2_32.lib"]);
+        args.append("bcrypt.lib");
+        if backend == "gc" { args.append((@home / "gc.lib").to_string()); }
+        args.append((@tools / "clang_rt.builtins-${target.architecture()}.lib").to_string());
+        return self.command("lld").args(args);
+    }
     def hoist(input : Path, output : Path) {
         flags = ["--bugpoint-enable-legacy-pm", "--alloca-hoisting"];
         self.run("opt", flags.extend([input.to_string(), "-o", output.to_string()]));
     }
+    def host_triple() -> String {
+        return self.output("clang", ["-dumpmachine"]).trim().to_string();
+    }
     def platform(triple : String) -> Platform {
-        if triple.is_empty() {
-            triple = self.output("clang", ["-dumpmachine"]).trim().to_string();
-        }
+        if triple.is_empty() { triple = self.host_triple(); }
         arch = triple.split("-").first();
         if arch is Nil { err.raise("Missing target architecture."); }
         architecture = arch.to_string().replace("amd64", "x86_64").replace("arm64", "aarch64");
@@ -164,14 +195,7 @@ class Target extends Platform {
     def linker(tools : Toolchain, input : String, output : Path, backend : String) -> Command {
         if @system == "windows" {
             if input.ends_with(".a") { input = "/wholearchive:${input}"; }
-            args = ["-flavor", "link", input, "/out:${output}", "/ignore:longsections", "/debug"];
-            libs = ["msvcrt.lib", "legacy_stdio_definitions.lib", "Dbghelp.lib", "Ws2_32.lib"];
-            libs.append("bcrypt.lib");
-            args.extend(libs);
-            args.append((tools.home() / "gc.lib").to_string());
-            runtime = tools.home() / "executables" / "clang_rt.builtins-${@architecture}.lib";
-            args.append(runtime.to_string());
-            return tools.command("lld").args(args);
+            return tools.windows_link(input, output, self, backend);
         }
         args = ["--target=${@triple}", "-fuse-ld=${tools.path("lld")}"];
         if not input.ends_with(".a") { args.append(input); }

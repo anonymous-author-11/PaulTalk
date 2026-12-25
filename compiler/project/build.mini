@@ -26,6 +26,7 @@ def usage(options : Options) {
     IO.print("Batch reads one JSON [source, output] pair per line and writes");
     IO.print("one [status, elapsed_ns, diagnostics] result per program in order.");
     IO.print("Use distinct outputs and keep the source tree fixed for the batch.\n");
+    IO.print("       paultalk --version\n");
     IO.print(options.help());
 }
 

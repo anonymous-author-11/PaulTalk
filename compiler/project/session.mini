@@ -1,4 +1,4 @@
-import frontend, backend.link, scalar_tables, project.cache;
+import frontend, backend.link, backend.sdk, scalar_tables, project.cache;
 
 // The source tree stays fixed during a batch. Share text and parsed declarations
 // by full path. Each project records its own inputs and pending header writes.
@@ -56,13 +56,11 @@ class BuildSession {
 
     def init(request : BuildRequest) {
         args = request.options();
-        home = Environment.get("PTALK_HOME");
-        if home is Nil { home = "."; }
         here = FileSystem.current_dir();
-        sdk = here / args.get_or("sdk", home);
-        data = sdk / "data_files";
+        sdk = Installation{here / args.get_or("sdk", sdk_home())};
+        data = sdk.data();
         runtime = here / args.get_or("runtime-dir", data.to_string());
-        @tools = Toolchain{sdk, runtime};
+        @tools = sdk.tools(runtime);
         @tools.cache(request.directory());
         @target = @tools.target(request.triple());
         @lowering = LoweringOptions{data, request.debug(), request.uses_heap()};

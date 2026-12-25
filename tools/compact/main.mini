@@ -1,5 +1,5 @@
 import growth, checks.Scan, environment, program_args, io.loop, process, file_system;
-import diagnostics.reporter.Reporter, text.output;
+import diagnostics.reporter.Reporter, text.output, backend.sdk.sdk_home;
 
 extern def exit(status : i32)
 
@@ -156,9 +156,7 @@ def main() {
         Profile{FileSystem.read(args.[2]), true}.compare(control);
         return;
     }
-    home = Environment.get("PTALK_HOME");
-    if home is Nil { home = FileSystem.current_dir().to_string(); }
-    checks = Checks{Path{home}};
+    checks = Checks{Path{sdk_home()}};
     if args.[0] == "rank" {
         if args.size() < 2 { err.raise("Expected a trace file."); }
         replay(args.slice_from(1), checks);
