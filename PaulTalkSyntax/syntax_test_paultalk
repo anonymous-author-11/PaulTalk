@@ -1,0 +1,153 @@
+// SYNTAX TEST "Packages/PaulTalkSyntax/ptalk.sublime-syntax"
+module sample.parser;
+// <- keyword.declaration.module
+//     ^^^^^^^^^^^^^ entity.name.namespace
+import std.{Array, FileSystem as Files}, time as clock;
+// <- keyword.control.import
+//          ^^^^^ entity.name.type
+//                            ^^ keyword.control.import
+//                                               ^^^^^ variable.namespace
+import something.{
+    Reader as Input, Writer
+//         ^^ keyword.control.import
+//                   ^^^^^^ entity.name.type
+};
+no_export helper;
+// <- keyword.control.import
+export Files;
+// <- keyword.control.import
+alias Mask = Tuple[4xbool];
+//    ^^^^ entity.name.type
+//                 ^ constant.numeric
+//                  ^ keyword.operator
+//                   ^^^^ storage.type
+alias Lanes = Tuple[0x4 x f32];
+//                  ^^^ constant.numeric
+//                        ^^^ storage.type
+class Example[T] extends (Hashable where T <: Hashable) {
+//    ^^^^^^^ entity.name.type
+//                                 ^^^^^ keyword.other
+//                                         ^^ keyword.operator
+extern def foo(x : i32) -> u8
+// <- storage.modifier
+//         ^^^ entity.name.function
+abstract def get() -> T ~> +{ ret == self.$item }
+// <- storage.modifier
+//                            ^^^ meta.block.regions variable.language
+//                                        ^^^^^ variable.other.member.region
+def put() {} ~> { all_alias(@field, @buffer$bytes) }
+//                ^^^^^^^^^ keyword.other
+//                                         ^^^^^^ variable.other.member.region
+    regions { @data$elems holds $items }
+//            ^^^^^ variable.other.member
+//                 ^^^^^^ variable.other.member.region
+//                        ^^^^^ keyword.operator
+//                              ^^^^^^ variable.other.member.region
+    forwards @reader, @writer
+//  ^^^^^^^^ keyword.other
+//                    ^^^^^^^ variable.other.member
+    def Self.new[T](value : T) -> Self
+//      ^^^^ variable.language
+//           ^^^ entity.name.function
+//                             ^^ keyword.operator
+    def value=(next : f16) { @value = next; }
+//      ^^^^^^ entity.name.function
+//                    ^^^ storage.type
+    def []=(i : i32, flag : bool) {}
+//      ^^^ entity.name.function
+//                          ^^^^ storage.type
+    def <=(other : T) -> bool
+//      ^^ entity.name.function
+    def <<(source : T) -> Self
+//      ^^ entity.name.function
+    def ^(n : i32) -> T
+//      ^ entity.name.function
+    def read() -> T? yields Step uses also (err : Error) ~> no_alias
+//                 ^ keyword.operator
+//                   ^^^^^^ keyword.other
+//                               ^^^^ keyword.other
+//                                    ^^^^ keyword.other
+//                                                       ^^ keyword.operator
+//                                                          ^^^^^^^^ keyword.other
+}
+compact state;
+// <- keyword.control
+compact = myself + selfish;
+// <- - keyword
+//        ^^^^^^ - variable.other.member
+//                 ^^^^^^^ - variable.other.member
+self.compact(ctx.module());
+// <- variable.other.member.ptalk
+//   ^^^^^^^ variable.function
+//               ^^^^^^ variable.function
+if self == @field { return Self{}; }
+// ^^^^ variable.other.member.ptalk
+//         ^^^^^^ variable.other.member.ptalk
+//                         ^^^^ variable.language.ptalk
+flags = 0b0110_1001 bit_xor 0xf32;
+//      ^^^^^^^^^^^ constant.numeric.integer.binary
+//                  ^^^^^^^ keyword.operator
+//                          ^^^^^ constant.numeric.integer.hexadecimal
+x = (n << 2) % 3 != 0;
+// <- - keyword.operator
+//     ^^ keyword.operator
+//           ^ keyword.operator
+//               ^^ keyword.operator
+range = 1..4;
+//       ^^ keyword.operator.range
+range = 1...4;
+//       ^^^ keyword.operator.range
+callback = (bit : u1) => { return bit as i1; };
+//                ^^ storage.type
+//                    ^^ keyword.operator
+//                                       ^^ storage.type
+n = text.to_int[i32]();
+//       ^^^^^^ variable.function
+text = "\${escaped} ${Box{self.of(0b01)}.get()} tail"; // done
+//      ^^^ constant.character.escape
+//         ^^^^^^^ string - meta.interpolation
+//                    ^^^ meta.interpolation entity.name.type
+//                             ^^ meta.interpolation variable.function
+//                                ^^^^ meta.interpolation constant.numeric
+//                                              ^^^^ string - meta.interpolation
+//                                                        ^^^^ comment.line
+text = "${render("val=${item}")}";
+//        ^^^^^^ meta.interpolation variable.function
+//                ^^^ string.quoted.double
+//                      ^^^^ meta.interpolation - string
+if from is FloatType { regions = from.width(); }
+// ^^^^ - keyword
+//                     ^^^^^^^ - keyword
+//                                    ^^^^^ variable.function
+def convert(from : u8) -> f64
+//          ^^^^ - keyword
+//                        ^^^ storage.type
+x = 4 from 0;
+//    ^^^^ keyword.operator
+taking a = f(), b = g() { compact a; }
+// <- keyword.control
+//                        ^^^^^^^ keyword.control
+if x is not Nil { y = sizeof(u128); }
+//                    ^^^^^^ keyword.operator
+//                           ^^^^ storage.type
+/* compact x; */ name = '\n';
+// ^^^^^^^ comment.block
+//                       ^^ string.quoted.single constant.character.escape
+text = "${Pair{"}", Box{2}}} after";
+//        ^^^^ meta.interpolation entity.name.type
+//                  ^^^ meta.interpolation entity.name.type
+//                           ^^^^^ string - meta.interpolation
+text = "unfinished
+print(1_234.50);
+// <- variable.function - string
+//    ^^^^^^^^ constant.numeric.float
+/*
+class Hidden {}
+//    ^^^^^^ comment.block
+*/
+def visible() {}
+//  ^^^^^^^ entity.name.function
+text = "${make(1 /* } */)} ok";
+//        ^^^^ meta.interpolation variable.function
+//               ^^^^^^^ comment.block
+//                         ^^ string - meta.interpolation

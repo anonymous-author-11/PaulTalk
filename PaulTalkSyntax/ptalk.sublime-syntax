@@ -2,174 +2,244 @@
 ---
 name: PaulTalk
 file_extensions:
-  - mini
-scope: source.mini
+  - ptalk
+scope: source.ptalk
 
 variables:
   identifier: '[A-Za-z_][A-Za-z0-9_]*'
-  class_name: '[A-Z][A-Za-z0-9_]*'
+  type_name: '[A-Z][A-Za-z0-9_]*'
+  primitive: 'bool|[iu](?:1|8|16|32|64|128)|f(?:16|32|64)'
+  overload: '\[\]=?|==|!=|<=|>=|<<|>>|[-+*/^<>]'
+  call: '\s*(?:\[[^\n;{}]*\]\s*)?\('
+  decimal: '[0-9]+(?:_[0-9]+)*'
+  hex: '0x[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*'
+  binary: '0b[01]+(?:_[01]+)*'
 
 contexts:
   main:
     - include: comments
-    - include: class-definition
-    - include: function-definition
-    - include: keywords
-    - include: cf-keywords
+    - include: declarations
+    - include: names
+    - include: words
+    - include: literals
     - include: operators
-    - include: word-operators
-    - include: modifiers
-    - include: types
-    - include: strings
-    - include: chars
-    - include: numbers
-    - include: booleans
-    - include: function-calls
-    - include: field-access
-    - include: region-access
-    - include: class-names
+    - include: punctuation
 
   comments:
-    - match: '/\*'
-      scope: punctuation.definition.comment.begin.mini
-      push: block_comment
-
     - match: '//'
-      scope: punctuation.definition.comment.line.mini
+      scope: punctuation.definition.comment.ptalk
       push:
-        - meta_scope: comment.line.double-slash.mini
-        - match: $\n?
+        - meta_scope: comment.line.double-slash.ptalk
+        - match: '$'
+          pop: true
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.ptalk
+      push:
+        - meta_scope: comment.block.ptalk
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.ptalk
           pop: true
 
-  block_comment:
-    - meta_scope: comment.block.mini
-    - match: '\*/'
-      scope: punctuation.definition.comment.end.mini
-      pop: true 
-
-  class-definition:
-    - match: '\b(class)\s+({{class_name}})'
+  declarations:
+    - match: '\b(module)\s+({{identifier}}(?:\.{{identifier}})*)(?=\s*;)'
       captures:
-        1: keyword.declaration.class.mini
-        2: entity.name.type.mini
-
-  function-definition:
-    - match: '\b(def)\s+({{identifier}}|==|=|<|>|<=|>=|\+|\-|\*|\/|->|\[\])'
+        1: keyword.declaration.module.ptalk
+        2: entity.name.namespace.ptalk
+    - match: '\b(import|export|no_export)\b(?=\s+{{identifier}})'
+      scope: keyword.control.import.ptalk
+      push: imports
+    - match: '\b(class)\s+({{identifier}})'
       captures:
-        1: keyword.declaration.function.mini
-        2: entity.name.function.mini
-
-  cf-keywords:
-    - match: '\b(return|if|else|while|break|continue|for|in|yield|begin|with|taking)\b'
-      scope: keyword.control.mini
-
-  word-operators:
-    - match: '\b(as|into|of|from|is|not|or|and|bit_and|bit_or|bit_xor)\b'
-      scope: keyword.operator.expression.mini
-
-  modifiers:
+        1: storage.type.class.ptalk keyword.declaration.class.ptalk
+        2: entity.name.type.ptalk
+    - match: '\b(alias)\s+({{identifier}})'
+      captures:
+        1: storage.type.ptalk keyword.declaration.type.ptalk
+        2: entity.name.type.ptalk
+    - match: '\b(def)\s+(?:(Self)\s*(\.)\s*)?({{identifier}}=?|{{overload}})'
+      captures:
+        1: storage.type.function.ptalk keyword.declaration.function.ptalk
+        2: variable.language.ptalk
+        3: punctuation.accessor.dot.ptalk
+        4: entity.name.function.ptalk
     - match: '\b(abstract|extern)\b'
-      scope: storage.modifier.mini
+      scope: storage.modifier.ptalk
+    - match: '\b(forwards|getters?|setters?)\b(?=\s+@)'
+      scope: keyword.other.ptalk
+    - match: '\b(regions)\b(?=\s*(?:\{|no_alias\b|all_alias\b|$))|(~>)'
+      captures:
+        1: keyword.other.ptalk
+        2: keyword.operator.arrow.ptalk
+      push: contract
 
-  keywords:
-    - match: '\bforwards(?=\s+@)'
-      scope: keyword.other.mini
-    - match: '\b(where|getter|getters|setter|setters|extends|yields|import|alias|regions|holds)\b'
-      scope: keyword.other.mini
+  imports:
+    - include: comments
+    - match: ';'
+      scope: punctuation.terminator.ptalk
+      pop: true
+    - match: '\{'
+      scope: punctuation.section.braces.begin.ptalk
+    - match: '\}'
+      scope: punctuation.section.braces.end.ptalk
+    - match: '\bas\b'
+      scope: keyword.control.import.ptalk
+    - match: '\b{{type_name}}\b'
+      scope: entity.name.type.ptalk
+    - match: '{{identifier}}'
+      scope: variable.namespace.ptalk
+    - include: punctuation
+    - match: '(?=\S)'
+      pop: true
 
-  types:
-    - match: '\b(i8|u8|i16|u16|i32|u32|f64|i64|u64|i128|u128)\b'
-      scope: storage.type.mini
+  contract:
+    - include: comments
+    - match: '\b(no_alias|all_alias)\b'
+      scope: keyword.other.ptalk
+      pop: true
+    - match: '\+'
+      scope: keyword.operator.ptalk
+    - match: '\{'
+      scope: punctuation.section.braces.begin.ptalk
+      set:
+        - meta_scope: meta.block.regions.ptalk
+        - match: '\}'
+          scope: punctuation.section.braces.end.ptalk
+          pop: true
+        - include: comments
+        - match: '\bret\b'
+          scope: variable.language.ptalk
+        - match: '\bholds\b'
+          scope: keyword.operator.word.ptalk
+        - match: '\ball_alias\b'
+          scope: keyword.other.ptalk
+        - include: names
+        - include: operators
+        - include: punctuation
+    - match: '(?=\S)'
+      pop: true
 
-  strings:
-    - match: '"'
-      push: string
+  names:
+    - match: '\bself\b|@[A-Za-z][A-Za-z0-9_]*'
+      scope: variable.other.member.ptalk
+    - match: '\$[A-Za-z][A-Za-z0-9_]*'
+      scope: variable.other.member.region.ptalk
+    # A method can be named after a keyword, e.g. ctx.module() or types.of().
+    - match: '(\.)({{identifier}})(?={{call}})'
+      captures:
+        1: punctuation.accessor.dot.ptalk
+        2: variable.function.ptalk
+    - match: '\bSelf\b'
+      scope: variable.language.ptalk
+    - match: '\b(?:{{primitive}})\b'
+      scope: storage.type.ptalk
+    # Tuple[0xf32] means zero lanes of f32. Elsewhere 0xf32 is hexadecimal.
+    - match: '\b(Tuple)\s*(\[)\s*({{binary}}|{{hex}}|{{decimal}})\s*(x)(?:({{primitive}})\b|({{type_name}})\b)?'
+      captures:
+        1: entity.name.type.ptalk
+        2: punctuation.section.brackets.begin.ptalk
+        3: constant.numeric.integer.ptalk
+        4: keyword.operator.arithmetic.ptalk
+        5: storage.type.ptalk
+        6: entity.name.type.ptalk
 
-  chars:
-    - match: "'"
-      push: char
-      
-  numbers:
-    - match: '\b(0x[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*|\d+(?:_\d+)*\.\d+(?:_\d+)*|\d+(?:_\d+)*)\b'
-      scope: constant.numeric.mini
-
-  booleans:
+  words:
+    - match: '\b(return|if|else|while|break|continue|for|in|yield|begin|with|taking)\b'
+      scope: keyword.control.ptalk
+    - match: '\bcompact(?=\s+{{identifier}}\s*;)'
+      scope: keyword.control.ptalk
+    # A parameter named from is common in conversions, e.g. from is FloatType.
+    - match: '\b(from|yields)\b(?=\s*(?:[=.,;:)\]]|is\b|as\b|into\b))'
+      scope: variable.other.ptalk
+    - match: '\b(sizeof|as|into|of|from|is|not|or|and|bit_and|bit_or|bit_xor)\b'
+      scope: keyword.operator.word.ptalk
+    - match: '\b(extends|where|yields)\b'
+      scope: keyword.other.ptalk
+    - match: '\buses(?:\s+also)?(?=\s*\()'
+      scope: keyword.other.ptalk
     - match: '\b(true|false|nil)\b'
-      scope: constant.language.mini
+      scope: constant.language.ptalk
+    - match: '\b{{identifier}}(?={{call}})'
+      scope: variable.function.ptalk
+    - match: '\b{{type_name}}\b'
+      scope: entity.name.type.ptalk
+
+  literals:
+    - match: '\b{{decimal}}\.{{decimal}}\b'
+      scope: constant.numeric.float.ptalk
+    - match: '\b{{binary}}\b'
+      scope: constant.numeric.integer.binary.ptalk
+    - match: '\b{{hex}}\b'
+      scope: constant.numeric.integer.hexadecimal.ptalk
+    - match: '\b{{decimal}}\b'
+      scope: constant.numeric.integer.decimal.ptalk
+    - match: '"'
+      scope: punctuation.definition.string.begin.ptalk
+      push: string
+    - match: "'"
+      scope: punctuation.definition.string.begin.ptalk
+      push:
+        - meta_scope: string.quoted.single.ptalk
+        - match: '\\.'
+          scope: constant.character.escape.ptalk
+        - match: "'"
+          scope: punctuation.definition.string.end.ptalk
+          pop: true
+        - match: '$'
+          pop: true
 
   operators:
-    - match: '(==|=|<:|<|>|<=|>=|\+|\-|\*|(?<!/)/(?!/)|->|\|)'
-      scope: keyword.operator.mini
+    - match: '->|=>|<:'
+      scope: keyword.operator.arrow.ptalk
+    - match: '\.\.\.?'
+      scope: keyword.operator.range.ptalk
+    - match: '<<|>>'
+      scope: keyword.operator.bitwise.ptalk
+    - match: '==|!=|<=|>=|<|>'
+      scope: keyword.operator.comparison.ptalk
+    - match: '='
+      scope: keyword.operator.assignment.ptalk
+    - match: '[-+*/%^]'
+      scope: keyword.operator.arithmetic.ptalk
+    - match: '[|?]'
+      scope: keyword.operator.type.ptalk
 
-  function-calls:
-    - match: '\b({{identifier}})\s*\('
-      captures:
-        1: variable.function.mini
-
-  field-access:
-    - match: '@{{identifier}}|self'
-      scope: variable.other.member.mini
-
-  region-access:
-    - match: '\${{identifier}}'
-      scope: variable.other.member.mini
-
-  class-names:
-    - match: '\b{{class_name}}\b'
-      scope: entity.name.type.mini
+  punctuation:
+    - match: '\.'
+      scope: punctuation.accessor.dot.ptalk
+    - match: ','
+      scope: punctuation.separator.sequence.ptalk
+    - match: ':'
+      scope: punctuation.separator.annotation.ptalk
+    - match: ';'
+      scope: punctuation.terminator.ptalk
 
   string:
-    - meta_scope: string.quoted.double.mini
-    - match: '\\\$\{'
-      scope: constant.character.escape.mini
-    - match: '\\.'
-      scope: constant.character.escape.mini
+    - meta_scope: string.quoted.double.ptalk
+    - match: '\\(?:\$\{|.)'
+      scope: constant.character.escape.ptalk
     - match: '\$\{'
-      scope: punctuation.section.interpolation.begin.mini
+      scope: punctuation.section.interpolation.begin.ptalk
       push: interpolation
     - match: '"'
+      scope: punctuation.definition.string.end.ptalk
+      pop: true
+    - match: '$'
       pop: true
 
   interpolation:
     - clear_scopes: 1
-    - meta_scope: meta.interpolation.mini
+    - meta_scope: meta.interpolation.ptalk
     - match: '\}'
-      scope: punctuation.section.interpolation.end.mini
+      scope: punctuation.section.interpolation.end.ptalk
       pop: true
+    - include: interpolation-body
+
+  interpolation-body:
     - match: '\{'
-      scope: punctuation.section.braces.begin.mini
-      push: interpolation-brace
-    - include: interpolation-common
-
-  interpolation-brace:
-    - match: '\}'
-      scope: punctuation.section.braces.end.mini
-      pop: true
-    - match: '\{'
-      scope: punctuation.section.braces.begin.mini
-      push: interpolation-brace
-    - include: interpolation-common
-
-  interpolation-common:
-    - include: comments
-    - include: keywords
-    - include: cf-keywords
-    - include: operators
-    - include: word-operators
-    - include: modifiers
-    - include: types
-    - include: strings
-    - include: chars
-    - include: numbers
-    - include: booleans
-    - include: function-calls
-    - include: field-access
-    - include: region-access
-    - include: class-names
-
-  char:
-    - meta_scope: string.quoted.single.mini
-    - match: '\\.'
-      scope: constant.character.escape.mini
-    - match: "'"
-      pop: true
+      scope: punctuation.section.braces.begin.ptalk
+      push:
+        - match: '\}'
+          scope: punctuation.section.braces.end.ptalk
+          pop: true
+        - include: interpolation-body
+    - include: main

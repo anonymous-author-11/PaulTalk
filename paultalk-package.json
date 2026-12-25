@@ -92,6 +92,18 @@
                     "url": "https://raw.githubusercontent.com/anonymous-author-11/PaulTalk/refs/heads/main/PaulTalkSyntax.zip",
                     "date": "2026-05-04 10:17:01",
                     "sublime_text": "*"
+                },
+                {
+                    "version": "0.15.0",
+                    "url": "https://raw.githubusercontent.com/anonymous-author-11/PaulTalk/refs/heads/main/PaulTalkSyntax.zip",
+                    "date": "2026-12-24 22:36:03",
+                    "sublime_text": "*"
+                },
+                {
+                    "version": "0.16.0",
+                    "url": "https://raw.githubusercontent.com/anonymous-author-11/PaulTalk/refs/heads/main/PaulTalkSyntax.zip",
+                    "date": "2026-12-25 04:24:09",
+                    "sublime_text": "*"
                 }
             ]
         }
