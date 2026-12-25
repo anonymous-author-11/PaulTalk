@@ -6,7 +6,7 @@ This README was handwritten by a human, not an LLM.
 
 ## Background
 
-PaulTalk is a compiled, **unabashedly object-oriented** programming language.
+PaulTalk is a compiled, **unabashedly object-oriented** programming language built on LLVM and MLIR.
 
 It exists for its own sake.
 
