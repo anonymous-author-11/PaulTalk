@@ -1,0 +1,107 @@
+import runner.cases, frontend.types;
+
+class HeaderCache extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        fresh = project.invoke(self.read(project, false));
+        fresh.success("Reading declarations");
+        for i in 0..2 {
+            cached = project.invoke(self.read(project, true));
+            cached.success("Reading cached declarations");
+            test.equal(cached.text(), fresh.text());
+        }
+        self.require_bad(project);
+        before = project.invoke(self.read(project, false));
+        after = project.invoke(self.read(project, true));
+        test.equal(before.code(), 1);
+        test.equal(after.code(), 1);
+        test.equal(after.diagnostics(), before.diagnostics());
+        test.contains(after.diagnostics(), "dep.ptalk:2:");
+        self.syntax_error(project);
+        edited = project.invoke(self.read(project, true));
+        test.equal(edited.code(), 1);
+        test.contains(edited.diagnostics(), "dep.ptalk:1:");
+    }
+    def read(project : Project, cached : bool) -> Command {
+        cmd = project.compiler().command().arg("probe.client").arg(project.source());
+        cmd.arg("dep").arg("probe.dep").arg(project.sources() / "dep.ptalk");
+        if not cached { return cmd.unset_env("PTALK_DECL_CACHE"); }
+        return cmd.env("PTALK_DECL_CACHE", project.directory().to_string());
+    }
+    def require_bad(project : Project) {
+        project.write("client.ptalk", "import dep; def read() { bad(1); }");
+    } ~> all_alias
+    def syntax_error(project : Project) {
+        project.replace("dep.ptalk", "\";\n", "\")\n");
+    } ~> all_alias
+}
+
+class AbstractRegions extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        compiled = project.invoke(self.module(project));
+        compiled.success("Compiling the interface client");
+        self.write_ir(project, compiled);
+        lowered = project.invoke(self.lower(project));
+        lowered.success("Lowering the interface client");
+        result = project.invoke(self.extract(project));
+        result.success("Reading the type descriptor");
+        // The object, @api, the result of get(), and the result's byte region.
+        test.contains(result.text(), "[ptr inttoptr (i64 4 to ptr),");
+    }
+    def module(project : Project) -> Command {
+        cmd = project.compiler().command().arg("probe.consumer").arg(project.source());
+        cmd.arg("api").arg("probe.api").arg(project.source().dirname() / "api.ptalk");
+        return cmd.arg("builtins").arg("lib.builtins").arg("lib/builtins.ptalk");
+    }
+    def write_ir(project : Project, build : Capture) {
+        build.output().save(project.directory() / "consumer.mlir");
+    } ~> all_alias
+    def lower(project : Project) -> Command {
+        cmd = project.compiler().command().arg("--lower");
+        return cmd.arg(project.directory() / "consumer.mlir")
+            .arg(project.directory() / "consumer.bc").arg("data_files");
+    }
+    def extract(project : Project) -> Command {
+        cmd = Command{tool("llvm-extract")}.arg(project.directory() / "consumer.bc");
+        cmd.arg("--glob=_parameterization_probe.consumer.Consumer");
+        return cmd.arg("-S").arg("-o").arg("-");
+    }
+}
+
+class BadWidth extends Typecheck {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        build = project.invoke(self.command(project));
+        project.diagnostics(build).expect("Expected Other, got ValueType");
+    }
+    def command(project : Project) -> Command {
+        output = project.directory() / "out.mlir";
+        return project.compiler().frontend(project.source(), output)
+            .arg("test_modules/cases/frontend").arg("compiler");
+    }
+}
+
+class ChildFirst extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.stage(project);
+        project.expect(test, "0\nfalse\n1");
+    }
+    def stage(project : Project) {
+        FileSystem.create_dirs(project.sources());
+        project.write("caller.ptalk", FileSystem.read_text(project.source()));
+        source = "test_modules/projects/bootstrap/ordering/statement.ptalk";
+        project.write("statement.ptalk", FileSystem.read_text(source));
+        project.source() = project.sources() / "caller.ptalk";
+    } ~> all_alias
+}

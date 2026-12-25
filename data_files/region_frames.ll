@@ -199,7 +199,7 @@ define void @ProjectLeaf(ptr %descriptor, ptr %value, ptr %table, ptr %cell) {
   ret void
 }
 
-; ProjectionPlan in compiler/frames/plan.mini orders paths by common prefix.
+; ProjectionPlan in compiler/frames/plan.ptalk orders paths by common prefix.
 ; Depth selects the live prefix. A negative operation reads a field into the
 ; next path slot. Other operations bind an output cell to the object's own
 ; region (0), a buffer's storage (1 or 2) or a named region (3 + offset).

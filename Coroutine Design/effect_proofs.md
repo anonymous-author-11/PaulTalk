@@ -311,7 +311,7 @@ comparison.
 
 ## First source slice
 
-`lib/exhibits/handler.mini` now exercises a complete path through the compiler.
+`lib/exhibits/handler.ptalk` now exercises a complete path through the compiler.
 It installs a `Stopper` on the `stop` channel, calls `work` through the ordinary
 function ABI, and invokes `stop.stop(value)` there. A normal call to the same
 method returns normally. Copying `stop` into the local `ordinary` also produces
@@ -366,7 +366,7 @@ to a function value. Existing `yield()` and coroutine APIs are unchanged.
 
 ## Immediate Source Resumption
 
-`lib/exhibits/handler_resume.mini` exercises two immediate resumptions through
+`lib/exhibits/handler_resume.ptalk` exercises two immediate resumptions through
 ordinary function calls. Its one-argument `Stepper.step` is called normally.
 When invoked through the `step` channel, the two-argument overload is preferred
 and receives an implicit trailing `Coro`. That method updates its object and
@@ -518,7 +518,7 @@ field, generic field, and `Object` conversion.
 
 ## Retained Source Execution
 
-`lib/exhibits/handler_retained.mini` stores a continuation in `Stepper.pending`,
+`lib/exhibits/handler_retained.ptalk` stores a continuation in `Stepper.pending`,
 returns from its handler, and retrieves it after the installation exits. Calling
 it resumes through an ordinary helper, preserving a buffer across two queued
 suspensions. It also allocates a temporary after restoration, before reading the
@@ -608,7 +608,7 @@ while another captured continuation still needs them.
 
 ## Handler-Body Lifetimes
 
-`handler_locals.mini` exercises allocations directly in nested `do` bodies. It
+`handler_locals.ptalk` exercises allocations directly in nested `do` bodies. It
 covers ordinary completion, abandonment, immediate resume, retained resume, and
 discard. It also checks an enclosing buffer whose removal may be skipped or may
 already have happened, and a new buffer read after the scopes through a separate
@@ -660,7 +660,7 @@ cannot be used as a read-only guarantee. This precision issue remains unresolved
 
 ## Returned Installer
 
-`handler_returned.mini` installs a retaining handler inside `install`, queues a
+`handler_returned.ptalk` installs a retaining handler inside `install`, queues a
 continuation, and returns from `install`. Main then retrieves the continuation
 and calls `dispatch`, which allocates a scratch buffer and resumes through the
 ordinary function `relay`. The captured computation yields twice. Each transfer

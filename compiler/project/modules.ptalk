@@ -1,0 +1,220 @@
+import sources, declarations.files;
+
+class SourceModules {
+    @search : SourceSearch
+    @parser : FileParser
+    @packages : NameIndex[String]
+    getter @search
+
+    def init(@parser : FileParser, @search : SourceSearch) {
+        @packages = NameIndex{};
+    }
+
+    def summary(path : Path) -> InterfaceSummary { return @parser.summary(path.to_string()); }
+    def source(path : Path) -> SourceFile { return @parser.source(path.to_string()); }
+
+    def imports(path : Path) -> Array[ImportSpec] {
+        return @parser.prefix(path.to_string()).names();
+    }
+    def missing(path : Path, names : Array[String]) {
+        source = self.source(path);
+        reader = SyntaxReader{source, @parser.words()};
+        root = reader.tree(@parser.declarations(source.name()), "program");
+        locations = ImportLocations{reader, reader.statements(root.children().[1])};
+        errors = Diagnostics{};
+        for name in names {
+            at = locations.find(name, nil);
+            message = "Could not find module '${name}'.";
+            help = @search.import_help(path, name);
+            if help is Nil { errors.add(source.error(at.start(), at.end(), message)); }
+            else { errors.add(Diagnostic{at, message, Advice{help}}); }
+        }
+        errors.finish();
+    }
+
+    def qualified(path : Path) -> String {
+        directory = path.dirname();
+        package = self.package(directory);
+        if package.is_empty() { package = directory.basename().to_string(); }
+        stem = logical_source(path).stem();
+        if stem == "index" { return package; }
+        return "${package}.${stem}";
+    }
+    def package(directory : Path) -> String {
+        key = directory.to_string();
+        known = @packages.get(key);
+        if known is String { return known; }
+        family = @search.listing(directory).sources("index.ptalk");
+        declared : String? = nil;
+        for path in family.variants().values() {
+            name = @parser.prefix(path.to_string()).module();
+            if name is Nil { continue; }
+            if declared is String and name != declared { err.raise("Conflicting IDs: ${path}"); }
+            declared = name;
+        }
+        name = declared;
+        if name is Nil { name = self.inherited_package(directory, family); }
+        @packages.[key] = name;
+        return name;
+    }
+    def inherited_package(directory : Path, index : ModuleSources) -> String {
+        parent = directory.dirname();
+        name = "";
+        if parent != directory { name = self.package(parent); }
+        if not name.is_empty() { return "${name}.${directory.basename()}"; }
+        if index.variants().is_empty() { return ""; }
+        return directory.basename().to_string();
+    }
+    def closure(target : ImportTarget) -> Set[Path] {
+        seen = SwissSet[Path]{};
+        pending = [] of Path;
+        for family in target.sources() { pending.extend(family.variants().values()); }
+        while not pending.is_empty() {
+            path = pending.[-1];
+            pending.pop();
+            if not seen.insert(path) { continue; }
+            imports = self.imports(path);
+            resolver = @search.resolver(path);
+            for spec in imports { self.enqueue(pending, resolver.find(spec.path())); }
+        }
+        return seen;
+    }
+    def enqueue(pending : Array[Path], target : ImportTarget) {
+        for family in target.sources() { pending.extend(family.variants().values()); }
+    }
+}
+
+class SourceProject {
+    @sources : SourceModules
+    @system : String
+    @paths : Array[Path]
+    @ids : Map[String, Path]
+    @names : NameIndex[String]
+    @preludes : Map[Path, Set[Path]]
+    @files : ModuleFiles
+    getters @paths, @files
+
+    def init(parser : FileParser, search : SourceSearch, @system : String) {
+        @sources = SourceModules{parser, search};
+        @paths = [];
+        @ids = SwissMap{};
+        @names = NameIndex{};
+        @preludes = SwissMap{};
+        @files = ModuleFiles{ImportGraph{parser}, parser.words()};
+    }
+    def add(path : Path) -> String {
+        filename = path.to_string();
+        existing = @names.get(filename);
+        if existing is String { return existing; }
+        id = @sources.qualified(path);
+        name = escape_symbol(id);
+        known = @ids.get(name);
+        if known is Path {
+            if known != path { err.raise("Module '${id}' names both ${known} and ${path}."); }
+            return id;
+        }
+        @names.[filename] = id;
+        @ids.[name] = path;
+        @paths.append(path);
+        source = @sources.source(path);
+        @files.graph().file(name, source.name());
+        @files.modules().append(ClassFile{source, "", name, @files});
+        return id;
+    }
+    def open(entry : Path, builtins : Path) {
+        self.add(entry);
+        self.add(builtins);
+        // main uses the default handlers even when the entry belongs to core
+        // itself. Load their dependencies without importing core into itself.
+        core = @sources.search().resolver(entry).find("core");
+        for family in core.sources() { self.add(family.select(@system)); }
+        errors = Diagnostics{};
+        i = 0;
+        while i < @paths.size() {
+            begin self.imports(@paths.[i]) with err errors;
+            i = i + 1;
+        }
+        errors.finish();
+        default_handler_files(@files);
+    }
+    def imports(path : Path) {
+        owner = self.name(path);
+        resolver = @sources.search().resolver(path);
+        prelude = resolver.find("core");
+        closure = @preludes.get(prelude.path());
+        if closure is Nil {
+            closure = @sources.closure(prelude);
+            @preludes.[prelude.path()] = closure;
+        }
+        if not closure.contains(path) { self.bind(owner, ImportSpec{"", nil, nil}, prelude); }
+        imports = @sources.imports(path);
+        missing = [] of String;
+        for spec in imports {
+            target = resolver.lookup(spec.path());
+            if target is ImportTarget { self.bind(owner, spec, target); }
+            else { missing.append(spec.path()); }
+        }
+        if not missing.is_empty() { @sources.missing(path, missing); }
+    }
+    def bind(owner : String, spec : ImportSpec, target : ImportTarget) {
+        source = escape_symbol(owner);
+        member = spec.member();
+        if member is String and target.entity() is String {
+            err.raise("Cannot select a name from '${spec.path()}'.");
+        }
+        if member is Nil { member = target.entity(); }
+        binding = ImportSpec{spec.path(), member, spec.rename()};
+        for family in target.sources() {
+            selected = family.select(@system);
+            id = escape_symbol(self.add(selected));
+            family.alternatives(selected, @files.graph().[id].variants());
+            @files.graph().bind(source, binding, id);
+            @files.modules().bind(source, spec.path(), imported(@files.modules(), id));
+        }
+    }
+
+    def name(path : Path) -> String {
+        name = @names.get(path.to_string());
+        if name is String { return name; }
+        err.raise("Unknown module path '${path}'.");
+    }
+
+    def source(id : String) -> SourceFile { return @sources.source(@ids.[id]); }
+    def interface(id : String) -> InterfaceSummary { return @sources.summary(@ids.[id]); }
+
+    def independent(id : String) -> bool {
+        if id == "lib.builtins" or self.implicit(id) { return false; }
+        graph = @files.graph();
+        target = graph.[id];
+        for path in @paths {
+            file = graph.[escape_symbol(self.name(path))];
+            if file.imports(target.index()) { return false; }
+        }
+        return true;
+    }
+
+    // Prelude types can be referenced implicitly by literals and operators.
+    def implicit(id : String) -> bool {
+        path = @ids.[id];
+        for files in @preludes.values() { if files.contains(path) { return true; } }
+        return false;
+    }
+
+    def catalog() -> Array[String] {
+        words = Array[String]{3 * @paths.size()};
+        for path in @paths {
+            words.append("--origin").append(self.name(path)).append(path.to_string());
+        }
+        for path in @paths { self.edges(self.name(path), words); }
+        return words;
+    }
+    def edges(id : String, words : Array[String]) {
+        file = @files.graph().[escape_symbol(id)];
+        for path in file.variants() { words.append("--variant").append(id).append(path); }
+        for edge in file.edges() {
+            target = @ids.[edge.target().name()];
+            words.append("--binding").append(id).append(edge.spelling()).append(self.name(target));
+            words.append(edge.member_name()).append(edge.rename());
+        }
+    }
+}

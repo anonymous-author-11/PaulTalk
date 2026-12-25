@@ -1,5 +1,5 @@
---- a/compiler/types/environment.mini
-+++ b/compiler/types/environment.mini
+--- a/compiler/types/environment.ptalk
++++ b/compiler/types/environment.ptalk
 @@ -1,16 +1,24 @@
  import types.specialization;
 +import types.class_index;
@@ -109,8 +109,8 @@
 +    }
 +
 +}
---- a/compiler/types/specialization.mini
-+++ b/compiler/types/specialization.mini
+--- a/compiler/types/specialization.ptalk
++++ b/compiler/types/specialization.ptalk
 @@ -13,15 +13,15 @@
      @views : Map[String, ClassScope]?
      @declared : Map[String, MemberSignature]
@@ -156,8 +156,8 @@
          key = @imports.number(typ);
          entries = @entries.get_or_insert_with(key, (id : i32) => { [] of ShapeEntry; });
          for item in entries { if item.first().same_shape(typ) { return item.second(); } }
---- a/compiler/types/module_types.mini
-+++ b/compiler/types/module_types.mini
+--- a/compiler/types/module_types.ptalk
++++ b/compiler/types/module_types.ptalk
 @@ -77,12 +77,9 @@
      }
  
@@ -174,8 +174,8 @@
      }
  
      def region_width(shape : RegionShape, before : String?) -> RegionWidth {
---- a/compiler/frames/results/stored.mini
-+++ b/compiler/frames/results/stored.mini
+--- a/compiler/frames/results/stored.ptalk
++++ b/compiler/frames/results/stored.ptalk
 @@ -215,7 +215,7 @@
  }
  

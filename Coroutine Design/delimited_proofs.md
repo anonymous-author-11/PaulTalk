@@ -9,7 +9,7 @@ current binding, boundary, body, and capture storage.
 
 ## Compiler Slice
 
-`lib/exhibits/handler_return.mini` exercises two captures from one installation.
+`lib/exhibits/handler_return.ptalk` exercises two captures from one installation.
 Each handler resumes the body and then continues after `.call()`. The resulting
 order is `3, 11, 5, 13, 10, 6, 17`. `ResumeCall` is now an ordinary returning
 expression for typeflow and backward liveness; it no longer lowers through a
@@ -185,7 +185,7 @@ continuation will never be called.
 
 ### Nonresuming Errors
 
-`handler_error.mini` uses the existing `Exception` payload and `Exception.report()`
+`handler_error.ptalk` uses the existing `Exception` payload and `Exception.report()`
 without changing the legacy exception mechanism or installing default handlers.
 Its local `Reporter.raise(error : Exception)` has no continuation parameter.
 Invoking it through the explicitly installed `err` channel reports the exception
@@ -258,7 +258,7 @@ so local loop jumps remain supported even after resumption. Crossing a resumable
 delimiter, returning out of an installation, and jumping across a function
 boundary remain unsupported.
 
-`handler_loop.mini` checks nested `for`/`while` loops, jumps before and after an
+`handler_loop.ptalk` checks nested `for`/`while` loops, jumps before and after an
 immediate resumption, and a nonresuming handler abandoning a loop with a live
 buffer. An outer loop repeats the error case and checks that its own jump target
 is unaffected by entering and leaving the installation. Handler methods print
@@ -288,7 +288,7 @@ resumed bindings keep their own types even if the resumer later rebinds a name
 to a different type. No locals move to the heap or region storage, and no
 ordinary calls or function signatures acquire coroutine machinery.
 
-`handler_assign.mini` covers normal completion, abort, immediate and delayed
+`handler_assign.ptalk` covers normal completion, abort, immediate and delayed
 resumption, nested installations, repeated capture, object-reference rebinding,
 type changes, and resumption after the installing function has returned. The
 small immediate-resumption codegen check preserves allocation, snapshot-copy,
@@ -352,7 +352,7 @@ TLS clears remain. The codegen check enforces the attained allocation/copy
 properties and a 140-line ceiling. Constant-folding `42 + 1` to `43` remains
 unfinished and is not claimed by that check.
 
-`handler_input.mini` checks the distinction between the method return and resume
+`handler_input.ptalk` checks the distinction between the method return and resume
 input, as well as an ordinary call to the no-continuation overload. The retained
 test supplies two integers on separate resumptions, keeps the first across the
 second suspension, and then resumes a Boolean invocation in the same installation.
@@ -367,7 +367,7 @@ inputs are covered below.
 
 ### Heap-Boxed Inputs
 
-`handler_box.mini` passes a `Tuple[i64, i64, i32]`, whose layout occupies 24 bytes
+`handler_box.ptalk` passes a `Tuple[i64, i64, i32]`, whose layout occupies 24 bytes
 and exceeds the unchanged 16-byte inline payload threshold. It exercises immediate
 resumption and two retained resumptions, keeping the first tuple across later
 suspensions. Its output is `10, 150, 30, 17` in debug and release with region,
@@ -432,7 +432,7 @@ an input to stay live.
 Delayed sends through an initially nil `Coro[T]?` field remain incomplete. Such
 a field exposes input regions in its type, but its nil value has no input-region
 array from which capture can retrieve the handles. The diagnostic example
-`temp_coroutine_design/handler_delayed.mini` reaches this missing-handle error.
+`temp_coroutine_design/handler_delayed.ptalk` reaches this missing-handle error.
 The field's input-region metadata needs to exist before its first continuation is
 assigned; bypassing the field or equating the input with the continuation would
 not implement the declared regions faithfully.
@@ -452,7 +452,7 @@ without equating distinct suspensions' input fields. The ordinary return from
 the handler method also has a separate analysis name from the invocation's input
 value; its return contract must not be applied to the value sent with `.call()`.
 
-`handler_object.mini` supplies an existing `Item`, a `String` with its buffer, and
+`handler_object.ptalk` supplies an existing `Item`, a `String` with its buffer, and
 a newly allocated `Item`. The resumed body suspends again with all three live,
 then reads them. It also stores the first item in a `Box` and reads it after the
 continuation finishes. A negative contract case rejects sending an independent
@@ -485,7 +485,7 @@ arguments. It then runs the normal applicability checks. Previously it tested
 the unresolved `Coro[T]` against a concrete receiver, prematurely rejecting the
 continuation overload. Ordinary function and method signatures are unchanged.
 
-`handler_generic.mini` exercises class-level `T`, method-level `U`, forwarding
+`handler_generic.ptalk` exercises class-level `T`, method-level `U`, forwarding
 through an ordinary generic method, an integer, a string, and a 24-byte tuple.
 A `no_alias` function reads the string's length through the generic handler,
 checking that the handoff does not itself require root/buffer coalescing. Negative
@@ -519,8 +519,8 @@ parent-typed reads/writes, multilevel inheritance, shifted storage offsets, and
 a reference-valued field in debug and release with all three backends. The
 existing six selected codegen-quality checks retain their limits and pass.
 The standalone control in
-`temp_coroutine_design/generic_inheritance.mini` imports its generic parent from
-`field_base.mini`, exercising separate-module linkage. Previously cached affected
+`temp_coroutine_design/generic_inheritance.ptalk` imports its generic parent from
+`field_base.ptalk`, exercising separate-module linkage. Previously cached affected
 subclasses must be recompiled to acquire the corrected parent-view entries;
 the parent accessor ABI itself is unchanged.
 
@@ -1364,7 +1364,7 @@ limits described above.
 
 ## Resumable Forwarding
 
-`lib/exhibits/handler_relay.mini` exercises forwarding through a handler object
+`lib/exhibits/handler_relay.ptalk` exercises forwarding through a handler object
 whose field stores a function value. `Prompt.ask` calls that function normally;
 the function's `uses (prompt : Prompt)` receives the enclosing handler binding.
 Installation uses the ordinary `into Prompt` conversion, including the implicit

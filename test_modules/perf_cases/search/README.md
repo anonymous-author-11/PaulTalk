@@ -60,7 +60,7 @@ Four larger fixtures repeat that source text to reach the requested total size.
 Their purpose is to include large files which would otherwise block the thread
 for an entire scan. They are generated amalgamations, not four existing project
 files. File order is shuffled with a fixed seed. The foreground document is the
-first 48 lines of `lib/array.mini`, searched with the same matching operation.
+first 48 lines of `lib/array.ptalk`, searched with the same matching operation.
 
 Inputs are loaded through `FileSystem.read` before the measured interval. Timing
 starts before batch and job creation, and includes scheduling, scanning, result

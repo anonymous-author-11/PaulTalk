@@ -1,0 +1,195 @@
+import growth, checks.Scan, environment, program_args, io.loop, process, file_system;
+import diagnostics.reporter.Reporter, text.output, backend.sdk.sdk_home;
+
+extern def exit(status : i32)
+
+def capture(cmd : Command, out : Sink[u8], log : String) {
+    taking loop = EventLoop{} {
+        begin {
+            status = cmd.run(out, log);
+            forward_errors(log);
+            status.check();
+        } with sched loop;
+        loop.run();
+    }
+}
+
+def forward_errors(log : String) {
+    errors = TextWriter{IO.stderr()};
+    for line in log.lines() {
+        if line.starts_with("growth ") or line.starts_with("compact ") { continue; }
+        errors << line << "\n";
+    }
+}
+
+def rank(trace : Trace, layout : Display) {
+    report = GrowthReport{};
+    report.read(trace);
+    report.describe(layout);
+}
+
+class Experiment {
+    @checks : Checks
+    @source : Path
+    @folder : Path
+
+    def init(@checks : Checks, @source : Path, @folder : Path) {}
+
+    def compiler(file : Path) -> Command {
+        tools = Process.current_executable().dirname();
+        path = tools / "ptalk.exe";
+        if not FileSystem.exists(path) { path = tools / "ptalk"; }
+        cmd = Command{path.to_string()};
+        cmd.args(["compile", file, "--debug", "--build-dir", @folder.dirname()]);
+        if file != @source { self.imports(cmd); }
+        return cmd;
+    }
+    def build(file : Path, scope : Path) -> String {
+        program = (@folder / "trial.exe").to_string();
+        self.compiler(file).args(["-o", program, "--profile-regions", scope]).status().check();
+        return program;
+    }
+    def imports(compiler : Command) {
+        // The temporary entry lives outside its original directory.
+        packages = Environment.get("PTALK_PATH");
+        search = "PTALK_TRIAL_ROOT";
+        if packages is String { search = "${search}${Path.list_separator()}${packages}"; }
+        compiler.env("PTALK_TRIAL_ROOT", @source.dirname().to_string());
+        compiler.env("PTALK_PATH", search);
+    }
+    def profile(options : Indexed[String]) {
+        scope = @source;
+        first = 0;
+        detail = false;
+        while first < options.size() {
+            flag = options.[first];
+            if flag != "--all" and flag != "--scope" { break; }
+            first = first + 1;
+            detail = detail or flag == "--all";
+            if flag != "--scope" { continue; }
+            if first == options.size() { err.raise("Missing scope."); }
+            scope = FileSystem.current_dir() / options.[first];
+            first = first + 1;
+        }
+        if first < options.size() and options.[first] == "--" { first = first + 1; }
+        program = self.build(@source, scope);
+        log = "";
+        capture(Command{program}.args(options.slice_from(first)), IO.stdout(), log);
+        rank(Trace{log.c_string(), log.byte_length()}, Display{@checks, detail});
+    }
+    def trial(key : String, options : Indexed[String]) {
+        scan = @checks.scan(@source);
+        reason = scan.reason(key);
+        if reason is String { err.raise(reason); }
+        file = @folder / @source.basename();
+        FileSystem.write(file, scan.edit(key));
+        program = self.build(file, file);
+        IO.print("Trial ${key} in ${@source}");
+        trial = Trial{program, "${file}\t${key}", options};
+        trial.run();
+    }
+}
+
+class Trial {
+    @program : String
+    @site : String
+    @baseline : Array[u8]
+    @arguments : Collection[String]
+    @intervals : Array[i32]
+
+    def init(@program : String, @site : String, options : Indexed[String]) {
+        @baseline = [];
+        split = options.index_of("--");
+        count = options.size();
+        if split is i32 { count = split; }
+        @arguments = options.slice_from(Math.min(count + 1, options.size()));
+        @intervals = Array{Math.max(count, 1)};
+        for text in options.slice(0, count) {
+            interval = text into i32;
+            if interval < 1 { err.raise("Expected a positive interval."); }
+            @intervals.append(interval);
+        }
+        if count == 0 { @intervals.append(1); }
+    }
+    def measure(interval : i32) -> Profile {
+        output = [] of u8;
+        log = "";
+        command = Command{@program}.args(@arguments).env("PTALK_MEASURE", @site);
+        command.env("PTALK_EVERY", "${interval}");
+        capture(command, output.writer(), log);
+        if interval == 0 { @baseline = output; }
+        if @baseline != output { err.raise("Standard output changed during the trial."); }
+        return Profile{log, interval > 0};
+    }
+    def run() {
+        control = self.measure(0);
+        for interval in @intervals {
+            IO.print("Copy interval ${interval}");
+            self.measure(interval).compare(control);
+        }
+    } ~> all_alias
+}
+
+def usage() {
+    IO.print("ptalk-compact FILE");
+    IO.print("  Check each proposed compact statement in a separate copy.");
+    IO.print("ptalk-compact profile FILE [--scope PATH] [--all] [-- ARGS...]");
+    IO.print("  Run once. Group growth by region lifetime and check possible placements.");
+    IO.print("  By default only FILE is instrumented.");
+    IO.print("ptalk-compact FILE NAME@LINE [INTERVALS...] [-- ARGS...]");
+    IO.print("  Test one statement in a temporary copy. Run a control, then each interval.");
+    IO.print("ptalk-compact rank GROWTH_LOG [--all] [--check]");
+    IO.print("  Use --check to verify placements against the current source.");
+    IO.print("  Use --all to include growth below 64 KiB and the full breakdown.");
+    IO.print("ptalk-compact report CONTROL_LOG TRIAL_LOG");
+}
+
+def main() {
+    args = ProgramArgs{};
+    if args.is_empty() or args.[0] == "--help" {
+        usage();
+        return;
+    }
+    if args.[0] == "report" {
+        if args.size() != 3 { err.raise("Expected control and trial logs."); }
+        control = Profile{FileSystem.read(args.[1]), false};
+        Profile{FileSystem.read(args.[2]), true}.compare(control);
+        return;
+    }
+    checks = Checks{Path{sdk_home()}};
+    if args.[0] == "rank" {
+        if args.size() < 2 { err.raise("Expected a trace file."); }
+        replay(args.slice_from(1), checks);
+        return;
+    }
+    if args.size() == 1 {
+        if args.[0] == "profile" { err.raise("Expected a source file."); }
+        checks.explain(args.[0]);
+        return;
+    }
+    cache = FileSystem.current_dir() / "temp_build";
+    FileSystem.create_dirs(cache);
+    taking temp = TempDir{cache} {
+        profile = args.[0] == "profile";
+        file = args.[0];
+        if profile { file = args.[1]; }
+        run = Experiment{checks, FileSystem.current_dir() / file, temp.path()};
+        if profile { run.profile(args.slice_from(2)); }
+        else { run.trial(args.[1], args.slice_from(2)); }
+    }
+}
+
+def replay(args : Indexed[String], checks : Checks) {
+    detail = false;
+    verify : Checks? = nil;
+    for flag in args.slice_from(1) {
+        if flag == "--all" { detail = true; }
+        if flag == "--check" { verify = checks; }
+        if flag != "--all" and flag != "--check" { err.raise("Unknown rank option '${flag}'."); }
+    }
+    rank(Trace{Path{args.[0]}}, Display{verify, detail});
+}
+
+reporter = Reporter{};
+begin main() with err reporter;
+if reporter.failed() { exit(1); }

@@ -55,7 +55,6 @@ The [compiler itself](compiler/README.md) is written in PaulTalk, and uses the [
 
 Not 1.0 yet! Things that should be completed before 1.0 include:
 
-*	Changing the file extension from .mini to .ptk or something similar
 *	A stable well-defined ABI
 *	Fully worked-out FFI
 
@@ -91,7 +90,7 @@ PaulTalk has been influenced strongly by previous languages. Foremost among them
 
 ## How to Install
 
-Download or clone this repository. The compiler is already built. Keep the `executables`, `lib` and `data_files` folders together. From the folder containing `README.md`, run `executables\paultalk.exe --help`.
+Download or clone this repository. The compiler is already built. Keep the `executables`, `lib` and `data_files` folders together. From the folder containing `README.md`, run `executables\ptalk.exe --help`.
 
 To build the compiler yourself, see the [compiler README](compiler/README.md#building-the-compiler-with-paultalk). To run the tests, see the [test suite README](test_modules/suite/README.md).
 
@@ -117,9 +116,9 @@ This is using the [Visual Studio Code Plus](https://packagecontrol.io/packages/V
 
 ## How to compile
 
-*	Write a PaulTalk program, and save it with the extension .mini, such as hello_world.mini
-*	For example, save it alongside `README.md` and run `executables\paultalk.exe compile hello_world.mini -o hello.exe` in your command prompt
-*	This will compile `hello_world.mini` and all its dependencies into a `hello.exe` executable
+*	Write a PaulTalk program, and save it with the extension .ptalk, such as hello_world.ptalk
+*	For example, save it alongside `README.md` and run `executables\ptalk.exe compile hello_world.ptalk -o hello.exe` in your command prompt
+*	This will compile `hello_world.ptalk` and all its dependencies into a `hello.exe` executable
 *	Use `--debug` for quicker builds during development. By default the compiler optimizes the program for your CPU
 *	Use `--build-dir directory_name` to specify where to store intermediate files. The default is `temp_build`
 *	If you want hello.exe to be created in its own folder, use `-o folder_name/hello.exe` or any variation thereof
@@ -129,13 +128,13 @@ This is using the [Visual Studio Code Plus](https://packagecontrol.io/packages/V
 To try the example in this repository:
 
 ```text
-executables\paultalk.exe compile intro.mini --debug -o temp_bin\intro.exe
+executables\ptalk.exe compile intro.ptalk --debug -o temp_bin\intro.exe
 temp_bin\intro.exe
 ```
 
 ## Build Tool
 
-The current compiler discovers dependencies from imports. Use [`paultalk batch`](compiler/README.md#building-independent-programs) to compile several programs together.
+The current compiler discovers dependencies from imports. Use [`ptalk batch`](compiler/README.md#building-independent-programs) to compile several programs together.
 
 ## License
 

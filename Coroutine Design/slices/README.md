@@ -70,7 +70,7 @@ can reuse the same address.
 ## Baseline
 
 The preceding runtime used 2,032 bytes per parked coroutine in the
-[queue benchmark](../../artifacts/stack_lifetime22/waves.mini), excluding
+[queue benchmark](../../artifacts/stack_lifetime22/waves.ptalk), excluding
 queue storage. Of those, 512 bytes were records and 1,520 were copied
 stack. The user function occupied 144 bytes of the slice. The
 [disassembly](../../artifacts/once23/waves-frames.asm) shows where the
@@ -89,11 +89,11 @@ inside a handler, a wide reply containing a reference, borrowing across
 cancellation, 8,192 pending releases and release actions that suspend or
 abort. It passed at the same four optimization levels.
 
-[typed.mini](typed.mini) exercises independent argument capture and a
+[typed.ptalk](typed.ptalk) exercises independent argument capture and a
 borrowed argument in a scoped call. The expected lines are 42, 43, 0,
-52, 53 and 53. [exchange.mini](exchange.mini) checks an accumulated
+52, 53 and 53. [exchange.ptalk](exchange.ptalk) checks an accumulated
 result after modifying shared state on both sides of each resumption.
-[waves.mini](waves.mini) checks the number of completions for each slot.
+[waves.ptalk](waves.ptalk) checks the number of completions for each slot.
 The queue and timing loop are part of the test program.
 
 ## What LLVM removes
@@ -177,7 +177,7 @@ images and the rest of the process. They exclude network resources.
 ### Register traffic in the caller
 
 I also tried `preserve_nonecc` on `dispatch` itself. Its prologue then
-saved just the frame pointer. In the inner loop of [waves.mini](waves.mini#L50),
+saved just the frame pointer. In the inner loop of [waves.ptalk](waves.ptalk#L50),
 LLVM spilled two 32-bit counters before each call and reloaded them
 afterward. Two pointers previously kept in registers also required a
 load each iteration. The parked named slice stayed at 160 bytes.

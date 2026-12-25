@@ -76,7 +76,7 @@ custom category or additional data. The default returns a plain exception.
 `Selection[T]` associates a non-nil value of your choosing with each source.
 `next()` returns the value for a ready source. It returns nil only when
 the selection is empty. Choose `T` to describe what to do with an event.
-[Relay](../../examples/relay/session.mini) uses a command or a feed update.
+[Relay](../../examples/relay/session.ptalk) uses a command or a feed update.
 
 ```paultalk
 import io.tasks, io.broadcast;
@@ -289,7 +289,7 @@ Writers prepare for a request before pulling input. This lets a closed file
 reject a write before the source advances. A buffered writer checks its own
 state on entry and prepares the underlying writer when it sends data onward.
 
-The transfer protocol lives alongside `Iterator` in `iteration/iteration.mini`.
+The transfer protocol lives alongside `Iterator` in `iteration/iteration.ptalk`.
 `Iterator.transfer_to` offers the iterator to `Writer.receive`, allowing dispatch
 on both implementations. The default receive calls `Iterator.copy_to`. Its default
 reads individual elements. A successful short count from any of these iterator
@@ -397,7 +397,7 @@ and reaps a running child. This limits the process wait itself. Use the timed
 `Command.run()` overload to cover its input/output transfers too.
 
 The executable example in
-[`process_capture.mini`](../../test_modules/cases/process/process_capture.mini)
+[`process_capture.ptalk`](../../test_modules/cases/process/process_capture.ptalk)
 captures both streams while feeding stdin, waiting for exit, and exchanging socket
 data. It also exercises a nested write and closing a loop with a transfer pending.
 
@@ -457,7 +457,7 @@ expiry; no worker thread is introduced. Its source's notification registration i
 owned by that wait and detached when the wait ends.
 
 The module remains an explicit import. The executable test is
-[`lookup.mini`](../../test_modules/cases/network/lookup.mini).
+[`lookup.ptalk`](../../test_modules/cases/network/lookup.ptalk).
 
 ## Lines
 

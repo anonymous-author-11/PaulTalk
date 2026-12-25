@@ -1,7 +1,7 @@
 {
   "interactive": {
     "sockets": {
-      "file": "socket/run.mini",
+      "file": "socket/run.ptalk",
       "runner": "tools.benchmark_sockets",
       "cases": {
         "latency": {"clients": 8, "bytes": 64, "rounds": 1000},
@@ -12,117 +12,117 @@
   "cases": [
     {
       "name": "scheduler_yield",
-      "file": "scheduler_yield.mini",
+      "file": "scheduler_yield.ptalk",
       "expected_output": "40000400000"
     },
     {
       "name": "scheduler_depth",
-      "file": "scheduler_depth.mini",
+      "file": "scheduler_depth.ptalk",
       "expected_output": "32403870237614976"
     },
     {
       "name": "scheduler_churn",
-      "file": "scheduler_churn.mini",
+      "file": "scheduler_churn.ptalk",
       "expected_output": "32000"
     },
     {
       "name": "scheduler_churn_scaled",
-      "file": "scheduler_churn_scaled.mini",
+      "file": "scheduler_churn_scaled.ptalk",
       "expected_output": "128000"
     },
     {
       "name": "scheduler_scoped",
-      "file": "scheduler_scoped.mini",
+      "file": "scheduler_scoped.ptalk",
       "expected_output": "128000"
     },
     {
       "name": "scheduler_batch",
-      "file": "scheduler_batch.mini",
+      "file": "scheduler_batch.ptalk",
       "expected_output": "512000\n512000"
     },
     {
       "name": "matmul",
-      "file": "matmul_benchmark.mini",
+      "file": "matmul_benchmark.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "prime_sieve_naive",
-      "file": "prime_sieve_naive.mini",
+      "file": "prime_sieve_naive.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "prime_sieve_simple",
-      "file": "prime_sieve_simple.mini",
+      "file": "prime_sieve_simple.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "prime_sieve_optimized",
-      "file": "prime_sieve_optimized.mini",
+      "file": "prime_sieve_optimized.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "prime_sieve_bitpacked",
-      "file": "prime_sieve_bitpacked.mini",
+      "file": "prime_sieve_bitpacked.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "hash_insert_random",
-      "file": "hash_insert_random.mini",
+      "file": "hash_insert_random.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "hash_get_random_hit",
-      "file": "hash_get_random_hit.mini",
+      "file": "hash_get_random_hit.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "hash_get_random_miss",
-      "file": "hash_get_random_miss.mini",
+      "file": "hash_get_random_miss.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "hash_remove_random",
-      "file": "hash_remove_random.mini",
+      "file": "hash_remove_random.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "allocator_churn",
-      "file": "allocator_churn_benchmark.mini",
+      "file": "allocator_churn_benchmark.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "allocator_retained",
-      "file": "allocator_retained_benchmark.mini",
+      "file": "allocator_retained_benchmark.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "allocator_churn_scaled",
-      "file": "allocator_churn_scaled.mini",
+      "file": "allocator_churn_scaled.ptalk",
       "expected_output": "30840302468"
     },
     {
       "name": "allocator_retained_scaled",
-      "file": "allocator_retained_scaled.mini",
+      "file": "allocator_retained_scaled.ptalk",
       "expected_output": "86282999289"
     },
     {
       "name": "allocator_spike",
-      "file": "allocator_spike_benchmark.mini",
+      "file": "allocator_spike_benchmark.ptalk",
       "expected_output": "113704503044"
     },
     {
       "name": "mandelbrot",
-      "file": "mandelbrot_benchmark.mini",
+      "file": "mandelbrot_benchmark.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "nbody",
-      "file": "nbody_benchmark.mini",
+      "file": "nbody_benchmark.ptalk",
       "expected_output": "ok"
     },
     {
       "name": "spectral_norm",
-      "file": "spectral_norm_benchmark.mini",
+      "file": "spectral_norm_benchmark.ptalk",
       "expected_output": "ok"
     }
   ]

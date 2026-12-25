@@ -37,7 +37,7 @@ class ProgramRepository:
     def folder_targets(self, folder_path: Path):
         index_sources = ModuleSources.discover(folder_path, "index")
         if index_sources: return (FileImportTarget(index_sources),)
-        paths = (logical_module_path(path) for path in folder_path.glob("*.mini"))
+        paths = (logical_module_path(path) for path in folder_path.glob("*.ptalk"))
         logical_paths = sorted(set(paths), key=str)
         return tuple(FileImportTarget(ModuleSources.discover(path.parent, path.stem)) for path in logical_paths)
 
@@ -115,7 +115,7 @@ class ProgramRepository:
             previous = modules.setdefault(module_id, logical_path)
             if previous == logical_path: continue
             message = f"Modules {previous} and {logical_path} both resolve to module ID {module_id}. "
-            message += "Add or change a module declaration in an ancestor index.mini file."
+            message += "Add or change a module declaration in an ancestor index.ptalk file."
             raise Exception(message)
 
     def load_program_context(self, comp_unit, filepath: Path):

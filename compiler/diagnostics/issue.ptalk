@@ -1,0 +1,182 @@
+import excerpt, stacktrace, options.ArgErr;
+
+class Note {
+    @text : String
+    @site : Location?
+    getters @text, @site
+
+    def init(@text : String, @site : Location?) {}
+
+}
+
+class Advice {
+    @help : String?
+    @notes : Array[Note]
+    getters @help, @notes
+
+    def init() { @notes = []; }
+    def init(@help : String?) { @notes = []; }
+
+    def init(note : String, site : Location?) {
+        @notes = Array[Note]{1};
+        self.add(note, site);
+    } ~> { @notes$elems holds (note, site) }
+
+    def add(note : String, site : Location?) { @notes.append(Note{note, site}); }
+    ~> { @notes$elems holds (note, site) }
+
+}
+
+class Diagnostic extends SourceError {
+    @advice : Advice
+    getter @advice
+
+    def init(at : Location, @message : String, @advice : Advice) {
+        (@source, @start, @end) = (at.source(), at.start(), at.end());
+        @line_number = 0;
+        @file_name = "";
+        @stacktrace = Stacktrace{};
+    }
+    ~> { @source == at.source }
+}
+
+// Capture the displayed lines before the handler releases the source.
+class Annotation extends Comparable[Annotation] {
+    @text : String
+    @site : Excerpt?
+    getters @text, @site
+
+    def init(text : Text, site : Location?) {
+        @text = printable(text);
+        if site is Location { @site = Excerpt{site}; }
+    } ~> no_alias
+    def init(input : Decoder) {
+        @text = input.text().to_string();
+        path = input.text();
+        if not path.is_empty() { @site = Excerpt{path.to_string(), input}; }
+    } ~> no_alias
+    def encode(out : Encoder) {
+        out.text(@text);
+        site = @site;
+        if site is Excerpt { site.encode(out); }
+        else { out.text(""); }
+    } ~> no_alias
+    def compare(other : Annotation) -> i32 {
+        order = Excerpt.order(@site, other.site());
+        if order != 0 { return order; }
+        return @text.compare(other.text());
+    }
+}
+
+class Issue extends Comparable[Issue] {
+    @primary : Annotation
+    @notes : Array[Annotation]
+    @help : String?
+    getters @primary, @notes, @help
+
+    def init(source : Exception) {
+        if source is SourceError {
+            @primary = Annotation{source.detail(), source.location()};
+        }
+        else { @primary = Annotation{source.message(), nil}; }
+        if source is ArgErr { @help = "Run 'ptalk compile --help' to see the valid options."; }
+        if source is Diagnostic {
+            advice = source.advice();
+            (tip, notes) = (advice.help(), advice.notes());
+            if tip is String { @help = printable(tip); }
+            @notes = Array[Annotation]{notes.size()};
+            for note in notes { @notes.append(Annotation{note.text(), note.site()}); }
+        }
+        else { @notes = []; }
+    } ~> no_alias
+    def compare(other : Issue) -> i32 {
+        order = @primary.compare(other.primary());
+        if order != 0 { return order; }
+        // Multiple unclosed delimiters can need the same token at EOF.
+        // Compare the notes in reverse order to put the innermost opening first.
+        notes = other.notes();
+        for i in 0..Math.min(@notes.size(), notes.size()) {
+            order = notes.[i].compare(@notes.[i]);
+            if order != 0 { return order; }
+        }
+        return @notes.size().compare(notes.size());
+    }
+
+    // Workers send the displayed lines from the exact source they checked.
+    def init(source : Decoder) {
+        @primary = Annotation{source};
+        count = source.count();
+        @notes = Array[Annotation]{count};
+        for i in 0..count { @notes.append(Annotation{source}); }
+        help = source.text();
+        if not help.is_empty() { @help = help.to_string(); }
+    } ~> no_alias
+    def encode(out : Encoder) {
+        @primary.encode(out);
+        out.number(@notes.size());
+        for note in @notes { note.encode(out); }
+        help = @help;
+        if help is String { out.text(help); }
+        else { out.text(""); }
+    } ~> no_alias
+}
+
+class Rejected extends Exception {
+    @issues : Array[Issue]
+    getter @issues
+
+    def init(@message : String, @issues : Array[Issue]) {
+        @line_number = 0;
+        @file_name = "";
+        @stacktrace = Stacktrace{};
+    }
+
+    def encode(out : Encoder) { for issue in @issues { issue.encode(out); } } ~> no_alias
+
+}
+
+def default_error_limit() -> i32 { return 12; }
+
+class Diagnostics extends ErrHandler {
+    @issues : Array[Issue]
+    @limit : i32
+    getters @issues, @limit
+    setter @limit
+
+    def Self.new() -> Self {
+        return Self{(e : Exception) => { err.raise(e); }};
+    }
+
+    def init(@catch_fn : (Exception) ~> no_alias) {
+        @issues = [];
+        @limit = default_error_limit();
+    }
+
+    def failed() -> bool { return not @issues.is_empty(); }
+    def full() -> bool { return @issues.size() > @limit; }
+
+    def raise(e : Exception) {
+        if e is SourceError { self.add(e); }
+        else { self.forward(e); }
+    }
+    def forward(e : Exception) {
+        if e is not Rejected {
+            @catch_fn.call(e);
+            return;
+        }
+        // A failed parser or declaration pass owns its temporary storage.
+        // Import the same detached representation workers use across processes.
+        out = Encoder{};
+        e.encode(out);
+        self.read(Decoder{out.data()});
+    } ~> no_alias
+
+    def add(e : SourceError) { @issues.append(Issue{e}); } ~> no_alias
+
+    def read(input : Decoder) {
+        while not input.done() { @issues.append(Issue{input}); }
+    } ~> no_alias
+    def finish() {
+        if self.failed() { err.raise(Rejected{"Compilation failed.", @issues}); }
+    }
+}

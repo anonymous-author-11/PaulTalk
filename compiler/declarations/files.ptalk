@@ -1,0 +1,166 @@
+import name_index, checksums.keys, declarations.scope, classes.layout.regions, syntax.document;
+import syntax.source_file, declarations.cache, declarations.fingerprint;
+
+
+class FileParser extends HeaderReader {
+    @language : Language
+    @rules : InterfaceRules
+    @cache : DeclarationCache?
+    @files : NameIndex[ModuleInterface]
+    @sources : NameIndex[SourceFile]
+    @previous : NameIndex[SourceFile]?
+    @snapshot : NameIndex[SourceFile]?
+
+    def Self.new(parser : Parser, cache : DeclarationCache?) -> Self {
+        return Self{Language{parser}, InterfaceRules{parser.grammar()}, cache};
+    }
+    def init(@language : Language, @rules : InterfaceRules, @cache : DeclarationCache?) {
+        @files = NameIndex{};
+        @sources = NameIndex{};
+    }
+    def share(files : NameIndex[ModuleInterface], snapshot : NameIndex[SourceFile]) {
+        (@files, @snapshot) = (files, snapshot);
+    }
+
+    def words() -> Vocabulary { return @language.vocabulary(); }
+    ~> { ret == @language.vocabulary }
+    def limit_errors(count : i32) { @language.error_limit() = count; }
+    def prefix(path : String) -> ImportSection { return self.source(path).prefix(@language); }
+    def imports(path : String) -> Array[ImportSpec] { return self.prefix(path).names(); }
+
+    def parse(source : Source) -> Syntax {
+        file = self.parsed(source);
+        nodes = NodeReader{source.text(), file.tree(), @language.tables()};
+        return PagedDocument{nodes}.root();
+    }
+    def parsed(source : Source) -> ParseFile {
+        file = ParseFile{source, @language};
+        file.read();
+        return file;
+    }
+
+    def declarations(path : String) -> Syntax { return self.file(path).tree(); }
+
+    def load(source : SourceFile) -> ModuleInterface {
+        file = self.read_file(source);
+        @files.[source.name()] = file;
+        return file;
+    }
+    def read_file(source : SourceFile) -> ModuleInterface {
+        saved = self.cached(source);
+        if saved is ModuleInterface { return saved; }
+        file = self.parsed(source);
+        table = @language.tables();
+        nodes = NodeReader{source.text(), file.tree(), table};
+        doc = SyntaxDocument{nodes};
+        encoder = InterfaceEncoder{file.tree(), @rules, table.lengths()};
+        syntax = SyntaxReader{source, self.words()};
+        outline = encoder.encode(syntax, doc);
+        header = Header.from_tree(syntax, doc.root());
+        data = InterfaceDecoder{Decoder{outline}, table, source};
+        summary = self.fingerprint(file, encoder.retained());
+        result = ModuleInterface{header, data, summary};
+        cache = @cache;
+        if cache is DeclarationCache { cache.store(source, result, outline); }
+        return result;
+    }
+    def fingerprint(file : ParseFile, retained : Bitmap) -> InterfaceSummary {
+        hash = KeyWriter{};
+        digest = InterfaceFingerprint{file, @rules, retained};
+        digest.write(TextWriter{hash}, @language.statements());
+        groups = digest.groups().encode();
+        refs = @rules.references().read(file);
+        return InterfaceSummary{hash.hex(), file.tokens(), digest.definitions(), groups, refs};
+    }
+
+    def summary(path : String) -> InterfaceSummary { return self.file(path).summary(); }
+
+    def cached(source : SourceFile) -> ModuleInterface? {
+        cache = @cache;
+        if cache is Nil { return nil; }
+        return cache.lookup(source, @language.tables());
+    }
+    def header(path : String) -> Header {
+        return self.file(path).header();
+    }
+
+    def reuse(files : Indexed[SourceFile]) {
+        known = NameIndex[SourceFile]{};
+        for file in files { known.insert(file.name(), file); }
+        @previous = known;
+    }
+
+    def source(path : String) -> SourceFile {
+        known = @sources.get(path);
+        if known is SourceFile { return known; }
+        file = self.snapshot(path);
+        @sources.[path] = file;
+        return file;
+    }
+    def snapshot(path : String) -> SourceFile {
+        files = @snapshot;
+        if files is Nil { return self.open(path); }
+        saved = files.get(path);
+        if saved is SourceFile { return saved; }
+        file = self.open(path);
+        files.[path] = file;
+        return file;
+    }
+    // The validated snapshot may contain imports that an edit removed.
+    // Only a lookup in the current project makes a file one of its inputs.
+    def open(path : String) -> SourceFile {
+        prior = @previous;
+        if prior is NameIndex[SourceFile] {
+            known = prior.get(path);
+            if known is SourceFile { return known; }
+        }
+        source = SourceFile{path, source_text(path)};
+        cache = @cache;
+        if cache is DeclarationCache { cache.check(source); }
+        return source;
+    }
+
+    def inputs() -> Collection[SourceFile] { return @sources.values(); }
+
+    def file(path : String) -> ModuleInterface {
+        source = self.source(path);
+        file = @files.get(path);
+        if file is Nil { file = self.load(source); }
+        return file;
+    }
+}
+
+class ImportedModule extends Declarations {
+    def region_count(cls : Tree) -> i32 {
+        name = self.name(cls.children().[1]);
+        return FieldLayout{@files.modules()}.count(@files.modules().declared(name, @module));
+    }
+}
+
+// The catalog supplies a path. The import graph determines visibility.
+class ClassFile extends ImportedModule {
+    def read_file(path : String) {
+        @source = @files.graph().reader().source(path);
+        self.read(@files.graph().reader().declarations(path));
+    }
+}
+
+// Function descriptors include the default handlers even in modules that
+// never name either handler. Register their declaration sources without adding
+// an import edge to the module being compiled.
+def default_handler_files(files : ModuleFiles) {
+    modules = files.modules();
+    builtins = modules.get("lib.builtins");
+    if builtins is Nil { return; }
+    for effect in default_handlers() {
+        typ = effect.typ();
+        if typ is not NamedType { continue; }
+        symbol = typ.symbol();
+        id = symbol.slice_bytes(0, symbol.byte_length() - typ.name().byte_length() - 1).to_string();
+        if modules.get(id) is Declarations { continue; }
+        name = "${id.remove_prefix("lib.")}.ptalk";
+        path = Path{builtins.source().name()}.dirname().join(name).to_string();
+        files.graph().file(id, path);
+        modules.append(ClassFile{Source{path, ""}, "", id, files});
+    }
+} ~> all_alias

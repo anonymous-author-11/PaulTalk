@@ -1,0 +1,178 @@
+import runner.cases, swiss.multimap;
+
+// The child deletes its tree. A sibling directory must survive even when one
+// of the entries was a link to it. Use a separate working directory per run.
+class TreeCase extends Scenario {
+
+    def init() {}
+    def populate(root : Path, entry : Path) {}
+    abstract def verify(child : Capture)
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        self.walk(project, false);
+        if host_system() != "windows" { self.walk(project, true); }
+    }
+    def walk(project : Project, linked : bool) {
+        root = self.directory(project, linked);
+        child = project.run(self.command(project, root));
+        child.success("Directory traversal");
+        self.verify(child);
+        self.remaining(root);
+    } ~> { all_alias(self, project), cont holds (project, err) }
+    def command(project : Project, root : Path) -> Command {
+        command = project.command();
+        return command.directory(root);
+    } ~> all_alias
+    def directory(project : Project, linked : bool) -> Path {
+        root = project.directory() / "linked-${linked}";
+        outside = root / "outside";
+        FileSystem.create_dirs(outside);
+        FileSystem.write(outside / "keep", "keep");
+        entry = root / "link";
+        if linked {
+            link = Command{"ln"}.arg("-s").arg(FileSystem.current_dir() / outside);
+            link.arg(entry).status().check();
+        }
+        else { FileSystem.write(entry, "regular"); }
+        self.populate(root, entry);
+        return root;
+    } ~> all_alias
+    def remaining(root : Path) {
+        names = [] of String;
+        taking entries = FileSystem.entries(root) {
+            for entry in entries { names.append(entry.path().basename().to_string()); }
+        }
+        if names.size() != 1 or names.[0] != "outside" {
+            err.raise("Expected only the outside directory after cleanup.");
+        }
+        if FileSystem.read(root / "outside/keep") != "keep" { err.raise("Lost external file."); }
+    } ~> all_alias
+}
+
+class Walk extends TreeCase {
+    def verify(child : Capture) {
+        text = child.text().replace("\r\n", "\n");
+        all = [] of String;
+        skipped = [] of String;
+        status = [] of TextView;
+        for line in text.lines() {
+            if line.starts_with("all ") { all.append(line.remove_prefix("all ").to_string()); }
+            if line.starts_with("skip ") { skipped.append(line.slice_bytes_from(5).to_string()); }
+            if line.starts_with("all ") or line.starts_with("skip ") { continue; }
+            status.append(line);
+        }
+        for dir in ["tree/src", "tree/src/deep", "tree/build"] { self.depth(all, dir); }
+        entries = ["tree/src", "tree/src/deep", "tree/src/root.ptalk", "tree/src/deep/leaf.ptalk",
+            "tree/build", "tree/empty", "tree/linked"];
+        check_entries("skip", skipped, entries);
+        entries.append("tree/build/output.o");
+        check_entries("all", all, entries);
+        expected = "created\ntrue\nclosed\ntrue\ntrue\ntrue\ntrue\nconflicts\ntrue\ntrue\n";
+        expected.extend("roots\ntrue\ntrue\ntrue\nkeep");
+        Test{}.equal("\n".join(status).trim(), expected);
+    }
+    def depth(entries : Array[String], directory : String) {
+        first = entries.index_of(directory);
+        if first is Nil { err.raise("Missing ${directory}."); }
+        after = first + 1;
+        for (i, path) in entries.enumerate() {
+            if not path.starts_with("${directory}/") { continue; }
+            if i != after { err.raise("Expected depth-first traversal under ${directory}."); }
+            after = after + 1;
+        }
+    }
+}
+
+def check_entries(label : String, actual : Array[String], expected : Array[String]) {
+    found = "\n".join(actual.sort());
+    wanted = "\n".join(expected.sort());
+    if found != wanted { err.raise("${label}: expected\n${wanted}\nGot\n${found}"); }
+} ~> no_alias
+
+class GlobPatterns extends TreeCase {
+    def populate(root : Path, entry : Path) {
+        tree = root / "tree";
+        for path in self.folders() { FileSystem.create_dirs(tree / path); }
+        for name in self.files() { FileSystem.write(tree / name, name); }
+        FileSystem.rename(entry, tree / "linked");
+    }
+
+    def folders() -> Array[String] {
+        return ["src", "src/deep", "build", "empty", "named.ptalk", ".private"];
+    }
+    def files() -> Array[String] {
+        return ["a.ptalk", "b.txt", "c1.ptalk", "é.ptalk", "él.ptalk", "[x].ptalk", ".hidden.ptalk",
+            "upper.PTALK", "src/root.ptalk", "src/deep/leaf.ptalk", "src/deep/leaf.txt",
+            "build/out.o", "named.ptalk/in.ptalk", ".private/secret.ptalk"];
+    }
+    def verify(child : Capture) {
+        text = child.text().replace("\r\n", "\n");
+        output = GlobMatches{text};
+        all = self.folders().extend(self.files()).append("linked");
+        top = [] of String;
+        sources = [] of String;
+        direct = [] of String;
+        other = [] of String;
+        for path in all {
+            if not path.contains("/") { top.append(path); }
+            if not path.ends_with(".ptalk") { continue; }
+            sources.append(path);
+            if path.contains("/") { continue; }
+            direct.append(path);
+            if path != "a.ptalk" { other.append(path); }
+        }
+        output.expect("*", top);
+        output.expect("**", all);
+        output.expect("*.ptalk", direct);
+        output.expect("**/*.ptalk", sources);
+        output.expect("**/", self.folders());
+        output.expect("[!a]*.ptalk", other);
+        output.expect("src/**/*.ptalk", ["src/root.ptalk", "src/deep/leaf.ptalk"]);
+        output.expect("src/*.ptalk", ["src/root.ptalk"]);
+        output.expect("src/?oot.ptalk", ["src/root.ptalk"]);
+        output.expect("[a-c]*.ptalk", ["a.ptalk", "c1.ptalk"]);
+        output.expect("\\[x\\].ptalk", ["[x].ptalk"]);
+        output.expect("é?.ptalk", ["él.ptalk"]);
+        output.expect("?.ptalk", ["a.ptalk", "é.ptalk"]);
+        output.expect("**/**/leaf.*", ["src/deep/leaf.ptalk", "src/deep/leaf.txt"]);
+        output.expect("absent/**", [] of String);
+        output.finish(sources.size());
+    }
+}
+
+class GlobMatches {
+    @matched : MultiMap[String, String]
+    @unchecked : i32
+    @status : Array[TextView]
+
+    def init(text : String) {
+        @matched = MultiMap{};
+        @unchecked = 0;
+        @status = [];
+        self.read(text);
+    } ~> all_alias
+    def read(text : String) {
+        for line in text.lines() {
+            pair = line.split_once("|");
+            if pair is Nil { @status.append(line); }
+            if pair is Nil { continue; }
+            pattern = pair.first().to_string();
+            path = pair.second();
+            if not path.starts_with("tree/") { err.raise("Missing tree/ prefix: ${path}"); }
+            @matched.add(pattern, path.remove_prefix("tree/").to_string());
+            @unchecked = @unchecked + 1;
+        }
+    } ~> all_alias
+    def expect(pattern : String, names : Array[String]) {
+        found = @matched.values(pattern) into Array;
+        check_entries(pattern, found, names);
+        @unchecked = @unchecked - names.size();
+    }
+    def finish(count : i32) {
+        if @unchecked != 0 { err.raise("Unexpected glob result."); }
+        expected = "true\n${count}\n${count - 1}\ntrue\ntrue\naborted\n";
+        expected.extend("true\n".repeat(10)).extend("keep");
+        Test{}.equal("\n".join(@status).trim(), expected);
+    }
+}

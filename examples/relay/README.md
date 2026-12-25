@@ -42,9 +42,9 @@ The first subscriber starts a feed and the last subscriber leaving stops it. Eac
 
 ## Source map
 
-- [main.mini](main.mini) registers the assets, HTTP event endpoints and WebSocket handler.
-- [sensors.mini](sensors.mini) starts, stops and supervises the producers. [machine.windows.mini](machine.windows.mini) supplies the four Windows counters.
-- [session.mini](session.mini) handles one browser's commands and subscriptions.
-- [io.selection](../../lib/io/selection.mini) waits for browser commands and feed updates. [io.tasks](../../lib/io/tasks.mini) runs operations with deadlines and cancellation. [io.broadcast](../../lib/io/broadcast.mini) shares the latest value.
+- [main.ptalk](main.ptalk) registers the assets, HTTP event endpoints and WebSocket handler.
+- [sensors.ptalk](sensors.ptalk) starts, stops and supervises the producers. [machine.windows.ptalk](machine.windows.ptalk) supplies the four Windows counters.
+- [session.ptalk](session.ptalk) handles one browser's commands and subscriptions.
+- [io.selection](../../lib/io/selection.ptalk) waits for browser commands and feed updates. [io.tasks](../../lib/io/tasks.ptalk) runs operations with deadlines and cancellation. [io.broadcast](../../lib/io/broadcast.ptalk) shares the latest value.
 - [http](../../lib/http) contains the protocol code and [net.tls](../../lib/net/tls) adapts OpenSSL to the stream used for TCP.
 - [public](public) contains the browser client. There is no JavaScript build step.

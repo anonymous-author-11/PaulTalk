@@ -1,19 +1,19 @@
-regression	test_copy_local	both	test_copy_local.mini	"hi"
-regression	test_retained_factory	both	test_retained_factory.mini	"42"
-regression	test_retained_loop	both	test_retained_loop.mini	"1\n2\n3"
-regression	test_retained_receiver	both	test_retained_receiver.mini	"42\n42"
-regression	test_return_paths	both	test_return_paths.mini	"1\n2\n3\n4"
-regression	test_returned_copy	both	test_returned_copy.mini	"old!\ndata?\ndata\ndata!"
-regression	test_shared_copy	both	test_shared_copy.mini	"ab\na"
-regression	test_stored_buffer	both	test_stored_buffer.mini	"42"
-regression	test_stored_format	both	test_stored_format.mini	"(red)\n[blue]"
-regression	test_stored_subtype	both	test_stored_subtype.mini	"value\n42"
-frontend	test_stored_input	reject	invalid/test_stored_input.mini	"'Array.append' allows '$elems' to retain"	native
-frontend	test_returned_alias	reject	invalid/test_returned_alias.mini	"Unproven result field"	native
-frontend	test_copy_source	reject	invalid/test_copy_source.mini	"outside the declared field bindings"	native
-frontend	test_copy_source	reject	invalid/test_copy_source_2.mini	"outside the declared field bindings"	native
-frontend	test_return_choice	reject	invalid/test_return_choice.mini	"outside the declared field bindings"	native
-regression	test_stored_copy	debug	test_stored_copy.mini	"saved"	native
-regression	test_return_alias	release	test_return_alias.mini	"42\n17\n23"	native
-regression	test_temporary_receiver	both	retained_local.mini	"local\ncopy\ngetter\nvia call"	native
-regression	test_shared_result	both	test_shared_result.mini	"42\n42"	native
+regression	test_copy_local	both	test_copy_local.ptalk	"hi"
+regression	test_retained_factory	both	test_retained_factory.ptalk	"42"
+regression	test_retained_loop	both	test_retained_loop.ptalk	"1\n2\n3"
+regression	test_retained_receiver	both	test_retained_receiver.ptalk	"42\n42"
+regression	test_return_paths	both	test_return_paths.ptalk	"1\n2\n3\n4"
+regression	test_returned_copy	both	test_returned_copy.ptalk	"old!\ndata?\ndata\ndata!"
+regression	test_shared_copy	both	test_shared_copy.ptalk	"ab\na"
+regression	test_stored_buffer	both	test_stored_buffer.ptalk	"42"
+regression	test_stored_format	both	test_stored_format.ptalk	"(red)\n[blue]"
+regression	test_stored_subtype	both	test_stored_subtype.ptalk	"value\n42"
+frontend	test_stored_input	reject	invalid/test_stored_input.ptalk	"'Array.append' allows '$elems' to retain"	native
+frontend	test_returned_alias	reject	invalid/test_returned_alias.ptalk	"Unproven result field"	native
+frontend	test_copy_source	reject	invalid/test_copy_source.ptalk	"outside the declared field bindings"	native
+frontend	test_copy_source	reject	invalid/test_copy_source_2.ptalk	"outside the declared field bindings"	native
+frontend	test_return_choice	reject	invalid/test_return_choice.ptalk	"outside the declared field bindings"	native
+regression	test_stored_copy	debug	test_stored_copy.ptalk	"saved"	native
+regression	test_return_alias	release	test_return_alias.ptalk	"42\n17\n23"	native
+regression	test_temporary_receiver	both	retained_local.ptalk	"local\ncopy\ngetter\nvia call"	native
+regression	test_shared_result	both	test_shared_result.ptalk	"42\n42"	native

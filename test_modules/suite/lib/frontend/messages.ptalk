@@ -1,0 +1,150 @@
+import runner.cases;
+
+// A rejection can require several details from different parts of the
+// diagnostic, including labels on declarations and excerpts from the source.
+class Details extends ErrorCheck {
+    @required : Array[String]
+    @excluded : Array[String]
+    @count : i32?
+
+    def init(@required : Array[String]) { @excluded = []; }
+    def init(@count : i32, @required : Array[String]) { @excluded = []; }
+
+    def excluding(part : String) -> Self {
+        @excluded.append(part);
+        return self;
+    }
+    def inspect(test : Test, errors : Diagnostics) {
+        count = @count;
+        if count is i32 { test.equal(errors.count(), count); }
+        for part in @required { test.contains(errors.text(), part); }
+        for part in @excluded { test.excludes(errors.text(), part); }
+    }
+}
+
+class BodyRecovery extends ErrorCheck {
+
+    def init()
+
+    def inspect(test : Test, errors : Diagnostics) {
+        text = errors.text();
+        test.equal(errors.count(), 3);
+        test.excludes(text, "right");
+        test.contains(text, "Expected String, got i32");
+        test.contains(text, "Expected i32, got String");
+        first = text.index_of("missing");
+        second = text.index_of("name : String");
+        if first is Nil or second is Nil { err.raise("Missing source excerpt.\n${text}"); }
+        test.require(first < second, "Diagnostics are out of order.");
+    }
+}
+
+class Unclosed extends ErrorCheck {
+
+    def init()
+
+    def inspect(test : Test, errors : Diagnostics) {
+        test.equal(occurrences(errors.text(), "opened here"), 2);
+        test.contains(errors.text(), "unclosed.ptalk:1:15");
+        test.contains(errors.text(), "unclosed.ptalk:2:13");
+    }
+}
+
+class ParallelErrors extends Scenario {
+    @details : Array[String]
+    @declarations : i32
+
+    def init(@details : Array[String], @declarations : i32)
+
+    def check(test : Test, project : Project) {
+        errors = project.reject("--jobs=1");
+        for part in @details { test.contains(errors.text(), part); }
+        test.equal(occurrences(errors.text(), "api.ptalk:3:"), @declarations);
+        test.equal(project.reject("--jobs=4").text(), errors.text());
+    }
+}
+
+class ErrorLimit extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        first = project.reject("--max-errors=1");
+        test.equal(first.count(), 1);
+        test.contains(first.text(), "--max-errors");
+        errors = project.reject("--max-errors=20");
+        test.equal(errors.count(), 20);
+        test.excludes(errors.text(), "--max-errors");
+    }
+}
+
+class LiteralLimit extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        errors = project.reject("--max-errors=15");
+        test.equal(errors.count(), 15);
+        test.contains(errors.text(), "limit.ptalk:1:1");
+        test.contains(errors.text(), "limit.ptalk:15:");
+        test.contains(errors.text(), "--max-errors");
+    }
+}
+
+class RegionNotes extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        errors = project.reject("--max-errors=1");
+        test.equal(errors.count(), 1);
+        test.excludes(errors.text(), "Reached the error limit");
+        test.contains(errors.text(), "box.$item");
+        test.contains(errors.text(), "copy = box as Base");
+        test.contains(errors.text(), "api.ptalk:5:");
+        test.contains(errors.text(), "all_alias");
+        test.contains(errors.text(), "no_alias");
+        test.equal(project.reject().text(), errors.text());
+    }
+}
+
+class Colors extends Scenario {
+
+    def init()
+
+    def check(test : Test, project : Project) {
+        plain = project.reject().text();
+        test.excludes(plain, "\u001b");
+        test.contains(plain, "problem.ptalk:2:9");
+        test.contains(plain, "Did you mean 'available'?");
+        test.contains(plain, "missing");
+        test.contains(plain, "^");
+        colored = project.reject("--color=always").text();
+        test.contains(colored, "\u001b[");
+        test.equal(Self.strip(colored), plain);
+        test.equal(project.reject("--color=never").text(), plain);
+        first = project.reject("--max-errors=1").text();
+        test.contains(first, "availble");
+        test.excludes(first, "missing");
+        test.contains(first, "--max-errors");
+    }
+    def Self.strip(text : String) -> String {
+        plain = String{};
+        parts = text.split("\u001b[").iterator();
+        first = parts.next();
+        if first is TextView { plain.extend(first); }
+        for part in parts {
+            pair = part.split_once("m");
+            if pair is Nil { err.raise("Unterminated color sequence."); }
+            Self.check_color(pair.first());
+            plain.extend(pair.second());
+        }
+        return plain;
+    } ~> no_alias
+    def Self.check_color(text : TextView) {
+        for ch in text {
+            if ch == ';' or (ch >= '0' and ch <= '9') { continue; }
+            err.raise("Unexpected color sequence.");
+        }
+    } ~> no_alias
+}

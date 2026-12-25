@@ -1,4 +1,4 @@
-"""Check .mini files against PaulTalk style rules.
+"""Check .ptalk files against PaulTalk style rules.
 
 Rules:
 1. At most 3 indentation levels (<= 12 leading spaces).
@@ -94,9 +94,9 @@ def collect_targets(paths: list[str]) -> list[Path]:
         if not path.exists():
             raise FileNotFoundError(f"Path not found: {path}")
         if path.is_dir():
-            targets.extend(sorted(path.rglob("*.mini")))
+            targets.extend(sorted(path.rglob("*.ptalk")))
             continue
-        if path.suffix == ".mini":
+        if path.suffix == ".ptalk":
             targets.append(path)
     return sorted(set(targets))
 
@@ -474,12 +474,9 @@ def print_violations(path: Path, violations: Iterable[Violation]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check .mini files against PaulTalk style rules.")
-    parser.add_argument(
-        "paths",
-        nargs="+",
-        help="One or more .mini files or directories (directories are scanned recursively).",
-    )
+    parser = argparse.ArgumentParser(description="Check .ptalk files against PaulTalk style rules.")
+    help_text = "One or more .ptalk files or directories (directories are scanned recursively)."
+    parser.add_argument("paths", nargs="+", help=help_text)
     args = parser.parse_args()
 
     try:
@@ -489,7 +486,7 @@ def main() -> int:
         return 2
 
     if not targets:
-        print("No .mini files found in the provided paths.", file=sys.stderr)
+        print("No .ptalk files found in the provided paths.", file=sys.stderr)
         return 2
 
     total_violations = 0

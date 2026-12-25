@@ -1,5 +1,5 @@
---- a/compiler/calls/inference.mini
-+++ b/compiler/calls/inference.mini
+--- a/compiler/calls/inference.ptalk
++++ b/compiler/calls/inference.ptalk
 @@ -142,10 +142,10 @@
              expected = bindings.value_type(node);
              if not self.accepts(value, expected) { return; }
@@ -13,8 +13,8 @@
          found = @scope.specialization(target).views().get(parent.symbol());
          if found is Nil or found.typ() != parent { return; }
          if not satisfies_bounds(found, method.node().children().[11]) { return; }
---- a/compiler/calls/lookup.mini
-+++ b/compiler/calls/lookup.mini
+--- a/compiler/calls/lookup.ptalk
++++ b/compiler/calls/lookup.ptalk
 @@ -450,7 +450,7 @@
          for sign in parameter_signs(decl, decl.node()) { if sign != 0 { return; } }
          args = @scope.selectors(target).infer(actual);
@@ -24,8 +24,8 @@
          view = @scope.specialization(trial).views().get(actual.symbol());
          if view is Nil or view.typ() != actual { return; }
          for (i, arg) in params.enumerate() { self.match(arg, args.[i]); }
---- a/compiler/calls/type_context.mini
-+++ b/compiler/calls/type_context.mini
+--- a/compiler/calls/type_context.ptalk
++++ b/compiler/calls/type_context.ptalk
 @@ -18,7 +18,7 @@
      def capture(scope : ModuleReader, param : TypeParameter, site : Tree, facts : TypeBounds?) {
          if not mentions(site, param.name()) { return; }
@@ -35,8 +35,8 @@
          bounds = param.bounds();
          if facts is TypeBounds { bounds = facts.bounds(param); }
          local.bounds().extend(bounds);
---- a/compiler/calls/members.mini
-+++ b/compiler/calls/members.mini
+--- a/compiler/calls/members.ptalk
++++ b/compiler/calls/members.ptalk
 @@ -327,7 +327,8 @@
          if names is Array[String] {
              formals = Array[MethodParameter]{names.size()};
@@ -47,8 +47,8 @@
              reader = MethodDeclaration{view, symbol, formals};
          }
          native = reader.value_type(node);
---- a/compiler/classes/scope.mini
-+++ b/compiler/classes/scope.mini
+--- a/compiler/classes/scope.ptalk
++++ b/compiler/classes/scope.ptalk
 @@ -96,7 +96,7 @@
      for (i, formal) in names.enumerate() {
          first = names.index_of(formal);
@@ -59,8 +59,8 @@
 -    return AppliedType{base, args};
 +    return bound_application(base, args);
  }
---- a/compiler/classes/variance.mini
-+++ b/compiler/classes/variance.mini
+--- a/compiler/classes/variance.ptalk
++++ b/compiler/classes/variance.ptalk
 @@ -4,10 +4,10 @@
  // An invariant position stays invariant under either sign.
  class Variance {
@@ -74,8 +74,8 @@
  
      def check(typ : ValueType, position : i32) {
          if typ is ClassParameter {
---- a/compiler/classes/layout/regions.mini
-+++ b/compiler/classes/layout/regions.mini
+--- a/compiler/classes/layout/regions.ptalk
++++ b/compiler/classes/layout/regions.ptalk
 @@ -245,10 +245,10 @@
          for (i, next) in @paths.enumerate() { if next > path { return i; } }
          return @paths.size();
@@ -107,8 +107,8 @@
  }
  
  def has_union_argument(typ : ValueType) -> Bool {
---- a/compiler/declarations/module.mini
-+++ b/compiler/declarations/module.mini
+--- a/compiler/declarations/module.ptalk
++++ b/compiler/declarations/module.ptalk
 @@ -116,7 +116,7 @@
          if formals.is_empty() { return base; }
          args = layout.infer(formals, expected);
@@ -118,8 +118,8 @@
          actual = self.specialization(typ).views().get(expected.symbol());
          if actual is Nil or actual.typ() != expected {
              self.fail(site, "Constructor type arguments do not match the expected class view.");
---- a/compiler/declarations/reader.mini
-+++ b/compiler/declarations/reader.mini
+--- a/compiler/declarations/reader.ptalk
++++ b/compiler/declarations/reader.ptalk
 @@ -205,10 +205,11 @@
          (@source, @grammar) = (@base.source(), @base.grammar());
      }
@@ -142,8 +142,8 @@
      }
      def coroutine_type(fn : Tree, aliases : Array[String]) -> CoroutineType {
          args = callback_parameters(self, fn);
---- a/compiler/declarations/scope.mini
-+++ b/compiler/declarations/scope.mini
+--- a/compiler/declarations/scope.ptalk
++++ b/compiler/declarations/scope.ptalk
 @@ -1,10 +1,12 @@
  import declarations.reader;
  import syntax.imports;
@@ -188,8 +188,8 @@
      }
      def owner(typ : NamedType) -> Declarations {
          module_id = typ.qualified().module();
---- a/compiler/declarations/signature.mini
-+++ b/compiler/declarations/signature.mini
+--- a/compiler/declarations/signature.ptalk
++++ b/compiler/declarations/signature.ptalk
 @@ -376,11 +376,6 @@
  class MethodParameter extends TypeParameter {
      @descriptor : Descriptor?
@@ -202,8 +202,8 @@
  
      def bind(descriptor : Descriptor) { @descriptor = descriptor; }
  
---- a/compiler/declarations/imports/spellings.mini
-+++ b/compiler/declarations/imports/spellings.mini
+--- a/compiler/declarations/imports/spellings.ptalk
++++ b/compiler/declarations/imports/spellings.ptalk
 @@ -24,7 +24,9 @@
      def find(name : String) -> i32 { return self.search(name, false); } ~> no_alias
  
@@ -215,8 +215,8 @@
          hash = 2166136261 as u32;
          i = 0;
          while i < length {
---- a/compiler/routines/reader.mini
-+++ b/compiler/routines/reader.mini
+--- a/compiler/routines/reader.ptalk
++++ b/compiler/routines/reader.ptalk
 @@ -1094,7 +1094,7 @@
              values.append(value);
          }
@@ -236,7 +236,7 @@
          self.application(node, typ);
          empty = CallInputs{node, [] of Syntax, [] of Expr};
 --- /dev/null
-+++ b/compiler/types/spelling.mini
++++ b/compiler/types/spelling.ptalk
 @@ -0,0 +1,47 @@
 +import string;
 +import bytes.equal_bytes;
@@ -285,8 +285,8 @@
 +    if source is Spelling { return source; }
 +    return Spelling{source};
 +}
---- a/compiler/types/parameters.mini
-+++ b/compiler/types/parameters.mini
+--- a/compiler/types/parameters.ptalk
++++ b/compiler/types/parameters.ptalk
 @@ -3,40 +3,58 @@
  // Type parameters use the same boxed representation in method and class signatures.
  class TypeParameter extends ValueType {
@@ -418,8 +418,8 @@
  
      def same_shape(other : ValueType) -> Bool {
          return other is ReceiverType and @bound == other.bound();
---- a/compiler/types/substitution.mini
-+++ b/compiler/types/substitution.mini
+--- a/compiler/types/substitution.ptalk
++++ b/compiler/types/substitution.ptalk
 @@ -9,7 +9,7 @@
          if typ is UnionType { return UnionType{self.apply(typ.left()), self.apply(typ.right())}; }
          if typ is TypeParameter { return self.parameter(typ); }
@@ -438,8 +438,8 @@
          result = Array[ValueType]{types.size()};
          for typ in types { result.append(self.apply(typ)); }
          return result;
---- a/compiler/types/union_type.mini
-+++ b/compiler/types/union_type.mini
+--- a/compiler/types/union_type.ptalk
++++ b/compiler/types/union_type.ptalk
 @@ -37,6 +37,7 @@
      getters @left, @right
  
@@ -464,8 +464,8 @@
      def is_value() -> Bool { return @element.is_value(); }
      def region_type() -> ValueType { return @element; }
      def payload_width() -> i32 { return 64 + self.bits(); }
---- a/compiler/types/value.mini
-+++ b/compiler/types/value.mini
+--- a/compiler/types/value.ptalk
++++ b/compiler/types/value.ptalk
 @@ -1,5 +1,9 @@
  import string;
  import array;

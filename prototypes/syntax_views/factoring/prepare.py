@@ -10,19 +10,19 @@ PROTOTYPE = HERE.parent
 
 def prepare(variant: str, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=False)
-    for path in PROTOTYPE.glob("*.mini"):
+    for path in PROTOTYPE.glob("*.ptalk"):
         shutil.copyfile(path, output / path.name)
     if variant == "original":
         return
-    shutil.copyfile(HERE / "reader.mini", output / "reader.mini")
+    shutil.copyfile(HERE / "reader.ptalk", output / "reader.ptalk")
     if variant == "inline":
-        shutil.copyfile(HERE / "inline.mini", output / "pages.mini")
+        shutil.copyfile(HERE / "inline.ptalk", output / "pages.ptalk")
         return
     if variant == "elements":
-        for name in ["pages.mini", "cached_pages.mini", "checks.mini"]:
+        for name in ["pages.ptalk", "cached_pages.ptalk", "checks.ptalk"]:
             shutil.copyfile(HERE / name, output / name)
         return
-    for path in (HERE / variant).glob("*.mini"):
+    for path in (HERE / variant).glob("*.ptalk"):
         shutil.copyfile(path, output / path.name)
 
 

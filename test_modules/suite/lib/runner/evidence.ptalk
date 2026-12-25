@@ -1,0 +1,66 @@
+import runner.trial;
+
+// Save a copy of the input and raw child output, plus the executable and IR
+// on failure. The working files can then be released as each trial finishes.
+class Evidence {
+    @trial : Trial
+    @folder : Path
+
+    def init(@trial : Trial, directory : Path) {
+        @folder = directory / test_id(@trial.name());
+        FileSystem.create_dirs(@folder);
+    } ~> all_alias
+    def save() {
+        index = @trial.example().index();
+        fixture = @trial.fixture();
+        if fixture is String { FileSystem.write(@folder / "source_${index}.ptalk", fixture); }
+        project = @trial.project();
+        for (i, build) in project.builds().enumerate() {
+            suffix = self.suffix(index, i);
+            (errors, output) = (build.errors(), build.output());
+            if not errors.is_empty() { errors.save(@folder / "compiler_${suffix}.stderr"); }
+            if not output.is_empty() { output.save(@folder / "compiler_${suffix}.stdout"); }
+        }
+        for (i, program) in project.runs().enumerate() {
+            suffix = self.suffix(index, i);
+            program.output().save(@folder / "stdout_${suffix}.bin");
+            program.errors().save(@folder / "stderr_${suffix}.bin");
+        }
+    } ~> all_alias
+    def close() {
+        project = @trial.project();
+        index = @trial.example().index();
+        evidence = project.directory() / "evidence";
+        if FileSystem.exists(evidence) {
+            FileSystem.rename(evidence, @folder / "evidence_${index}");
+        }
+        // Windows can hold the image briefly after exit. TempDir removes
+        // anything left at the end of the run and propagates failures.
+        begin FileSystem.remove_tree(project.directory()) with err (e : Exception) => {
+            if e is not FSErr { err.raise(e); }
+        };
+    } ~> all_alias
+    def suffix(index : i32, i : i32) -> String {
+        if i == 0 { return "${index}"; }
+        return "${index}_${i + 1}";
+    } ~> all_alias
+    def failure(message : String) {
+        example = @trial.example();
+        path = @folder / "failure_${example.index()}";
+        FileSystem.create_dirs(path);
+        FileSystem.write(path / "failure.txt", message);
+        image = @trial.project().image();
+        for file in [image, image.with_extension("pdb")] {
+            if FileSystem.exists(file) { FileSystem.rename(file, path / file.basename()); }
+        }
+        for name in ["final.bc", "out_optimized.ll"] {
+            ir = @trial.project().directory() / "ir" / name;
+            if FileSystem.exists(ir) { FileSystem.rename(ir, path / name); }
+        }
+        sources = @trial.project().directory() / "sources";
+        if FileSystem.exists(sources) { FileSystem.rename(sources, path / "sources"); }
+        mode = "release";
+        if example.debug() { mode = "debug"; }
+        IO.print("FAIL ${example.name()} (${mode}, ${example.source()})\n${message}");
+    } ~> all_alias
+}

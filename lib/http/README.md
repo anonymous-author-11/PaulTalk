@@ -59,5 +59,5 @@ reusable buffered writer. Flush it before starting another message.
 
 `WebSocket` supports server-side text messages up to 16 KiB, including
 fragmented text, ping, pong and close. The application selects acceptable
-hosts and origins before upgrading. See [Relay](../../examples/relay/main.mini)
+hosts and origins before upgrading. See [Relay](../../examples/relay/main.ptalk)
 for a loopback-only example.

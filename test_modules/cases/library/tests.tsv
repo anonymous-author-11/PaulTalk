@@ -1,12 +1,12 @@
-frontend	test_resource_types	reject	invalid/test_resource_types.mini	"'taking' requires release() on Resource"	"no overload of method Resource.release"
-frontend	test_resource_types	reject	invalid/test_resource_types_2.mini	"cannot supply handler"	"Required handler extra is not available in the default handler contract for release"
-frontend	test_resource_types	reject	invalid/test_resource_types_3.mini	"Expected i32, got Resource"	"Resource has type Resource; i32 is required"
-frontend	test_resource_types	reject	invalid/test_resource_types_4.mini	"Coro.cancel() takes no arguments"
-frontend	test_resource_types	reject	invalid/test_resource_types_5.mini	"Required handler 'err : ErrHandler' is unavailable"	"Required handler err is not available"
-frontend	test_resource_types	reject	invalid/test_resource_types_6.mini	"Unknown local 'local'"	"identifier local not previously declared"
-frontend	test_resource_types	reject	invalid/test_resource_types_7.mini	"Unknown local 'r'"	"identifier r not previously declared"
-frontend	test_resource_types	reject	invalid/test_resource_types_8.mini	"Expected i32, got Resource"	"i32 is required"
-frontend	test_resource_types	reject	invalid/test_resource_types_9.mini	"Uninitialized field '@x'"	"field @x not properly initialized for class Test"
-stress	test_matmul	both	test_matmul.mini	"230346.000000"
-regression	test_field_projection	both	drawing.mini	"A\nC\nA\nC\nA"	native
-regression	test_testing	both	test_testing.mini	"ok"	native
+frontend	test_resource_types	reject	invalid/test_resource_types.ptalk	"'taking' requires release() on Resource"	"no overload of method Resource.release"
+frontend	test_resource_types	reject	invalid/test_resource_types_2.ptalk	"cannot supply handler"	"Required handler extra is not available in the default handler contract for release"
+frontend	test_resource_types	reject	invalid/test_resource_types_3.ptalk	"Expected i32, got Resource"	"Resource has type Resource; i32 is required"
+frontend	test_resource_types	reject	invalid/test_resource_types_4.ptalk	"Coro.cancel() takes no arguments"
+frontend	test_resource_types	reject	invalid/test_resource_types_5.ptalk	"Required handler 'err : ErrHandler' is unavailable"	"Required handler err is not available"
+frontend	test_resource_types	reject	invalid/test_resource_types_6.ptalk	"Unknown local 'local'"	"identifier local not previously declared"
+frontend	test_resource_types	reject	invalid/test_resource_types_7.ptalk	"Unknown local 'r'"	"identifier r not previously declared"
+frontend	test_resource_types	reject	invalid/test_resource_types_8.ptalk	"Expected i32, got Resource"	"i32 is required"
+frontend	test_resource_types	reject	invalid/test_resource_types_9.ptalk	"Uninitialized field '@x'"	"field @x not properly initialized for class Test"
+stress	test_matmul	both	test_matmul.ptalk	"230346.000000"
+regression	test_field_projection	both	drawing.ptalk	"A\nC\nA\nC\nA"	native
+regression	test_testing	both	test_testing.ptalk	"ok"	native

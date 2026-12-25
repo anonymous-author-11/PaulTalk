@@ -3,7 +3,7 @@
 `Path` supports hashing, equality, and ordering, so paths can be used directly as
 map keys, set members, dependency-graph nodes, and sorted values. These operations
 compare the normalized lexical text produced by the existing constructors:
-`Path{"src/./parser.mini"}` equals `Path{"src/parser.mini"}`. Comparison is
+`Path{"src/./parser.ptalk"}` equals `Path{"src/parser.ptalk"}`. Comparison is
 case-sensitive and ordinal on every OS, including Windows. Relative and absolute
 spellings remain distinct; no filesystem query, symlink resolution, or implicit
 conversion to an absolute path is performed. Equal paths need not exist, and
@@ -34,7 +34,7 @@ flattening every source to its basename:
 ```text
 root = Path{"src"};
 paths = [] of Path;
-taking entries = FileSystem.glob(root, "**/*.mini") {
+taking entries = FileSystem.glob(root, "**/*.ptalk") {
     for entry in entries {
         if entry is FileEntry { paths.append(entry.path()); }
     }
@@ -46,7 +46,7 @@ for source in paths.sort() {
 ```
 
 Sorting makes the list independent of directory enumeration order. For example,
-`src/a/parse.mini` and `src/b/parse.mini` map to `build/a/parse.bc` and
+`src/a/parse.ptalk` and `src/b/parse.ptalk` map to `build/a/parse.bc` and
 `build/b/parse.bc`. Computing the list creates no output files or directories.
 
 # Temporary Build Output
@@ -158,7 +158,7 @@ being replaced with links.
 exit, an error, or cancellation:
 
 ```text
-taking entries = FileSystem.glob("src", "**/*.mini") {
+taking entries = FileSystem.glob("src", "**/*.ptalk") {
     for entry in entries { IO.print(entry.path()); }
 }
 ```
@@ -174,7 +174,7 @@ Patterns are relative to the root and use `/` as their separator on every OS.
 Matching is case-sensitive and uses Unicode codepoints. `*` matches zero or more
 characters within a name, `?` matches one, and `[abc]`, `[a-z]`, and `[!abc]` are
 character classes. Backslash quotes the following character. A whole `**`
-component matches zero or more directory levels; `**/*.mini` includes files in
+component matches zero or more directory levels; `**/*.ptalk` includes files in
 the root itself. A trailing `/` selects directories only. Leading dots are
 ordinary characters, so wildcards can match hidden names.
 
@@ -220,7 +220,7 @@ methods also raise `FSErr` for a missing path.
 import file_system;
 import io;
 
-info = FileSystem.info("source.mini");
+info = FileSystem.info("source.ptalk");
 IO.print(info.byte_length());
 IO.print(info.modified().seconds());
 ```

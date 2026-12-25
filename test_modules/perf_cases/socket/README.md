@@ -1,6 +1,6 @@
 # Loopback TCP scheduler comparison
 
-`run.mini` compares sequential blocking, an explicit nonblocking state machine,
+`run.ptalk` compares sequential blocking, an explicit nonblocking state machine,
 and coroutine scheduling. Each client sends a fixed-size request,
 reads its complete echo, and repeats. The byte value is 42 throughout; both ends
 check every received byte and the number of completed requests. Responses cannot

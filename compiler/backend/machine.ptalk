@@ -1,0 +1,108 @@
+import llvm, tools;
+
+extern def LLVMGetHostCPUName() -> Buffer[u8]
+extern def LLVMGetHostCPUFeatures() -> Buffer[u8]
+extern def ptalkInitializeNativeTarget() -> bool
+extern def ptalkResetOptions()
+extern def LLVMParseCommandLineOptions(argc : i32, argv : Buffer[Buffer[u8]], overview : i64)
+extern def LLVMGetTargetFromTriple(
+    triple : Buffer[u8], target : Buffer[i64], error : Buffer[Buffer[u8]]
+) -> i32
+extern def LLVMCreateTargetMachine(
+    target : i64, triple : Buffer[u8], cpu : Buffer[u8], features : Buffer[u8],
+    level : i32, relocation : i32, model : i32
+) -> i64
+extern def LLVMDisposeTargetMachine(machine : i64)
+extern def LLVMTargetMachineEmitToFile(
+    machine : i64, module : i64, path : Buffer[u8], kind : i32, error : Buffer[Buffer[u8]]
+) -> i32
+
+def host_cpu_flags() -> Array[String] {
+    name = take_message(LLVMGetHostCPUName());
+    features = take_message(LLVMGetHostCPUFeatures());
+    return ["-mcpu=${name}", "-mattr=${features}"];
+}
+
+def configure_llvm(flags : Array[String]) {
+    args = Buffer[Buffer[u8]]{flags.size() + 1};
+    args.[0] = "ptalk".c_string();
+    for (i, flag) in flags.enumerate() { args.[i + 1] = flag.c_string(); }
+    LLVMParseCommandLineOptions(flags.size() + 1, args, 0);
+}
+
+class TargetMachine extends Resource {
+    @handle : i64
+    getter @handle
+
+    def Self.lookup(triple : String) -> i64 {
+        if not ptalkInitializeNativeTarget() { err.raise("LLVM native target setup failed."); }
+        found = Buffer[i64]{1};
+        error = Buffer[Buffer[u8]]{1};
+        if LLVMGetTargetFromTriple(triple.c_string(), found, error) != 0 {
+            LLVMDisposeMessage(error.[0]);
+            return 0;
+        }
+        return found.[0];
+    }
+    def init(triple : String, level : i32) {
+        native = Self.lookup(triple);
+        @handle = 0;
+        if native == 0 { return; }
+        blank = "".c_string();
+        @handle = LLVMCreateTargetMachine(native, triple.c_string(), blank, blank, level, 0, 0);
+        if @handle == 0 { err.raise("Could not create target machine for ${triple}."); }
+    }
+
+    def release() { if @handle != 0 { LLVMDisposeTargetMachine(@handle); } }
+
+}
+
+class ObjectWriter extends Resource {
+    @machine : TargetMachine
+    @target : Target
+    @tools : Toolchain
+
+    def Self.new(tools : Toolchain, target : Target) -> Self { return Self{tools, target, 0}; }
+
+    def init(@tools : Toolchain, @target : Target, level : i32) {
+        configure_llvm(@target.codegen_flags(level == 0));
+        @machine = TargetMachine{@target.triple(), level};
+    }
+
+    def prepare(program : LLVMModule) { program.target(@target.triple(), @target.layout()); }
+
+    // Separate objects can each emit an identical definition. On Windows
+    // the linker needs COMDAT groups to resolve those copies.
+    def write_part(program : LLVMModule, path : Path) {
+        if @target.system() == "windows" { program.coff_groups(); }
+        self.write(program, path);
+    }
+    def write(program : LLVMModule, path : Path) {
+        self.prepare(program);
+        program.preserve_frames();
+        if @machine.handle() == 0 {
+            self.cross_compile(program, path);
+            return;
+        }
+        Self.emit(@machine.handle(), program, path);
+    }
+    def Self.emit(machine : i64, program : LLVMModule, path : Path) {
+        error = Buffer[Buffer[u8]]{1};
+        file = path.to_string().c_string();
+        failed = LLVMTargetMachineEmitToFile(machine, program.handle(), file, 1, error);
+        if failed != 0 { llvm_error(error.[0]); }
+    }
+    def cross_compile(program : LLVMModule, path : Path) {
+        bc = path.dirname() / "target.bc";
+        program.save(bc);
+        args = @target.codegen_flags(true).extend(["-O=0", "-filetype=obj"]);
+        args.append("-mtriple=${@target.triple()}");
+        @tools.run("llc", args.extend([bc.to_string(), "-o", path.to_string()]));
+    }
+
+    def release() {
+        @machine.release();
+        ptalkResetOptions();
+    }
+}
+

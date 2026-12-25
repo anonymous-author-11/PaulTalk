@@ -1,4 +1,4 @@
-regression	test_bulk	both	bulk.mini	"true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
-regression	test_lines	both	lines.mini	"mixed\ntrue\ntrue\ntrue\ntrue\ntail\ntrue\nempty\ntrue\ntrue"
-regression	test_refill	both	test_refill.mini	"first\nsecond"
-regression	test_transfer	both	transfer.mini	"true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+regression	test_bulk	both	bulk.ptalk	"true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+regression	test_lines	both	lines.ptalk	"mixed\ntrue\ntrue\ntrue\ntrue\ntail\ntrue\nempty\ntrue\ntrue"
+regression	test_refill	both	test_refill.ptalk	"first\nsecond"
+regression	test_transfer	both	transfer.ptalk	"true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"

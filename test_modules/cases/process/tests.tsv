@@ -1,2 +1,2 @@
-io	test_environment	both	test_environment.mini	"true\ntrue\ntrue\ntrue\ntrue\ncaught"
-io	test_process_status	both	test_process_status.mini	"7\n7\n7"
+io	test_environment	both	test_environment.ptalk	"true\ntrue\ntrue\ntrue\ntrue\ncaught"
+io	test_process_status	both	test_process_status.ptalk	"7\n7\n7"

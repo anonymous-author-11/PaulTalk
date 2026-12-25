@@ -1,0 +1,114 @@
+import file_system;
+import file_system.error.FSErr;
+import swiss;
+
+// Files implementing the same logical module on different operating systems.
+class ModuleSources {
+    @path : Path
+    @variants : Map[String, Path]
+    getters @path, @variants
+
+    def init(@path : Path, @variants : Map[String, Path]) {}
+
+    def Self.suffixes() -> Array[String] { return ["", "windows", "linux", "darwin", "posix"]; }
+
+    def Self.candidate(path : Path, suffix : String) -> Path {
+        if suffix.is_empty() { return path; }
+        return path.with_extension(".${suffix}.ptalk");
+    }
+    def Self.new(path : Path) -> Self {
+        variants = SwissMap[String, Path]{};
+        for suffix in Self.suffixes() {
+            file = Self.candidate(path, suffix);
+            if FileSystem.get_entry(file) is FileEntry { variants.[suffix] = file; }
+        }
+        return Self{path, variants};
+    }
+    def select(system : String) -> Path {
+        file = @variants.get(system);
+        if file is Path { return file; }
+        if system == "linux" or system == "darwin" { file = @variants.get("posix"); }
+        if file is Path { return file; }
+        file = @variants.get("");
+        if file is Path { return file; }
+        err.raise("No ${system} implementation of ${@path}.");
+    }
+}
+
+// A folded-name match can be a filesystem alias. Let the native filesystem
+// decide those cases, including directories with case-sensitive lookup enabled.
+class DirectoryListing {
+    @path : Path
+    @files : SwissSet[Text]
+    @folded : SwissSet[i32]
+    @stems : SwissSet[i32]
+    @non_ascii : Bool
+    @probe : Bool
+
+    def init(@path : Path) {
+        @files = SwissSet{};
+        @folded = SwissSet{};
+        @stems = SwissSet{};
+        @non_ascii = false;
+        @probe = true;
+    }
+    def read() {
+        begin self.collect() with err (e : Exception) => {
+            if e is not FSErr { err.raise(e); }
+        };
+    }
+    def collect() {
+        directory = FileSystem.get_entry(@path);
+        if directory is LinkEntry { return; }
+        if directory is DirEntry { self.collect_entries(); }
+        @probe = false;
+    }
+    def collect_entries() {
+        taking entries = FileSystem.entries(@path).iterator() {
+            for entry in entries { self.include(entry); }
+        }
+    }
+    def include(entry : Entry) {
+        name = entry.path().basename().to_string();
+        if entry is FileEntry { @files.insert(name); }
+        hash = folded_name(name, false);
+        if hash < 0 { @non_ascii = true; }
+        else { @folded.insert(hash); }
+        @stems.insert(folded_name(name, true));
+    }
+    def sources(path : Path) -> ModuleSources {
+        variants = SwissMap[String, Path]{};
+        if @probe { return ModuleSources{path}; }
+        stem = folded_name(path.basename(), true);
+        if not @non_ascii and stem >= 0 and not @stems.contains(stem) {
+            return ModuleSources{path, variants};
+        }
+        for suffix in ModuleSources.suffixes() {
+            file = ModuleSources.candidate(path, suffix);
+            if self.is_file(file) { variants.[suffix] = file; }
+        }
+        return ModuleSources{path, variants};
+    }
+    def possible_alias(name : Text) -> Bool {
+        if @non_ascii { return true; }
+        hash = folded_name(name, false);
+        return hash < 0 or @folded.contains(hash);
+    }
+    def is_file(path : Path) -> Bool {
+        name = path.basename();
+        if @files.contains(name) { return true; }
+        return self.possible_alias(name) and FileSystem.get_entry(path) is FileEntry;
+    }
+}
+
+def folded_name(name : Text, stem : Bool) -> i32 {
+    hash = 5381 as u32;
+    for byte in name.bytes() {
+        if stem and byte == ('.' as u8) { break; }
+        if byte >= 128 { return -1; }
+        code = byte as u32;
+        if byte >= 65 and byte <= 90 { code = code + 32; }
+        hash = (hash * 33) bit_xor code;
+    }
+    return (hash bit_and 0x7fffffff) as i32;
+}

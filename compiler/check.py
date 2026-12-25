@@ -22,18 +22,18 @@ from variants import ModuleSources
 
 OUT = Path("artifacts/scalar_bootstrap").resolve()
 LR = Path("lib/lr").resolve()
-TIME = Path("lib/time/native.linux.mini").resolve()
+TIME = Path("lib/time/native.linux.ptalk").resolve()
 CASES = Path("test_modules/cases/frontend").resolve()
-ASCII = Path("lib/ascii.mini").resolve()
-BUILTINS = ASCII.with_name("builtins.mini")
-FLAGS = Path("lib/file_system/file_flags.linux.mini").resolve()
-ADVANCE = CASES / "advance.mini"
-COUNTER = CASES / "counter.mini"
+ASCII = Path("lib/ascii.ptalk").resolve()
+BUILTINS = ASCII.with_name("builtins.ptalk")
+FLAGS = Path("lib/file_system/file_flags.linux.ptalk").resolve()
+ADVANCE = CASES / "advance.ptalk"
+COUNTER = CASES / "counter.ptalk"
 SOURCE = Path("compiler").resolve()
-ENTRY = SOURCE / "main.mini"
-EMITTER = SOURCE / "ir/emitter.mini"
-STATEMENT = SOURCE / "ir/statement.mini"
-EXPR = SOURCE / "ir/expression.mini"
+ENTRY = SOURCE / "main.ptalk"
+EMITTER = SOURCE / "ir/emitter.ptalk"
+STATEMENT = SOURCE / "ir/statement.ptalk"
+EXPR = SOURCE / "ir/expression.ptalk"
 COUNTS = [10, 40, 11, 12, 41, 37, 2**63 - 3, 2**63 - 2, 37, 7, 8, 2**63 - 1, 42, 23, 29, 17, 12]
 
 
@@ -66,7 +66,7 @@ def compiler_inputs(source, image, *fixtures):
 
 
 def frontend(fresh, prepare=None, plan=False, checked_edit=None):
-    table = OUT / "scalar_tables.mini"
+    table = OUT / "scalar_tables.ptalk"
     inputs = (LR / "paultalk.grammar", LR / "paultalk.messages")
     if not table.is_file() or any(path.stat().st_mtime_ns > table.stat().st_mtime_ns for path in inputs):
         raise SystemExit("Generate the current parser table first; see compiler/README.md.")
@@ -79,11 +79,11 @@ def frontend(fresh, prepare=None, plan=False, checked_edit=None):
 
 def compare(frontend, directory, compile_path):
     directory.mkdir(parents=True, exist_ok=True)
-    native = directory / "native.mini"
-    caller = directory / "caller.mini"
+    native = directory / "native.ptalk"
+    caller = directory / "caller.ptalk"
     shutil.copyfile(TIME, native)
-    shutil.copyfile(CASES / "posix.mini", directory / "posix.mini")
-    shutil.copyfile(CASES / "caller.mini", caller)
+    shutil.copyfile(CASES / "posix.ptalk", directory / "posix.ptalk")
+    shutil.copyfile(CASES / "caller.ptalk", caller)
     results = []
     for name, overrides in (("reference", []), ("alternate", [(native, frontend)])):
         exe = directory / f"{name}.exe"
@@ -187,37 +187,37 @@ def check_table(root, probe, source=ASCII, symbol=None, reference=None):
         if class_constants(new, name) != class_constants(old, name): raise AssertionError(f"Different native layout for {name}")
 
 def check_fields(frontend, output, compile_path, build_dir="temp_build"):
-    caller = CASES / "counts.mini"
+    caller = CASES / "counts.ptalk"
     for name, cls in (("reference", None), ("counter", "Counter"), ("wide_counter", "WideCounter")):
         exe = output / f"counts-{name}.exe"
-        source = CASES / f"{name}.mini"
+        source = CASES / f"{name}.ptalk"
         compile_path(caller, exe, True, module_frontends=[(source, frontend)] if cls else [])
         values = list(map(int, subprocess.check_output((exe,), text=True, timeout=30).splitlines()))
         if values != COUNTS: raise AssertionError(f"{name}: expected {COUNTS}, got {values}")
         if cls: check_table(build_dir, exe, source, f"frontend.{name}.{cls}")
     check_field_errors(frontend, output)
     records = output / "records.exe"
-    pair = BUILTINS.with_name("pair.mini")
-    sources = [(pair, frontend), (CASES / "record_base.mini", frontend)]
-    compile_path(CASES / "records.mini", records, True, module_frontends=sources)
+    pair = BUILTINS.with_name("pair.ptalk")
+    sources = [(pair, frontend), (CASES / "record_base.ptalk", frontend)]
+    compile_path(CASES / "records.ptalk", records, True, module_frontends=sources)
     values = subprocess.check_output((records,), text=True, timeout=30).splitlines()
     if values != ["4294967301", "11", "changed", "4294967301", "outer", "key", "21", "73"]: raise AssertionError(values)
     check_region_calls(frontend, output, compile_path)
-    source = CASES / "indexing.mini"
+    source = CASES / "indexing.ptalk"
     indexing = output / "indexing.exe"
     compile_path(source, indexing, True, module_frontends=[(source, frontend)], verify_frontend=True)
     values = subprocess.check_output((indexing,), text=True, timeout=30).splitlines()
     if values != ["7"]: raise AssertionError(values)
     protocols = output / "protocols.exe"
-    sources = [(CASES / "protocols.mini", frontend)]
-    compile_path(CASES / "protocol_calls.mini", protocols, True, module_frontends=sources)
+    sources = [(CASES / "protocols.ptalk", frontend)]
+    compile_path(CASES / "protocol_calls.ptalk", protocols, True, module_frontends=sources)
     values = subprocess.check_output((protocols,), text=True, timeout=30).splitlines()
     if values != ["true", "label", "4", "true", "true", "4294967301", "text", "new", "72"]: raise AssertionError(values)
     check_syntax(frontend, output, compile_path, build_dir)
 
 def check_region_calls(frontend, output, compile_path):
-    caller = CASES / "region_calls.mini"
-    callee = [CASES / "regions.mini", BUILTINS.parent / "iteration/iteration.mini"]
+    caller = CASES / "region_calls.ptalk"
+    callee = [CASES / "regions.ptalk", BUILTINS.parent / "iteration/iteration.ptalk"]
     expected = ["1", "0", "true", "42", "present", "missing", "false", "true", "4294967301"]
     expected.extend(["label", "***", "3", "42", "0042", "saved", "262144", "73"])
     for name, sources in (("regions", callee), ("region_calls", [caller])):
@@ -228,18 +228,18 @@ def check_region_calls(frontend, output, compile_path):
 
 
 def check_syntax(frontend, output, compile_path, build_dir="temp_build"):
-    source = CASES / "parse_context.mini"
+    source = CASES / "parse_context.ptalk"
     for mode, replacements in (("reference", []), ("stage", [(source, frontend)])):
         exe = output / f"syntax-walk-{mode}.exe"
-        compile_path(CASES / "syntax_walk.mini", exe, True, module_frontends=replacements)
+        compile_path(CASES / "syntax_walk.ptalk", exe, True, module_frontends=replacements)
         result = subprocess.check_output((exe,), text=True, timeout=30).splitlines()
         if result != ["input", "1", "7", "7", "root", "0", "4", "8"]: raise AssertionError(f"{mode}: {result}")
     check_table(build_dir, exe, source, "frontend.parse_context.ParseContext")
     with tempfile.TemporaryDirectory(dir=output) as directory:
         folder = Path(directory)
-        api = folder / "api.mini"
+        api = folder / "api.ptalk"
         api.write_text("class Item { $bytes : Region } class Api { $result : Region\n abstract def get() -> Item ~> { ret == $result } }")
-        caller = folder / "consumer.mini"
+        caller = folder / "consumer.ptalk"
         caller.write_text("import api; class Consumer { @api : Api\n def init(@api : Api) {} }")
         args = (frontend, "probe.consumer", caller, "api", "probe.api", api, "builtins", "lib.builtins", BUILTINS)
         module = folder / "consumer.mlir"
@@ -252,8 +252,8 @@ def check_syntax(frontend, output, compile_path, build_dir="temp_build"):
 
 def check_dispatch(frontend, output, compile_path):
     exe = output / "dispatch.exe"
-    sources = (ADVANCE, COUNTER, CASES / "resource_return.mini")
-    compile_path(CASES / "counts.mini", exe, True, module_frontends=[(source, frontend) for source in sources])
+    sources = (ADVANCE, COUNTER, CASES / "resource_return.ptalk")
+    compile_path(CASES / "counts.ptalk", exe, True, module_frontends=[(source, frontend) for source in sources])
     values = list(map(int, subprocess.check_output((exe,), text=True, timeout=30).splitlines()))
     if values != COUNTS: raise AssertionError(f"Unexpected dispatch results: {values}")
     with tempfile.TemporaryDirectory(dir=output) as directory:
@@ -263,24 +263,24 @@ def check_dispatch(frontend, output, compile_path):
         check_alias_import(frontend, Path(directory), compile_path)
 
 def check_alias_import(frontend, directory, compile_path):
-    (directory / "words.mini").write_text("import array; alias Words = Array[String];")
-    (directory / "vocabulary.mini").write_text("import words;")
-    client = directory / "word_count.mini"
+    (directory / "words.ptalk").write_text("import array; alias Words = Array[String];")
+    (directory / "vocabulary.ptalk").write_text("import words;")
+    client = directory / "word_count.ptalk"
     client.write_text("import vocabulary; def count(words : Words) -> i32 { return words.size(); }")
-    main = directory / "count_words.mini"
+    main = directory / "count_words.ptalk"
     main.write_text('import word_count; print(count(["one", "two", "three"]));')
     exe = directory / "count_words.exe"
     compile_path(main, exe, True, module_frontends=[(client, frontend)])
     if subprocess.check_output((exe,), timeout=30).splitlines() != [b"3"]: raise AssertionError("Incorrect array size")
 
 def check_diagnostic(frontend, output, compile_path):
-    producer = CASES / "diagnostic.mini"
+    producer = CASES / "diagnostic.ptalk"
     exe = output / "diagnosed.exe"
-    compile_path(CASES / "diagnosed.mini", exe, True, module_frontends=[(producer, frontend)])
+    compile_path(CASES / "diagnosed.ptalk", exe, True, module_frontends=[(producer, frontend)])
     lines = subprocess.check_output((exe,), text=True, timeout=30).splitlines()
     if lines != ["sample", "1", "3", "expected digit", "continued"]: raise AssertionError(lines)
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        source = Path(directory) / "bad.mini"
+        source = Path(directory) / "bad.ptalk"
         program = "class Item {} class Bad { @value : Item\n def init(@value : Item) {} "
         source.write_text(program + "def store(item : Item) { @value = item; } ~> no_alias }")
         args = (frontend, "probe.bad", source, "builtins", "lib.builtins", BUILTINS)
@@ -289,8 +289,8 @@ def check_diagnostic(frontend, output, compile_path):
             raise AssertionError(result)
 
 def check_declaration_cache(frontend, directory):
-    caller = directory / "client.mini"
-    api = directory / "dep.mini"
+    caller = directory / "client.ptalk"
+    api = directory / "dep.ptalk"
     args = [frontend, "probe.client", caller, "dep", "probe.dep", api]
     cached = {**os.environ, "PTALK_DECL_CACHE":str(directory)}
     caller.write_text("import dep; def read(x : i32) -> i32 { return twice(x); }")
@@ -302,16 +302,16 @@ def check_declaration_cache(frontend, directory):
     caller.write_text("import dep; def read() { bad(1); }")
     fresh = subprocess.run(args, capture_output=True, timeout=30)
     warm = subprocess.run(args, env=cached, capture_output=True, timeout=30)
-    if fresh.returncode != 1 or warm.returncode != 1 or warm.stderr != fresh.stderr or b"dep.mini:2:" not in warm.stderr:
+    if fresh.returncode != 1 or warm.returncode != 1 or warm.stderr != fresh.stderr or b"dep.ptalk:2:" not in warm.stderr:
         raise AssertionError("Cached diagnostic location changed")
     api.write_text(original.replace('";\n', '")\n'), encoding="utf-8")
     invalid = subprocess.run(args, env=cached, capture_output=True, timeout=30)
-    if invalid.returncode != 1 or invalid.stderr == warm.stderr or b"dep.mini:1:" not in invalid.stderr: raise AssertionError(invalid)
+    if invalid.returncode != 1 or invalid.stderr == warm.stderr or b"dep.ptalk:1:" not in invalid.stderr: raise AssertionError(invalid)
 
 def check_import_headers(frontend, directory):
-    entry = directory / "consumer.mini"
-    facade = directory / "facade.mini"
-    dep = directory / "dep.mini"
+    entry = directory / "consumer.ptalk"
+    facade = directory / "facade.ptalk"
+    dep = directory / "dep.ptalk"
     entry.write_text("import facade; def read(x : Item) -> i32 { return 7; }")
     facade.write_text("import dep;")
     args = [frontend, "probe.consumer", entry, "facade", "probe.facade", facade, "builtins", "lib.builtins", BUILTINS,
@@ -338,7 +338,7 @@ def check_import_headers(frontend, directory):
     entry.write_text("import facade; " + body)
     expected = subprocess.check_output(args, timeout=30)
     if b'func.call @"probe.dep.increment"' not in expected: raise AssertionError(expected)
-    other = directory / "other.mini"
+    other = directory / "other.ptalk"
     other.write_text("import dep;")
     entry.write_text("import facade; import other; " + body)
     diamond = [*args[:3], "other", "probe.other", other, *args[3:],
@@ -387,7 +387,7 @@ def check_cyclic_imports(frontend, directory):
                "leaf": "def value() -> i32 { return 7; }"}
     catalog = []
     for name, source in modules.items():
-        path = directory / f"{name}.mini"
+        path = directory / f"{name}.ptalk"
         path.write_text(source)
         catalog.extend(["--origin", name, path])
     for owner, target in [("first", "a"), ("second", "b"), ("a", "b"), ("a", "leaf"), ("b", "a")]:
@@ -400,8 +400,8 @@ def check_cyclic_imports(frontend, directory):
         if b'func.call @"leaf.value"' not in path.read_bytes(): raise AssertionError(path)
 
 def check_shifted_dispatch(frontend, directory, compile_path):
-    counter = directory / "counter.mini"
-    advance = directory / "advance.mini"
+    counter = directory / "counter.ptalk"
+    advance = directory / "advance.ptalk"
     extra = "def decoy() -> i32 { return 99; }\n    def bump() { @next = @next + 1; }\n\n    "
     counter.write_text(COUNTER.read_text().replace("def take()", extra + "def take()"))
     advance.write_text(ADVANCE.read_text() + "\ndef bump(value : Counter) { value.bump(); }\n")
@@ -409,10 +409,10 @@ def check_shifted_dispatch(frontend, directory, compile_path):
     original = subprocess.check_output(args, timeout=30)
     counter.write_text(counter.read_text().replace("old = @next;", "while @next < 0 { @next = 0; }\n        old = @next;"))
     if subprocess.check_output(args, timeout=30) != original: raise AssertionError("Changing the imported body changed advance")
-    (directory / "api.mini").write_text("import counter;")
-    indirect = directory / "indirect.mini"
+    (directory / "api.ptalk").write_text("import counter;")
+    indirect = directory / "indirect.ptalk"
     indirect.write_text(advance.read_text().replace("import counter;", "import api;"))
-    caller = directory / "caller.mini"
+    caller = directory / "caller.ptalk"
     caller.write_text("import indirect; import io; c = Counter{13}; bump(c); IO.print(advance(c));")
     exe = directory / "shifted.exe"
     compile_path(caller, exe, True, module_frontends=[(indirect, frontend)])
@@ -430,7 +430,7 @@ def check_field_errors(frontend, output):
         "@next = value as i64;":"Expected i32",
     }
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        path = Path(directory) / "invalid.mini"
+        path = Path(directory) / "invalid.ptalk"
         constructor = "class Bad { @next : i32\n def init(value : i32) { "
         programs = [(constructor + body + " } }", message) for body, message in cases.items()]
         parent = "class Base { @width : i32\n def init(@width : i32) {} }"
@@ -493,7 +493,7 @@ def check_field_errors(frontend, output):
 
 def check_ascii(frontend, output, compile_path):
     probe = output / "predicates.exe"
-    compile_path(CASES / "predicates.mini", probe, True, module_frontends=[(ASCII, frontend)])
+    compile_path(CASES / "predicates.ptalk", probe, True, module_frontends=[(ASCII, frontend)])
     lines = subprocess.check_output((probe,), text=True, timeout=30).splitlines()
     if len(lines) != 258 or lines[-2:] != ["false", "true"]: raise AssertionError(f"Unexpected subclass results: {lines[-2:]}")
     results = list(map(int, lines[:-2]))
@@ -506,7 +506,7 @@ def check_ascii(frontend, output, compile_path):
         if results[byte] != mask: raise AssertionError(f"Byte {byte}: expected predicate mask {mask}, got {results[byte]}")
 
 def compiler_modules(target):
-    return sorted(group.select(target) for group in ModuleSources.group(SOURCE.rglob("*.mini")))
+    return sorted(group.select(target) for group in ModuleSources.group(SOURCE.rglob("*.ptalk")))
 
 
 def check_stage(host, output, tables, compile_path, build_dir="temp_build", extra=(), development=False, optimized=False):
@@ -535,21 +535,21 @@ def check_stage(host, output, tables, compile_path, build_dir="temp_build", extr
 def check_stage_behavior(bootstrap, stage, output, compile_path, build_dir):
     lib = BUILTINS.parent
     system = CompilationTarget.host().source_variants[0]
-    subprocess.run((stage, "--emit-mlir", lib / "exhibits/build.mini", output / "build.mlir", system, lib), check=True)
-    scheduler = [lib / "scheduler.mini", lib / "io/notifier.mini"]
+    subprocess.run((stage, "--emit-mlir", lib / "exhibits/build.ptalk", output / "build.mlir", system, lib), check=True)
+    scheduler = [lib / "scheduler.ptalk", lib / "io/notifier.ptalk"]
     cases = (("nested_init", [], b"73"), ("array_records", [], b"root"), ("resume_scope", scheduler, b"1"))
     for name, support, expected in cases:
-        source = CASES / f"{name}.mini"
+        source = CASES / f"{name}.ptalk"
         executable = output / f"{name}.exe"
         compile_path(source, executable, True, module_frontends=[(p, stage) for p in (source, *support)])
         if subprocess.check_output([executable], timeout=30).splitlines() != [expected]: raise AssertionError(source)
     check_ascii(stage, output, compile_path)
     check_widths(stage, output, compile_path)
     check_defaults(stage, output, compile_path, build_dir)
-    cases = [("file_system.file_flags", FLAGS), ("time.native", TIME, "posix", "time.posix", TIME.with_name("posix.mini"))]
-    cases.append(("lib.ascii", ASCII, "builtins", "lib.builtins", ASCII.with_name("builtins.mini")))
+    cases = [("file_system.file_flags", FLAGS), ("time.native", TIME, "posix", "time.posix", TIME.with_name("posix.ptalk"))]
+    cases.append(("lib.ascii", ASCII, "builtins", "lib.builtins", ASCII.with_name("builtins.ptalk")))
     for name in ("counter", "wide_counter"):
-        cases.append((f"frontend.{name}", CASES / f"{name}.mini", "builtins", "lib.builtins", ASCII.with_name("builtins.mini")))
+        cases.append((f"frontend.{name}", CASES / f"{name}.ptalk", "builtins", "lib.builtins", ASCII.with_name("builtins.ptalk")))
     cases.append(("frontend.advance", ADVANCE, "counter", "frontend.counter", COUNTER, "builtins", "lib.builtins", BUILTINS))
     with tempfile.TemporaryDirectory(dir=output) as directory:
         folder = Path(directory)
@@ -563,7 +563,7 @@ def check_stage_behavior(bootstrap, stage, output, compile_path, build_dir):
 
 
 def check_declarations(frontend, folder):
-    source = folder / "declarations.mini"
+    source = folder / "declarations.ptalk"
     system = CompilationTarget.host().source_variants[0]
     command = (frontend, "--emit-mlir", source, folder / "out.mlir", system, BUILTINS.parent, SOURCE)
     imports = "import ir.statement; import ir.expression; "
@@ -589,7 +589,7 @@ def check_declarations(frontend, folder):
         if result.returncode != 1 or result.stdout or diagnostic not in result.stderr: raise AssertionError(result)
 
 def check_order(frontend, folder, compile_path):
-    module = folder / "statement.mini"
+    module = folder / "statement.ptalk"
     code = """
         import ir.expression;
         class Evaluation extends Statement {
@@ -607,8 +607,8 @@ def check_order(frontend, folder, compile_path):
         }
     """
     module.write_text(code)
-    caller = folder / "caller.mini"
-    shutil.copyfile(CASES / "visit.mini", caller)
+    caller = folder / "caller.ptalk"
+    shutil.copyfile(CASES / "visit.ptalk", caller)
     exe = folder / "visit.exe"
     with compiler_sources():
         compile_path(caller, exe, True, module_frontends=compiler_inputs(caller, frontend, module))
@@ -625,22 +625,22 @@ def check_writer(frontend, output, compile_path):
         if isinstance(args, (list, tuple)) and Path(args[0]) == producer: launches += 1
         return start(args, *rest, **kwargs)
     with patch.object(subprocess, "Popen", count_launch):
-        compile_path(CASES / "appended.mini", exe, True, module_frontends=[(CASES / "append.mini", frontend)])
+        compile_path(CASES / "appended.ptalk", exe, True, module_frontends=[(CASES / "append.ptalk", frontend)])
     if launches != 1: raise AssertionError(f"Expected one writer frontend launch, got {launches}")
     values = subprocess.check_output((exe,), timeout=30).splitlines()
     if values != [b"abcd", b"override"]: raise AssertionError(f"Wrong operator dispatch: {values}")
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        invalid = Path(directory) / "invalid.mini"
+        invalid = Path(directory) / "invalid.ptalk"
         invalid.write_text("import text.output; def bad(out : TextWriter) { out << 1; }")
         args = arguments(invalid, frontend, invalid.parent)
-        args[3:3] = ["--origin", "unused", invalid.with_name("absent.mini")]
+        args[3:3] = ["--origin", "unused", invalid.with_name("absent.ptalk")]
         run = subprocess.run(args, capture_output=True, timeout=30)
         if run.returncode != 1 or run.stdout or b"No overload of '<<' accepts (i32)" not in run.stderr:
             raise AssertionError(run)
 
 def check_literals(frontend, output, compile_path):
     exe = output / "markers.exe"
-    compile_path(CASES / "marked.mini", exe, True, module_frontends=[(CASES / "markers.mini", frontend)])
+    compile_path(CASES / "marked.ptalk", exe, True, module_frontends=[(CASES / "markers.ptalk", frontend)])
     values = subprocess.check_output((exe,), timeout=30).splitlines()
     expected = [str(byte).encode() for byte in "%v\u03bb\u00e9\nA\0B\u03bb%\0-10".encode()]
     expected.extend((b"1", b"queued", b"2/2/3", b"5/3/6", b"0/0/1", b"3/3/4", b"7/6/8"))
@@ -660,9 +660,9 @@ def check_strings(frontend, output, compile_path, build_dir="temp_build"):
              ("stored_names", ("name_fields", "names"), stored))
     for caller, modules, expected in cases:
         for module in modules:
-            source = CASES / f"{module}.mini"
+            source = CASES / f"{module}.ptalk"
             exe = output / f"{module}.exe"
-            compile_path(CASES / f"{caller}.mini", exe, True, module_frontends=[(source, frontend)])
+            compile_path(CASES / f"{caller}.ptalk", exe, True, module_frontends=[(source, frontend)])
             values = subprocess.check_output((exe,), text=True, timeout=30).splitlines()
             if values != expected: raise AssertionError(f"{caller} with PaulTalk {module}: {values}")
             if module == "names": check_table(build_dir, exe, source, "frontend.names.Names")
@@ -670,9 +670,9 @@ def check_strings(frontend, output, compile_path, build_dir="temp_build"):
 
 def check_widths(frontend, output, compile_path):
     exe = output / "widths.exe"
-    caller = CASES / "widths.mini"
+    caller = CASES / "widths.ptalk"
     with compiler_sources():
-        sources = compiler_inputs(caller, frontend, CASES / "views.mini")
+        sources = compiler_inputs(caller, frontend, CASES / "views.ptalk")
         compile_path(caller, exe, True, module_frontends=sources)
     result = subprocess.check_output((exe,), text=True, timeout=30).splitlines()
     expected = ["32", "1", "i32_typ", "custom_typ", "example_type", "i64_typ!", "i8_typ", "u8!", "u8_typ"]
@@ -682,10 +682,10 @@ def check_widths(frontend, output, compile_path):
     if result != expected: raise AssertionError(f"Wrong emitted constants: {result}")
 
 def check_defaults(frontend, output, compile_path, build_dir):
-    nodes = CASES / "nodes.mini"
-    calls = CASES / "result_calls.mini"
+    nodes = CASES / "nodes.ptalk"
+    calls = CASES / "result_calls.ptalk"
     expected = ["32", "1", "32", "1", "32", "7", "32", "1", "2", "x", ".x", "23", "5", "19"]
-    caller = CASES / "defaults.mini"
+    caller = CASES / "defaults.ptalk"
     with compiler_sources():
         library = compiler_inputs(caller, frontend)
         for mode, replacements in (("reference", library), ("stage", [*library, (nodes, frontend), (calls, frontend)])):
@@ -695,7 +695,7 @@ def check_defaults(frontend, output, compile_path, build_dir):
             if values != expected: raise AssertionError(f"{mode}: {values}")
     for name in ("PlainExpr", "BitExpr"): check_table(build_dir, exe, nodes, f"frontend.nodes.{name}")
     with tempfile.TemporaryDirectory(dir=output) as directory:
-        source = Path(directory) / "wrong.mini"
+        source = Path(directory) / "wrong.ptalk"
         source.write_text("import result_calls; class Other {} def wrong(x : i32) -> Other { return forward_width(x); }")
         system = CompilationTarget.host().source_variants[0]
         args = [frontend, "--emit-mlir", source, Path(directory) / "out.mlir", system, BUILTINS.parent, CASES, SOURCE]

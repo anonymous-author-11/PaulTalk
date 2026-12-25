@@ -213,7 +213,7 @@ def main() -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     source_dir = output_dir / "sources"
     source_dir.mkdir(parents=True, exist_ok=True)
-    for source in PERF_DIR.rglob("*.mini"):
+    for source in PERF_DIR.rglob("*.ptalk"):
         destination = source_dir / source.relative_to(PERF_DIR)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(source.read_bytes())

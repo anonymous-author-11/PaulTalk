@@ -149,7 +149,7 @@ hashes matched. This measurement includes parsing, declaration checking, bodies
 and emission. It uses the supplied project manifest. The following measurement
 starts with ordinary import discovery.
 
-Both programs compiled the integrated compiler/main.mini with --debug -j 4,
+Both programs compiled the integrated compiler/main.ptalk with --debug -j 4,
 the same libraries and /Brepro. Each run began with a new build directory.
 Windows could cache the source files. Times in seconds are cumulative from
 process launch. The order was old, new, new, old, a self-reproduction check,
@@ -195,7 +195,7 @@ To rerun the prototype, set COMPILER_SRC to the absolute path of this
 folder's compiler subdirectory, FRONTEND_TABLES to artifacts/scalar_bootstrap,
 PTALK_PATH to COMPILER_SRC;FRONTEND_TABLES and PTALK_HOME to the repository
 root. Put executables on PATH. From the repository root, the timing entry
-point is prototypes/method_lookup/measure.mini. Its three arguments are
+point is prototypes/method_lookup/measure.ptalk. Its three arguments are
 the absolute paths to artifacts/n9/outline-work, artifacts/method_lookup/headers
 and artifacts/n9/sample. Compare the hash lines with the reference.json
-in artifacts/method_lookup. The examples.mini entry point prints 1 on success.
+in artifacts/method_lookup. The examples.ptalk entry point prints 1 on success.

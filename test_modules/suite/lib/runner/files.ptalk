@@ -1,0 +1,59 @@
+import runner.compiler;
+
+def replace_once(text : String, marker : String, replacement : String) -> String {
+    pair = text.split_once(marker);
+    if pair is Nil { err.raise("Missing '${marker}' in fixture."); }
+    return "${pair.first()}${replacement}${pair.second()}";
+}
+
+def occurrences(text : Text, part : Text) -> i32 {
+    n = -1;
+    for segment in text.split(part) { n = n + 1; }
+    return n;
+} ~> no_alias
+
+// Source edits stay under the execution's own scratch directory.
+class ProjectFiles {
+    @source : Path
+    @directory : Path
+    @cache : String
+    getters @source, @directory
+    setter @source
+
+    def init(@source : Path, @directory : Path, @cache : String)
+
+    def sources() -> Path { return @directory / "sources"; }
+
+    def generate(name : String, text : String) {
+        @source = generated_source(@cache, name, text);
+    } ~> all_alias
+
+    // Edits must never touch the checked-in source or another test's inputs.
+    def stage() {
+        self.stage(@source.dirname());
+    } ~> all_alias
+    def stage(root : Path) {
+        FileSystem.create_dirs(self.sources());
+        taking tree = FileSystem.walk(root) {
+            for entry in tree { self.stage_entry(root, entry); }
+        }
+        @source = self.sources() / @source.relative_to(root);
+    } ~> all_alias
+    def stage_entry(root : Path, entry : Entry) {
+        original = entry.path();
+        target = self.sources() / original.relative_to(root);
+        if entry is DirEntry { FileSystem.create_dirs(target); }
+        if entry is not FileEntry or not original.basename().ends_with(".ptalk") { return; }
+        FileSystem.write(target, FileSystem.read_text(original));
+    } ~> all_alias
+
+    def write(name : String, text : String) { FileSystem.write(self.sources() / name, text); }
+    ~> all_alias
+
+    def replace(name : String, before : String, after : String) {
+        path = self.sources() / name;
+        text = FileSystem.read_text(path);
+        if not text.contains(before) { err.raise("Missing '${before}' in ${path}."); }
+        FileSystem.write(path, text.replace(before, after));
+    } ~> all_alias
+}

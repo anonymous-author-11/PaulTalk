@@ -17,10 +17,10 @@ duration of a call. Both receivers still travel independently. A borrowed slot i
 although the method can mutate the object it refers to. A caller-provided result slot is separate
 from the inputs. A function returning another call's result can give that call its own output slot.
 
-[Locals](locals.mini) checks the original slot's uses. It can reuse a private local between a read
+[Locals](locals.ptalk) checks the original slot's uses. It can reuse a private local between a read
 and a call if there is no intervening write. A local initialized once in the entry block can also
 reuse its input or result address. For a field, an array element or an exposed local, a snapshot
-at evaluation time preserves the old value. [References](references.mini) tracks those addresses.
+at evaluation time preserves the old value. [References](references.ptalk) tracks those addresses.
 When the only difference between two values is the offset into the vtable, the offset can travel
 as an independent integer instead of forcing another copy.
 
@@ -30,8 +30,8 @@ as an independent integer instead of forcing another copy.
 also accepts more input and output pairs on the same command line. Use the bitcode produced by
 the debug compiler immediately after MLIR translation, before linking runtime helpers. Every
 unit must use the same mode. The last four modes also require rewriting `wrappers.bc` with that
-mode before linking it into each unit. See [Convention](convention.mini) for the runtime callback
-signatures kept by value and [Routine](calls.mini) for the matching caller and callee rewrites.
+mode before linking it into each unit. See [Convention](convention.ptalk) for the runtime callback
+signatures kept by value and [Routine](calls.ptalk) for the matching caller and callee rewrites.
 
 This is an experiment on PaulTalk's generated IR. It identifies direct object arguments by the
 literal LLVM struct type. The frontend knows more, including when a tuple has the same layout,

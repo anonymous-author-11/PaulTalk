@@ -49,10 +49,10 @@ def check_native(work: Path) -> None:
 
 
 def build(work: Path, name: str) -> Path:
-    source = HERE / (name + ".mini")
+    source = HERE / (name + ".ptalk")
     output = work / ("debug" + TARGET.object_suffix)
     args = ["--debug", "--build-dir", work / "cache", "--save-temps", work / "saved", "-o", output]
-    run(TOOLS / "paultalk", "compile", source, *args)
+    run(TOOLS / "ptalk", "compile", source, *args)
     pre = work / "pre.bc"
     run(TOOLS / "opt", work / "saved/program.bc", "-passes=lto-pre-link<O3>,verify", "-o", pre)
     obj = object_file(work, name, work / "api.bc", pre)

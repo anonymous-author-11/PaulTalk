@@ -1,2 +1,2 @@
-regression	test_tuple_storage	both	tuple_storage.mini	"6\n19\n23\n46\n9"
-regression	test_unpack_fields	both	unpack_fields.mini	"7\n2\n2\n8\n8"
+regression	test_tuple_storage	both	tuple_storage.ptalk	"6\n19\n23\n46\n9"
+regression	test_unpack_fields	both	unpack_fields.ptalk	"7\n2\n2\n8\n8"

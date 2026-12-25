@@ -27,8 +27,8 @@ try {
     $flags = @("--debug")
     if ($Release) { $flags = @() }
     $lib = $libraries[0..1]
-    $source = 'examples/relay/main.mini'
-    & executables/paultalk.exe compile $source @flags --build-dir temp_build -o temp_bin/relay.exe '--' @lib
+    $source = 'examples/relay/main.ptalk'
+    & executables/ptalk.exe compile $source @flags --build-dir temp_build -o temp_bin/relay.exe '--' @lib
     if ($LASTEXITCODE) { throw "Relay build failed." }
 }
 finally { Pop-Location }

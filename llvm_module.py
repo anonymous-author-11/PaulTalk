@@ -166,7 +166,7 @@ class LLVM:
     @cache
     def codegen(self, flags):
         if not self.initialize(): raise ValueError("LLVM could not initialize the native target")
-        args = [b"paultalk", *(s.encode() for s in flags if not s.startswith("-O="))]
+        args = [b"ptalk", *(s.encode() for s in flags if not s.startswith("-O="))]
         self.flags(len(args), (c.c_char_p * len(args))(*args), None)
 
     def object(self, module, path, triple, flags):

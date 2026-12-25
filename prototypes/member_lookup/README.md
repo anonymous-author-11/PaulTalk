@@ -8,22 +8,22 @@ budgets are 350 ms optimized and 900 ms debug for candidate preparation across t
 
 The implementation is centered on these files.
 
-- `compiler/classes/member_cache.mini` owns receiver-specific method families and signatures.
-- `compiler/classes/member_header.mini` shares declaration headers and parent descriptions.
-- `compiler/classes/member_template.mini` describes parameter-dependent types once per declaration.
-- `compiler/calls/member_types.mini` binds those descriptions to an actual class.
-- `compiler/syntax/cached_document.mini` retains decoded declaration nodes.
+- `compiler/classes/member_cache.ptalk` owns receiver-specific method families and signatures.
+- `compiler/classes/member_header.ptalk` shares declaration headers and parent descriptions.
+- `compiler/classes/member_template.ptalk` describes parameter-dependent types once per declaration.
+- `compiler/calls/member_types.ptalk` binds those descriptions to an actual class.
+- `compiler/syntax/cached_document.ptalk` retains decoded declaration nodes.
 
-`measure.mini` compiles the frozen sample and prints phase times and output hashes.
-`control.mini` measures elementary lookup and record-construction costs.
-`examples.mini` checks inherited Self, changing bounds, and declaration invalidation.
-`tuples.mini` checks inherited tuple signatures. The retention and nullable reductions
+`measure.ptalk` compiles the frozen sample and prints phase times and output hashes.
+`control.ptalk` measures elementary lookup and record-construction costs.
+`examples.ptalk` checks inherited Self, changing bounds, and declaration invalidation.
+`tuples.ptalk` checks inherited tuple signatures. The retention and nullable reductions
 record compiler issues encountered during the experiment.
 
 From the repository root, the saved build helper compiles either mode.
 
 ```powershell
-& ./artifacts/overnight-dec11/build_probe.ps1 -SourceDirectory prototypes/member_lookup/compiler -Entry prototypes/member_lookup/measure.mini -Compiler executables/paultalk.exe -Label preserved-probe
+& ./artifacts/overnight-dec11/build_probe.ps1 -SourceDirectory prototypes/member_lookup/compiler -Entry prototypes/member_lookup/measure.ptalk -Compiler executables/ptalk.exe -Label preserved-probe
 ```
 
 Add `-Release` for the optimized executable. Run the resulting executable through

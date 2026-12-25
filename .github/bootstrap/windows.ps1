@@ -47,4 +47,4 @@ if ($Pack) {
     $paths = $seed.Keys | ForEach-Object { Join-Path $Tools $_ }
     Compress-Archive -LiteralPath $paths -DestinationPath $Pack
 }
-Write-Output "Bootstrap verified. PaulTalk SHA256 $($seed['paultalk.exe'])"
+Write-Output "Bootstrap verified. PaulTalk SHA256 $($seed['ptalk.exe'])"

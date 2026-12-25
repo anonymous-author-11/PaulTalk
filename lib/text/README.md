@@ -111,7 +111,7 @@ accepts an offset and message. Errors retain their structured range and source.
 `detail()` returns the raw wording, and `message()` renders the location:
 
 ```text
-demo.mini:1:9: Expected an expression.
+demo.ptalk:1:9: Expected an expression.
 1 | value = ;
             ^
 ```

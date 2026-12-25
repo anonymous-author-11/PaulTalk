@@ -1,0 +1,172 @@
+import optimized, io.buffered_writer;
+
+class HashTable extends Codegen {
+
+    def inspect(test : Test, body : FunctionBody) { self.check_table(test, body); }
+
+    def check_table(test : Test, body : FunctionBody) {
+        body.direct();
+        for name in body.calls() {
+            if not name.contains(".SwissStore.") and not name.contains(".SwissMap.") { continue; }
+            self.check_store(test, name);
+        }
+    } ~> no_alias
+    def check_store(test : Test, name : String) {
+        for operation in [".put_", ".B_put_", ".resize_", ".B_resize_"] {
+            test.excludes(name, operation);
+        }
+    } ~> no_alias
+}
+
+class ProtocolTable extends HashTable {
+    def prepare(project : Project) {
+        original = FileSystem.read_text(project.source());
+        old = "SwissMap[i32, i32].new(i32_hasher, i32_eq)";
+        source = replace_once(original, old, "SwissMap[i32, i32]{}");
+        project.generate("protocol.ptalk", source);
+    }
+    def inspect(test : Test, body : FunctionBody) {
+        self.check_table(test, body);
+        for name in body.calls() { self.check_dispatch(test, name); }
+    }
+    def check_dispatch(test : Test, name : String) {
+        for owner in [".ProtocolMap.", ".Hashable.", ".Equatable.", ".si32."] {
+            test.excludes(name, owner);
+        }
+    } ~> no_alias
+}
+
+// Count executed stores, including calls to bulk memory intrinsics, after
+// optimization. The same program must give the same answers without probes.
+class Lookup extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.compile_counter(project);
+        keys = 600_000 as i64;
+        sum = keys * (keys - 1) / 2;
+        answer = "${sum}\n${keys}\n${keys}\n0\n31";
+        test.equal(project.transcript(), "${answer}\n0\n0\n0\n0");
+        run = project.run(self.instrument(project));
+        run.success("Counted lookup");
+        output = project.normalized(run.text());
+        counts = output.remove_prefix("${answer}\n");
+        test.require(counts != output, "Unexpected lookup results.\n${output}");
+        self.check_counts(test, counts, keys, project.compiler().backend() == "region");
+    }
+    def check_counts(test : Test, counts : Text, keys : i64, region : bool) {
+        limits = [20, 5, 3, 5];
+        if region { limits = [22, 25, 12, 20]; }
+        totals = counts.lines().iterator();
+        for (i, name) in ["insert", "hit", "miss", "remove"].enumerate() {
+            line = totals.next();
+            if line is Nil { err.raise("Missing write count for ${name}."); }
+            writes = line into i64;
+            if i == 0 { test.require(writes > 0, "Store instrumentation did not run."); }
+            limit = limits.[i];
+            if writes <= (limit as i64) * keys { continue; }
+            cost = (writes as f64) / (keys as f64);
+            err.raise("${name} took ${cost} writes per key, limit ${limit}.");
+        }
+        test.require(totals.next() is Nil, "Unexpected output after write counts.");
+    } ~> no_alias
+    def compile_counter(project : Project) {
+        object = project.directory() / "counter.o";
+        project.save_final();
+        project.options().append("--").append(object.to_string());
+        cc = Command{tool("clang")}.arg("-O2").arg("-c").arg("test_modules/cases/write_count.c");
+        cc.arg("-o").arg(object).status().check();
+    } ~> all_alias
+    def instrument(project : Project) -> Command {
+        directory = project.directory();
+        original = directory / "original.ll";
+        counted = directory / "counted.ll";
+        bitcode = project.final_ir();
+        Command{tool("opt")}.arg("-S").arg(bitcode).arg("-o").arg(original).status().check();
+        self.insert(original, counted);
+        code = directory / "counted.o";
+        llc = Command{tool("llc")}.args(["-O=0", "-mcpu=native", "-filetype=obj"]);
+        if host_system() == "windows" { llc.arg("-exception-model=wineh"); }
+        llc.arg(counted).arg("-o").arg(code).status().check();
+        exe = directory / "counted.exe";
+        command = self.linker(code, exe, project.compiler().backend());
+        command.arg(directory / "counter.o").status().check();
+        return Command{exe.to_string()}.directory(directory);
+    }
+    def insert(input : Path, output : Path) {
+        text = FileSystem.read_text(input);
+        taking file = File{output, "wb"}, out = BufferedWriter{file.writer(), 65536} {
+            self.rewrite(text, out);
+        }
+    }
+    // Only stores, memory intrinsics and attribute groups need edits.
+    // Copy everything between them in one transfer.
+    def rewrite(text : String, out : Writer[u8]) {
+        end = "\n";
+        if text.slice_bytes_until(0, end).ends_with("\r") { end = "\r\n"; }
+        counter = "  call void @record_ir_write()${end}";
+        (start, pending) = (0, 0);
+        while start < text.byte_length() {
+            line = text.slice_bytes_until(start, "\n");
+            limit = line.end_exclusive();
+            pos = start;
+            start = limit + 1;
+            attrs = self.attributes(line);
+            if not attrs and not self.writes(line) { continue; }
+            text.write_to(out, pending, pos - pending);
+            pending = pos;
+            if not attrs { counter.write_to(out); }
+            if not attrs { continue; }
+            self.effects(line).write_to(out);
+            pending = limit;
+        }
+        text.write_to(out, pending, text.byte_length() - pending);
+        "declare void @record_ir_write() nounwind${end}".write_to(out);
+    }
+    def attributes(line : StringView) -> bool {
+        if line.is_empty() or line.byte_at(0) != ('a' as u8) { return false; }
+        return line.starts_with("attributes #");
+    }
+    def writes(line : StringView) -> bool {
+        i = 0;
+        while i < line.byte_length() and line.byte_at(i) == 32 { i = i + 1; }
+        if i == line.byte_length() { return false; }
+        first = line.byte_at(i);
+        if first == ('s' as u8) { return line.slice_bytes_from(i).starts_with("store "); }
+        if first != ('t' as u8) and first != ('c' as u8) { return false; }
+        call = line.slice_bytes_from(i).remove_prefix("tail ");
+        if not call.starts_with("call void @llvm.mem") { return false; }
+        tail = call.remove_prefix("call void @llvm.mem");
+        return tail.starts_with("cpy.") or tail.starts_with("move.") or tail.starts_with("set.");
+    }
+    // A counter write invalidates read-only promises on functions and call sites.
+    def effects(line : Text) -> String {
+        clean = line.replace("speculatable", "");
+        parts = clean.split_once("memory(");
+        if parts is Pair[TextView, TextView] {
+            suffix = parts.second().split_once(")");
+            if suffix is Nil { err.raise("Invalid LLVM memory attribute."); }
+            clean = "${parts.first()}${suffix.second()}";
+        }
+        return clean.replace("{", "{ memory(readwrite)");
+    }
+    def linker(code : Path, exe : Path, backend : String) -> Command {
+        if host_system() != "windows" {
+            lld = tool("lld");
+            cc = Command{tool("clang")}.arg("-fuse-ld=${lld}").arg(code);
+            cc.arg("-o").arg(exe).arg("-lm");
+            if backend == "gc" { cc.arg("-lgc"); }
+            return cc;
+        }
+        command = Command{tool("lld")}.arg("-flavor").arg("link").arg(code);
+        command.arg("/out:${exe.to_string()}").arg("/ignore:longsections");
+        command.args(["msvcrt.lib", "legacy_stdio_definitions.lib", "Dbghelp.lib", "gc.lib"]);
+        command.arg("Ws2_32.lib").arg("bcrypt.lib");
+        tools = Path{tool("clang")}.dirname();
+        taking files = FileSystem.glob(tools, "clang_rt.builtins-*.lib") {
+            for file in files { command.arg(file.path()); }
+        }
+        return command;
+    }
+}

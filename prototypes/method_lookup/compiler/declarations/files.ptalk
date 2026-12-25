@@ -1,0 +1,160 @@
+import declarations.scope;
+import classes.layout.regions;
+import file_system;
+import syntax.document;
+import syntax.source_file;
+import declarations.cache;
+import digest.sha256;
+import declarations.fingerprint;
+
+
+class FileParser extends HeaderReader {
+    @language : Language
+    @rules : InterfaceRules
+    @cache : DeclarationCache?
+    @files : Map[String, ModuleInterface]
+    @sources : Map[String, SourceFile]
+    @checks : Map[String, String]
+    @summaries : Map[String, InterfaceSummary]
+
+    def init(parser : Parser, @cache : DeclarationCache?) {
+        @language = Language{parser};
+        @rules = InterfaceRules{parser.grammar()};
+        @files = SwissMap{};
+        @sources = SwissMap{};
+        @checks = SwissMap{};
+        @summaries = SwissMap{};
+    }
+
+    def grammar() -> Grammar { return @language.tables().parser().grammar(); }
+    def prefix(path : String) -> ImportSection { return self.source(path).prefix(@language); }
+
+    def parse(source : Source) -> Syntax {
+        file = self.parsed(source);
+        nodes = NodeReader{source.text(), file.tree(), @language.tables()};
+        return PagedDocument{nodes}.root();
+    }
+    def parsed(source : Source) -> ParseFile {
+        file = ParseFile{source, @language};
+        file.read();
+        return file;
+    }
+
+    def declarations(path : String) -> Syntax { return self.file(path).tree(); }
+
+    def load(source : SourceFile) -> ModuleInterface {
+        file = self.read_file(source);
+        @files.[source.name()] = file;
+        return file;
+    }
+    def read_file(source : SourceFile) -> ModuleInterface {
+        saved = self.cached(source);
+        if saved is ModuleInterface { return saved; }
+        file = self.parsed(source);
+        table = @language.tables();
+        nodes = NodeReader{source.text(), file.tree(), table};
+        doc = SyntaxDocument{nodes};
+        outline = InterfaceEncoder{file.tree(), @rules, table.lengths()}.encode();
+        syntax = SyntaxReader{source, self.grammar()};
+        header = Header.from_tree(syntax, doc.root());
+        data = InterfaceDecoder{outline, table, source};
+        result = ModuleInterface{header, data, self.fingerprint(file, source), file.tokens()};
+        cache = @cache;
+        if cache is DeclarationCache {
+            cache.store(cache.entry(source.checksum()), result, outline);
+        }
+        return result;
+    }
+    def fingerprint(file : ParseFile, source : Source) -> String {
+        hash = SHA256{};
+        digest = InterfaceFingerprint{source.text(), TextWriter{hash}, @rules};
+        digest.write(file.tree(), @language.tables());
+        return hash.hex();
+    }
+    def summary(path : String) -> InterfaceSummary {
+        saved = @summaries.get(path);
+        if saved is InterfaceSummary { return saved; }
+        source = self.source(path);
+        summary = self.read_summary(source);
+        @summaries.[path] = summary;
+        return summary;
+    }
+    def read_summary(source : SourceFile) -> InterfaceSummary {
+        saved = self.cached(source);
+        if saved is ModuleInterface {
+            @files.[source.name()] = saved;
+            return saved;
+        }
+        file = self.parsed(source);
+        return InterfaceSummary{self.fingerprint(file, source), file.tokens()};
+    }
+    def cached(source : SourceFile) -> ModuleInterface? {
+        cache = @cache;
+        if cache is Nil { return nil; }
+        return cache.lookup(cache.entry(source.checksum()), source, @language.tables());
+    }
+    def header(path : String) -> Header {
+        return self.file(path).header();
+    }
+
+    // Workers receive the digest of every source in the discovered project.
+    // Check each source when first read and keep that exact text for the batch.
+    def expect(path : String, digest : String) {
+        @checks.[path] = digest;
+    }
+
+    def source(path : String) -> SourceFile {
+        known = @sources.get(path);
+        if known is SourceFile { return known; }
+        source = SourceFile{path, source_text(path)};
+        expected = @checks.get(path);
+        if expected is String and source.checksum() != expected {
+            err.raise("Source changed during compilation: ${path}");
+        }
+        @sources.[path] = source;
+        return source;
+    }
+
+    def inputs() -> Collection[SourceFile] { return @sources.values(); }
+
+    def file(path : String) -> ModuleInterface {
+        file = @files.get(path);
+        if file is Nil { file = self.load(self.source(path)); }
+        return file;
+    }
+}
+
+class ImportedModule extends Declarations {
+    def region_count(cls : Tree) -> i32 {
+        name = self.name(cls.children().[1]);
+        return FieldLayout{@files.modules()}.count(@files.modules().declared(name, @module));
+    }
+}
+
+// The catalog supplies a path. The import graph determines visibility.
+class ClassFile extends ImportedModule {
+    def read_file(path : String) {
+        @source = @files.graph().reader().source(path);
+        self.read(@files.graph().reader().declarations(path));
+    }
+}
+
+// Function descriptors include the default handlers even in modules that
+// never name either handler. Register their declaration sources without adding
+// an import edge to the module being compiled.
+def default_handler_files(files : ModuleFiles) {
+    modules = files.modules();
+    builtins = modules.ids().get("lib.builtins");
+    if builtins is Nil { return; }
+    for effect in default_handlers() {
+        typ = effect.typ();
+        if typ is not NamedType { continue; }
+        symbol = typ.symbol();
+        id = symbol.remove_prefix("${typ.name()}$").to_string();
+        if modules.ids().has_key(id) { continue; }
+        name = "${id.remove_prefix("lib.")}.ptalk";
+        path = Path{builtins.source().name()}.dirname().join(name).to_string();
+        files.graph().file(id, path);
+        modules.append(ClassFile{Source{path, ""}, "", id, files});
+    }
+}

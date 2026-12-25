@@ -111,7 +111,7 @@ after copying. The body may still have been promoted into a copied stack frame;
 its repair remains necessary. Local active records initialize only backup absence
 up front: the caller context and snapshot fields are written before their uses.
 
-`lib/exhibits/coro_new.mini` is the direct-call optimization fixture. Its print
+`lib/exhibits/coro_new.ptalk` is the direct-call optimization fixture. Its print
 operations use the existing `printf` memory contract. The functional tests also
 use an opaque external `putchar`, for which LLVM must conservatively retain more
 state. Tests cover deferred execution, construction-time selection, forwarding
@@ -187,15 +187,15 @@ by itself establish coverage of heap-to-stack promotion.
 
 ## Bounded IO Batch Probe
 
-The working arrangement is now implemented in `lib/queue_scheduler.mini` and
-`lib/io/loop.mini`. Their `run(work, inputs, limit)` overload shares filling and
+The working arrangement is now implemented in `lib/queue_scheduler.ptalk` and
+`lib/io/loop.ptalk`. Their `run(work, inputs, limit)` overload shares filling and
 draining through a private progress object. `EventLoop` creates fresh queues
 over one shared `Port`, including its closed state and poll count. The active
-memory checks import this library API; `artifacts/loop_batch/service.mini` is
+memory checks import this library API; `artifacts/loop_batch/service.ptalk` is
 the historical prototype described below. See `lib/io/README.md` for API behavior
 and `artifacts/library_batches` for the integrated benchmark and allocation audit.
 
-The historical `artifacts/loop_batch/service.mini` prototype tested a persistent
+The historical `artifacts/loop_batch/service.ptalk` prototype tested a persistent
 native event port and fresh ready/waiting queues for each batch. Clients call
 `service.run(work, inputs, limit)`. Jobs construct their own sockets and buffers;
 the caller does not construct continuations or install per-job argument handlers.
@@ -212,7 +212,7 @@ Draining must run after the filling scope exits: an input iterator can itself
 suspend while producing an item. Keeping both operations inside one `do` skipped
 the drain in that case. The batch stores its submitted-job count as a field so
 the suspended producer can update it when the dispatcher resumes it. The debug
-`source.mini` control now executes all three jobs and reports the correct count;
+`source.ptalk` control now executes all three jobs and reports the correct count;
 its separate flat-memory assertion still fails as described below.
 
 The queued jobs hold the batch scheduler, and its ready queue holds the jobs.

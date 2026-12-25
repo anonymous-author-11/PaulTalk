@@ -16,7 +16,7 @@ def inputs(archive: ZipFile, folder: Path, verify: bool) -> list[str]:
     for name in archive.read("modules").decode().splitlines():
         if not all(part.isidentifier() for part in name.split(".")):
             raise ValueError(name)
-        source = folder / (name + ".mini")
+        source = folder / (name + ".ptalk")
         source.write_bytes(archive.read(name + ".source"))
         if verify:
             args.append(str(source))
@@ -36,6 +36,6 @@ def replay(image: Path, verify: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument("--verify", action="store_true", help="Run an executable built from verify.mini")
+    parser.add_argument("--verify", action="store_true", help="Run an executable built from verify.ptalk")
     options = parser.parse_args()
     replay(options.image, options.verify)

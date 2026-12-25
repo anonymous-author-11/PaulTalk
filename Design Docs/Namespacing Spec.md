@@ -73,9 +73,9 @@ is used.
 
 For a path component `name` at the current filesystem level:
 
-1. If both `name.mini` and `name/` exist, resolution fails with an ambiguity error.
+1. If both `name.ptalk` and `name/` exist, resolution fails with an ambiguity error.
 2. If only `name/` exists, traversal continues into that folder.
-3. If only `name.mini` exists:
+3. If only `name.ptalk` exists:
    - If `name` is the last written component, the import target is that file namespace.
    - If exactly one written component remains, the import target is that exported entity from the file.
    - If more than one written component remains, resolution fails. Top-level entities do not open namespaces.
@@ -86,13 +86,13 @@ If traversal finishes in a folder, the import target is that folder namespace.
 Examples:
 
 1. `import foo;`
-   `foo` may resolve to file `foo.mini` or folder `foo/`.
+   `foo` may resolve to file `foo.ptalk` or folder `foo/`.
 2. `import foo.bar;`
    `foo` may resolve to folder `foo/`, and `bar` may then resolve to a child file or child folder.
 3. `import foo.bar.baz;`
-   this is valid if `foo/bar.mini` exists and exports top-level entity `baz`.
+   this is valid if `foo/bar.ptalk` exists and exports top-level entity `baz`.
 4. `import foo.bar.baz.qux;`
-   this is invalid under the current model once `foo/bar.mini` is reached, because `baz` is an entity, not a namespace.
+   this is invalid under the current model once `foo/bar.ptalk` is reached, because `baz` is an entity, not a namespace.
 
 **File Namespaces**
 
@@ -123,10 +123,10 @@ through.
 Example:
 
 ```mini
-// inner.mini
+// inner.ptalk
 def answer() -> i32 { return 42; }
 
-// wrapper.mini
+// wrapper.ptalk
 import inner;
 ```
 
@@ -139,9 +139,9 @@ To qualify through `inner`, the user must import `inner` directly.
 A folder namespace is not a recursive gateway into the filesystem.
 Its surface is a flat exported surface, just like a file's exported surface.
 
-When a folder has no `index.mini`, its surface contains:
+When a folder has no `index.ptalk`, its surface contains:
 
-1. The union of the exported surfaces of its immediate child `.mini` files except `index.mini`
+1. The union of the exported surfaces of its immediate child `.ptalk` files except `index.ptalk`
 2. Nothing from recursive descendants
 3. No child file names merely because those files exist
 4. No child folder names merely because those folders exist
@@ -155,50 +155,50 @@ that is a hard error.
 
 **Folder Control File**
 
-A folder may contain `index.mini`.
+A folder may contain `index.ptalk`.
 
-`index.mini` is not exposed as an ordinary child namespace named `index`.
+`index.ptalk` is not exposed as an ordinary child namespace named `index`.
 The visible behavior is that `import foo;` exposes the folder surface, not a
 special child named `index`.
 
-If `index.mini` exists, the folder surface is the exported surface of
-`index.mini`.
-Immediate child files contribute to the folder surface only when `index.mini`
+If `index.ptalk` exists, the folder surface is the exported surface of
+`index.ptalk`.
+Immediate child files contribute to the folder surface only when `index.ptalk`
 imports them and leaves their exported entities public.
 
 Consequences:
 
-1. `index.mini` may declare its own top-level classes, functions, and aliases for the enclosing folder surface.
-2. `index.mini` may import recursive descendants and re-export their entities onto the enclosing folder surface.
-3. `index.mini` may hide its own visible names with `no_export`.
+1. `index.ptalk` may declare its own top-level classes, functions, and aliases for the enclosing folder surface.
+2. `index.ptalk` may import recursive descendants and re-export their entities onto the enclosing folder surface.
+3. `index.ptalk` may hide its own visible names with `no_export`.
 4. `foo.index` is not a namespace path unless some separate import explicitly made it one.
 
 Example:
 
 ```text
 pkg/
-  visible.mini
-  hidden.mini
+  visible.ptalk
+  hidden.ptalk
   sub/
-    deep.mini
-  index.mini
+    deep.ptalk
+  index.ptalk
 ```
 
 ```mini
-// pkg/index.mini
+// pkg/index.ptalk
 import visible;
 import sub.deep;
 export deep;
 ```
 
 Then `import pkg;` exposes `visible` and `deep`, but not `hidden`.
-`hidden.mini` is omitted because `index.mini` does not import it.
+`hidden.ptalk` is omitted because `index.ptalk` does not import it.
 It still does not make `pkg.index.deep` or `pkg.sub.deep` valid namespace paths.
 
 **Export Rules**
 
 Files export their full visible surface by default.
-When `index.mini` exists, that file's exported surface is the enclosing folder
+When `index.ptalk` exists, that file's exported surface is the enclosing folder
 surface.
 
 A file may restrict or extend this with top-of-file declarations:
@@ -219,7 +219,7 @@ declarations, then everything else.
 In an ordinary file, the elements of `export` and `no_export` may name only
 top-level entities visible in that file.
 
-In `index.mini`, the elements of `export` and `no_export` follow the same rule:
+In `index.ptalk`, the elements of `export` and `no_export` follow the same rule:
 they may name only top-level entities visible in that file.
 
 Valid targets currently are:
@@ -279,9 +279,9 @@ It is a lookup through an already imported namespace handle.
 
 Examples:
 
-1. If the file contains `import pkg.types;`, then `pkg.types.Box` is valid if `Box` is exported from `pkg/types.mini`.
+1. If the file contains `import pkg.types;`, then `pkg.types.Box` is valid if `Box` is exported from `pkg/types.ptalk`.
 2. Under that same import, `pkg.other.Box` is invalid because `pkg` was not imported as its own namespace handle and `pkg.other` was not the exact imported prefix.
-3. If the file contains only `import pkg;`, then `pkg.types.Box` is not valid merely because `pkg/types.mini` exists. `pkg` exports entities, not child namespace handles.
+3. If the file contains only `import pkg;`, then `pkg.types.Box` is not valid merely because `pkg/types.ptalk` exists. `pkg` exports entities, not child namespace handles.
 4. If the file contains `import inner.answer;`, then `answer` may be used unqualified, but `inner.answer` is not valid unless `inner` was also imported as a namespace handle.
 
 Once an exported entity is reached, namespace lookup stops.
@@ -345,8 +345,8 @@ Keep diagnostics surface-oriented and use-site oriented.
 
 Examples:
 
-1. `Path is ambiguous; matches lib/a/path.mini and lib/b/path.mini. Qualify the name.`
-2. `import foo is ambiguous because both foo.mini and foo/ exist.`
+1. `Path is ambiguous; matches lib/a/path.ptalk and lib/b/path.ptalk. Qualify the name.`
+2. `import foo is ambiguous because both foo.ptalk and foo/ exist.`
 3. `Top-level declaration foo conflicts with imported namespace foo.`
 4. `export parse_token is invalid; only top-level entities may appear in export lists.`
 5. `Path conflicts across declaration kinds in namespace foo.`
@@ -361,6 +361,6 @@ This spec implies these internal shifts:
 3. The parser should produce neutral dotted AST nodes instead of forcing `x.y()` into method-call form immediately.
 4. Name resolution must resolve both unqualified and qualified references in value and type contexts.
 5. File export surfaces are transitive by default.
-6. Folder surfaces without `index.mini` are flat and non-recursive by default.
-7. `index.mini` replaces the default direct-child folder surface with its own exported surface.
-8. `index.mini` contributes directly to the enclosing folder surface rather than exposing a child namespace named `index`.
+6. Folder surfaces without `index.ptalk` are flat and non-recursive by default.
+7. `index.ptalk` replaces the default direct-child folder surface with its own exported surface.
+8. `index.ptalk` contributes directly to the enclosing folder surface rather than exposing a child namespace named `index`.

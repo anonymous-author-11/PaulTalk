@@ -20,7 +20,7 @@ from compiler.bootstrap.stage import NativeStage
 from ptalk_compile import CompilationJob, add_source_directories, frontend_environment
 
 
-CASES_TO_TIME = (FLAGS, CASES / "named_width.mini", TYPES, CASES / "markers.mini", CASES / "parse_context.mini")
+CASES_TO_TIME = (FLAGS, CASES / "named_width.ptalk", TYPES, CASES / "markers.ptalk", CASES / "parse_context.ptalk")
 
 
 def measure(command, cache):

@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "executables"
 SUFFIX = ".exe" if os.name == "nt" else ""
-COMPILER = TOOLS / f"paultalk{SUFFIX}"
+COMPILER = TOOLS / f"ptalk{SUFFIX}"
 
 
 def main(arguments: list[str]) -> int:
@@ -21,7 +21,7 @@ def main(arguments: list[str]) -> int:
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tests-", dir=parent) as directory:
         runner = Path(directory) / f"suite{SUFFIX}"
-        command = [COMPILER, "compile", "test_modules/suite/main.mini", "--debug", "--build-dir", "temp_build"]
+        command = [COMPILER, "compile", "test_modules/suite/main.ptalk", "--debug", "--build-dir", "temp_build"]
         status = subprocess.run([*command, "-o", runner], cwd=ROOT, env=env)
         if status.returncode:
             return status.returncode

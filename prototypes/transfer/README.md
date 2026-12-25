@@ -7,19 +7,19 @@ set of interfaces for existing stdlib objects to adapt to. The examples assume
 existing range, string, and collection iterators have the augmented Iterator
 interface. Unrelated existing methods and region declarations are omitted.
 
-Start with `core.mini`, then `examples.mini`.
+Start with `core.ptalk`, then `examples.ptalk`.
 
 | File | Contents |
 | --- | --- |
-| `core.mini` | Iterator/Writer transfer protocol and element fallback |
-| `buffers.mini` | Generic BufferIterator and fixed-capacity staging BufferWriter |
-| `indexed.mini` | Shared indexed iteration, range transfer, and positioned writing |
-| `list.mini` | Shared extension operations and the append-oriented ListWriter |
-| `array.mini` | Array storage, growth, contiguous transfer, and block extension |
-| `adapters.mini` | Limiter, Chainer, Mapper, CountingWriter, and generic BufferedWriter |
-| `files.mini` | File ownership, reader/writer positions, cached input, file-copy selection |
-| `native.linux.mini` | Blocking Linux calls, including the actual two-handle copy operation |
-| `examples.mini` | Array transfers, i32 buffering, computed values, and file copying |
+| `core.ptalk` | Iterator/Writer transfer protocol and element fallback |
+| `buffers.ptalk` | Generic BufferIterator and fixed-capacity staging BufferWriter |
+| `indexed.ptalk` | Shared indexed iteration, range transfer, and positioned writing |
+| `list.ptalk` | Shared extension operations and the append-oriented ListWriter |
+| `array.ptalk` | Array storage, growth, contiguous transfer, and block extension |
+| `adapters.ptalk` | Limiter, Chainer, Mapper, CountingWriter, and generic BufferedWriter |
+| `files.ptalk` | File ownership, reader/writer positions, cached input, file-copy selection |
+| `native.linux.ptalk` | Blocking Linux calls, including the actual two-handle copy operation |
+| `examples.ptalk` | Array transfers, i32 buffering, computed values, and file copying |
 
 ## Calls
 

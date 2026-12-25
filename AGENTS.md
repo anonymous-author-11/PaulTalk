@@ -24,14 +24,14 @@ python tests.py tests.CompilerTests.test_a tests.CompilerTests.test_b --build-di
 # Lint changed Python files for AI style rules
 python tools/lint_ai_changes.py
 
-# Lint PaulTalk (.mini) files for style rules
-python tools/lint_ptalk_code.py core.mini path.mini
+# Lint PaulTalk (.ptalk) files for style rules
+python tools/lint_ptalk_code.py core.ptalk path.ptalk
 
 # Lint changes in specific files with AI style rules
 python tools/lint_ai_changes.py parser.py test_modules/contracts.py
 
 # Compile single file
-python ptalk_compile.py input.mini -o out_dir/output.exe --build-dir temp_build
+python ptalk_compile.py input.ptalk -o out_dir/output.exe --build-dir temp_build
 
 # Build entire project
 python ptalk_build.py
@@ -92,7 +92,7 @@ python ptalk_build.py
 - No using semicolons to put two statements on one line
 - No using walrus := operator
 
-### PaulTalk (.mini) Code
+### PaulTalk (.ptalk) Code
 - Standard library design rules can be found in `Standard Library Design Rules.txt`
 - Classes: PascalCase (e.g., `class Animal extends Organism {}`)
 - Functions/Methods: snake_case (e.g., `def foo(x : T) -> U {}`)
@@ -109,7 +109,7 @@ python ptalk_build.py
 - Add compiler behavior tests in `test_modules/compiler_negative.py` or `test_modules/compiler_positive.py`
 - Add CLI/cache contract tests in `test_modules/contracts.py`
 - Do not couple tests to implementation details!
-- Add perf cases by creating a `.mini` file in `test_modules/perf_cases/` and registering it in `test_modules/perf_cases/manifest.json`
+- Add perf cases by creating a `.ptalk` file in `test_modules/perf_cases/` and registering it in `test_modules/perf_cases/manifest.json`
 - Shared harness utilities live in `test_modules/base_case.py` (`CompilerTestCase`)
 - Test both successful compilation and error cases
 - Use `self.compile_and_run(code, expected_output, test_name)` for success cases
@@ -124,7 +124,7 @@ python ptalk_build.py
 
 ### Project Structure
 - Compiler pipeline: parse → type check → MLIR gen → optimize → LLVM gen → link
-- Source code paultalk files in `lib/` directory with `.mini` extension
+- Source code paultalk files in `lib/` directory with `.ptalk` extension
 - LLVM utilities in `data_files/` with `.ll` extension
 - Grammar definition in `data_files/grammar.lark`
 

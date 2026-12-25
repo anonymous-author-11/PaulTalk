@@ -17,14 +17,14 @@ def replace(source: str, before: str, after: str) -> str:
 
 def prepare(variant: str, directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=False)
-    for path in PROTOTYPE.glob("*.mini"):
+    for path in PROTOTYPE.glob("*.ptalk"):
         shutil.copyfile(path, directory / path.name)
-    shutil.copyfile(PROTOTYPE / "walks/measure.mini", directory / "measure.mini")
+    shutil.copyfile(PROTOTYPE / "walks/measure.ptalk", directory / "measure.ptalk")
     if variant == "registered":
-        shutil.copyfile(HERE / "registered.mini", directory / "bindings.mini")
+        shutil.copyfile(HERE / "registered.ptalk", directory / "bindings.ptalk")
         return
     if variant == "hash_records":
-        source = (PROTOTYPE / "factoring/records.mini").read_text()
+        source = (PROTOTYPE / "factoring/records.ptalk").read_text()
         source = replace(source, "import array;", "import array;\nimport swiss;")
         source = replace(source, "@heads : Array[i32]", "@heads : SwissMap[i32, i32]")
         source = replace(source, "@heads = Array{256};", "@heads = SwissMap{};")
@@ -35,7 +35,7 @@ def prepare(variant: str, directory: Path) -> None:
         source = source.replace("@heads.get_unchecked(id)", "@heads.get_or(id, -1)")
         source = replace(source, "@heads.put_unchecked(id, index);", "@heads.[id] = index;")
     else:
-        source = (PROTOTYPE / "factoring/bindings.mini").read_text()
+        source = (PROTOTYPE / "factoring/bindings.ptalk").read_text()
         module = "swiss.multimap"
         alias = "MultiMap[i32, Tuple[i32, u8]]"
         if variant != "multimap":
@@ -46,10 +46,10 @@ def prepare(variant: str, directory: Path) -> None:
             source = replace(source, "import swiss.multimap;", f"import {module};")
             source = replace(source, "MultiMap[i32, Tuple[i32, u8]]", alias)
             source = replace(source, "MultiMap{}", typ + "{}")
-            shutil.copyfile(HERE / (module + ".mini"), directory / (module + ".mini"))
-        shutil.copyfile(HERE / "density.mini", directory / "density.mini")
-        (directory / "bucket_type.mini").write_text(f"import {module};\n\nalias Groups = {alias};\n")
-    (directory / "bindings.mini").write_text(source)
+            shutil.copyfile(HERE / (module + ".ptalk"), directory / (module + ".ptalk"))
+        shutil.copyfile(HERE / "density.ptalk", directory / "density.ptalk")
+        (directory / "bucket_type.ptalk").write_text(f"import {module};\n\nalias Groups = {alias};\n")
+    (directory / "bindings.ptalk").write_text(source)
 
 
 if __name__ == "__main__":

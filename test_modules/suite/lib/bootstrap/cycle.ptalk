@@ -1,0 +1,52 @@
+import runner.cases;
+
+// Two entry points reach the same exported function through opposite sides
+// of an import cycle. Resolve both in the same compiler process.
+class CyclicImports extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        build = project.invoke(self.command(project));
+        build.success("Compiling an import cycle");
+        self.verify(project);
+    }
+    def command(project : Project) -> Command {
+        root = project.directory();
+        graph = [] of String;
+        self.module(graph, root, "first", "import a; def run() -> i32 { return value(); }");
+        self.module(graph, root, "second", "import b; def run() -> i32 { return value(); }");
+        self.module(graph, root, "a", "import b, leaf;");
+        self.module(graph, root, "b", "import a;");
+        self.module(graph, root, "leaf", "def value() -> i32 { return 7; }");
+        self.edge(graph, "first", "a");
+        self.edge(graph, "second", "b");
+        self.edge(graph, "a", "b");
+        self.edge(graph, "a", "leaf");
+        self.edge(graph, "b", "a");
+        FileSystem.write(root / "imports", "\0".join(graph));
+        requests = [] of String;
+        for name in ["first", "second"] {
+            path = root / "${name}.mlir";
+            requests.append(name).append("module").append(path.to_string());
+        }
+        FileSystem.write(root / "requests", "\0".join(requests));
+        cmd = project.compiler().command().arg("--project");
+        return cmd.arg(root / "imports").arg(root / "requests");
+    } ~> all_alias
+    def module(graph : Array[String], root : Path, name : String, source : String) {
+        path = root / "${name}.ptalk";
+        FileSystem.write(path, source);
+        graph.append("--origin").append(name).append(path.to_string());
+    } ~> all_alias
+    def edge(graph : Array[String], owner : String, target : String) {
+        graph.append("--binding").append(owner).append(target).append(target).append("").append("");
+    } ~> all_alias
+    def verify(project : Project) {
+        for name in ["first", "second"] {
+            text = FileSystem.read_text(project.directory() / "${name}.mlir");
+            if text.contains("func.call @\"leaf.value\"") { continue; }
+            err.raise("Failed to resolve ${name}.");
+        }
+    } ~> all_alias
+}

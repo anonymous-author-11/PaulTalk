@@ -19,7 +19,7 @@ from tools.benchmark_allocators import capture, compile_case
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "artifacts/search_bench"
-SOURCE = ROOT / "test_modules/perf_cases/search/run.mini"
+SOURCE = ROOT / "test_modules/perf_cases/search/run.ptalk"
 NEEDLE = b"def "
 QUANTA = {"small":4096, "medium":16384, "large":65536}
 
@@ -44,7 +44,7 @@ def matches(data: bytes) -> list[int]:
 def corpus(size: int, check: bool) -> dict:
     directory = OUTPUT / ("check_input" if check else "input")
     directory.mkdir(parents=True, exist_ok=True)
-    paths = sorted((ROOT / "lib").rglob("*.mini"))
+    paths = sorted((ROOT / "lib").rglob("*.ptalk"))
     paths = [path for path in paths if "exhibits" not in path.parts and "old_hashmaps" not in path.parts]
     contents = [(path.relative_to(ROOT).as_posix(), path.read_bytes()) for path in paths]
     contents.extend((name, (ROOT / name).read_bytes()) for name in ("AST.py", "scope.py", "parser.py"))
@@ -65,7 +65,7 @@ def corpus(size: int, check: bool) -> dict:
     records = [write_input(directory, index, name, data) for index, (name, data) in enumerate(contents)]
     listing = directory / "files.txt"
     listing.write_text("\n".join(record["path"] for record in records) + "\n", encoding="utf-8", newline="\n")
-    foreground = b"\n".join((ROOT / "lib/array.mini").read_bytes().splitlines()[:48])
+    foreground = b"\n".join((ROOT / "lib/array.ptalk").read_bytes().splitlines()[:48])
     focus = directory / "foreground.txt"
     focus.write_bytes(foreground)
     result = {"files":records, "listing":str(listing), "foreground":str(focus)}

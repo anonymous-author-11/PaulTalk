@@ -39,7 +39,7 @@ class ModuleIdentityResolver:
         return self.index_identity(index_dir).append(*relative_parts, logical_path.stem)
 
     def index_identity(self, directory: Path) -> ModuleId:
-        logical_path = (directory / "index.mini").resolve()
+        logical_path = (directory / "index.ptalk").resolve()
         if logical_path in self.identities: return self.identities[logical_path]
         sources = ModuleSources.discover(directory, "index")
         declared = self.declared_identity(sources)

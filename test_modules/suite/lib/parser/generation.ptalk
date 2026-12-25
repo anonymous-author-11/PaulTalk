@@ -1,0 +1,194 @@
+import examples;
+
+class Grammar {
+    @rules : String
+    @messages : String
+    @error : String?
+    @output : String?
+    @states : String?
+    @unchanged : bool
+    setters @error, @output, @states, @unchanged
+
+    def init(@rules : String, @messages : String) { @unchanged = false; }
+
+    def prepare(project : Project) -> Command {
+        directory = FileSystem.current_dir() / project.directory();
+        rules = directory / "test.grammar";
+        messages = directory / "test.messages";
+        FileSystem.write(rules, @rules);
+        FileSystem.write(messages, @messages);
+        return project.command().arg(rules).arg(messages).arg(directory / "generated.ptalk");
+    } ~> all_alias
+    def verify(project : Project, child : Capture) {
+        (expected, output) = (@error, child.text());
+        if expected is String {
+            if child.code() != 1 { err.raise("Expected a grammar error about ${expected}"); }
+            if not output.contains(expected) { err.raise("Missing ${expected} in ${output}"); }
+            if expected.contains("UNDECLARED") { self.line_number(output); }
+        }
+        else { child.success("Parser generation"); }
+        result = @output;
+        if result is String and not output.contains(result) { err.raise("Missing ${result}"); }
+        states = @states;
+        if states is String { self.report(project, states); }
+        if @unchanged { self.compare(project); }
+    } ~> all_alias
+    def line_number(output : Text) {
+        for line in output.lines() {
+            if not line.starts_with("Line ") { continue; }
+            value = line.remove_prefix("Line ").slice_bytes_until(0, ":");
+            if value.parse_int[i32]() is i32 { return; }
+        }
+        err.raise("Missing line number: ${output}");
+    }
+    def report(project : Project, states : String) {
+        output = FileSystem.read_text(project.directory() / "generated.ptalk.states");
+        for line in states.lines() {
+            if occurrences(output, line) != 1 { err.raise("Expected one occurrence of ${line}."); }
+        }
+    }
+    def compare(project : Project) {
+        directory = project.directory();
+        first = directory / "first.ptalk";
+        second = directory / "generated.ptalk";
+        if not FileSystem.exists(first) {
+            FileSystem.write(first, FileSystem.read_text(second));
+            states = FileSystem.read_text(directory / "generated.ptalk.states");
+            found = states.contains("error: Expected an expression");
+            if not found { err.raise("Missing expression diagnostic in .states file."); }
+            errors = FileSystem.read_text(directory / "generated.ptalk.errors");
+            if not errors.contains("Context ") { err.raise("Missing context in .errors file."); }
+            return;
+        }
+        taking old = File{first, "rb"}, current = File{second, "rb"} {
+            if current.size() == old.size() and current.starts_with(old) { return; }
+            err.raise("The generated parser changed.");
+        }
+    } ~> all_alias
+}
+
+class Generator extends Scenario {
+    @cases : Array[Grammar]
+    @mode : String
+    @inputs : Array[ParseCase]
+
+    def init(@mode : String) {
+        @cases = [];
+        @inputs = Array{7};
+    }
+    def prepare(project : Project) {
+        tree = "(assign x = (sum (value (factor (number 2))) + ";
+        tree.extend("(product (factor (number 3)) * (number 4))) ;)\nspan: 0..8");
+        @inputs.append(ParseTree{"x=2+3*4;", 0, tree});
+        @inputs.append(ParseCase{"x=f();", 0, "(no_args)"});
+        @inputs.append(NestedCalls{"x=f(2,g(3+4));", 0, "(call "});
+        @inputs.append(ParseErrorCase{"x=;", 2, "="});
+        @inputs.append(ParseErrorCase{"x=2+;", 4, "+"});
+        @inputs.append(ParseErrorCase{"x=f(2,);", 6, ","});
+        @inputs.append(ParseCase{"x=2  ", 1, "At byte 5: Unexpected EOF."});
+        directory = Path{"test_modules/cases/lr"};
+        rules = FileSystem.read_text(directory / "expression.grammar").replace("\r\n", "\n");
+        messages = FileSystem.read_text(directory / "expression.messages");
+        original = self.example(rules, messages);
+        original.output() = "LR(1) states";
+        original.unchanged() = true;
+        @cases.append(original);
+        self.conflicts(rules, messages);
+        self.respelling(rules, messages);
+        missing = "missing : atom -> UNDECLARED";
+        self.example("${rules}\n${missing}\n", messages).error() = ": undefined symbol UNDECLARED";
+        grammar = FileSystem.read_text(directory / "lr1.grammar");
+        self.example(grammar, "").output() = "LR(1) states";
+        self.ambiguity();
+        self.large();
+    }
+    def example(grammar : String, messages : String) -> Grammar {
+        test = Grammar{grammar, messages};
+        @cases.append(test);
+        return test;
+    }
+    def conflicts(rules : String, messages : String) {
+        extra = "\nempty_assign : statement -> IDENT EQUAL SEMI\n";
+        changed = self.example("${rules}${extra}", messages);
+        changed.error() = "does not fail on its final token";
+        duplicate = "${messages}\n\nIDENT EQUAL SEMI\nAnother message.\n";
+        self.example(rules, duplicate).error() = "Duplicate diagnostic";
+        late = self.example(rules, "IDENT SEMI INT\nToo late.\n");
+        late.error() = "before its final token";
+        conflict = self.example("${rules}\nalso_number : atom -> INT\n", messages);
+        conflict.error() = "LR(1) conflict";
+        conflict.unchanged() = true;
+    } ~> all_alias
+    def respelling(rules : String, messages : String) {
+        tabs = rules.replace(" ", "\t").replace("\n", "\r\n");
+        self.example(tabs, messages).unchanged() = true;
+        lines = rules.lines() into Array;
+        names = lines.[1].remove_prefix("%token ").split(" ");
+        tokens = "%token ${"\n%token ".join(names)}";
+        separate = rules.replace(lines.[1], tokens);
+        self.example(separate, messages).unchanged() = true;
+    } ~> all_alias
+    def ambiguity() {
+        rules = "%start expr\n%token INT PLUS\nvalue : expr -> INT\nadd : expr -> expr PLUS expr\n";
+        self.example(rules, "").error() = "LR(1) conflict";
+        self.example("${rules}%shift add PLUS\n", "").output() = "LR(1) states";
+        self.example("${rules}%shift missing PLUS\n", "").error() = "Unknown production";
+        context = "%start goal\n%token A B C D X Y\n";
+        context.extend("left : goal -> A item X\nright : goal -> B item Y\nitem : item -> C D\n");
+        messages = "%context A C D EOF\nExpected a branch terminator.\n\nB C D EOF\nExpected Y.\n";
+        sample = self.example(context, messages);
+        sample.states() = "error: Expected a branch terminator.\nerror: Expected Y.";
+    } ~> all_alias
+    def large() {
+        ends = ["T0", "T62", "T63", "T126", "T127", "T128"];
+        wide = "%start goal\n%token";
+        for i in 0..129 { wide.extend(" T${i}"); }
+        wide.append('\n');
+        for name in ends { wide.extend("end_${name} : goal -> inner ${name}\n"); }
+        wide.extend("inner : inner -> maybe\nempty : maybe ->\n");
+        self.example(wide, "").states() = "empty: maybe -> . [${", ".join(ends)}]";
+        long = "%start goal\n%token A\nlong : goal ->${" A".repeat(130)}\n";
+        self.example(long, "").output() = "Generated 132 LR(1) states";
+    } ~> all_alias
+    def check(test : Test, project : Project) {
+        project.compile();
+        for i in @cases.indices() {
+            child = project.run(self.generate(project, i));
+            self.verify(project, i, child);
+            if i == 1 { self.client(test, project); }
+        }
+    }
+    def generate(project : Project, index : i32) -> Command {
+        return @cases.[index].prepare(project);
+    } ~> all_alias
+    def verify(project : Project, index : i32, child : Capture) {
+        @cases.[index].verify(project, child);
+    } ~> all_alias
+    def client(test : Test, project : Project) {
+        self.sources(project);
+        if @mode != "release" { self.parse(test, project, true); }
+        if @mode != "debug" { self.parse(test, project, false); }
+    } ~> { all_alias(self, project), cont holds (project, err) }
+    def sources(project : Project) {
+        for name in ["lexer.ptalk", "program.ptalk"] {
+            original = Path{"test_modules/cases/lr"} / name;
+            FileSystem.write(project.directory() / name, FileSystem.read_text(original));
+        }
+    } ~> all_alias
+    def compile_client(project : Project, debug : bool) -> Command {
+        dir = project.directory();
+        return project.compiler().compile(dir / "program.ptalk", dir / "parser.exe", debug);
+    } ~> all_alias
+    def parse(test : Test, project : Project, debug : bool) {
+        command = self.compile_client(project, debug);
+        project.invoke(command).success("Generated parser");
+        for i in @inputs.indices() {
+            child = project.run(self.parser(project, i));
+            @inputs.[i].verify(test, child);
+        }
+    } ~> { all_alias(self, project), cont holds (project, err) }
+    def parser(project : Project, index : i32) -> Command {
+        parser = project.directory() / "parser.exe";
+        return Command{parser.to_string()}.arg(@inputs.[index].input());
+    } ~> all_alias
+}

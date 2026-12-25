@@ -1,0 +1,39 @@
+import lr.packing, io;
+
+grammar = Grammar{["EOF", "A", "root"] of Text, 2, [Rule{"root", 2, [1]}]};
+rows = [[i32.min(), 0, i32.max()], [0, 12, -5]];
+table = TableBuilder{3};
+for row in rows {
+    for (symbol, value) in row.enumerate() { table.put(symbol, value); }
+    table.finish_row();
+}
+message = "quoted \" text, $, \\, \u03bb\nnext line";
+data = Parser{grammar, table.finish(), [message, ""] of Text}.encode();
+parser = Parser.from_data(data);
+equal = true;
+for state in 0..2 {
+    for symbol in 0..3 {
+        equal = equal and parser.action(state, symbol) == rows.[state].[symbol];
+    }
+}
+IO.print(equal);
+IO.print(parser.grammar().symbols().[2]);
+IO.print(parser.grammar().rules().[0].label());
+begin parser.fail(0, Token{0, "EOF", 7, 7}, nil) with err (e : Exception) => {
+    if e is not ParseError { err.raise("Missing structured parse error."); }
+    if e.state() != 0 or e.token().start() != 7 { err.raise("Wrong parse error location."); }
+    if e.expected().[0] != 0 { err.raise("Wrong expected terminals."); }
+    IO.print(e.message());
+};
+def fail_named(parser : Parser) {
+    parser.fail(0, Token{0, "EOF", 7, 7}, Source{"table.ptalk", "content"});
+}
+begin fail_named(parser) with err (e : Exception) => {
+    if e is not ParseError { err.raise("Missing structured parse error."); }
+    place = e.location();
+    if place is Nil { err.raise("Missing source location."); }
+    IO.print("${place.source().name()}:${place.line()}:${place.column()}");
+};
+
+begin Parser.from_data("") with err (e : Exception) => { IO.print(e.message()); };
+begin Parser.from_data("~~~~~~~") with err (e : Exception) => { IO.print(e.message()); };

@@ -1,2 +1,2 @@
-regression	test_lr_rows	both	rows.mini	"1\n16\n17\n32\nstate\nblock\nretry\n0:left\n1:right"
-regression	test_lr_tables	both	tables.mini	"true\nroot\nroot\nAt byte 7: quoted \" text, $, \\, λ\nnext line\ntable.mini:1:8\nTruncated parser data.\nParser integer overflow."
+regression	test_lr_rows	both	rows.ptalk	"1\n16\n17\n32\nstate\nblock\nretry\n0:left\n1:right"
+regression	test_lr_tables	both	tables.ptalk	"true\nroot\nroot\nAt byte 7: quoted \" text, $, \\, λ\nnext line\ntable.ptalk:1:8\nTruncated parser data.\nParser integer overflow."

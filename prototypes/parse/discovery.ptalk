@@ -1,0 +1,119 @@
+import syntax.prefix;
+import project.sources;
+import scalar_tables;
+import program_args;
+import time;
+
+class ProbeSearch extends SourceSearch {
+
+    def sources(path : Path) -> ModuleSources {
+        return @sources.get_or_insert_with(path, (p : Path) => { ModuleSources{p}; });
+    }
+}
+
+class Dependency {
+    @source : Path
+    @spelling : String
+    @target : Path
+    @entity : Bool
+    getters @source, @spelling, @target, @entity
+
+    def init(@source : Path, @spelling : String, @target : Path, @entity : Bool) {}
+
+}
+
+class Discovery {
+    @search : SourceSearch
+    @language : Language
+    @system : String
+    @headers : SwissMap[Path, ImportSection]
+    @preludes : SwissMap[Path, Set[Path]]
+    @seen : SwissSet[Path]
+    @paths : Array[Path]
+    @edges : Array[Dependency]
+    getters @paths, @edges
+
+    def init(@search : SourceSearch, @language : Language, @system : String) {
+        @headers = SwissMap{};
+        @preludes = SwissMap{};
+        @seen = SwissSet{};
+        @paths = [];
+        @edges = [];
+    }
+    def open(entry : Path) {
+        self.include(entry);
+        self.include(@search.library() / "builtins.ptalk");
+        i = 0;
+        while i < @paths.size() {
+            self.visit(@paths.[i]);
+            i = i + 1;
+        }
+    }
+    def include(path : Path) {
+        if @seen.insert(path) { @paths.append(path); }
+    }
+    def header(path : Path) -> ImportSection {
+        known = @headers.get(path);
+        if known is ImportSection { return known; }
+        source = Source{path.to_string(), FileSystem.read(path)};
+        header = ImportSection{source, @language};
+        @headers.[path] = header;
+        return header;
+    }
+    def visit(path : Path) {
+        core = @search.find(path, "core");
+        closure = @preludes.get(core.path());
+        if closure is Nil {
+            closure = self.closure(core);
+            @preludes.[core.path()] = closure;
+        }
+        if not closure.contains(path) { self.bind(path, "", core); }
+        for name in self.header(path).names() { self.bind(path, name, @search.find(path, name)); }
+    }
+    def bind(path : Path, name : String, target : ImportTarget) {
+        for family in target.sources() {
+            next = family.select(@system);
+            self.include(next);
+            @edges.append(Dependency{path, name, next, target.entity() is String});
+        }
+    }
+    def closure(core : ImportTarget) -> Set[Path] {
+        seen = SwissSet[Path]{};
+        pending = [] of Path;
+        enqueue(pending, core);
+        while not pending.is_empty() {
+            path = pending.[-1];
+            pending.pop();
+            if not seen.insert(path) { continue; }
+            for name in self.header(path).names() { enqueue(pending, @search.find(path, name)); }
+        }
+        return seen;
+    }
+}
+
+def enqueue(pending : Array[Path], target : ImportTarget) {
+    for family in target.sources() { pending.extend(family.variants().values()); }
+}
+
+args = ProgramArgs{} into Array;
+base = FileSystem.current_dir();
+search = SourceSearch{base / "lib"};
+if args.contains("--probe") { search = ProbeSearch{base / "lib"}; }
+search.add(base / "compiler");
+search.add(base / "artifacts/scalar_bootstrap");
+language = Language{make_parser()};
+start = Clock.nanoseconds();
+graph = Discovery{search, language, args.[1]};
+graph.open(base / args.[0]);
+elapsed = Clock.nanoseconds() - start;
+if args.contains("--edges") {
+    for path in graph.paths() { IO.print("file|${path}"); }
+    for edge in graph.edges() {
+        (source, name) = (edge.source(), edge.spelling());
+        (target, entity) = (edge.target(), edge.entity());
+        flag = 0;
+        if entity { flag = 1; }
+        IO.print("edge|${source}|${name}|${target}|${flag}");
+    }
+}
+IO.print("graph ${graph.paths().size()} ${graph.edges().size()} ${elapsed}");

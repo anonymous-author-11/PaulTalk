@@ -3,7 +3,7 @@
 From the checkout on Windows, compile and run a program with:
 
 ```powershell
-executables\paultalk.exe compile example.mini --debug -o example.exe
+executables\ptalk.exe compile example.ptalk --debug -o example.exe
 .\example.exe
 ```
 
@@ -31,13 +31,13 @@ of the SDK. Both debug and release builds include their contents in the cache ke
 
 ### Building independent programs
 
-Use `paultalk batch programs.jsonl --debug` for multiple entry points in a fixed
+Use `ptalk batch programs.jsonl --debug` for multiple entry points in a fixed
 source tree. Give each program its own output. Paths are relative to the working
 directory. Each nonblank line contains one JSON pair.
 
 ```jsonl
-["one/main.mini", "bin/one.exe"]
-["two/main.mini", "bin/two.exe"]
+["one/main.ptalk", "bin/one.exe"]
+["two/main.ptalk", "bin/two.exe"]
 ```
 
 The compiler checks the manifest before writing outputs. A malformed manifest
@@ -66,13 +66,13 @@ resolved the imports. Adding a platform-specific module, for example, can change
 the build even when no existing file was edited. Once those checks pass, the
 compiler can relink without parsing the sources again.
 
-For a source edit, [Revision](project/revisions.mini) checks the file's
+For a source edit, [Revision](project/revisions.ptalk) checks the file's
 interface and the names it uses. When only the body asks about new names,
 the compiler can check the changed file against the full source snapshot
 and reuse the other units. This also works for changes to declarations
 in an entry file that nobody imports. A change to imports, type lookups
 used for scheduling, or the set of modules used by a unit triggers a new
-dependency walk. [DeclarationIndex](project/dependencies.mini) follows
+dependency walk. [DeclarationIndex](project/dependencies.ptalk) follows
 type references in signatures, so changing the class returned by a factory
 can invalidate a caller that never names the class. A method with the same
 name as a free function creates no such dependency. For bodies the parser
@@ -101,14 +101,14 @@ the source. The default scope is the entry file. Pass a file or directory
 to `--scope` to profile dependencies.
 
 ```powershell
-executables\ptalk-compact.exe profile main.mini --scope src -- input.txt
+executables\ptalk-compact.exe profile main.ptalk --scope src -- input.txt
 ```
 
 For a release build, or to repeat the workload, use the compiler flag
 directly. These commands save standard error as a trace in Command Prompt.
 
 ```bat
-executables\paultalk.exe compile main.mini --profile-regions src -o temp_bin\sample.exe
+executables\ptalk.exe compile main.ptalk --profile-regions src -o temp_bin\sample.exe
 temp_bin\sample.exe input.txt 2>growth.log
 executables\ptalk-compact.exe rank growth.log --check
 ```
@@ -141,8 +141,8 @@ To try a placement in an executable source file, use the local name and
 the line where the loop begins.
 
 ```powershell
-executables\ptalk-compact.exe main.mini
-executables\ptalk-compact.exe main.mini pages@23 1 2 4 -- input.txt
+executables\ptalk-compact.exe main.ptalk
+executables\ptalk-compact.exe main.ptalk pages@23 1 2 4 -- input.txt
 ```
 
 The control run disables copying at the selected statement. The next
@@ -160,12 +160,12 @@ a pipe. In automatic mode, setting `NO_COLOR` to a nonempty value or
 
 ```text
 error: Expected i32, got String.
- --> main.mini:2:15
+ --> main.ptalk:2:15
   |
 2 | print(area(3, "four"));
   |               ^~~~~~
 note: Parameter 'height' declared here.
- --> rect.mini:1:23
+ --> rect.ptalk:1:23
   |
 1 | def area(width : i32, height : i32) -> i32 { return width * height; }
   |                       ^~~~~~~~~~~~
@@ -184,11 +184,11 @@ An override can also expose a reference indirectly. If `@slot holds b`,
 the receiver can retain `b` through `@slot`. The compiler shows that path
 and the inherited contract together. All notes count toward a single error.
 
-The [parser](syntax/recovery.mini) can try a missing token on a copy of its
+The [parser](syntax/recovery.ptalk) can try a missing token on a copy of its
 state stack. It uses that copy only to find further syntax errors. Type checking
 requires a successful parse. The compiler checks independent declarations
 together before building the inheritance tables. After a statement fails,
-[statement recovery](routines/recovery.mini) can recheck the body with fresh
+[statement recovery](routines/recovery.ptalk) can recheck the body with fresh
 bindings, omitting the failed statement and statements that depend on it.
 Only the original, successfully checked program can produce output.
 
@@ -215,7 +215,7 @@ names used locally. A namespace alias is local to the importing file.
 `no_export` can hide an imported module or a name from clients.
 
 The driver discovers the import graph and reads declarations to resolve
-names. [BuildSchedule](project/plan.mini) checks the entry before compiling
+names. [BuildSchedule](project/plan.ptalk) checks the entry before compiling
 the implicit runtime dependencies. A mistake in a new program can therefore
 be reported before building the prelude. Written types and constructors let
 it schedule work early. Each worker records the modules supplying the
@@ -228,7 +228,7 @@ whole, including its uncalled functions.
 ## Forwarding
 
 Write `forwards @field` after the fields and any class region clause.
-Use commas for multiple fields. This [badge](../test_modules/cases/forwarding/records.mini)
+Use commas for multiple fields. This [badge](../test_modules/cases/forwarding/records.ptalk)
 combines three existing objects.
 
 ```text
@@ -258,7 +258,7 @@ Initialize each target once in the wrapper's constructor. When a target
 supplies a parent, it owns the parent's storage. Use the parent's methods
 to access that storage. A forwarded `Self` result has the field's declared
 type. An inherited promise to return the wrapper's `Self` needs an explicit
-implementation, as in [Column](../test_modules/cases/forwarding/columns.mini).
+implementation, as in [Column](../test_modules/cases/forwarding/columns.ptalk).
 
 See the [examples](../prototypes/forwarding/README.md) for generic methods,
 region contracts, and rejected programs.
@@ -307,23 +307,23 @@ program and calls a mapped collection's size callback after its factory has retu
 ## Coming from the Python compiler
 
 Python's `CompilationJob.compile` in `ptalk_compile.py` owns the build. In
-PaulTalk, start at [Compilation.build](project/compilation.mini) for the whole
-program and [TranslationUnit](frontend.mini) for one file. The project
-discovers imports and schedules missing units. [Workers](project/pool.mini)
+PaulTalk, start at [Compilation.build](project/compilation.ptalk) for the whole
+program and [TranslationUnit](frontend.ptalk) for one file. The project
+discovers imports and schedules missing units. [Workers](project/pool.ptalk)
 start with the largest jobs. Each worker requests another source as soon
 as it is ready. When checking uncovers further imports, the driver can
 send another batch to the same workers. Each worker parses a file and
 declares its classes and functions once per job. Each group of bodies gets a fresh
-set of references, constants and callbacks. [BatchCompiler](project/jobs.mini)
+set of references, constants and callbacks. [BatchCompiler](project/jobs.ptalk)
 prepares the MLIR rewrite rules when its first module is ready for lowering.
 It reuses them across batches, including those the driver runs locally.
-[NativeWriter](backend/objects.mini) simplifies each debug unit in its
+[NativeWriter](backend/objects.ptalk) simplifies each debug unit in its
 worker. It emits native code for an executable and bitcode for a combined
-object. Release builds use [BitcodeWriter](backend/emission.mini).
-[NativeLink.build](backend/link.mini) combines the results with the runtime.
+object. Release builds use [BitcodeWriter](backend/emission.ptalk).
+[NativeLink.build](backend/link.ptalk) combines the results with the runtime.
 
 In x86-64 debug builds, many calls can share the code for selecting and
-invoking a method. [SharedCall](calls/shared.mini) passes the receiver,
+invoking a method. [SharedCall](calls/shared.ptalk) passes the receiver,
 the declared class's selector record, a relative slot and the operands.
 The record contains the class ID and the position just past the selectors.
 Counting backward keeps inherited slots stable when a subclass adds a
@@ -332,7 +332,7 @@ to the selected implementation. Calls that need caller-specific work,
 such as reconstructing a result frame on one branch, keep their local code.
 
 Each cached unit records the machine signatures it needs.
-[DispatchLibrary](backend/dispatch.mini) groups equal signatures across
+[DispatchLibrary](backend/dispatch.ptalk) groups equal signatures across
 units and sorts each group before compiling it. Changing the worker count
 keeps the same groups and link order.
 
@@ -341,10 +341,10 @@ allocator for program code. This reduces build time at the cost of extra
 loads and stores in the resulting program. The shared dispatch routines
 and runtime are optimized separately at O1.
 
-For a large Windows x64 debug object, [CoffWriter](backend/coff/writer.mini)
+For a large Windows x64 debug object, [CoffWriter](backend/coff/writer.ptalk)
 splits the reachable LLVM program for parallel instruction selection with
 the Basic register allocator.
-[ObjectBuilder](backend/coff/object.mini) combines the sections, fixes
+[ObjectBuilder](backend/coff/object.ptalk) combines the sections, fixes
 symbol indices and joins the CodeView line tables. If LLVM emits an
 unrecognized layout, the compiler emits the object from the original
 LLVM module in one piece.
@@ -356,27 +356,27 @@ after removing unreachable code, before any split for machine-code generation.
 In Python, `CSTTransformer` constructs the nodes in `AST.py`. The compiler
 walks that AST for `typeflow` and again for `codegen`. In PaulTalk, the LR
 parser returns grammar trees. `ModuleReader.declare` establishes signatures
-and classes. Follow [MethodBody](routines/bodies.mini) for the three steps
+and classes. Follow [MethodBody](routines/bodies.ptalk) for the three steps
 between a method declaration and an executable routine.
 
-1. [BodyReader.resolve](routines/body.mini) builds a tree of [operations](routines/flow.mini).
+1. [BodyReader.resolve](routines/body.ptalk) builds a tree of [operations](routines/flow.ptalk).
    A branch owns its condition and two blocks. A write records which local or
    field it changes and the typed value being stored. An invocation keeps its
    selected declaration, receiver, arguments and the bindings in scope at the call.
-2. [ResolvedRoutine.analyze](routines/resolved.mini) checks calls in evaluation
+2. [ResolvedRoutine.analyze](routines/resolved.ptalk) checks calls in evaluation
    order and follows definitions of escaping locals to their allocations.
-   [RegionAnalysis](routines/contracts/analysis.mini) checks the resulting
+   [RegionAnalysis](routines/contracts/analysis.ptalk) checks the resulting
    relationships against the method's contract. It follows both paths through
    a branch and joins their origins where control can continue.
 3. `ResolvedRoutine.lower` builds the call frames and statements, including
-   cleanup for private storage. [ModuleIR](ir/emit_module.mini) writes the MLIR.
+   cleanup for private storage. [ModuleIR](ir/emit_module.ptalk) writes the MLIR.
 
 The compiler uses the grammar and LR tables generated by `lib/lr`.
-[Import discovery](syntax/prefix.mini) reads the optional module name and the
-leading imports. On a declaration-cache miss, the driver [parses the file](syntax/parser.mini)
+[Import discovery](syntax/prefix.ptalk) reads the optional module name and the
+leading imports. On a declaration-cache miss, the driver [parses the file](syntax/parser.ptalk)
 to hash its public interface and count its tokens for scheduling. A worker parses
-the files assigned to it. Its [syntax tree](syntax/nodes.mini) stores rule or
-token IDs, byte spans, and child indices. [SyntaxDocument](syntax/document.mini)
+the files assigned to it. Its [syntax tree](syntax/nodes.ptalk) stores rule or
+token IDs, byte spans, and child indices. [SyntaxDocument](syntax/document.ptalk)
 exposes individual nodes to the existing readers when they ask for them.
 The normal build uses MLIR and LLVM from PaulTalk. The Python scripts in this
 directory support bootstrapping, comparisons, and benchmarks.
@@ -385,31 +385,31 @@ directory support bootstrapping, comparisons, and benchmarks.
 
 | Location | Responsibility |
 | --- | --- |
-| [main.mini](main.mini), `project/` | Accept a command, discover imports, choose target-specific sources, and schedule builds. |
-| [frontend.mini](frontend.mini) | Read a file's declarations and emit the requested routine groups. |
-| `diagnostics/` | [Capture](diagnostics/issue.mini) the offending source lines, related declarations and help while the source is live. [Render](diagnostics/display.mini) the collected errors in the parent process. |
-| `syntax/`, `declarations/` | Read grammar nodes, then resolve declarations, names, signatures, and imports. [ModuleReader](declarations/module.mini) owns the module being checked. |
-| `types/` | Represent source types, check conformance and bounds, and cache class specializations in [ModuleEnvironment](types/environment.mini). |
+| [main.ptalk](main.ptalk), `project/` | Accept a command, discover imports, choose target-specific sources, and schedule builds. |
+| [frontend.ptalk](frontend.ptalk) | Read a file's declarations and emit the requested routine groups. |
+| `diagnostics/` | [Capture](diagnostics/issue.ptalk) the offending source lines, related declarations and help while the source is live. [Render](diagnostics/display.ptalk) the collected errors in the parent process. |
+| `syntax/`, `declarations/` | Read grammar nodes, then resolve declarations, names, signatures, and imports. [ModuleReader](declarations/module.ptalk) owns the module being checked. |
+| `types/` | Represent source types, check conformance and bounds, and cache class specializations in [ModuleEnvironment](types/environment.ptalk). |
 | `classes/` | Construct classes and check inheritance and overrides. `layout/` determines field and frame layouts. `dispatch/` builds selectors and overload adapters. |
-| [classes/forwarding](classes/forwarding/methods.mini) | Collect the methods exposed by each target field and generate calls to them. Both method lookup and class construction use this interface. |
-| `routines/` | [Bodies](routines/bodies.mini) checks each body. `objects/` covers construction, conversion and returned views. `storage/` handles lifetimes and placement. `contracts/` checks the relationships promised by a routine. |
-| `calls/`, `frames/` | [CallLookup](calls/lookup.mini) resolves a call. [MethodCall](calls/method.mini) emits it. `frames/inputs/` and `frames/results/` describe the allocation destinations exchanged at the call. |
+| [classes/forwarding](classes/forwarding/methods.ptalk) | Collect the methods exposed by each target field and generate calls to them. Both method lookup and class construction use this interface. |
+| `routines/` | [Bodies](routines/bodies.ptalk) checks each body. `objects/` covers construction, conversion and returned views. `storage/` handles lifetimes and placement. `contracts/` checks the relationships promised by a routine. |
+| `calls/`, `frames/` | [CallLookup](calls/lookup.ptalk) resolves a call. [MethodCall](calls/method.ptalk) emits it. `frames/inputs/` and `frames/results/` describe the allocation destinations exchanged at the call. |
 | `literals/`, `strings/`, `handlers/`, `coroutines/` | Implement those language features, including their checked expressions and emitted operations. |
-| `ir/` | Represent checked expressions, statements, and routines, then [write the MLIR module](ir/emit_module.mini). |
+| `ir/` | Represent checked expressions, statements, and routines, then [write the MLIR module](ir/emit_module.ptalk). |
 | `backend/` | Lower MLIR to LLVM bitcode, optimize it, generate machine code, and link a native program. |
 | `bootstrap/` | Python support for building and comparing compilers. Run the developer commands below from the project root. |
 
-To follow an instance method call, start at [RoutineReader.apply](routines/reader.mini).
-`CallLookup` selects the slot. [CallChecks](routines/storage/receivers.mini)
+To follow an instance method call, start at [RoutineReader.apply](routines/reader.ptalk).
+`CallLookup` selects the slot. [CallChecks](routines/storage/receivers.ptalk)
 checks the argument lifetimes and whether the receiver can retain them.
-[MethodCall.lower](calls/method.mini) turns the result's required storage
+[MethodCall.lower](calls/method.ptalk) turns the result's required storage
 into a frame for dispatch. At runtime the slot can still select an override.
 
 For the questions answered by Python's `Scope.type_env`, read
-[conformance](types/conformance.mini) for subtype checks and
-[bounds](types/bounds.mini) for constraints on type parameters.
-[ModuleEnvironment](types/environment.mini) holds reusable class information.
-It keeps the method lookup order per class and [specializations](types/specialization.mini)
+[conformance](types/conformance.ptalk) for subtype checks and
+[bounds](types/bounds.ptalk) for constraints on type parameters.
+[ModuleEnvironment](types/environment.ptalk) holds reusable class information.
+It keeps the method lookup order per class and [specializations](types/specialization.ptalk)
 per applied type, so `List[i32]` and `List[String]` share an order but retain
 different inherited type arguments.
 
@@ -427,8 +427,8 @@ Run these commands from the project root.
 | `py -m compiler.benchmark --objects --catalog artifacts/scalar_bootstrap/object-benchmark/imports` | Use the previous run's import graph and rebuild every object. Run without the catalog argument to discover changed imports. |
 | `py -m compiler.check --stage-module PATH` | Require an additional whole source file in the native stage. |
 | `py -m compiler.check --prepare calls.overloads` | Prepare per-routine artifacts before working repeatedly on one module. |
-| `py -m compiler.check --checked-edit compiler/declarations/reader.mini` | Verify a single body-only change against its previous interface and inherited construction requirements. |
-| `py -m compiler.benchmark --source compiler/dispatch.mini` | Time native frontend startup through MLIR output for the given source, with disabled, cold and warm declaration caches. |
+| `py -m compiler.check --checked-edit compiler/declarations/reader.ptalk` | Verify a single body-only change against its previous interface and inherited construction requirements. |
+| `py -m compiler.benchmark --source compiler/dispatch.ptalk` | Time native frontend startup through MLIR output for the given source, with disabled, cold and warm declaration caches. |
 
 When compiling with `--module-frontend`, add `--verify-frontend` to compare
 the emitted function signatures, vtable slots and entry point with the reference
@@ -480,20 +480,20 @@ grammar, messages, or generator change.
 $out = 'artifacts/scalar_bootstrap'
 New-Item -ItemType Directory -Force $out | Out-Null
 $env:PATH = (Resolve-Path executables).Path + ';' + $env:PATH
-executables\paultalk.exe compile lib/exhibits/parser_gen.mini --debug -o "$out/parser_gen.exe"
-& "$out/parser_gen.exe" lib/lr/paultalk.grammar lib/lr/paultalk.messages "$out/scalar_tables.mini"
+executables\ptalk.exe compile lib/exhibits/parser_gen.ptalk --debug -o "$out/parser_gen.exe"
+& "$out/parser_gen.exe" lib/lr/paultalk.grammar lib/lr/paultalk.messages "$out/scalar_tables.ptalk"
 
 $env:COMPILER_SRC = (Resolve-Path compiler).Path
 $env:FRONTEND_TABLES = (Resolve-Path $out).Path
 $env:PTALK_PATH = 'COMPILER_SRC;FRONTEND_TABLES'
 $link = @('executables/ptalk_mlir.lib', 'bcrypt.lib', '/Brepro', '/debug:none,symtab')
-executables\paultalk.exe compile compiler/main.mini --debug -o "$out/second.exe" -- @link
-executables\paultalk.exe compile tools/compact/main.mini --debug -o "$out/ptalk-compact.exe" -- @link
-& "$out/second.exe" compile compiler/main.mini --debug --build-dir "$out/third-cache" -o "$out/third.exe" -- @link
+executables\ptalk.exe compile compiler/main.ptalk --debug -o "$out/second.exe" -- @link
+executables\ptalk.exe compile tools/compact/main.ptalk --debug -o "$out/ptalk-compact.exe" -- @link
+& "$out/second.exe" compile compiler/main.ptalk --debug --build-dir "$out/third-cache" -o "$out/third.exe" -- @link
 Get-FileHash "$out/second.exe", "$out/third.exe"
 ```
 
-Place `ptalk-compact.exe` beside the matching `paultalk.exe`. It uses the
+Place `ptalk-compact.exe` beside the matching `ptalk.exe`. It uses the
 same parser tables, frontend and package search rules to validate edits.
 
 For byte-for-byte comparison, these LLD options give the executable a
@@ -504,7 +504,7 @@ paths of the input objects.
 This command uses the resulting frontend for one dependency while producing a Linux object.
 
 ```powershell
-py ptalk_compile.py lib/file_system/file_io.posix.mini -o "$out/file_io.o" --debug --target x86_64-unknown-linux-gnu --build-dir temp_build --module-frontend lib/file_system/file_flags.linux.mini "$out/third.exe"
+py ptalk_compile.py lib/file_system/file_io.posix.ptalk -o "$out/file_io.o" --debug --target x86_64-unknown-linux-gnu --build-dir temp_build --module-frontend lib/file_system/file_flags.linux.ptalk "$out/third.exe"
 ```
 
 The driver passes source locations, module IDs and target-selected import edges

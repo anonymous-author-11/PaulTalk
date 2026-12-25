@@ -1,0 +1,57 @@
+import file_system, io;
+
+FileSystem.create_dirs("tree/src/deep");
+FileSystem.create_dirs(Path{"tree/src/deep"});
+FileSystem.create_dirs("tree/build");
+FileSystem.create_dirs("tree/empty");
+FileSystem.create_dirs(".");
+FileSystem.write("tree/src/root.ptalk", "root");
+FileSystem.write("tree/src/deep/leaf.ptalk", "leaf");
+FileSystem.write("tree/build/output.o", "output");
+FileSystem.rename("link", "tree/linked");
+IO.print("created");
+IO.print(FileSystem.entry("tree/src/deep") is DirEntry);
+
+for entry in FileSystem.walk("tree") { IO.print("all ${entry.path()}"); }
+taking entries = FileSystem.walk(Path{"tree"}).iterator() {
+    entries.skip();
+    for entry in entries {
+        IO.print("skip ${entry.path()}");
+        if entry.path().basename() == "build" { entries.skip(); }
+        if entry is not DirEntry { entries.skip(); }
+    }
+}
+
+early = FileSystem.walk("tree").iterator();
+taking entries = early {
+    for entry in entries {
+        if entry.path().basename() == "leaf.ptalk" { break; }
+    }
+}
+early.close();
+IO.print("closed");
+IO.print(early.next() is Nil);
+
+FileSystem.create_dirs("vanish/child");
+failed = FileSystem.walk("vanish").iterator();
+begin {
+    taking entries = failed {
+        IO.print(entries.next() is DirEntry);
+        FileSystem.remove_dir("vanish/child");
+        entries.next();
+        IO.print("unexpected descent");
+    }
+} with err (e : Exception) => { IO.print(e is FSErr); };
+IO.print(failed.next() is Nil);
+FileSystem.remove_dir("vanish");
+
+IO.print("conflicts");
+for name in ["tree/src/root.ptalk", "tree/src/root.ptalk/child"] {
+    begin FileSystem.create_dirs(name) with err (e : Exception) => { IO.print(e is FSErr); };
+}
+IO.print("roots");
+for name in ["missing", "tree/src/root.ptalk", "tree/linked"] {
+    begin FileSystem.walk(name).iterator() with err (e : Exception) => { IO.print(e is FSErr); };
+}
+FileSystem.remove_tree("tree");
+IO.print(FileSystem.read("outside/keep"));

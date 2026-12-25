@@ -1,0 +1,121 @@
+import project.build, scalar_tables, declarations.cache.declaration_cache, program_args, io;
+import project.worker;
+
+extern def exit(status : i32)
+
+def run(args : ProgramArgs, reporter : Reporter) {
+    if args.size() > 0 and args.[0] == "--dispatch" {
+        dispatch_worker(args);
+        return;
+    }
+    if args.size() == 0 or args.[0] != "--worker" {
+        run_command(args into Array, reporter);
+        return;
+    }
+    if args.size() < 8 { err.raise("Incomplete compiler worker request."); }
+    reporter.worker(args.[7]);
+    taking stage = TempDir{args.[5]} { run_worker(stage.path()); }
+}
+
+def run_command(args : Array[String], reporter : Reporter) {
+    command = args.first();
+    if command is Nil { err.raise("Expected a command. Try 'ptalk compile --help'."); }
+    if command == "--version" or command == "version" {
+        IO.print("PaulTalk 0.9.0-dev");
+        return;
+    }
+    if command == "--help" or command == "-h" {
+        usage(compiler_options());
+        return;
+    }
+    if command == "--prepare-modules" {
+        prepare_modules(args);
+        return;
+    }
+    if command == "--lower" {
+        if args.size() != 4 { err.raise("Usage: --lower input.mlir output.bc data-directory"); }
+        options = LoweringOptions{Path{args.[3]}, true, false};
+        taking backend = Backend{options, BitcodeWriter{}} {
+            backend.write(source_text(args.[1]), Path{args.[2]});
+        }
+        return;
+    }
+    if command == "batch" {
+        if not run_batch() { reporter.mark_failed(); }
+        return;
+    }
+    if command == "compile" {
+        arguments = args.iterator();
+        arguments.next();
+        compile_program(arguments, reporter);
+        return;
+    }
+    taking owners = Resources{} {
+        frontend = Frontend{FileParser{make_parser(), declaration_cache(owners)}};
+        run_frontend(frontend, command, args);
+    }
+}
+
+def run_frontend(frontend : Frontend, command : String, args : Array[String]) {
+    if command == "--emit-mlir" {
+        if args.size() < 5 { err.raise("Usage: --emit-mlir source output system lib [roots...]"); }
+        here = FileSystem.current_dir();
+        entry = here / args.[1];
+        search = SourceSearch{here / args.[4], NameIndex[DirectoryContents]{}};
+        for i in 5..args.size() { search.add(here / args.[i]); }
+        project = frontend.discover(search, args.[3], entry);
+        compile_file(frontend, [project.name(entry), entry.to_string(), "--main"], args.[2]);
+        return;
+    }
+    if command == "--project" {
+        compile_project(frontend, args);
+        return;
+    }
+    if command == "--batch" {
+        compile_batch(frontend, args);
+        return;
+    }
+    if command.starts_with("-") and command != "--inputs" {
+        err.raise("Unknown option '${command}'. Try 'ptalk compile --help'.");
+    }
+    if args.size() == 1 { err.raise("Expected 'ptalk compile FILE'. Try 'ptalk --help'."); }
+    taking output = BufferedWriter{IO.stdout(), 65536} {
+        frontend.compile(args, output);
+    }
+}
+
+def compile_batch(frontend : Frontend, paths : Array[String]) {
+    import_arguments(paths);
+    if paths.size() % 2 == 0 { err.raise("Missing output path for module."); }
+    i = 1;
+    while i < paths.size() {
+        compile_file(frontend, packet(paths.[i]), paths.[i + 1]);
+        i = i + 2;
+    }
+}
+
+def compile_file(frontend : Frontend, args : Array[String], path : String) {
+    taking file = File{path, "wb"}, out = BufferedWriter{file.writer(), 65536} {
+        frontend.compile(args, out);
+    }
+}
+
+def compile_project(frontend : Frontend, args : Array[String]) {
+    if args.size() != 3 { err.raise("Expected project catalog and module manifest."); }
+    modules = frontend.open_project(packet(args.[1]));
+    files = packet(args.[2]);
+    i = 0;
+    while i < files.size() {
+        if i + 2 >= files.size() { err.raise("Incomplete project request."); }
+        source = imported(modules, escape_symbol(files.[i])).source();
+        unit = [files.[i], source.name()];
+        if files.[i + 1] == "--main" { unit.append("--main"); }
+        else { if files.[i + 1] != "module" { err.raise("Invalid project request."); } }
+        compile_file(frontend, unit, files.[i + 2]);
+        i = i + 3;
+    }
+}
+
+reporter = Reporter{};
+begin run(ProgramArgs{}, reporter) with err reporter;
+if reporter.failed() { exit(1); }

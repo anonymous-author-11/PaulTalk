@@ -1,2 +1,2 @@
-regression	test_forwarding	both	badge.mini	"true\n4\n5\nAda\n4\n4\nGrace\n1\n7\nfalse"
-regression	test_forwarding	both	columns.mini	"2\n10\n20\n30\n6\n12\n10\n20\n30\n10\ntrue\n3\nLivia\n4"
+regression	test_forwarding	both	badge.ptalk	"true\n4\n5\nAda\n4\n4\nGrace\n1\n7\nfalse"
+regression	test_forwarding	both	columns.ptalk	"2\n10\n20\n30\n6\n12\n10\n20\n30\n10\ntrue\n3\nLivia\n4"

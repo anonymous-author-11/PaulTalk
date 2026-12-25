@@ -81,7 +81,7 @@ class NativeStage(DevelopmentBuild):
     def write_catalog(self, root):
         entry = self.input.path
         catalog = ["--origin", self.repository.module_id(entry), entry]
-        catalog.extend(import_catalog(self.repository, entry, self.target, {entry}, STDLIB_PATH / "builtins.mini"))
+        catalog.extend(import_catalog(self.repository, entry, self.target, {entry}, STDLIB_PATH / "builtins.ptalk"))
         self.write_packet(root / "imports", catalog)
 
     def run_workers(self, frontend, env, root, outputs, catalog=None):

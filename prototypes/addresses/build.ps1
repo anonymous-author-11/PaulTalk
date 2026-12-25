@@ -12,8 +12,8 @@ $oldSource = $env:COMPILER_SRC
 try {
     $env:PTALK_PATH = "COMPILER_SRC"
     $env:COMPILER_SRC = $PSScriptRoot
-    $compiler = "executables/paultalk.exe"
-    $argsForBuild = @("compile", "$PSScriptRoot/main.mini", "--debug", "--build-dir", "$Output/tools",
+    $compiler = "executables/ptalk.exe"
+    $argsForBuild = @("compile", "$PSScriptRoot/main.ptalk", "--debug", "--build-dir", "$Output/tools",
         "-o", "$Output/lower.exe", "--", "@$Output/llvm.rsp", "/debug:none,symtab", "/Brepro")
     & $compiler @argsForBuild
     if ($LASTEXITCODE -ne 0) { throw "Could not build the prototype." }

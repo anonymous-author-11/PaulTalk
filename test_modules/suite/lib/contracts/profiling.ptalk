@@ -1,0 +1,95 @@
+import runner.cases;
+
+class MissingScope extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.scope(project);
+        errors = project.reject();
+        expected = "No such profiling scope";
+        if project.compiler().backend() != "region" { expected = "requires the region backend"; }
+        test.contains(errors.text(), expected);
+    }
+    def scope(project : Project) {
+        project.options().append("--profile-regions");
+        project.options().append((project.directory() / "missing").to_string());
+    } ~> all_alias
+}
+
+class RegionProfile extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.profile(project, true);
+        if project.compiler().backend() != "region" {
+            test.contains(project.reject().text(), "requires the region backend");
+            return;
+        }
+        self.run(test, project, true);
+        self.profile(project, false);
+        self.run(test, project, false);
+        self.profile(project, true);
+        self.run(test, project, true);
+    }
+    def profile(project : Project, enabled : bool) {
+        project.options().clear();
+        if not enabled { return; }
+        pages = project.source().dirname() / "pages.ptalk";
+        project.options().append("--profile-regions").append(pages.to_string());
+    } ~> all_alias
+    def run(test : Test, project : Project, enabled : bool) {
+        project.compile();
+        result = project.run();
+        result.success("Profiled program");
+        test.equal(result.text().trim(), "4");
+        stderr = result.diagnostics();
+        test.equal(stderr.contains("pages.ptalk"), enabled);
+        test.equal(stderr.contains("pages@4"), enabled);
+    } ~> { all_alias(self, project), cont holds (project, err) }
+}
+
+class Growth extends Scenario {
+
+    def init() {}
+
+    def tools(build : Candidate) {
+        build.companion("tools/compact/main.ptalk", "ptalk-compact.exe");
+    }
+
+    def check(test : Test, project : Project) {
+        if project.compiler().backend() != "region" { test.skip("Requires the region backend."); }
+        project.stage();
+        self.flags(project);
+        project.compile();
+        sample = project.run();
+        sample.success("Profiled caller");
+        report = project.run(self.report(project, sample));
+        report.success("Compaction advice");
+        text = report.text();
+        test.contains(text, "Notebook.fill");
+        test.contains(text, "book.fill()");
+        test.excludes(text, "other.fill()");
+        test.contains(text, "compact book;");
+        self.unchanged(project);
+    }
+    def flags(project : Project) {
+        project.options().append("--profile-regions").append(project.source().to_string());
+    } ~> all_alias
+    def report(project : Project, child : Capture) -> Command {
+        trace = project.directory() / "growth.log";
+        child.errors().save(trace);
+        path = Path{project.compiler().executable()};
+        name = "ptalk-compact";
+        if path.basename().ends_with(".exe") { name.extend(".exe"); }
+        compact = path.dirname() / name;
+        command = Command{compact.to_string()};
+        command.env("PTALK_HOME", FileSystem.current_dir().to_string());
+        return command.arg("rank").arg(trace).arg("--check");
+    } ~> all_alias
+    def unchanged(project : Project) {
+        source = FileSystem.read_text("test_modules/projects/driver/compact/example.ptalk");
+        if FileSystem.read_text(project.source()) != source { err.raise("Rank edited the file."); }
+    } ~> all_alias
+}

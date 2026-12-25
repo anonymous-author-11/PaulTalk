@@ -83,7 +83,7 @@ def target_layout(triple):
 
 def module_codegen_stamp(path: Path) -> bytes:
     # Only builtins defines the primitive vtables; its callers reference them by symbol.
-    return b"union-matcher-v1" if path.name == "builtins.mini" else b""
+    return b"union-matcher-v1" if path.name == "builtins.ptalk" else b""
 
 def compiler_driver_main(*args, module_frontends=(), verify_frontend=False, **kwargs):
     CompilationJob(*args, **kwargs).run(module_frontends=module_frontends, verify_frontend=verify_frontend)
@@ -122,8 +122,8 @@ class CompilationJob:
         source = path if isinstance(path, SourceFile) else None
         input_path = source.path if source else Path(path)
         if not input_path.exists(): raise Exception(f"Input path {input_path} does not exist.")
-        if not input_path.is_file(): raise Exception(f"Input path {input_path} should point to a .mini file.")
-        if input_path.suffix != ".mini": raise Exception(f"Input path {input_path} should point to a .mini file.")
+        if not input_path.is_file(): raise Exception(f"Input path {input_path} should point to a .ptalk file.")
+        if input_path.suffix != ".ptalk": raise Exception(f"Input path {input_path} should point to a .ptalk file.")
 
         self.files = output if isinstance(output, BuildFiles) else BuildFiles(output)
         output = self.files.output
@@ -329,7 +329,7 @@ class CompilationJob:
             dependency = module.sources.select(self.target)
             direct.add(dependency)
             arguments.extend((".".join(imp.qualified_name.parts), str(self.repository.module_id(dependency)), dependency))
-        inputs = import_catalog(self.repository, path, self.target, direct, STDLIB_PATH / "builtins.mini")
+        inputs = import_catalog(self.repository, path, self.target, direct, STDLIB_PATH / "builtins.ptalk")
         if not inputs: return arguments
         catalog = folder / "origins"
         catalog.write_bytes("\0".join(map(str, inputs)).encode("utf-8"))
@@ -348,7 +348,7 @@ class CompilationJob:
     def external_tables(self, scope, classes):
         # The PaulTalk frontend shares single-method selectors by implementation slot.
         tables = {cls.cls.symbol_name():cls.vtable_symbols(cls.cls.self_scope(scope), shared_selectors=True) for cls in classes}
-        if classes and classes[0].info.filepath.name == "builtins.mini":
+        if classes and classes[0].info.filepath.name == "builtins.ptalk":
             tables.update({name: ArrayAttr([]) for name in builtin_types.keys() - tables.keys()})
         return tables
 

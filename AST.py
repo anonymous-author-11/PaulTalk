@@ -64,7 +64,7 @@ class DefaultHandler:
 
     @classmethod
     def make(cls, module, name, implementation=None):
-        core = Path(__file__).parent.resolve() / "lib/core.mini"
+        core = Path(__file__).parent.resolve() / "lib/core.ptalk"
         return cls(QualifiedType.make(core, (module, name)), QualifiedType.make(core, (module, implementation or name)))
 
 
@@ -123,8 +123,8 @@ class AST:
         declared_types = {op.class_name.data for op in class_ops}
         for typ_name, typ in builtin_types.items():
 
-            if self.root.info.filepath.name != "builtins.mini" and typ_name in declared_types: continue
-            if self.root.info.filepath.name != "builtins.mini":
+            if self.root.info.filepath.name != "builtins.ptalk" and typ_name in declared_types: continue
+            if self.root.info.filepath.name != "builtins.ptalk":
                 attr_dict = {"class_name":StringAttr(typ_name)}
                 typ_ops.append(ExternalTypeDefOp.create(attributes=attr_dict))
                 continue
@@ -6935,8 +6935,8 @@ class PrimitiveDef(ClassDef):
     native_type: TypeAttribute
 
     def validate_declaration(self, cls):
-        if self.info.filepath.name != "builtins.mini":
-            raise Exception(f"{self.info}: Primitive declarations belong in builtins.mini.")
+        if self.info.filepath.name != "builtins.ptalk":
+            raise Exception(f"{self.info}: Primitive declarations belong in builtins.ptalk.")
         if any(not isinstance(field.declaration, TypeFieldDecl) or field.needs_storage() for field in cls.fields()) or cls.all_regions():
             raise Exception(f"{self.info}: Primitive types cannot have instance fields or regions.")
         if any(method.name == "init" for method in cls.all_method_definitions()):

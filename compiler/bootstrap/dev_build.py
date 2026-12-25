@@ -162,7 +162,7 @@ class DevelopmentBuild(CompilerImage):
         bindings = []
         imports = ((parent, name) for parent, names in requests.items() for name in names)
         for parent, name in sorted(imports):
-            owner = Path(parent) / "index.mini"
+            owner = Path(parent) / "index.ptalk"
             target = resolve_import_target(tuple(name), owner, owner)
             files = sorted(map(str, self.repository.target_source_paths(target)))
             bindings.append([parent, name, type(target).__name__, str(target.path), files])

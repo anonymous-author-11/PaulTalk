@@ -163,7 +163,7 @@ of accesses to fields within it.
 
 # Capturing a subprocess
 
-The test runner in `test_modules/suite/capture.mini` needs both output
+The test runner in `test_modules/suite/capture.ptalk` needs both output
 streams, the exit status and a deadline. It keeps the bytes for reports
 and decodes them only for assertions. Other callers already choose their
 own sinks with `Command.run`.
@@ -178,7 +178,7 @@ timeout so a hung test can be diagnosed.
 
 The benchmark manifest contains both program tests and interactive
 benchmarks. A streaming reader with object and array iteration and a
-`skip_value()` operation would let the reader in `test_modules/suite/benchmarks.mini`
+`skip_value()` operation would let the reader in `test_modules/suite/benchmarks.ptalk`
 skip the interactive configuration without implementing its own nesting logic.
 
 ## Repeatable command-line options

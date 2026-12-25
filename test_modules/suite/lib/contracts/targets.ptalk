@@ -1,0 +1,108 @@
+import runner.cases, digest.sha256;
+
+// Each implementation names a distinct missing import. The diagnostic tells
+// us which source was selected, even for targets that cannot run on this host.
+class TargetArgument extends Scenario {
+    @triple : String
+    @variants : Array[String]
+    @diagnostic : String
+
+    def init(@triple : String, @variants : Array[String], @diagnostic : String)
+
+    def check(test : Test, project : Project) {
+        project.stage();
+        self.setup(project);
+        build = project.invoke(self.command(project));
+        project.rejection(build).expect(@diagnostic);
+    }
+    def setup(project : Project) {
+        project.write("entry.ptalk", "import choice;\nprint(7);");
+        for os in @variants {
+            path = "choice.${os}.ptalk";
+            if os == "generic" { path = "choice.ptalk"; }
+            project.write(path, "import ${os}_choice;");
+        }
+    } ~> all_alias
+    def command(project : Project) -> Command {
+        return project.compiler().compile(project.source(), project.image(), true)
+            .arg("--target").arg(@triple);
+    }
+}
+
+class TargetCache extends Scenario {
+    @windows : String
+    @linux : String
+
+    def init() {
+        @windows = "x86_64-pc-windows-msvc";
+        @linux = "x86_64-unknown-linux-gnu";
+    }
+    def check(test : Test, project : Project) {
+        project.stage();
+        project.invoke(self.compile(project, @windows)).success("COFF");
+        file = self.object(project);
+        test.require(self.coff(file), "Expected an AMD64 COFF object.");
+        first = SHA256.digest(file);
+        project.invoke(self.compile(project, @linux)).success("ELF");
+        test.require(self.elf(file), "Expected an AMD64 ELF object.");
+        project.invoke(self.compile(project, @windows)).success("Reusing COFF");
+        test.require(SHA256.digest(file) == first, "The old target object changed.");
+        self.number(project, 2);
+        project.invoke(self.compile(project, @windows)).success("Rebuilding COFF");
+        test.require(self.coff(file), "Expected an AMD64 COFF object.");
+        test.require(SHA256.digest(file) != first, "Reused an object for an old source.");
+        self.number(project, 1);
+        project.invoke(self.compile(project, @windows)).success("Recovering COFF");
+        test.require(SHA256.digest(file) == first, "Lost the original object.");
+    }
+    def number(project : Project, number : i32) {
+        project.write("entry.ptalk", "print(${number});\n");
+    } ~> all_alias
+    def compile(project : Project, target : String) -> Command {
+        cmd = project.compiler().compile(project.source(), self.object(project), true);
+        return cmd.arg("--target").arg(target);
+    }
+    def object(project : Project) -> Path {
+        return project.directory() / "program.o";
+    }
+    def coff(path : Path) -> bool {
+        taking file = File{path, "rb"} { return file.[0] == 0x64 and file.[1] == 0x86; }
+    }
+    def elf(path : Path) -> bool {
+        taking file = File{path, "rb"} {
+            return file.starts_with("\x7fELF") and file.[4] == 2 and file.[18] == 62;
+        }
+    }
+}
+
+class InterruptedBuild extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.setup(project);
+        output = project.directory() / "program.o";
+        failure = project.invoke(self.compile(project));
+        test.equal(failure.code(), 1);
+        test.require(not failure.errors().is_empty(), "Missing runtime error.");
+        test.require(not FileSystem.exists(output), "Published an incomplete object.");
+        self.restore(project);
+        project.invoke(self.compile(project)).success("Retry after a failed build");
+        test.require(FileSystem.info(output).byte_length() > 0, "No object after retry.");
+    }
+    def compile(project : Project) -> Command {
+        output = project.directory() / "program.o";
+        cmd = project.compiler().compile(project.source(), output, true);
+        return cmd.arg("--runtime-dir").arg(project.sources());
+    }
+    def setup(project : Project) {
+        FileSystem.create_dirs(project.sources());
+        taking files = FileSystem.glob(Path{"data_files"}, "*.ll") {
+            copy_files(files, project.sources());
+        }
+        project.write("utils.ll", "Invalid runtime module.");
+    } ~> all_alias
+    def restore(project : Project) {
+        project.write("utils.ll", FileSystem.read_text("data_files/utils.ll"));
+    } ~> all_alias
+}

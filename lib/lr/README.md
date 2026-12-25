@@ -3,8 +3,8 @@
 This is an independent canonical LR(1) parser generator written in PaulTalk.
 It does not replace the compiler's Lark parser.
 
-`generator.mini` constructs the automaton and emits PaulTalk tables.
-`parser.mini` supplies the shared runtime and concrete syntax tree types.
+`generator.ptalk` constructs the automaton and emits PaulTalk tables.
+`parser.ptalk` supplies the shared runtime and concrete syntax tree types.
 An internal builder owns the unfinished tables. `Automaton` contains only the
 completed parser, item sets, and diagnostic contexts. Finished productions,
 tables, and syntax-tree children expose indexed sequences, not mutable arrays.
@@ -12,16 +12,16 @@ tables, and syntax-tree children expose indexed sequences, not mutable arrays.
 it does not change previously returned parsers. `Report{automaton, messages}`
 owns the examples used by both reports. Source emission can also use
 `emit(automaton.parser(messages), output)` without searching for examples.
-The command-line program is `lib/exhibits/parser_gen.mini`:
+The command-line program is `lib/exhibits/parser_gen.ptalk`:
 
 ```text
-parser_gen grammar-file messages-file output.mini
+parser_gen grammar-file messages-file output.ptalk
 ```
 
-The output module exports `make_parser()`. The accompanying `output.mini.states`
+The output module exports `make_parser()`. The accompanying `output.ptalk.states`
 lists each state's grammar items, assigned diagnostic, and generated error
 example. Items at the same rule position share one line listing their lookaheads.
-`output.mini.errors` groups states into diagnostic contexts and reports
+`output.ptalk.errors` groups states into diagnostic contexts and reports
 custom-message coverage.
 Generated source and state numbering are deterministic for the same inputs.
 
@@ -196,7 +196,7 @@ to queue it again. FIRST sets and nullability of production suffixes are compute
 once, and productions are indexed by their left-hand symbol. A bitmap records
 populated positions; enumerating its set bits produces sorted position IDs
 without a comparison sort. Completed states copy only populated rows from the
-workspace. `states.mini` contains this storage and work queue.
+workspace. `states.ptalk` contains this storage and work queue.
 
 One traversal groups a state's advanced positions by their next symbol.
 Successor kernels preserve position order, and nonempty groups are visited in
@@ -216,7 +216,7 @@ interrupted flush is never retried, since the destination may have written a pre
 
 ## Packed Tables
 
-`TableBuilder` in `packing.mini` reuses one dense row while resolving conflicts.
+`TableBuilder` in `packing.ptalk` reuses one dense row while resolving conflicts.
 Each completed row is split into blocks of 16 actions, with zero padding at the
 end. Equal blocks are interned in encounter order. Untouched blocks reuse the
 zero-block ID without constructing and comparing another block. `Table`
@@ -258,7 +258,7 @@ example's punctuation.
 
 ## PaulTalk Grammar
 
-`paultalk.grammar` and `PaulTalkLexer` in `paultalk.mini` cover the syntactic forms
+`paultalk.grammar` and `PaulTalkLexer` in `paultalk.ptalk` cover the syntactic forms
 in the compiler's `data_files/grammar.lark`: declarations, classes and methods,
 generic parameters and bounds, region contracts, functions and function types,
 collections, vector forms, loops, handler installation, and resource scopes.
@@ -291,7 +291,7 @@ with `Self` where that token is allowed.
 Generate this parser with the same command-line program:
 
 ```text
-parser_gen lib/lr/paultalk.grammar lib/lr/paultalk.messages generated.mini
+parser_gen lib/lr/paultalk.grammar lib/lr/paultalk.messages generated.ptalk
 ```
 
 Code importing that generated module can call:
@@ -299,7 +299,7 @@ Code importing that generated module can call:
 ```text
 parser = make_parser();
 lexicon = Lexicon{parser.grammar()};
-document = Source{"example.mini", source};
+document = Source{"example.ptalk", source};
 tree = parser.parse(PaulTalkLexer{document, lexicon});
 ```
 

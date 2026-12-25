@@ -558,7 +558,7 @@ fail:
   ret i1 false
 }
 
-; Match the field records in classes/tracing.mini. If a buffer's element
+; Match the field records in classes/tracing.ptalk. If a buffer's element
 ; type comes from its parent's applied descriptor there is no static record.
 define internal i1 @trace_value(ptr %pass, ptr %value, ptr %layout, ptr %params) {
 entry:

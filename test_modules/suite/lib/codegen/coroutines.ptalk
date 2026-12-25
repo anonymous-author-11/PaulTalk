@@ -1,0 +1,160 @@
+import handlers;
+
+// Suspension disappears when the producer and consumer can be inlined together.
+class InlineCoroutine extends Codegen {
+
+    def binary_limit() -> i32 { return 46 * 1024; }
+
+    def inspect(test : Test, body : FunctionBody) {
+        body.limit(192);
+        body.constant(15);
+        body.constant(35);
+        body.forbid_allocations();
+        body.forbid_prefix("llvm.memcpy");
+        for name in ["coroutine_call", "coroutine_init", "coroutine_yield", "copy_record"] {
+            body.forbid(name);
+        }
+        for name in ["save_same_sp_frame", "require_buf", "commit_stack", "recover_caller"] {
+            body.forbid(name);
+        }
+        for name in ["restore_coroutine", "jump_after_copy", "complete_coroutine"] {
+            body.forbid(name);
+        }
+        body.exclude(".pass(");
+        body.exclude(".pass,");
+    }
+}
+
+class BoundCoroutine extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        check_handler(body);
+        body.forbid_allocations();
+        body.forbid("save_copy");
+        body.forbid_prefix("llvm.memset");
+        body.forbid_prefix("Reap");
+        body.forbid_prefix("_coro_start_");
+        body.forbid_prefix("_coro_entry_");
+        body.forbid_suffix(".work");
+        body.forbid_suffix(".bound");
+        for n in [42, 33, 43] { body.printed(n); }
+    }
+}
+
+class HandlerDepth extends Optimized {
+    def definitions(file : Path) -> Definitions {
+        return Definitions.extract(file, "[.]descend$|^_coro_start_", false);
+    }
+    def verify(test : Test, project : Project, ir : Definitions) {
+        recursive = ir.required("descend");
+        recursive.expect("call i64 @");
+        recursive.expect(".descend(");
+        recursive.exclude("alloca ");
+        recursive.forbid("llvm.eh.unwind.init");
+        recursive.forbid("capture_ip");
+        recursive.forbid_prefix("llvm.memcpy");
+        found = false;
+        for symbol in ir.names() {
+            if not symbol.starts_with("_coro_start_") { continue; }
+            found = true;
+            ir.[symbol].forbid("effect_install_next");
+        }
+        test.require(found, "Expected an outlined coroutine starter.");
+    }
+}
+
+class BorrowElision extends Codegen {
+    @work : String
+
+    def init(@work : String) { @expected = "43"; }
+
+    def prepare(project : Project) {
+        text = FileSystem.read_text(project.source());
+        text.extend("\ndef work() uses also (worker : Scheduler) { ${@work} }\n");
+        text.extend("begin work() with worker Immediate{};\n");
+        project.generate("borrow.ptalk", text);
+    }
+    def inspect(test : Test, body : FunctionBody) {
+        check_handler(body);
+        body.forbid_allocations();
+        for prefix in ["Create", "Remove", "borrow_", "llvm.memset"] {
+            body.forbid_prefix(prefix);
+        }
+        for name in ["GuardRegionCell", "RegionBucket", "RegionBoundaryBucket"] {
+            body.forbid(name);
+        }
+        body.forbid("MarkHandlerBoundary");
+        body.forbid("EnterHandlerBoundary");
+        body.forbid_suffix("RegionGuard");
+        for name in body.calls() { test.excludes(name, "Borrow"); }
+        body.printed(43);
+    }
+}
+
+// The only clear allowed in this test is a small zero fill within an alloca.
+class HandlerBuffer extends Codegen {
+    def inspect(test : Test, body : FunctionBody) {
+        body.forbid_allocations();
+        body.forbid_prefix("Reap");
+        body.forbid("reap_to_boundary");
+        body.forbid_prefix("_effect_invoke_");
+        body.forbid_prefix("llvm.memcpy");
+        body.limit(65);
+        stack = StackRanges{};
+        clears = 0;
+        for line in body.lines() {
+            stack.record(line);
+            if not line.contains("@llvm.memset.") { continue; }
+            clears = clears + 1;
+            stack.check(test, line.replace(" noundef", ""));
+        }
+        test.at_most(clears, 1);
+    }
+}
+
+class StackRanges {
+    @available : SwissMap[Text, i64]
+    regions { all_alias(@available) }
+
+    def init() { @available = SwissMap{}; }
+
+    def record(line : String) {
+        assignment = line.split_once(" = ");
+        if assignment is Nil { return; }
+        (name, rhs) = (assignment.first().to_string(), assignment.second());
+        if rhs.starts_with("alloca ") {
+            size = self.width(rhs.remove_prefix("alloca ").slice_bytes_until(0, ","));
+            if size is i64 { @available.[name] = size; }
+        }
+        if not rhs.starts_with("getelementptr ") { return; }
+        pointer = rhs.remove_prefix("getelementptr ").remove_prefix("inbounds ");
+        if not pointer.starts_with("i8, ptr ") { return; }
+        parts = pointer.remove_prefix("i8, ptr ").split_once(", i64 ");
+        if parts is Nil { return; }
+        parent = @available.get(parts.first());
+        offset = parts.second().parse_int[i64]();
+        if parent is i64 and offset is i64 and offset >= 0 { @available.[name] = parent - offset; }
+    } ~> no_alias
+    def width(typ : Text) -> i64? {
+        if typ == "ptr" { return 8; }
+        if not typ.starts_with("[") or not typ.ends_with("]") { return nil; }
+        array = typ.remove_prefix("[").remove_suffix("]").split_once(" x ");
+        if array is Nil { return nil; }
+        n = array.first() into i64;
+        if array.second() == "i8" { return n; }
+        if array.second() == "ptr" { return n * 8; }
+        return nil;
+    } ~> no_alias
+    def check(test : Test, line : String) {
+        args = line.split_once("(ptr");
+        if args is Nil { err.raise(line); }
+        pair = args.second().split_once(", i8 0, i64 ");
+        if pair is Nil { err.raise(line); }
+        pointer = pair.first().split_once(" ", true);
+        bytes = pair.second().split_once(", i1 false)");
+        if pointer is Nil or bytes is Nil { err.raise(line); }
+        size = bytes.first() into i64;
+        test.require(size >= 0, line);
+        test.at_most(size, 24);
+        test.at_most(size, @available.[pointer.second()]);
+    } ~> no_alias
+}

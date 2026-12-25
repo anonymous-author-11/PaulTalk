@@ -1,0 +1,56 @@
+import file_system, io, program_args;
+
+def show(target : String, base : String) {
+    path = Path{target};
+    parent = Path{base};
+    relative = path.relative_to(parent);
+    IO.print(relative);
+    if parent.join(relative) != path { err.raise("Relative path did not round trip."); }
+}
+
+def reject(target : String, base : String) {
+    begin {
+        IO.print(Path{target}.relative_to(Path{base}));
+    } with err (e : Exception) => { IO.print("rejected"); };
+}
+
+show("src/parser/lexer.ptalk", "src");
+show("a", "a");
+show(".", "a/b");
+show("a/c", "a/b");
+show("a/../b/./file", "./b");
+show("../a", "../b");
+show("../../a", "../b");
+show("../a", ".");
+show("a", "A");
+show("/a/c", "/a/b");
+show("/", "/a/b");
+reject("a", "/a");
+reject("/a", "a");
+reject("a", "../b");
+reject("../a", "../../b");
+
+for mode in ProgramArgs{} {
+    if mode != "windows" { continue; }
+    show("C:\\src\\a.ptalk", "C:/src");
+    show("//host/share/a", "//host/share/b");
+    reject("C:/a", "D:/a");
+    reject("C:/a", "c:/a");
+    reject("//host/share/a", "//host/other/a");
+}
+
+def outputs() {
+    root = Path{"src"};
+    paths = [] of Path;
+    taking entries = FileSystem.glob(root, "**/*.ptalk") {
+        for entry in entries {
+            if entry is FileEntry { paths.append(entry.path()); }
+        }
+    }
+    for source in paths.sort() {
+        output = Path{"build"}.join(source.relative_to(root)).with_extension("bc");
+        IO.print("${source} -> ${output}");
+    }
+}
+
+outputs();

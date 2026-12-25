@@ -12,7 +12,7 @@ python tests.py --suite codegen --compiler path/to/candidate.exe
 
 **By default the tests exercise the compiler in this checkout.** [tests.py](../../tests.py)
 builds the PaulTalk runner with the installed compiler. The runner builds
-the parser generator and [compiler/main.mini](../../compiler/main.mini)
+the parser generator and [compiler/main.ptalk](../../compiler/main.ptalk)
 with that same seed, then runs the requested checks with its private executable.
 The grammar, messages and generator binary all participate in the parser table
 cache key. The bootstrap check always regenerates the tables independently.
@@ -29,7 +29,7 @@ the build cache and run it directly. Rebuild it when its sources change.
 ```powershell
 $env:PTALK_HOME = (Get-Location).Path
 $env:PATH = (Resolve-Path executables).Path + ';' + $env:PATH
-executables/paultalk.exe compile test_modules/suite/main.mini --debug --build-dir temp_build -o temp_bin/suite.exe
+executables/ptalk.exe compile test_modules/suite/main.ptalk --debug --build-dir temp_build -o temp_bin/suite.exe
 temp_bin/suite.exe --list
 temp_bin/suite.exe --suite handlers --mode both --slowest 10
 ```
@@ -74,8 +74,8 @@ The runner reads these manifests at launch. Project entries are relative to
 their subject directory. Keep their local imports in the project's own folder.
 
 ```text
-regression	test_numbers	both	test_numbers.mini	"42"
-frontend	test_bad_literal	reject	invalid/bad_literal.mini	"Literal out of range for i32"
+regression	test_numbers	both	test_numbers.ptalk	"42"
+frontend	test_bad_literal	reject	invalid/bad_literal.ptalk	"Literal out of range for i32"
 ```
 
 These are examples of the format. Separate columns with tabs.
@@ -103,8 +103,8 @@ match in a note or echoed source line alone is insufficient.
 
 ## Tests with several steps
 
-A [Scenario](lib/runner/cases.mini) supplies `check(test : Test, project : Project)`.
-Register it through [checks.mini](checks.mini) and its group. Use
+A [Scenario](lib/runner/cases.ptalk) supplies `check(test : Test, project : Project)`.
+Register it through [checks.ptalk](checks.ptalk) and its group. Use
 `catalog.check` for a fixed mode, `catalog.only` for a mode that can be filtered
 out, and `catalog.matrix` for both modes. Keep test-specific code in its group.
 Use `catalog.native()` for a check that requires a PaulTalk compiler when
@@ -166,7 +166,7 @@ for that group. Their ratio measures how much of the available concurrency
 the runner used. CPU utilization is a different measurement.
 
 `-j` (default 4) limits concurrent checks. Independent debug programs and
-rejections can share compiler processes through `paultalk batch`. Each worker runs its own batch of at most 16 inputs and releases the
+rejections can share compiler processes through `ptalk batch`. Each worker runs its own batch of at most 16 inputs and releases the
 outputs before taking more work. Each input retains its own assertions. Edits, compiler process tests and
 custom link commands use separate invocations. `--no-batch` disables batching.
 A positive `--compile-timeout` also disables it, so each compilation has its

@@ -1,0 +1,30 @@
+import text.source, io;
+
+def check(name : String, actual : String, expected : String) {
+    if actual != expected { err.raise("${name}:\n${actual}\nexpected:\n${expected}"); }
+    IO.print("${name}: ok");
+}
+
+text = "first\r\n\tvalue = ;\r\n";
+source = Source{"sample.ptalk", text};
+place = source.location(16, 17);
+check("range", place.message("Expected an expression."),
+    "sample.ptalk:2:10: Expected an expression.\n2 |     value = ;\n                ^");
+check("eof", source.location(text.byte_length()).message("Unexpected EOF."),
+    "sample.ptalk:3:1: Unexpected EOF.\n3 | \n    ^");
+check("empty", Source{"empty.ptalk", ""}.location(0).message("Empty input."),
+    "empty.ptalk:1:1: Empty input.\n1 | \n    ^");
+
+unicode = Source{"unicode.ptalk", "\u03bb = 42;\nnext"};
+place = unicode.location(5, 7);
+check("unicode", place.message("A number."),
+    "unicode.ptalk:1:5: A number.\n1 | \u03bb = 42;\n        ^~");
+check("structured", "${place.line()}:${place.column()}:${place.start()}:${place.end()}", "1:5:5:7");
+check("crlf",
+    "${source.line_number(5)}:${source.line_number(6)}:${source.line_number(7)}", "1:1:2");
+breaks = Source{"a\rb\u0085c\u2028d\u2029"};
+check("line-breaks", "${breaks.line_number(13)}", "5");
+check("controls", Source{"control.ptalk", "a\u001bb"}.location(1, 2).message("Bad byte."),
+    "control.ptalk:1:2: Bad byte.\n1 | a?b\n     ^");
+begin source.location(2, 1) with err (e : Exception) => { IO.print(e.message()); };
+begin source.location(20) with err (e : Exception) => { IO.print(e.message()); };

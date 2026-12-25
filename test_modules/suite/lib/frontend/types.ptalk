@@ -1,0 +1,97 @@
+import runner.cases;
+
+class Typecheck extends Scenario {
+    @extra : String?
+
+    def init() {}
+    def init(@extra : String)
+
+    def check(test : Test, project : Project) {
+        command = self.command(project);
+        project.invoke(command).success("Type checking");
+    }
+    def command(project : Project) -> Command {
+        file = project.directory() / "checked.mlir";
+        return project.compiler().check(project.source(), file, @extra);
+    }
+}
+
+class TypeTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        self.namespaces();
+        self.platforms();
+        self.contracts();
+        name = "test_union_membership";
+        if @catalog.host() {
+            failure = Rejection{"Cannot type-check i32 | f64 yet."};
+            @catalog.check(name, "test_modules/invalid/host/union.ptalk", true, failure);
+            return;
+        }
+        output = Transcript{"1\n1\n0\n7\n8"};
+        @catalog.matrix(name, "test_modules/cases/types/union_membership.ptalk", output);
+    } ~> all_alias
+    def namespaces() {
+        cases = [
+            "alias_type", "hide_conflict", "dotted_alias", "dotted_new", "dotted_wins",
+            "local_shadow", "dotted_hide", "deep_dotted", "reexport", "dotted_export",
+            "dotted_call", "folder_index", "index_show", "dotted_generic", "dotted_super",
+            "split_bases", "yield_alias", "string_key"
+        ];
+        folder = "test_modules/projects/visibility/namespaces";
+        test = "test_namespace_typechecks";
+        path = "${folder}/deep_import_root_collision/main.ptalk";
+        @catalog.check(test, path, true, Typecheck{"other"});
+        for name in cases {
+            @catalog.check(test, "${folder}/${name}/main.ptalk", true, Typecheck{});
+        }
+    } ~> all_alias
+    def platforms() {
+        self.variant("functions/unused", Typecheck{});
+        self.variant("functions/used", Rejection{"Function used has incompatible declarations"});
+        self.variant("touch/main", Typecheck{});
+        self.variant("methods/unused", Typecheck{});
+        self.variant("methods/construct", Typecheck{});
+        self.variant("methods/read", Rejection{"Method Box.get has an incompatible contract"});
+        self.variant("layout/main", Rejection{"Class Box has incompatible layouts"});
+        self.variant("alias/unused", Typecheck{});
+        self.variant("alias/used", Rejection{"Alias Number has a different meaning"});
+        self.variant("reexport/unused", Typecheck{});
+        self.variant("reexport/used", Rejection{"Function value is not defined as a function"});
+        self.qualified("first", Typecheck{});
+        self.qualified("last", Typecheck{});
+        self.qualified("route", Rejection{"Function value is not defined as a function"});
+        message = "Type Box is not exported";
+        if @catalog.host() { message = "Class Box is not defined as a class"; }
+        self.qualified("typ", Rejection{message});
+    } ~> all_alias
+    def variant(name : String, check : Scenario) {
+        path = "test_modules/projects/packages/variants/${name}.ptalk";
+        @catalog.check("test_os_variant_contracts", path, true, check);
+    }
+    def qualified(name : String, check : Scenario) {
+        path = "test_modules/projects/packages/variants/qualified/${name}.ptalk";
+        @catalog.check("test_portable_import", path, true, check);
+    }
+    def contracts() {
+        self.input("kept", Typecheck{});
+        self.input("early", Typecheck{});
+        self.input("invalid", Rejection{"holds needed"});
+        self.input("scope", Typecheck{});
+        self.input("retaining", Rejection{"queue.pending holds queue"});
+        for name in ["hold", "retention"] {
+            source = "test_modules/projects/contracts/handler_contract/${name}.ptalk";
+            @catalog.check("test_handler_contract", source, true, Typecheck{});
+        }
+        path = "test_modules/cases/regions/method_default_alias.ptalk";
+        @catalog.check("test_method_default_alias", path, true, Typecheck{});
+    } ~> all_alias
+    def input(name : String, check : Scenario) {
+        source = "test_modules/projects/contracts/capture_inputs/${name}.ptalk";
+        @catalog.check("test_capture_inputs", source, true, check);
+    }
+}

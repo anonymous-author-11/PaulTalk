@@ -1,4 +1,4 @@
-param([switch] $Release, [string] $Compiler = 'executables/paultalk.exe')
+param([switch] $Release, [string] $Compiler = 'executables/ptalk.exe')
 
 $ErrorActionPreference = 'Stop'
 $examples = [ordered]@{
@@ -54,7 +54,7 @@ try {
     if (!$Release) { $options += '--debug' }
     foreach ($test in $examples.Keys) {
         $exe = "$work/$test.exe"
-        & $image compile "$PSScriptRoot/examples/$test.mini" @options -o $exe
+        & $image compile "$PSScriptRoot/examples/$test.ptalk" @options -o $exe
         if ($LASTEXITCODE) { throw "Could not compile $test" }
         $lines = & $exe
         if ($LASTEXITCODE) { throw "$test exited with $LASTEXITCODE" }
@@ -64,7 +64,7 @@ try {
     }
     foreach ($test in $rejected.Keys) {
         $ErrorActionPreference = 'Continue'
-        $message = & $image --emit-mlir "$PSScriptRoot/reject/$test.mini" NUL windows lib "$PSScriptRoot/examples" 2>&1
+        $message = & $image --emit-mlir "$PSScriptRoot/reject/$test.ptalk" NUL windows lib "$PSScriptRoot/examples" 2>&1
         $ErrorActionPreference = 'Stop'
         if ($LASTEXITCODE -ne 1 -or !($message -join ' ').Contains($rejected[$test])) {
             throw "Expected '$($rejected[$test])' for $test. Got '$message'"

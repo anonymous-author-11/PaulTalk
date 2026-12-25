@@ -1,0 +1,173 @@
+import integration.files, integration.directories, peers.children;
+
+class CommandTests {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        self.peers();
+        self.config();
+        self.deadlines();
+        path = "test_modules/cases/process/process_parallel.ptalk";
+        @catalog.matrix("test_process_parallel", path, ParallelChildren{});
+    } ~> all_alias
+    def peers() {
+        tcp = PeerClient{"true\n".repeat(12), "--tcp-peer"};
+        udp = PeerClient{"true\n".repeat(17), "--udp-peer"};
+        @catalog.example("test_listener", "network/listener", @catalog.debug(), tcp);
+        @catalog.example("test_udp", "network/udp", @catalog.debug(), udp);
+    }
+    def config() {
+        expected = "inherit\n".extend("true\n".repeat(10));
+        expected.extend("native\ntrue\nclear\ntrue\ntrue\nerrors\n");
+        expected.extend("true\n".repeat(8)).extend("parent\ntrue\ntrue\ntrue");
+        path = "test_modules/cases/process/process_config.ptalk";
+        @catalog.matrix("test_process_config", path, ChildEnvironment{expected});
+    } ~> all_alias
+    def deadlines() {
+        expected = "true\n".repeat(5).extend("input\ntrue\n".repeat(2));
+        expected.extend("output\ntrue\n".repeat(2));
+        expected.extend("true\n".repeat(4)).extend("input\ntrue");
+        for phase in ["input", "output", "exit", "budget"] {
+            expected.extend("\n${phase}").extend("\ntrue".repeat(4));
+        }
+        expected.extend("\ntrue");
+        name = "test_process_run";
+        path = "test_modules/cases/process/process_run.ptalk";
+        @catalog.matrix(name, path, Deadlines{expected, false});
+        @catalog.only(name, path, false, Deadlines{expected, true});
+    } ~> all_alias
+}
+
+class PeerClient extends Transcript {
+    @peer : String
+
+    def init(@expected : String, @peer : String)
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        for ipv6 in [false, true] {
+            command = self.command(project, ipv6);
+            child = project.run(command, 20000);
+            child.success("Loopback client");
+            test.equal(project.normalized(child.text()), @expected.trim());
+        }
+    }
+    def command(project : Project, ipv6 : bool) -> Command {
+        address = "127.0.0.1";
+        if ipv6 { address = "::1"; }
+        command = project.command();
+        return command.arg(Process.current_executable()).arg(@peer).arg(address);
+    } ~> all_alias
+}
+
+class ChildEnvironment extends Transcript {
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run(self.command(project), 30000);
+        child.success("Child environment");
+        test.equal(project.normalized(child.text()), @expected);
+    }
+    def command(project : Project) -> Command {
+        path = FileSystem.current_dir() / project.directory() / "child space héllo";
+        FileSystem.create_dirs(path);
+        platform = "posix";
+        if host_system() == "windows" { platform = "windows"; }
+        command = project.command();
+        return command.arg(path).arg(platform);
+    } ~> all_alias
+}
+
+class Deadlines extends Measured {
+    @audit : bool
+
+    def init(@expected : String, @audit : bool)
+    def instrumented() -> bool { return @audit; }
+
+    def check(test : Test, project : Project) {
+        project.compile();
+        child = project.run(self.command(project), 45000);
+        child.success("Command deadlines");
+        self.output(test, project, child);
+        self.markers(project);
+    }
+    def command(project : Project) -> Command {
+        command = project.command();
+        return command.arg("capture").arg(Process.current_executable()).arg("--deadline-peer");
+    } ~> all_alias
+    def markers(project : Project) {
+        for mode in ["input", "output", "exit", "budget"] {
+            marker = project.directory() / "capture.${mode}";
+            text = FileSystem.read_text(marker).trim();
+            pair = text.split_once("\n");
+            if pair is Nil { err.raise("Missing phase in ${marker}"); }
+            phase = mode;
+            if phase == "budget" { phase = "exit"; }
+            if pair.second() != phase { err.raise("Unexpected deadline phase: ${text}"); }
+            expect_closed("127.0.0.1", pair.first() into i32);
+            FileSystem.remove(marker);
+        }
+    } ~> all_alias
+}
+
+class ParallelChildren extends Scenario {
+    @runs : Array[ChildGroup]
+
+    def init() {
+        @runs = [
+            ChildGroup{"parallel", ["true", "true", "true", "true", "4"], 4},
+            ChildGroup{"single", ["true"], 1},
+            ChildGroup{"timeout", ["true", "true", "2"], 2},
+            ChildGroup{"failure", ["output failure", "output failure", "2"], 2},
+            ChildGroup{"cancel", ["cancelled"], 1}
+        ];
+    }
+    def check(test : Test, project : Project) {
+        project.compile();
+        for i in @runs.indices() {
+            child = project.run(self.command(project, i), 30000);
+            child.success("Concurrent child processes");
+            self.verify(project, i, child);
+        }
+    }
+    def command(project : Project, index : i32) -> Command {
+        return @runs.[index].command(project);
+    } ~> all_alias
+    def verify(project : Project, index : i32, child : Capture) {
+        group = @runs.[index];
+        group.verify(child);
+        group.markers(project);
+    } ~> all_alias
+}
+
+class ChildGroup {
+    @mode : String
+    @expected : Array[String]
+    @count : i32
+
+    def init(@mode : String, @expected : Array[String], @count : i32)
+
+    def command(project : Project) -> Command {
+        root = FileSystem.current_dir() / project.directory() / @mode;
+        FileSystem.create_dirs(root);
+        command = project.command();
+        command.arg(Process.current_executable()).arg("--parallel-peer");
+        return command.arg(root).arg(@mode);
+    } ~> all_alias
+    def verify(child : Capture) {
+        lines = [] of String;
+        for line in child.text().trim().lines() { lines.append(line.to_string()); }
+        check_entries(@mode, lines, @expected);
+    } ~> all_alias
+    def markers(project : Project) {
+        ports = Array[i32]{@count};
+        taking files = FileSystem.glob(project.directory() / @mode, "start-*") {
+            for file in files { ports.append(FileSystem.read_text(file.path()) into i32); }
+        }
+        for port in ports { expect_closed("127.0.0.1", port); }
+        found = ports.size();
+        if @count != found { err.raise("Expected ${@count} child processes, observed ${found}."); }
+    } ~> all_alias
+}

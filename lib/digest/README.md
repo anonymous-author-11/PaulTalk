@@ -9,7 +9,7 @@ import digest.sha256;
 import file_system;
 import io;
 
-taking file = File{"source.mini", "rb"} {
+taking file = File{"source.ptalk", "rb"} {
     key = SHA256{file}.hex();
     IO.print(key);
 }

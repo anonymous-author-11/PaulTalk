@@ -1,0 +1,61 @@
+import contracts.results;
+
+class RunnerModes extends NestedRun {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        run = project.run(self.example(project), 120000);
+        run.success("Selecting only release builds");
+        events = EventLog.read(project.directory() / "modes");
+        test.equal(events.outcome("either"), "passed");
+        test.equal(events.field("finish", "either", "compiles"), "1");
+        test.equal(events.field("execute", "either", "debug"), "false");
+        test.equal(events.outcome("development"), "skipped");
+        test.equal(events.field("summary", "", "skipped"), "1");
+    }
+    def example(project : Project) -> Command {
+        cases = "test_either\tboth\tentry.ptalk\t\"17\"\n";
+        cases.extend("test_development\tdebug-only\tentry.ptalk\t\"17\"\n");
+        self.setup(project, cases);
+        FileSystem.write(project.directory() / "entry.ptalk", "print(17);\n");
+        cmd = self.run(project, "modes").arg("--mode").arg("release");
+        return cmd.arg("test_either").arg("test_development");
+    } ~> all_alias
+}
+
+class RunnerDeadline extends NestedRun {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        self.program(project);
+        timed = project.run(self.default_limit(project), 120000);
+        test.equal(timed.code(), 1);
+        override = project.run(self.explicit_limit(project), 120000);
+        override.success("Overriding the default timeout");
+        self.verify(test, project);
+    }
+    def program(project : Project) {
+        self.setup(project, "test_wait\tdebug\twait.ptalk\t\"42\"\n");
+        code = "import time;\nClock.sleep(500);\nprint(42);\n";
+        FileSystem.write(project.directory() / "wait.ptalk", code);
+    } ~> all_alias
+    def default_limit(project : Project) -> Command {
+        cmd = self.run(project, "short").arg("test_wait");
+        return cmd.env("PTALK_TEST_TIMEOUT", "0.05");
+    } ~> all_alias
+    def explicit_limit(project : Project) -> Command {
+        cmd = self.run(project, "long").arg("test_wait");
+        cmd.env("PTALK_TEST_TIMEOUT", "0.05");
+        return cmd.arg("--timeout").arg("30000");
+    } ~> all_alias
+    def verify(test : Test, project : Project) {
+        root = project.directory();
+        events = EventLog.read(root / "short");
+        test.equal(events.outcome("wait"), "failure");
+        test.equal(events.field("compiled", "wait", "status"), "0");
+        test.equal(events.field("execute", "wait", "status"), "-1");
+        test.equal(EventLog.read(root / "long").outcome("wait"), "passed");
+    } ~> { all_alias(self, project) }
+}

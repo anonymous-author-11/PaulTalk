@@ -1,1 +1,1 @@
-regression	test_native_fptr	both	native_fptr/main.mini	"42\n17\n23\n5\ntrue\n42\ntrue\n99"	native
+regression	test_native_fptr	both	native_fptr/main.ptalk	"42\n17\n23\n5\ntrue\n42\ntrue\n99"	native

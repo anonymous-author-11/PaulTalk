@@ -198,7 +198,7 @@ has been implemented.
 
 ## Nonresuming Source Integration
 
-`lib/exhibits/handler_buffer.mini` now exercises the production compiler and
+`lib/exhibits/handler_buffer.ptalk` now exercises the production compiler and
 allocator. The caller keeps a buffer containing 42 across an installation.
 `work` creates its own buffer containing 17, calls ordinary `helper`, and would
 read its buffer afterward. On the normal path it prints 17 and removes that
@@ -372,7 +372,7 @@ frames, matching source calls with no output slots. Output-bearing cases keep th
 frame and cell-fence costs and are tested separately; they do not attain the
 local-only elimination result.
 
-`lib/exhibits/handler_forward.mini` exercises a handler with deferred scratch
+`lib/exhibits/handler_forward.ptalk` exercises a handler with deferred scratch
 allocation calling `forward`, which also allocates a temporary and calls ordinary
 `resume`. A resumed call must leave the suspended computation's buffer intact.
 A normally returning call must leave the handler's scratch buffer usable. The
@@ -552,9 +552,9 @@ heap buckets.
 
 ### Validation and Scope
 
-`handler_bounds.mini` checks two delayed scalar resumptions and two delayed
+`handler_bounds.ptalk` checks two delayed scalar resumptions and two delayed
 generic-buffer resumptions in reverse order, with an intervening handler
-installation. `handler_routes.mini` checks nested resumptions followed by an
+installation. `handler_routes.ptalk` checks nested resumptions followed by an
 outer abort; its runtime audit checks that all regions return to the free list.
 Both pass native execution in debug and release on region, bump, and GC. The
 region cleanup audit observes two caller snapshots but only one restoration,
@@ -728,7 +728,7 @@ passes. The full fast suite has not been rerun, and the stdlib cache was reused.
 
 ### Multiple Borrowers Probe
 
-`lifetime_shared.mini` makes two handlers at separate installations use one
+`lifetime_shared.ptalk` makes two handlers at separate installations use one
 1 MiB buffer after each handler resumes its supplied continuation. The inner
 handler finishes first. The original single-`sched` deferral prints 42 for the
 inner read and records an invalid outer read: the buffer was already removed.
@@ -751,7 +751,7 @@ The existing uninstrumented ideal case still folds to 43 without
 allocation, region, snapshot-copy, or borrower-helper calls. That ideal handler
 has no additional reference input, so it does not exercise an actual deferral.
 
-`lifetime_inner_abort.mini` remains a failing control. While the outer handler
+`lifetime_inner_abort.ptalk` remains a failing control. While the outer handler
 waits in `pending.call()`, the resumed function invokes a nonresuming handler
 installed inside the outer installation. Its boundary cleanup removes the
 buffer, but the outer handler then returns from `.call()` and reads it. The
@@ -831,7 +831,7 @@ both the payload and its guard record.
 This reuses one guard record across handoffs. The earlier joined scheme instead
 subscribed to the handlers active at the first removal request. It missed later
 borrowers and also retained later unrelated regions behind older invocations.
-`lifetime_handoff.mini` and `lifetime_recent.mini` distinguish those cases.
+`lifetime_handoff.ptalk` and `lifetime_recent.ptalk` distinguish those cases.
 
 There is no traversal of objects stored in a buffer, no native-frame inspection,
 and no change to ordinary callable signatures. Registration occurs at candidate
@@ -858,7 +858,7 @@ control demonstrated why that was unsafe: an untracked inner handler could then
 register the still-running outer handler as its resumer. Aborting the inner
 installation incorrectly retired the outer handler and freed its buffer. The
 intermediate exact-boundary match fixed that error but missed `.call()` inside
-an ordinary local installation. `lifetime_call_scope.mini` reproduces the resulting
+an ordinary local installation. `lifetime_call_scope.ptalk` reproduces the resulting
 retention: one of two buffers survived an outer abort until the queue died.
 
 The current candidate distinguishes handler invocations from ordinary
@@ -898,7 +898,7 @@ both the capture bucket and the record's own registration, covering removal of
 either containing region. A reused record is attached to its new body, given a
 new capture counter, and initialized with empty waiting and resume-route fields.
 
-`lifetime_reuse.mini` runs 32 sequential invocations and then two overlapping
+`lifetime_reuse.ptalk` runs 32 sequential invocations and then two overlapping
 invocations through one persistent queue. In debug and release it allocates two
 borrowing records and reuses them 32 times; all 34 payload buffers are dead at the
 final check. The sequential values are 0 through 31, followed by overlapping values

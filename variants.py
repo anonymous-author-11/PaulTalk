@@ -60,11 +60,11 @@ class ModuleSources:
 
     @classmethod
     def discover(cls, root: Path, name: str):
-        logical_path = (root / f"{name}.mini").resolve()
+        logical_path = (root / f"{name}.ptalk").resolve()
         paths = []
         if logical_path.is_file(): paths.append(logical_path)
         for variant in OS_VARIANTS:
-            path = root / f"{name}.{variant}.mini"
+            path = root / f"{name}.{variant}.ptalk"
             if path.is_file(): paths.append(path.resolve())
         return cls(logical_path, tuple(paths))
 

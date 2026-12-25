@@ -1,0 +1,123 @@
+import runner.cases, codegen.tests, runtime.audit, frontend.edits;
+import frontend.diagnostics, frontend.types, frontend.imports, frontend.projects;
+import runtime.handlers, contracts.commands, contracts.parser, contracts.cache;
+import contracts.harness, bootstrap.compiler;
+import parser.language, parser.generation, parser.states;
+import integration.traces, integration.metadata;
+import integration.build, integration.commands, integration.sockets, integration.programs;
+
+class Checks {
+    @catalog : Catalog
+    regions { all_alias(@catalog) }
+
+    def init(@catalog : Catalog)
+
+    def register() {
+        if @catalog.enter("bootstrap") {
+            source = "lib/exhibits/parser_gen.ptalk";
+            @catalog.native().check("test_scalar_frontend", source, @catalog.debug(), Bootstrap{});
+        }
+        if @catalog.enter("regression") { self.regression(); }
+        if @catalog.enter("io") {
+            IOTests{@catalog}.register();
+            CommandTests{@catalog}.register();
+            SocketTests{@catalog}.register();
+        }
+        if @catalog.enter("codegen") { CodegenTests{@catalog}.register(); }
+        if @catalog.enter("frontend") { self.frontend(); }
+        if @catalog.enter("tools") { self.tools(); }
+        if @catalog.enter("stress") {
+            SuspensionTests{@catalog}.schedule();
+            ProgramTests{@catalog}.stress();
+            CacheTests{@catalog.native()}.stress();
+        }
+        if @catalog.enter("handlers") {
+            BorrowTests{@catalog}.register();
+            HandlerTests{@catalog}.register();
+            SuspensionTests{@catalog}.growth();
+            SuspensionTests{@catalog}.handlers();
+        }
+        if @catalog.enter("costs") {
+            SuspensionTests{@catalog}.costs();
+        }
+    } ~> all_alias
+    def regression() {
+        generator = "lib/exhibits/parser_gen.ptalk";
+        native = @catalog.native();
+        ProgramTests{@catalog}.register();
+        CacheTests{native}.bitcode();
+        @catalog.matrix("test_lr_examples", generator, Examples{});
+        @catalog.check("test_lr", generator, false, Generator{@catalog.mode()});
+        @catalog.example("test_lr_language", "lr/language", Language{});
+        ProjectTests{@catalog}.register();
+        native.example("test_trace", "library/trace", Traces{});
+        native.example("test_trace_edit", "library/trace", true, MovedTrace{});
+        @catalog.example("test_metadata", "files/metadata", Metadata{});
+        @catalog.matrix("test_build", "lib/exhibits/build.ptalk", BuildTests{});
+        @catalog.example("test_build_cancel", "process/build_cancel", CancelBuild{});
+        copies = Compactions{"18\n1023\n42\n35\n36\n72\n20\n28\n28"};
+        native.example("test_compact", "regions/compact", copies);
+        getter = Audit{"73\n73\n91\n110"};
+        paths = Audit{"-1\n0\n-1\n0\n42\n2"};
+        returns = Audit{"17\n17\n17\n42\n23\n17\n29\n47"};
+        types = Audit{"42\n99\ntrue\n42\n17\ntrue\n99\n27\ntrue\nfalse\n27\n31\n33\n10\nsaved"};
+        callback = Audit{"41\n42\n43"};
+        debug = @catalog.debug();
+        @catalog.example("test_getter_frame", "regions/getter_frame", debug, getter);
+        @catalog.example("test_region_paths", "regions/region_paths", debug, paths);
+        @catalog.example("test_region_returns", "regions/region_returns", returns);
+        @catalog.example("test_self_type", "types/self_type", types);
+        path = "test_modules/cases/regions/callback_region.ptalk";
+        @catalog.matrix("test_callback_region", path, callback);
+    }
+    def frontend() {
+        native = @catalog.native();
+        DiagnosticTests{native}.language();
+        TypeTests{@catalog}.register();
+        path = "test_modules/cases/process/argument_path.ptalk";
+        match = Invocation{"true", ["file", "a/file"], 60000};
+        native.check("test_argument_path", path, true, match);
+    } ~> all_alias
+    def tools() {
+        native = @catalog.native();
+        DiagnosticTests{native}.diagnostics();
+        LintTests{native}.register();
+        ParserTests{native}.register();
+        CommandLineTests{native}.register();
+        CacheTests{native}.register();
+        HarnessTests{native}.register();
+        self.cli("import_demand", "imports/import_demand/main", ImportDemand{});
+        self.cli("import_edits", "cache/import_edits/app", ImportEdits{});
+        self.cli("variant_edit", "cache/variant_edit/main", VariantEdit{});
+        id = "test_modules.contracts.CompilerCliContractTests.test_import_alias";
+        imported = "test_modules/projects/imports/import_alias/main.ptalk";
+        native.check(id, imported, false, Transcript{"17"});
+        diagnostic = "test_modules.contracts.CompilerCliContractTests.test_call_location";
+        source = "test_modules/projects/diagnostics/call_location/problem.ptalk";
+        native.check(diagnostic, source, true, CallLocation{});
+        self.cli("cycle_edit", "cache/cycle_edit/app", CycleEdit{});
+        self.cli("import_signature", "cache/import_signature/client", ImportSignature{});
+        self.cli("inferred_import", "cache/inferred_import/main", InferredImport{});
+        factory = "cache/inherited_factory_edit/main";
+        self.cli("inherited_factory_edit", factory, InheritedFactoryEdit{});
+    } ~> all_alias
+    def cli(name : String, entry : String, check : Scenario) {
+        id = "test_modules.contracts.CompilerCliContractTests.test_${name}";
+        file = "test_modules/projects/${entry}.ptalk";
+        @catalog.native().check(id, file, true, check);
+    }
+}
+
+class CallLocation extends Scenario {
+
+    def init() {}
+
+    def check(test : Test, project : Project) {
+        errors = project.reject();
+        errors.expect("Expected i32, got String");
+        test.contains(errors.text(), "problem.ptalk:2:15");
+        test.contains(errors.text(), "rect.ptalk:1:23");
+        test.contains(errors.text(), "height");
+        test.equal(project.reject().text(), errors.text());
+    }
+}
