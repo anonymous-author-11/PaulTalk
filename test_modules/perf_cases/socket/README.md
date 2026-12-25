@@ -32,7 +32,8 @@ validation. Buffered and reentrant writes are covered by the stream test.
 The event loop is local to the complete measured run. This benchmark does not
 demonstrate per-job reclamation by a persistent scheduler. Its queue retains
 continuations and their captured handler/session data for the lifetime of the loop.
-The Python runner enforces a process timeout; the event loop waits for readiness
+This separate benchmark builds through `ptalk_compile.py` using
+[compile_case](../../../tools/benchmark_allocators.py). The Python runner enforces a process timeout; the event loop waits for readiness
 without the old benchmark scheduler's separate per-poll timeout.
 
 The external peer runs in the Python harness process, independently of the

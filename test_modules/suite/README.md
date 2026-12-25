@@ -1,9 +1,12 @@
 # Testing PaulTalk
 
-Run these commands from the checkout root.
+Run these commands in the folder containing `tests.py`. The
+[CI workflow](../../.github/workflows/verify-build.yaml) runs the second
+command for its correctness checks.
 
-```powershell
+```text
 python tests.py --suite fast
+python tests.py --suite fast --suite tools --suite codegen --mode both
 python tests.py test_numbers test_bad_binary --mode both
 python tests.py --subject arrays,collections --mode debug
 python tests.py --suite tools --list
@@ -24,20 +27,21 @@ continue to use PaulTalk. The linter, legacy CLI and mixed compiler checks
 also require Python.
 
 To skip rebuilding the runner itself during development, keep it outside
-the build cache and run it directly. Rebuild it when its sources change.
+the build cache and run it directly. Rebuild it when its sources change. For example, in Windows Command Prompt:
 
-```powershell
-$env:PTALK_HOME = (Get-Location).Path
-$env:PATH = (Resolve-Path executables).Path + ';' + $env:PATH
-executables/ptalk.exe compile test_modules/suite/main.ptalk --debug --build-dir temp_build -o temp_bin/suite.exe
-temp_bin/suite.exe --list
-temp_bin/suite.exe --suite handlers --mode both --slowest 10
+```bat
+set "PTALK_HOME=%CD%"
+set "PATH=%CD%\executables;%PATH%"
+executables\ptalk.exe compile test_modules/suite/main.ptalk --debug --build-dir temp_build -o temp_bin\suite.exe
+temp_bin\suite.exe --list
+temp_bin\suite.exe --suite handlers --mode both --slowest 10
 ```
 
 ## Selecting tests
 
-The default `full` runs the correctness suite. Use `--list` to see names,
-repeat `--suite` to take a union, and use `--subject` to restrict that selection
+The default `full` runs the correctness suite. Use `--list` to see names.
+`--list-checks` leaves out the cases loaded from `tests.tsv`. Repeat
+`--suite` to take a union and use `--subject` to restrict that selection
 to source directories. For example, `--subject files,process,streams` selects
 file, process and stream fixtures. It matches the registered input path,
 so it cannot identify every program that happens to use a particular API.
@@ -74,11 +78,11 @@ The runner reads these manifests at launch. Project entries are relative to
 their subject directory. Keep their local imports in the project's own folder.
 
 ```text
-regression	test_numbers	both	test_numbers.ptalk	"42"
-frontend	test_bad_literal	reject	invalid/bad_literal.ptalk	"Literal out of range for i32"
+regression	test_binary_literals	both	test_binary_literals.ptalk	"165\n0\n10\n1\n255\n-1\n4294967295\n4294967296"
+frontend	test_bad_binary	parse	invalid/test_bad_binary.ptalk	"Expected a binary digit"	"Parsing Error:"
 ```
 
-These are examples of the format. Separate columns with tabs.
+These examples come from [integers/tests.tsv](../cases/integers/tests.tsv). Separate columns with tabs.
 
 1. Suite name.
 2. Stable test name. Repeat for additional inputs under the same name.
@@ -139,7 +143,7 @@ a check that does not apply to the selected backend.
 
 ## Time and evidence
 
-```powershell
+```text
 python tests.py --suite fast --report-dir artifacts/tests/example --slowest 10
 python tests.py --failed artifacts/tests/example --list
 python tests.py --failed artifacts/tests/example --mode debug -v
@@ -195,12 +199,13 @@ working directory instead.
 
 ## Performance
 
-```powershell
+```text
 python tests.py --suite perf --warmups 1 --runs 5 --time-compiler
 python tests.py test_modules.performance.CompilerPerformanceTests.test_scheduler_yield
 ```
 
-Register programs, names and outputs in [manifest.json](../perf_cases/manifest.json).
+Use the full name printed by `python tests.py --suite perf --list` when
+running one benchmark. Register programs, names and outputs in [manifest.json](../perf_cases/manifest.json).
 The runner checks every warmup and timed sample. A private runtime reads
 the platform clock after startup and again at exit. Each record contains
 the in-program samples, mean, median and separate process elapsed times.

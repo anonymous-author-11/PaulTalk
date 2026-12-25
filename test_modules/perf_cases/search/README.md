@@ -25,6 +25,10 @@ Matches may overlap. The benchmark query is the nonempty literal `def `.
 
 ## Running
 
+This is a separate benchmark. The Python driver uses `ptalk_compile.py`
+to build its PaulTalk programs. The [main performance suite](../../suite/README.md#performance)
+uses the selected test compiler.
+
 From the repository root on Windows:
 
 ```text

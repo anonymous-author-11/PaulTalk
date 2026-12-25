@@ -2,45 +2,46 @@
 
 ## Commands
 
-```bash
-# Run default correctness suites (fast + stress, excludes perf)
+Run these commands in the folder containing `tests.py` and `executables`.
+
+```text
+# Compile and run the language tour on Windows
+.\executables\ptalk.exe compile intro.ptalk --debug --build-dir temp_build -o temp_bin\intro.exe
+.\temp_bin\intro.exe
+
+# Run the default correctness suite, including stress and codegen
 python tests.py --build-dir temp_build
 
-# Run fast PR-style suite
-python tests.py --suite fast --build-dir temp_build
+# Run the short debug selection or the full PR selection
+python tests.py --suite fast
+python tests.py --suite fast --suite tools --suite codegen --mode both
 
-# Run stress-only suite
-python tests.py --suite stress --build-dir temp_build
+# List or select tests
+python tests.py --suite tools --list
+python tests.py test_numbers test_bad_binary --mode both
+python tests.py --suite stress
+python tests.py --suite bootstrap
 
-# Run perf-only suite (debug + release benchmark checks)
-python tests.py --suite perf --build-dir temp_build
+# Benchmarks only, or all correctness and performance checks
+python tests.py --suite perf --time-compiler
+python tests.py --suite all
 
-# Run every suite including perf
-python tests.py --suite all --build-dir temp_build
-
-# Run select tests (replace TestName with specific test method)
-python tests.py tests.CompilerTests.test_a tests.CompilerTests.test_b --build-dir temp_build
-
-# Lint changed Python files for AI style rules
+# Lint changed Python files or name the files to check
 python tools/lint_ai_changes.py
-
-# Lint PaulTalk (.ptalk) files for style rules
-python tools/lint_ptalk_code.py core.ptalk path.ptalk
-
-# Lint changes in specific files with AI style rules
-python tools/lint_ai_changes.py parser.py test_modules/contracts.py
-
-# Compile single file
-python ptalk_compile.py input.ptalk -o out_dir/output.exe --build-dir temp_build
-
-# Build entire project
-python ptalk_build.py
+python tools/lint_ai_changes.py parser.py tests.py
+python tools/lint_ptalk_code.py lib/core.ptalk lib/path/index.ptalk
 ```
+
+The [compiler guide](compiler/README.md#building-the-compiler-with-paultalk) covers
+building the compiler itself. The test launcher uses the installed compiler
+to build the PaulTalk runner. By default the runner tests a compiler built
+from current source. Use `--installed` to test the installed executable and
+`--python` to run shared cases through `ptalk_compile.py`.
 
 ## General Notes
 
 - There are a fair number of random / temporary / old files in this project
-- Stuff in the "Design Docs" folder is more likely to be outdated or speculative
+- Check the [design notes index](Design%20Docs/README.md) for the status of proposals
 - It should now be safe to run multiple invocations of the compiler in parallel
 - Git may reject commands in this environment because of the safe-directory ownership check
 	- Use command-local overrides like `git -c safe.directory=C:/Users/PaulK/OneDrive/Documents/PL/PyPL ...`
@@ -50,7 +51,7 @@ python ptalk_build.py
 - Reuse a build directory (temp_build) so that compilation can use cached artifacts
 	- Don't recompile the entire stdlib every time you want to compile a single file
 	- Don't compile executables into the build dir. Compile them into an output dir.
-- The "fast" test suite will take more than 120s to run, so don't set a 120s timeout
+- The "fast" test suite can take more than 120s to run, so don't set a 120s timeout
 - My hard drive is not an infinite resource, so don't generate GBs of temporary garbage
 
 ## Code Style Guidelines
@@ -97,7 +98,7 @@ python ptalk_build.py
 - Classes: PascalCase (e.g., `class Animal extends Organism {}`)
 - Functions/Methods: snake_case (e.g., `def foo(x : T) -> U {}`)
 - Variables/Fields: snake_case with @ prefix for fields (e.g., `@name : String`)
-- All fields are private; use `getters @a, @b` syntax to define getters/setters
+- All fields are private; declare `getters @a, @b` and `setters @a, @b` before methods. Use `getter` or `setter` for a single field
 - Types: Use explicit type annotations only for parameters, fields, return types
 - Imports: Use `import module;` format, semicolon-terminated
 - Annotations: MINIMIZE unnecessary annotation clutter
@@ -105,28 +106,22 @@ python ptalk_build.py
 - Do not reflexively no_export everything. Re-export is the default on purpose.
 
 ### Testing
-- Keep `tests.py` as the suite entrypoint and test selector
-- Add compiler behavior tests in `test_modules/compiler_negative.py` or `test_modules/compiler_positive.py`
-- Add CLI/cache contract tests in `test_modules/contracts.py`
+- Keep `tests.py` as the suite entrypoint and test selector.
+- Follow the [suite guide](test_modules/suite/README.md) for registration, selection and reporting.
 - Do not couple tests to implementation details!
-- Add perf cases by creating a `.ptalk` file in `test_modules/perf_cases/` and registering it in `test_modules/perf_cases/manifest.json`
-- Shared harness utilities live in `test_modules/base_case.py` (`CompilerTestCase`)
-- Test both successful compilation and error cases
-- Use `self.compile_and_run(code, expected_output, test_name)` for success cases
-- Use `self.compile_fails(code, expected_phrase, test_name, expected_category=...)` for failure cases
-- `self.run_mini_code(...)` is still available as a compatibility wrapper
-- Per-test temp source files are cleaned in `tearDown()`; build/bin dirs are cleaned at process exit
+- Test both successful compilation and error cases.
 - Test names: I don't know why I have to repeat this, but USE SHORT NAMES
 - Put tests in the right layer
-	- CLI/cache/build-system contracts belong in `contracts.py`
-	- Multi-file compiler behavior belongs in compiler positive/negative suites
-	- Add harness support to `base_case.py` if needed
+	- Register programs and expected output or diagnostics in the subject's `tests.tsv`. Use `test_modules/cases/` for single files and `test_modules/projects/` for import trees. Put rejections in the subject's `invalid/` folder.
+	- Use a `Scenario` for checks with several steps. See `test_modules/suite/checks.ptalk` and the corresponding group in `test_modules/suite/lib/`.
+	- CLI, cache and build-system contracts belong in `test_modules/suite/lib/contracts/`. Shared runner support belongs in `test_modules/suite/lib/runner/`.
+	- Add performance programs in `test_modules/perf_cases/` and register them in `test_modules/perf_cases/manifest.json`.
 
 ### Project Structure
-- Compiler pipeline: parse → type check → MLIR gen → optimize → LLVM gen → link
-- Source code paultalk files in `lib/` directory with `.ptalk` extension
-- LLVM utilities in `data_files/` with `.ll` extension
-- Grammar definition in `data_files/grammar.lark`
+- `compiler/main.ptalk` starts the PaulTalk compiler. See the [source layout](compiler/README.md#source-layout).
+- `lib/` contains the PaulTalk standard library and examples.
+- `lib/lr/paultalk.grammar` and `lib/lr/paultalk.messages` drive the generated PaulTalk parser. `data_files/grammar.lark` serves the Python compiler.
+- `data_files/` holds MLIR rewrites and LLVM runtime sources. `standalone/` contains the native MLIR bridge and the link-time optimizer.
 
 ## Communication Guidelines
 

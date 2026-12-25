@@ -35,28 +35,35 @@ the recursive call prevents simple tail-recursion elimination, and the optimized
 IR retains the recursive call. It allocates no workload buffer per suspension.
 Every case prints a checksum checked against the independent expected value in
 `manifest.json`. Construction, queue operations, captures, resumptions, arithmetic,
-startup and shutdown are all included in the elapsed measurements.
+and shutdown within the program contribute to the suite's in-program samples.
+The suite [records process elapsed times separately](../suite/README.md#performance).
 
 ## Running
 
 The cases are registered in the ordinary performance suite:
 
 ```text
-python tests.py tests.CompilerPerformanceTests.test_scheduler_yield tests.CompilerPerformanceTests.test_scheduler_depth tests.CompilerPerformanceTests.test_scheduler_churn tests.CompilerPerformanceTests.test_scheduler_churn_scaled tests.CompilerPerformanceTests.test_scheduler_scoped --build-dir temp_build
+python tests.py --suite perf --list
+python tests.py test_modules.performance.CompilerPerformanceTests.test_scheduler_yield
+python tests.py test_modules.performance.CompilerPerformanceTests.test_scheduler_batch
 ```
 
-The existing Windows process-measurement runner compares allocation backends:
+Use the full names from the list for the other cases. The separate Windows
+process-measurement runner builds with `ptalk_compile.py` and compares allocation backends:
 
 ```text
 python tools/benchmark_allocators.py --cases scheduler_yield scheduler_depth scheduler_churn scheduler_churn_scaled scheduler_scoped --backends region bump gc --modes debug release --runs 5 --warmups 1 --build-dir temp_build --output-dir artifacts/scheduler_bench
 ```
 
-Compilation is excluded from timing. Each configuration has one warmup followed
+For this Windows command, compilation is excluded from timing. Each configuration has one warmup followed
 by five samples; backend order rotates between samples. Measurements below are
 medians. CPU cycles and process CPU time come from Windows process counters.
 Peak commit is `PROCESS_MEMORY_COUNTERS_EX.PeakPagefileUsage`; it is not virtual
 address reservation. Peak working set measures resident memory. The JSON also
 records page faults, individual samples and executable sizes.
+
+The measurements below record the original experiments. The current runtime
+uses [stack slices](../../Coroutine%20Design/README.md). Rerun the cases for current timings.
 
 ## Library Batching
 
