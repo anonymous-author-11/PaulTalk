@@ -1,5 +1,7 @@
 # Grouping values by integer ID
 
+> **Experiment notes.** These variants use the [original resolver](../README.md). The isolated `bucket.ops` trace was local to the experiment.
+
 The resolver records a sequence of (file, flag) values per spelling. The
 variants preserve the import workload and independently vary the directory
 that locates a row and the storage used for that row.

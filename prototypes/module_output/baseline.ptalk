@@ -1,12 +1,12 @@
 import sample;
-import program_args;
+import program_args, io;
 
 def reference(input : FragmentStream) -> i64 {
     start = Clock.nanoseconds();
     bytes = Array[u8]{input.initial()};
     input.play(bytes.writer());
     size = bytes.size();
-    data = Buffer[u8].new(size + 1);
+    data = Buffer[u8]{size + 1};
     bytes.transfer_to(BufferWriter{data, 0, size}, 0, size);
     data.[size] = 0;
     elapsed = Clock.nanoseconds() - start;

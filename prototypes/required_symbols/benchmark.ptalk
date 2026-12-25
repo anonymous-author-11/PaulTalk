@@ -2,7 +2,7 @@ import symbols;
 import lr.codec;
 import program_args;
 import file_system;
-import time;
+import time, io;
 
 class Requests {
     @words : Array[String]

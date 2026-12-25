@@ -2,18 +2,27 @@
 
 These benchmarks import the compiler's [parser](../../compiler/syntax/parser.ptalk) and [import reader](../../compiler/syntax/prefix.ptalk). The lexer returns symbols and byte spans. The LR loop writes four integers per syntax node and a separate array of child indices. Both arrays belong to the file. Full parsing reports a top-level import after the first ordinary statement at the offending import's source location.
 
-Run the tree check from the repository root in PowerShell.
+The main benchmark, lexer check and tree pack/unpack programs build with the
+current compiler. The other three probes use earlier interfaces. The header
+probe passes a local source to a factory that may retain it. The interface
+and discovery probes use older versions of `InterfaceFingerprint` and
+`SourceSearch`.
 
-```powershell
-$env:COMPILER_SRC = (Resolve-Path compiler).Path
-$env:FRONTEND_TABLES = (Resolve-Path artifacts/scalar_bootstrap).Path
-$env:PTALK_PATH = 'COMPILER_SRC;FRONTEND_TABLES'
-$corpus = 'artifacts/overnight-2026-12-07/source-paths'
-executables/ptalk.exe compile prototypes/parse/benchmark.ptalk --build-dir temp_build -o temp_bin/parse.exe
-temp_bin/parse.exe $corpus check
+Generate `scalar_tables.ptalk` as in the [compiler build instructions](../../compiler/README.md#building-the-compiler-with-paultalk).
+With the same environment variables set, try this small input from Windows
+Command Prompt. The original corpus was a local list of source paths.
+
+```bat
+echo intro.ptalk>temp_bin\sources.txt
+echo lib/array.ptalk>>temp_bin\sources.txt
+echo compiler/main.ptalk>>temp_bin\sources.txt
+executables\ptalk.exe compile prototypes/parse/benchmark.ptalk --debug -o temp_bin\parse.exe -- bcrypt.lib
+temp_bin\parse.exe temp_bin\sources.txt check
 ```
 
-Add `--debug` to the compile command to build a debug executable. Source manifests contain one path per line. Compilation of the prototype and loading of its grammar are outside the reported parser time.
+Omit `--debug` to measure the optimized program. Source manifests contain
+one path per line. Compilation and grammar loading are outside the reported
+parser time.
 
 | Entry | Arguments | What it exercises |
 |---|---|---|

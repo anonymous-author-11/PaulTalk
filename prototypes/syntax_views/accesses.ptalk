@@ -13,7 +13,7 @@ class Accesses {
 
     def init(@source : Source, @table : Tables, @tree : SyntaxBuffer, trace : Decoder) {
         @count = trace.count();
-        @edges = Buffer.new(@count);
+        @edges = Buffer{@count};
         for i in 0..@count { @edges.[i] = trace.count(); }
         if not trace.done() { err.raise("Extra child requests."); }
     }

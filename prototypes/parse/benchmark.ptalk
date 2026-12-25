@@ -3,13 +3,13 @@ import inspection;
 import scalar_tables;
 import program_args;
 import file_system;
-import time;
+import time, io;
 
 args = ProgramArgs{} into Array;
 language = Language{make_parser()};
 paths = FileSystem.read(args.[0]).lines() into Array;
 count = paths.size();
-sources = Buffer[Source].new(count);
+sources = Buffer[Source]{count};
 for (i, path) in paths.enumerate() {
     name = path.to_string();
     text = FileSystem.read(name);
@@ -26,7 +26,7 @@ if mode == "recognize" {
     elapsed = Clock.nanoseconds() - start;
 }
 else {
-    trees = Buffer[ParseFile].new(count);
+    trees = Buffer[ParseFile]{count};
     for i in 0..count {
         file = ParseFile{sources.[i], language};
         file.read();

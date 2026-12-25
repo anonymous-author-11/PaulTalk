@@ -1,5 +1,7 @@
 # An object header instead of repeated reference copies
 
+> **Experiment notes.** The offline measurements used saved bitcode under `artifacts/debug21`. Those inputs are outside the repository.
+
 This is an offline experiment on the LLVM IR emitted by the PaulTalk debug frontend.
 It measures a change to the representation used at calls. The installed toolchain still
 emits its usual ABI.

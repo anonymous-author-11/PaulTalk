@@ -2,7 +2,7 @@ import module_text;
 
 out = ModuleText{0};
 if out.size() != 0 or out.terminated().[0] != 0 { err.raise("Empty module."); }
-source = Buffer[u8].new(5);
+source = Buffer[u8]{5};
 source.[1] = 65;
 source.[3] = 66;
 if out.transfer(source, 3, 0) != 0 { err.raise("Empty transfer."); }

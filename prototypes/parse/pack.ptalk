@@ -11,7 +11,7 @@ class TreePack {
     def init(@file : File, @offset : i64) {}
 
     def put(tree : SyntaxBuffer) {
-        header = Buffer[i32].new(3);
+        header = Buffer[i32]{3};
         header.[0] = 0x50545331;
         header.[1] = tree.count();
         header.[2] = tree.edges();
@@ -20,7 +20,7 @@ class TreePack {
         self.write(tree.children(), tree.edges());
     } ~> no_alias
     def get() -> SyntaxBuffer {
-        header = Buffer[i32].new(3);
+        header = Buffer[i32]{3};
         self.read(header, 3);
         if header.[0] != 0x50545331 { err.raise("Unknown syntax pack format."); }
         (nodes, edges) = (header.[1], header.[2]);
@@ -34,7 +34,7 @@ class TreePack {
         return tree;
     }
     def write(words : Buffer[i32], count : i32) {
-        bytes = Buffer[u8].new(count * 4);
+        bytes = Buffer[u8]{count * 4};
         for i in 0..count {
             word = words.[i];
             pos = i * 4;
@@ -52,7 +52,7 @@ class TreePack {
         }
     } ~> no_alias
     def read(words : Buffer[i32], count : i32) {
-        bytes = Buffer[u8].new(count * 4);
+        bytes = Buffer[u8]{count * 4};
         if not @file.read_exact(@offset, bytes, count * 4) { err.raise("Truncated syntax pack."); }
         @offset = @offset + count * 4;
         for i in 0..count {

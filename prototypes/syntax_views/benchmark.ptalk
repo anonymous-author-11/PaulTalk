@@ -1,7 +1,7 @@
 import pages;
 import accesses;
 import scalar_tables;
-import program_args;
+import program_args, io;
 
 def measure(job : Accesses, id : String) {
     expected = job.packed();

@@ -4,7 +4,7 @@ Each module can define a symbol locally or request its external declaration. The
 
 `KnownSymbols` snapshots the UTF-8 bytes when a name first appears. Its probe compares the hash, length and bytes. The directory holds offsets directly, so determining whether a name has been seen needs no generic collection lookup. The compiler keeps its ordered output separately. `examples.ptalk` forces growth and tests duplicate, empty, Unicode and embedded-zero spellings and a full equal-length hash collision.
 
-```powershell
+```text
 python -m zipfile -e prototypes/required_symbols/workload.zip artifacts/symbol-replay
 executables/ptalk.exe compile prototypes/required_symbols/benchmark.ptalk --build-dir temp_build -o temp_bin/symbol-replay.exe
 temp_bin/symbol-replay.exe artifacts/symbol-replay/externals

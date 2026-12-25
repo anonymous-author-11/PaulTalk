@@ -1,12 +1,19 @@
 # Reading the parser's child slots
 
+> **Historical replay.** The current compiler rejects the original lifetime
+> contract for `NodeReader.read`. The current [parser](../../compiler/syntax/parser.ptalk)
+> also omits some reductions. The saved child indices belong to the original
+> trees. For example, `types.environment` requests slot 913 and now has only
+> 607 child slots. Do not replay the trace against a different tree layout.
+> See [PagedDocument](../../compiler/syntax/document.ptalk) for the current reader.
+
 The parser produces flat node records and child indices. The semantic readers consume `Token` and `ParsedTree` objects. This prototype measures the conversion and repeated child access independently of parsing and MLIR emission.
 
 `workload.zip` contains nine source files and the ordered sequence of 1,648,815 child requests made while checking their declarations and bodies. The corpus uses 359,189 distinct child slots. The preserved baseline in `document.ptalk` constructs a view for each request. `lazy.ptalk` caches individual nodes. `pages.ptalk` constructs small groups on first use, and `complete.ptalk` constructs every view up front.
 
 The prototype groups 32 adjacent child slots. The integrated compiler groups 64 and shares one reader across all groups in a document. Header discovery touched just 1,678 distinct slots in these same sources, so headers and saved declaration outlines still decode individual nodes on demand.
 
-From the repository root, compile the prototype in either mode and replay the captured workload.
+The original replay used the following setup and a local copy of the generated parser tables.
 
 ```powershell
 $env:PTALK_HOME = (Get-Location).Path

@@ -3,8 +3,8 @@
 The complete compiler source used by this prototype is preserved in `compiler/`.
 Its method cache changes are separate from the production compiler. The performance
 budgets are 350 ms optimized and 900 ms debug for candidate preparation across the
-37-module sample. The latest verified measurements and completion status are in
-[the run report](../../artifacts/overnight-dec11/run1.md).
+37-module sample. The original report, build helper, replay script and reference data
+were local files under `artifacts/overnight-dec11/`, outside this repository.
 
 The implementation is centered on these files.
 
@@ -20,7 +20,7 @@ The implementation is centered on these files.
 `tuples.ptalk` checks inherited tuple signatures. The retention and nullable reductions
 record compiler issues encountered during the experiment.
 
-From the repository root, the saved build helper compiles either mode.
+The original build used the following local helper.
 
 ```powershell
 & ./artifacts/overnight-dec11/build_probe.ps1 -SourceDirectory prototypes/member_lookup/compiler -Entry prototypes/member_lookup/measure.ptalk -Compiler executables/ptalk.exe -Label preserved-probe

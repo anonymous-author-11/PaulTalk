@@ -4,16 +4,18 @@ Start with [listings](examples/listings.ptalk) and [their client](examples/surfa
 Both the [PaulTalk compiler](../../compiler/classes/forwarding/methods.ptalk)
 and the [Python compiler](../../forwarding.py) implement forwarding.
 
-Run the examples with the installed compiler from the repository root in PowerShell 7.
+For the current [compiler tests](../../test_modules/cases/forwarding), run
+`python tests.py --subject forwarding`. The example scripts in this folder
+use PowerShell 7. Run them from the folder containing `prototypes` and `executables`.
 
-```powershell
+```text
 pwsh -File prototypes/forwarding/check.ps1
 pwsh -File prototypes/forwarding/check.ps1 -Release
 ```
 
 To build a private copy from current source and test it instead, run
 
-```powershell
+```text
 pwsh -File prototypes/forwarding/build.ps1
 pwsh -File prototypes/forwarding/check.ps1 -Compiler artifacts/forwarding/ptalk.exe
 ```

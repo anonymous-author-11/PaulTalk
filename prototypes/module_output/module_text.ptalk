@@ -11,7 +11,7 @@ class ModuleText extends Writer[u8] {
 
     def init(estimate : i32) {
         @capacity = Math.max(1, estimate);
-        @buffer = Buffer.new(@capacity);
+        @buffer = Buffer{@capacity};
         @size = 0;
     }
     def write(value : u8) {
@@ -34,7 +34,7 @@ class ModuleText extends Writer[u8] {
         if extra >= i32.max() - @size { err.raise("Module text is too large."); }
         capacity = i32.max();
         if @capacity <= i32.max() / 2 { capacity = Math.max(@capacity * 2, @size + extra + 1); }
-        bytes = Buffer[u8].new(capacity);
+        bytes = Buffer[u8]{capacity};
         bytes.copy_from(@buffer, 0, 0, @size);
         (@buffer, @capacity) = (bytes, capacity);
     }

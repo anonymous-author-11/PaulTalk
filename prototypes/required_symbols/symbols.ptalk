@@ -17,12 +17,12 @@ class KnownSymbols {
         @count = 0;
         @used = 0;
         @capacity = 128;
-        @bytes = Buffer.new(@capacity);
+        @bytes = Buffer{@capacity};
         @mask = 15;
-        @entries = Buffer.new(@mask + 1);
+        @entries = Buffer{@mask + 1};
     }
 
-    def insert(name : String) -> Bool {
+    def insert(name : String) -> bool {
         (bytes, size) = (name.c_string(), name.byte_length());
         (i, hash) = (0, 0x811c9dc5 as i32);
         while i < size {
@@ -56,7 +56,7 @@ class KnownSymbols {
     def reserve(end : i32) {
         capacity = i32.max();
         if @capacity <= i32.max() / 2 { capacity = Math.max(end, @capacity * 2); }
-        buffer = Buffer[u8].new(capacity);
+        buffer = Buffer[u8]{capacity};
         buffer.copy_from(@bytes, 0, 0, @used);
         (@bytes, @capacity) = (buffer, capacity);
     }
@@ -64,7 +64,7 @@ class KnownSymbols {
         count = @mask + 1;
         if count >= 1 << 30 { err.raise("Too many symbol names."); }
         mask = count * 2 - 1;
-        entries = Buffer[Tuple[i32, i32, i32]].new(mask + 1);
+        entries = Buffer[Tuple[i32, i32, i32]]{mask + 1};
         for i in 0..count {
             key = @entries.[i];
             hash = key.[2];

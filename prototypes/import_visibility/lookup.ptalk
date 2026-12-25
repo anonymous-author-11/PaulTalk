@@ -10,14 +10,14 @@ class ExportWalk {
     getter @hits
 
     def init(@graph : Reexports, @size : i32) {
-        @seen = Buffer.new(@size);
+        @seen = Buffer{@size};
         @hits = Array{@size};
-        @stack = Buffer.new(2 * (@size + 1));
+        @stack = Buffer{2 * (@size + 1)};
         @stamp = 0;
     }
-    def search(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+    def search(file : i32, name : String, key : i32, exported : bool) -> i32 {
         if @stamp == i32.max() {
-            @seen = Buffer.new(@size);
+            @seen = Buffer{@size};
             @stamp = 0;
         }
         @stamp = @stamp + 1;
@@ -89,7 +89,7 @@ class NameLookup {
         @origins.[slot] = found;
         return found;
     }
-    def type_origin(module : String, name : String, exported : Bool) -> String? {
+    def type_origin(module : String, name : String, exported : bool) -> String? {
         file = @modules.find(module);
         if file < 0 { return nil; }
         key = @graph.bindings().number(name);
@@ -103,7 +103,7 @@ class NameLookup {
         if id < 0 { return nil; }
         return @files.get_unchecked(id).name();
     }
-    def resolve(file : i32, name : String, key : i32, exported : Bool) -> i32 {
+    def resolve(file : i32, name : String, key : i32, exported : bool) -> i32 {
         @graph.bindings().select(key);
         flags = @graph.bindings().flags();
         if not exported {
@@ -122,7 +122,7 @@ class NameLookup {
         }
         return found;
     }
-    def ambiguous(file : i32, name : String, exported : Bool) {
+    def ambiguous(file : i32, name : String, exported : bool) {
         module = @files.get_unchecked(file).name();
         if exported { err.raise("Ambiguous exported type '${module}.${name}'."); }
         err.raise("Ambiguous imported type '${name}' in '${module}'.");

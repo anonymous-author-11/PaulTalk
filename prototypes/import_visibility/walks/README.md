@@ -1,5 +1,7 @@
 # Traversal experiments
 
+> **Experiment notes.** These variants use the [original resolver](../README.md) and its compiler interfaces. The scripts below describe the original experiments.
+
 Each variant replaces `ExportWalk` in a private copy of the import-visibility prototype. Building a separate executable for each gives LLVM the concrete types that version would have in use.
 
 - `per_search.ptalk` constructs an `ImportCursor` for each search and reuses the frame buffer. `cursor_walk.ptalk` also keeps the cursor between searches.

@@ -19,7 +19,7 @@ class PathIndex {
     def init(paths : Indexed[String]) {
         count = paths.size();
         if count >= 1 << 29 { err.raise("Too many region paths."); }
-        @starts = Buffer.new(count + 1);
+        @starts = Buffer{count + 1};
         starts = @starts;
         (i, size) = (0, 0);
         while i < count {
@@ -29,14 +29,14 @@ class PathIndex {
             i = i + 1;
             starts.[i] = size;
         }
-        @bytes = Buffer.new(Math.max(1, size));
+        @bytes = Buffer{Math.max(1, size)};
         @capacity = Math.max(8, count * 2);
-        @entries = Buffer.new(@capacity);
+        @entries = Buffer{@capacity};
         @used = 1;
         capacity = 8;
         while capacity < @capacity { capacity = capacity * 2; }
         @mask = capacity - 1;
-        @heads = Buffer.new(capacity);
+        @heads = Buffer{capacity};
         self.fill(paths, count);
     }
     // Prepending in reverse source order puts the earliest matching slot first.
@@ -69,7 +69,7 @@ class PathIndex {
     def grow() {
         if @capacity > i32.max() / 2 { err.raise("Too many region prefixes."); }
         capacity = @capacity * 2;
-        next = Buffer[PathEntry].new(capacity);
+        next = Buffer[PathEntry]{capacity};
         next.copy_from(@entries, 0, 0, @used);
         (@entries, @capacity) = (next, capacity);
     }

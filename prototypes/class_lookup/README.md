@@ -1,5 +1,7 @@
 # Looking up class specializations
 
+> **Experiment notes.** This experiment needs the original `artifacts/n9` inputs, compiler snapshot and reference answers. Those files are outside the repository.
+
 `class_index.ptalk` is a standalone copy of the index used by the compiler. The index assigns a number to a class specialization. One declaration can have several specializations, and replacing the declaration retires their numbers.
 
 A compiler-bound application owns its argument list. Two fixed, equal applications can reuse the same row. A caller can also supply a live argument list. That list can change after lookup, and an earlier key can become equal to a later one. The ordered search handles both cases. Each fast lookup checks the row's identity token because a second directory can assign the same number to a different type.

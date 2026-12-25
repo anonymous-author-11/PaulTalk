@@ -2,7 +2,7 @@ import syntax.prefix;
 import scalar_tables;
 import time;
 import program_args;
-import file_system;
+import file_system, io;
 
 args = ProgramArgs{} into Array;
 paths = FileSystem.read(args.[0]).lines() into Array;

@@ -1,5 +1,7 @@
 # Method lookup by selector
 
+> **Experiment notes.** The timings use an earlier compiler and the local `artifacts/n9` workload. The source snapshot is preserved here. The captured headers and reference output are outside the repository.
+
 ## 1. Selection
 
 The previous experiment saved 5.01 seconds on average to the last bitcode in

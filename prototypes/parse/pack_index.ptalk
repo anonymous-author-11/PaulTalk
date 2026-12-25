@@ -8,7 +8,7 @@ class PackIndex {
 
     def init(@count : i32) {
         if @count < 0 or @count > (i32.max() / 4 - 2) / 10 { err.raise("Index too large."); }
-        @words = Buffer.new(2 + 10 * @count);
+        @words = Buffer{2 + 10 * @count};
         @words.[0] = 0x50544931;
         @words.[1] = @count;
     }

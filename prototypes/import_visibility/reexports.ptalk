@@ -8,15 +8,15 @@ class Reexports {
     @reader : HeaderReader
     @bindings : NameBindings
     @first : Buffer[i32]
-    @ready : Buffer[Bool]
+    @ready : Buffer[bool]
     @links : Buffer[i32]
     getters @bindings, @first, @ready, @links
 
     def init(@files : Array[ImportFile], @reader : HeaderReader) {
         size = @files.size();
         @bindings = NameBindings{size};
-        @first = Buffer.new(size + 1);
-        @ready = Buffer.new(size);
+        @first = Buffer{size + 1};
+        @ready = Buffer{size};
         count = 0;
         for file in @files {
             @first.[file.index()] = 2 * count;
@@ -25,7 +25,7 @@ class Reexports {
             count = count + 1 + width;
         }
         @first.[size] = 2 * count;
-        @links = Buffer.new(2 * count);
+        @links = Buffer{2 * count};
         for file in @files { self.index_edges(file); }
     }
     def index_edges(file : ImportFile) {
@@ -68,7 +68,7 @@ class Reexports {
             @bindings.record(name.slice_bytes_from(i + 1).to_string(), file, 8);
         }
     }
-    def check(id : i32, name : String, local : Bool) {
+    def check(id : i32, name : String, local : bool) {
         file = @files.get_unchecked(id);
         paths = file.header(@reader).exclusions(name);
         if paths is Nil { return; }

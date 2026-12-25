@@ -6,7 +6,7 @@ Given a sequence of region paths, find the first slot with a specified name. A q
 
 `workload.zip` contains the eight-module trace. The benchmark checks all 30,749 answers before timing five fresh constructions and lookups across 189 layouts.
 
-```powershell
+```text
 python -m zipfile -e prototypes/region_paths/workload.zip artifacts/path-replay
 executables/ptalk.exe compile prototypes/region_paths/benchmark.ptalk --build-dir temp_build -o temp_bin/path-replay.exe
 temp_bin/path-replay.exe artifacts/path-replay/slots

@@ -2,7 +2,7 @@ import index;
 import lr.codec;
 import program_args;
 import file_system;
-import time;
+import time, io;
 
 class Layout {
     @paths : Array[String]

@@ -1,6 +1,6 @@
 import sample;
 import module_text;
-import program_args;
+import program_args, io;
 
 def measure(input : FragmentStream) -> i64 {
     start = Clock.nanoseconds();

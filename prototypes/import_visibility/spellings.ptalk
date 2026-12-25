@@ -15,15 +15,15 @@ class Spellings {
     def init() {
         (@limit, @space) = (128, 2048);
         (@count, @used) = (0, 0);
-        @buckets = Buffer.new(2 * @limit);
-        @keys = Buffer.new(3 * @limit);
-        @bytes = Buffer.new(@space);
+        @buckets = Buffer{2 * @limit};
+        @keys = Buffer{3 * @limit};
+        @bytes = Buffer{@space};
     }
 
     def intern(name : String) -> i32 { return self.search(name, true); } ~> no_alias
     def find(name : String) -> i32 { return self.search(name, false); } ~> no_alias
 
-    def search(name : String, insert : Bool) -> i32 {
+    def search(name : String, insert : bool) -> i32 {
         (data, length) = (name.c_string(), name.byte_length());
         hash = 2166136261 as u32;
         i = 0;
@@ -59,9 +59,9 @@ class Spellings {
         if @limit > i32.max() / 6 { err.raise("Too many identifiers."); }
         old = @keys;
         @limit = 2 * @limit;
-        @keys = Buffer.new(3 * @limit);
+        @keys = Buffer{3 * @limit};
         @keys.copy_from(old, 0, 0, 3 * @count);
-        @buckets = Buffer.new(2 * @limit);
+        @buckets = Buffer{2 * @limit};
         mask = 2 * @limit - 1;
         buckets = @buckets;
         for i in 0..@count {
@@ -76,7 +76,7 @@ class Spellings {
     def reserve(needed : i32) {
         if @space <= i32.max() / 2 { needed = Math.max(needed, 2 * @space); }
         old = @bytes;
-        @bytes = Buffer.new(needed);
+        @bytes = Buffer{needed};
         @bytes.copy_from(old, 0, 0, @used);
         @space = needed;
     }

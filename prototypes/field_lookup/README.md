@@ -1,5 +1,7 @@
 # Resolving fields
 
+> **Experiment notes.** The reported timings use the local `artifacts/n9/sample` corpus and a compiler snapshot outside the repository.
+
 The benchmark compiles the 37 frozen modules in `artifacts/n9/sample`. It times each call from receiver lookup through registration of the declaring vtable in the using module. It prints the request count, elapsed nanoseconds, and a SHA-256 digest for each module's MLIR.
 
 | Implementation | Release | Debug |

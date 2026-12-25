@@ -8,7 +8,7 @@ class CompleteDocument extends SyntaxDocument {
     regions { @views == self }
 
     def init(@source : Source, @table : Tables, @tree : SyntaxBuffer) {
-        @views = Buffer.new(@tree.edges());
+        @views = Buffer{@tree.edges()};
         self.build();
     }
     def build() {

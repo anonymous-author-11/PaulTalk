@@ -2,7 +2,7 @@ import syntax.prefix;
 import project.sources;
 import scalar_tables;
 import program_args;
-import time;
+import time, io;
 
 class ProbeSearch extends SourceSearch {
 
@@ -15,10 +15,10 @@ class Dependency {
     @source : Path
     @spelling : String
     @target : Path
-    @entity : Bool
+    @entity : bool
     getters @source, @spelling, @target, @entity
 
-    def init(@source : Path, @spelling : String, @target : Path, @entity : Bool) {}
+    def init(@source : Path, @spelling : String, @target : Path, @entity : bool) {}
 
 }
 

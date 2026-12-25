@@ -6,7 +6,7 @@ class TreeInspection {
     def init(@tree : SyntaxBuffer) {}
 
     def checksum(table : Tables) -> u64 {
-        stack = Buffer[i32].new(@tree.count());
+        stack = Buffer[i32]{@tree.count()};
         stack.[0] = @tree.count() - 1;
         top = 1;
         hash = 2166136261 as u64;

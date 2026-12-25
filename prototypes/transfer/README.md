@@ -1,5 +1,7 @@
 # Transfer Prototype
 
+> **Experiment notes.** The implemented transfer protocol is documented under [bulk transfer](../../lib/io/README.md#bulk-transfer). This directory preserves the design sketch.
+
 Source for design review, not an integrated or compiled library. These files
 sketch changes to the existing Iterator, Writer, Indexed, List, Array, File,
 FileReader, FileWriter, Mapper, Chainer, and BufferedWriter. They do not introduce a second

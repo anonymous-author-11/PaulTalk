@@ -17,19 +17,19 @@ class NameBindings {
     def init(files : i32) {
         @names = Spellings{};
         @keys = 256;
-        @heads = Buffer.new(@keys);
+        @heads = Buffer{@keys};
         @capacity = 256;
-        @facts = Buffer.new(@capacity * 3);
+        @facts = Buffer{@capacity * 3};
         @used = 1;
         @selected = -1;
-        @flags = Buffer.new(files);
+        @flags = Buffer{files};
     }
     def number(name : String) -> i32 {
         id = @names.intern(name);
         if id == @keys {
             if @keys > i32.max() / 2 { err.raise("Too many identifiers."); }
             old = @heads;
-            @heads = Buffer.new(2 * @keys);
+            @heads = Buffer{2 * @keys};
             @heads.copy_from(old, 0, 0, @keys);
             @keys = 2 * @keys;
         }
@@ -48,7 +48,7 @@ class NameBindings {
     } ~> no_alias
     def grow() {
         if @capacity > i32.max() / 6 { err.raise("Too many declaration names."); }
-        table = Buffer[i32].new(6 * @capacity);
+        table = Buffer[i32]{6 * @capacity};
         table.copy_from(@facts, 0, 0, 3 * @used);
         @capacity = 2 * @capacity;
         @facts = table;
@@ -59,7 +59,7 @@ class NameBindings {
         self.apply(id, true);
         @selected = id;
     }
-    def apply(id : i32, selected : Bool) {
+    def apply(id : i32, selected : bool) {
         pos = @heads.[id];
         facts = @facts;
         flags = @flags;

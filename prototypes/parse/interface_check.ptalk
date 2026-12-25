@@ -4,7 +4,7 @@ import declarations.files;
 import scalar_tables;
 import file_system;
 import program_args;
-import time;
+import time, io;
 
 class Readers {
     @language : Language

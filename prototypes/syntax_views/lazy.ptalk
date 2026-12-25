@@ -3,13 +3,13 @@ import document;
 class IndexedDocument extends SyntaxDocument {
     @rules : Indexed[Rule]
     @views : Buffer[Syntax]
-    @present : Buffer[Bool]
+    @present : Buffer[bool]
     regions { @views == self }
 
     def init(@source : Source, @table : Tables, @tree : SyntaxBuffer, @rules : Indexed[Rule]) {
         count = @tree.edges();
-        @views = Buffer.new(count);
-        @present = Buffer.new(count);
+        @views = Buffer{count};
+        @present = Buffer{count};
     }
     def node(id : i32) -> Syntax {
         data = @tree.nodes();

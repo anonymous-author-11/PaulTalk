@@ -2,7 +2,7 @@ import syntax.cursor;
 import scalar_tables;
 import time;
 import program_args;
-import file_system;
+import file_system, io;
 
 class CheckedCursor extends Cursor {
 
@@ -25,7 +25,7 @@ class TokenCheck {
     @used : i32
 
     def init(@source : Source, @language : Language) {
-        @data = Buffer.new((@source.text().byte_length() + 1) * 4);
+        @data = Buffer{(@source.text().byte_length() + 1) * 4};
         @used = 0;
     }
     def record() {
@@ -54,7 +54,7 @@ class TokenCheck {
 args = ProgramArgs{} into Array;
 language = Language{make_parser()};
 paths = FileSystem.read(args.[0]).lines() into Array;
-checks = Buffer[TokenCheck].new(paths.size());
+checks = Buffer[TokenCheck]{paths.size()};
 for (i, path) in paths.enumerate() {
     name = path.to_string();
     check = TokenCheck{Source{name, FileSystem.read(name)}, language};
