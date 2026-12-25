@@ -1,5 +1,9 @@
-// we import the standard library, which has been separately compiled
+// we import the standard library, whose modules can be compiled separately
 import std;
+
+// change this to false to try the other branch in the examples below
+
+def some_condition() -> bool { return true; }
 
 // types can be declared or inferred locally
 
@@ -18,14 +22,14 @@ inferred_union = 3;			// type is initially i32
 
 if some_condition() {
 	inferred_union = 4.0;	// within conditional branch it is assigned f64
-}		
+}
 
 // after the branches merge, its type is i32 | f64
 
 // Union types can also be narrowed by type checks
 
-if inferred_union is f64 {				// the type check intersects i32 | f64 with f64, resulting in i32
-	IO.print(inferred_union + 10.0);	// within this block, union has type f64, so it can be added to an f64 with no problem
+if inferred_union is f64 {                // the type check intersects i32 | f64 with f64, resulting in f64
+	IO.print(inferred_union + 10.0);    // within this block, inferred_union has type f64
 }
 
 // If both branches of an if-else statement agree on the type at the end, there is no resulting union
@@ -38,9 +42,10 @@ if some_condition() {
 
 // since inferred_union ends up as an i32 in both branches, its type after the if-else is just i32
 
-// Variables declared but not assigned must be unioned with Nil
+// To express the absence of a value, initialize the variable to nil.
+// i32? is shorthand for i32 | Nil.
 
-uninitialized_i32 : i32 | Nil;
+maybe_number : i32? = nil;
 
 // functions are declared with 'def'
 // functions must annotate their parameter and return types (if they return a value)
@@ -88,7 +93,7 @@ class Airborne {
 	// since this class has no constructor, it cannot be directly instantiated
 
 	def take_flight() {
-		@elevation = @elevation + 100;	// there is no += operator or ++ operator
+		@elevation = @elevation + 100.0;    // there is no += operator or ++ operator
 	}
 }
 
@@ -100,16 +105,16 @@ class AnimalIterator {
 	// classes with non-overridden abstract methods cannot be instantiated
 	// abstract methods are meant to be overridden (implemented) by extending classes
 
-	abstract def next() -> Animal | Nil {}	// .next() should return a nil value when there are no more Animals
+	abstract def next() -> Animal | Nil    // .next() should return a nil value when there are no more Animals
 
 }
 
 class AnimalIterable {
 
-	abstract def iterator() -> AnimalIterator {}	// we know that the returned instance will have a .next() method
+	abstract def iterator() -> AnimalIterator    // we know that the returned instance will have a .next() method
 
 	def each(function : (Animal)) {		// the type (Animal) indicates a first-class function with one Animal argument and no return type
-		
+
 		// a for-in loop takes an iterable object on the right-hand side (in this case, 'self')
 		// the abstract .iterator() method makes this work
 		// the loop terminates when the iterator returns Nil
@@ -119,7 +124,7 @@ class AnimalIterable {
 			// the type of 'animal' within this block is simply Animal
 			// first-class functions are called with .call()
 
-			function.call(animal);	
+			function.call(animal);
 
 		}
 	}
@@ -128,7 +133,7 @@ class AnimalIterable {
 // you can also declare anonymous functions
 // anonymous functions need not use the 'return' keyword, and their return types are inferred
 // parameter types must still be specified
-// anonymous functions do not capture their environment
+// here the anonymous function uses only its parameter
 
 square = (x : i32) => { x * x; };	// the function is assigned to a variable
 IO.print(square.call(5));			// prints 25
@@ -145,7 +150,7 @@ def say_their_names(animals : AnimalIterable) {
 
 // functions may also be turned into coroutines
 
-def counter() yields i32 {	// if no yield type is specified, it is Exception | Nil by default
+def counter() yields i32 {
 
 	i = 0;
 	while true {	// an infinite loop
@@ -165,7 +170,7 @@ one = counter_coro.call();				// when we call again, it resumes from where it yi
 
 def initialized_counter(starting_value : i32) yields i32 {
 	i = starting_value;
-	while true {
+    while true {
 		yield(i);
 		i = i + 1;
 	}
@@ -187,79 +192,58 @@ def fancy_counter(starting_value : i32) yields i32 {
 }
 
 newest_counter = Coroutine.new(fancy_counter, 25);
+twenty_five = newest_counter.call();  // the first call runs up to the first yield
 thirty_five = newest_counter.call(10);
-fifty = new_counter.call(15);
+fifty = newest_counter.call(15);
 
-// alternatively, we could use the CSP approach and place values into channels
-// this decouples producers and consumers of values
-// there might be any number of consumers with a reference to the channel
+// alternatively, we could decouple producers and consumers with a queue
+// here we run the producer before taking the value from the queue
 
-chan = Channel.new();
-anon = (chan : Channel) => { chan.put(11); };		// an anonymous function that puts a value in a channel
-producer = Coroutine.new(anon, chan);				// initialize the coroutine with the anonymous function and the channel
-producer.call();									// it places the value in the channel when called
-IO.print(chan.get());								// chan.get() blocks until there is an available value
+def producer(queue : CircleQueue[i32]) {
+	queue.enqueue(11);
+} ~> all_alias
 
-// call/yield and channels could also be used together
+channel = CircleQueue[i32]{};
+Coroutine.new(producer, channel).call();
+IO.print(channel.dequeue());
 
-// Exceptions are just a type you can yield
-// Because coroutines are stackful, these yields can be nested arbitrarily deep
+// Errors can be raised arbitrarily deep in a call and handled further up the stack.
 
 class DivideByZero extends Exception {}
 
-def divide(numerator : f64, denominator : f64) -> f64 {		// yield type is Exception | Nil by default
-	if denominator == 0 { yield(DivideByZero.new()); }		// yielding throws it up the callstack
-	return a / b;											// the direct caller is always returned an f64
+def divide(numerator : f64, denominator : f64) -> f64 {
+	if denominator == 0.0 { err.raise(DivideByZero{"division by zero"}); }
+	return numerator / denominator;
 }
 
 def outside_function() {
-	a = 25.0;
-	b = 5.0;
-	c = divide(a, b); // the direct caller need not worry about divide-by-zero
-	IO.print(c);
+	IO.print(divide(25.0, 5.0));
+	IO.print(divide(25.0, 0.0));
 }
 
-wrapping_coro = Coroutine.new(outside_function);
-maybe_exception = wrapping_coro.call(); // this will yield a DivideByZero if it happens
-if maybe_exception is Exception {
-	// handle exception
-}
-
-// yields that are not caught by a wrapping coroutine will cause the program to abort with an error message
+begin {
+	outside_function();
+} with err (e : Exception) => { IO.print(e.message()); };
 
 // the language has multi-methods that dispatch on the *runtime* types of arguments (multiple dispatch)
 // these are implemented as efficient lookup automata
 
-class IO {
+// IO.print in lib/io/index.ptalk is an example. Here are two overloads
+// of our own. Class methods are written Self.method() and can be
+// invoked without constructing an instance.
 
-	// class methods are written Self.method()
-	// class methods can be invoked without constructing an instance
+class Printer {
 
-    def Self.print(x : i32) {	
-        print(x);
-    }
-    def Self.print(x : f64) {
-        print(x);
-    }
-    def Self.print(x : Bool) {
-        if x { print("true".c_string()); } else { print("false".c_string()); }	// C strings are Buffer[i8] and are null-terminated
-    }
-    def Self.print(x : Nil) {
-        print("nil".c_string());
-    }
-    def Self.print(x : String) {
-        print(x.c_string());
-    }
-    def Self.print(x : Representable) {		// Any class extending Representable can define the way it gets printed
-        print(x.repr().c_string());			// It just needs to override the .repr() method
-    }
+	def Self.print(x : Nil) { IO.print("nil"); }
+	def Self.print(x : String) { IO.print(x); }
+
 }
 
-maybe_nil : String | Nil;
+maybe_nil : String | Nil = nil;
 if some_condition() {
 	maybe_nil = "not nil!";
 }
-IO.print(maybe_nil);	// the method dispatches based on the *runtime* type of the variable
+Printer.print(maybe_nil);    // the method dispatches based on the *runtime* type of the variable
 
 // Operator Overloading
 // Standard operators like + - * / << >> [] can be defined for custom types
@@ -268,39 +252,34 @@ IO.print(maybe_nil);	// the method dispatches based on the *runtime* type of the
 class Point {
 	@x : f64
 	@y : f64
+	getters @x, @y
 
-	def init(@x : f64, @y : f64) {
-	}
-	def x() -> f64 {
-		return @x;
-	}
-	def y() -> f64 {
-		return @y;
-	}
+	def init(@x : f64, @y : f64)
+
 	def +(other : Point) -> Point {
-		return Point.new(@x + other.x(), @y + other.y());
+		return Point{@x + other.x(), @y + other.y()};
 	}
 	def -(other : Point) -> Point {
-		return Point.new(@x - other.x(), @y - other.y());
+		return Point{@x - other.x(), @y - other.y()};
 	}
 	def *(other : Point) -> Point {
-		return Point.new(@x * other.x(), @y * other.y());
+		return Point{@x * other.x(), @y * other.y()};
 	}
 	def /(other : Point) -> Point {
-		return Point.new(@x / other.x(), @y / other.y());
+		return Point{@x / other.x(), @y / other.y()};
 	}
 }
 
 // Iteration
 
-// range literals are indicated with start:end, and are inclusive
-range = 0:10;
+// start...end includes both endpoints. start..end excludes the last one.
+range = 0...10;
 
 // ranges are iterable
 for x in range { IO.print(x); }
 
 // you can also specify the step size
-for x in (0:25).step(5) { IO.print(x); }
+for x in (0...25).step(5) { IO.print(x); }
 
 // strings are iterable too
 for char in "hello world!" { IO.print(char); }
@@ -310,86 +289,75 @@ for elem in [4, 5, 6, 7] { IO.print(elem); }
 
 // anything iterable gets a bunch of convenient methods for free
 
-result = (1:15).map((x : i32) => { x * x; })
+result = (1...15).map((x : i32) => { x * x; })
     .filter((x : i32) => { x % 2 == 0; })
     .reduce(0, (a: i32, b: i32) => { a + b; });
 
 // you can use break and continue in loops
 // this loop will print 1, 3, 5
 
-for i in 0:10 {		
-	if x % 2 == 0 { continue; }		// skips to next iteration on even numbers
-	if x == 7 { break; }			// ends loop early at seven
-	IO.print(x);					// will print odd numbers between 0 and 7
+for i in 0...10 {
+	if i % 2 == 0 { continue; }        // skips to next iteration on even numbers
+	if i == 7 { break; }            // ends loop early at seven
+	IO.print(i);                    // will print odd numbers between 0 and 7
 }
 
 // indexing into collections is done with .[] and is zero-based
 
 seven = [4, 5, 6, 7].[3];
 
-// tuples can store heterogenous types
+// tuples can store heterogeneous types
 // tuples also have value semantics
 
-tuple = (15, "a string", true, nil);	// type is Tuple[i32, String, Bool, Nil]
+tuple = (15, "a string", true, nil);	// type is Tuple[i32, String, bool, Nil]
 string_typed = tuple.[1];				// type is String
 
 // extern defs can link to C standard library functions
 // Buffer is used to represent raw pointers
 
-extern def fopen(name : Buffer[i8], mode : Buffer[i8]) -> Buffer[i32]
-extern def fclose(file : Buffer[i32]) -> i32
-extern def fgetc(file : Buffer[i32]) -> Tuple[i8, i8, i8, i8]
-extern def fprintf(file : Buffer[i32], text : Buffer[i8]) -> i32
+extern def puts(text : Buffer[u8]) -> i32
 
-// we can then wrap these functions with safer interfaces
+// c_string supplies the zero-terminated string expected by C
+puts("hello from C".c_string());
 
-def read_file(file_name : String) -> String {
-    content = "";
-    file = fopen(file_name.c_string(), "r".c_string());
-    eof : i8 = -1;	// since integer literals are i32 by default, i8 has to specified
-    while true {
-        tuple = fgetc(file);			// fgetc returns four bytes
-        if tuple.[0] == eof { break; }	// if it's the end of the file, break
-        content.append(int.[3]);		// the last byte is the actual character
-    }
-    fclose(file);
-    return content;
+// for file IO we can use the standard library
+// taking releases the temporary directory, including the file, on exit
+
+taking dir = TempDir{FileSystem.current_dir()} {
+	file = dir.path() / "new_file.txt";
+	FileSystem.write(file, "this\nis how\nwe do\nit"); // escape newlines with \n
+	IO.print(FileSystem.read_text(file));
 }
-
-def write_file(file_name : String, text: String) {
-    file = fopen(file_name.c_string(), "w".c_string());
-    fprintf(file, text.c_string());
-    fclose(file);
-}
-
-write_file("new_file.txt", "this\nis how\nwe do\nit");		// escape newlines with \n
-IO.print(read_file("new_file.txt"));
 
 // Generics are indicated with type parameters in square brackets
 // In contrast to templates, generics are fully type-checkable and can be separately compiled
 
-class Pair[T, U] {	// with no type bounds specified, T and U are implicitly T <: Object, U <: Object
+// with no type bounds specified, T and U are implicitly T <: Any, U <: Any
+class MyPair[T, U] {
 
 	@first : T
 	@second : U
+	getters @first, @second
 
-	def init(@first : T, @second : U) {
-	}
-	def first() -> T {
-		return @first;
-	}
-	def second() -> U {
-		return @second;
-	}
+	def init(@first : T, @second : U)
+
 }
 
-intpair = Pair[i32, f64].new(5, 7.0);	// Pair[i32, f64] only accepts an i32 and an f64 in its init method
+intpair = MyPair[i32, f64]{5, 7.0};    // MyPair[i32, f64] only accepts an i32 and an f64 in its init method
 five = intpair.first();					// type of five is i32
 
-class Array[T] extends Iterable[T] {}	// You can extend generic classes, sharing type parameters with the same name
+// You can extend generic classes, sharing type parameters with the same name
+class MyArray[T] extends Array[T] {}
 
-class Range extends Iterable[i32] {}	// You can also extend specific instantiations of generic classes
+// You can also extend specific instantiations of generic classes
+class Numbers extends Array[i32] {}
 
-class HashMap[K, V] extends Iterable[Tuple[K, V]] where K <: Hashable {}	// You can explicitly specify type bounds with a 'where' clause
+// You can explicitly specify type bounds with a 'where' clause
+class Key[K] where K <: Hashable {
+	@value : K
 
-// Generics are still a work-in-progress
+	def init(@value : K)
+
+	def hash() -> i32 { return @value.hash(); }
+
+}

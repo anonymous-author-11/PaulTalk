@@ -1,5 +1,8 @@
 # Tests in PaulTalk
 
+Use `import testing;` to write tests for a PaulTalk program. For the
+compiler's own tests, see the [compiler test suite](../../test_modules/suite/README.md).
+
 A suite runs named procedures. A procedure receives a fresh `Test`. A failed
 assertion ends the current procedure. The suite continues with the next test
 and returns false if any test failed.

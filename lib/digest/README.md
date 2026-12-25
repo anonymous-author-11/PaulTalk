@@ -9,7 +9,7 @@ import digest.sha256;
 import file_system;
 import io;
 
-taking file = File{"source.ptalk", "rb"} {
+taking file = File{"intro.ptalk", "rb"} {
     key = SHA256{file}.hex();
     IO.print(key);
 }
@@ -27,6 +27,10 @@ the number consumed. The inherited count-free `write_from(source)` has the usual
 Reads can suspend through the source's ordinary scheduler-aware operations.
 Concurrent writes to one hash object would interleave their bytes; use separate
 objects for independent inputs.
+
+For one input, `SHA256.digest(text)` hashes the UTF-8 bytes and
+`SHA256.digest(bytes, count)` hashes the first `count` bytes of a `Buffer[u8]`.
+Pass the returned byte array to `Hex.encode` from `text.hex` for lowercase hex.
 
 `SHA256.digest(path)` opens and hashes the whole file. `SHA256.digest(file)`
 reads from offset zero and leaves the caller's file open. On Windows these

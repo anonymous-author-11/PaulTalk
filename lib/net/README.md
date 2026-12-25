@@ -1,9 +1,13 @@
 # Socket readiness
 
+Import `net` for TCP and UDP sockets, streams, the selector and the event
+loop. Import `net.lookup` for the resolver itself. For an HTTP client or
+server using these streams see [HTTP streams](../http/README.md).
+
 The socket API supplies nonblocking sockets, single-socket readiness conditions,
 and a multi-socket selector. Its `EventLoop` is the shared implementation in
 `io.loop`, supporting socket readiness, pipe transfers, file transfers, timers,
-and process waits. `net.lookup` provides `HostLookup` for hostname lookup.
+and process waits. The resolver is `HostLookup`.
 
 `TcpSocket{host, port}` resolves a hostname or numeric IP string and returns a
 connected socket. Resolution and connection waits use the current `sched`.
@@ -113,5 +117,5 @@ the kernel. No socket buffer pinning or change to coroutine stack storage is nee
 for this readiness-based protocol.
 
 Windows linking includes `Ws2_32.lib`. The POSIX implementations require no
-additional link library. Windows execution is being tested locally; Linux and
+additional link library. Windows is the primary test platform. Linux and
 Darwin source compilation alone does not establish native runtime correctness.

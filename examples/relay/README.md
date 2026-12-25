@@ -4,9 +4,9 @@ Relay is a local Windows dashboard. The PaulTalk server samples CPU use, physica
 
 ## Run
 
-Use the current development compiler and a 64-bit OpenSSL 3 installation. The Windows build script looks for the import libraries under `OPENSSL_ROOT_DIR` or next to the OpenSSL DLLs on `PATH`. You can supply the directory with `-OpenSSL`. Keep the corresponding DLLs on `PATH` at runtime.
+Use the [compiler included in this repository](../../README.md#how-to-install) and a 64-bit OpenSSL 3 installation. The Windows build script looks for the import libraries under `OPENSSL_ROOT_DIR` or next to the OpenSSL DLLs on `PATH`. You can supply the directory with `-OpenSSL`. Keep the corresponding DLLs on `PATH` at runtime.
 
-From the repository root in PowerShell, run
+The [build script](build.ps1) uses PowerShell. In the folder containing `examples` and `executables`, run
 
 ```powershell
 .\examples\relay\build.ps1
@@ -19,7 +19,7 @@ Open [Relay](http://127.0.0.1:8711/). Use Ctrl+C to stop the server. It listens 
 
 Leave the first instance running. In a second terminal run
 
-```powershell
+```text
 .\temp_bin\relay.exe --port 8712 --timeout 5000 "Peer CPU=http://127.0.0.1:8711/events/cpu"
 ```
 

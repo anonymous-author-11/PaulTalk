@@ -6,8 +6,7 @@ supplies the process arguments without its program name. Iterators are consumed
 from their current position through the first nil and are not closed by the parser.
 
 ```text
-import options;
-import program_args;
+import options, program_args, array;
 
 options = Options{}.flag("debug", 'd').value("output", 'o')
     .value("build-dir", "build").value("backend", "region").value("jobs", 'j', "1");
@@ -19,6 +18,9 @@ jobs = args.["jobs"] into i32;
 debug = args.has("debug");
 inputs = args.positionals();
 ```
+
+Here `--output` is required because `args.["output"]` reads it unconditionally.
+The `array` import makes the return type of `positionals()` visible.
 
 Register names without leading dashes. Long names are case-sensitive, nonempty,
 and cannot contain `=`. A Character argument is a short alias: one printable
@@ -64,6 +66,8 @@ value markers, descriptions, and defaults. It neither prints nor handles a help
 flag automatically; the application chooses its usage line and where to write it.
 
 ```text
+import options, program_args, io;
+
 options = Options{}.value("jobs", 'j', "2").describe("Maximum concurrent jobs")
     .flag("help", 'h').describe("Show help");
 args = options.parse(ProgramArgs{});
@@ -72,6 +76,6 @@ if args.has("help") { IO.print(options.help()); }
 
 The application decides which options or positional arguments are required,
 which values are allowed, and which numeric ranges make sense. Use existing
-Text conversions such as `into i32` for numeric values. This slice does not add
+Text conversions such as `into i32` for numeric values. The parser does not support
 short-flag clusters, abbreviated names, repeatable options, automatic help handling,
 subcommands, response files, or environment/configuration defaults.

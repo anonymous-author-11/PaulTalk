@@ -1,7 +1,8 @@
 # LR Parser Generator
 
-This is an independent canonical LR(1) parser generator written in PaulTalk.
-It does not replace the compiler's Lark parser.
+This canonical LR(1) parser generator is written in PaulTalk. It generates
+the tables for the [PaulTalk compiler](../../compiler/README.md#building-the-compiler-with-paultalk).
+The Python compiler uses Lark and [a separate grammar](../../data_files/grammar.lark).
 
 `generator.ptalk` constructs the automaton and emits PaulTalk tables.
 `parser.ptalk` supplies the shared runtime and concrete syntax tree types.
@@ -12,10 +13,18 @@ tables, and syntax-tree children expose indexed sequences, not mutable arrays.
 it does not change previously returned parsers. `Report{automaton, messages}`
 owns the examples used by both reports. Source emission can also use
 `emit(automaton.parser(messages), output)` without searching for examples.
-The command-line program is `lib/exhibits/parser_gen.ptalk`:
+In the portable Windows SDK, build the generator with
 
 ```text
-parser_gen grammar-file messages-file output.ptalk
+bin\ptalk.exe compile tools/parser_gen.ptalk --debug -o temp_bin\parser_gen.exe
+temp_bin\parser_gen.exe grammar-file messages-file output.ptalk
+```
+
+In the source repository, use [parser_gen](../exhibits/parser_gen.ptalk) instead.
+
+```text
+executables\ptalk.exe compile lib/exhibits/parser_gen.ptalk --debug -o temp_bin\parser_gen.exe
+temp_bin\parser_gen.exe grammar-file messages-file output.ptalk
 ```
 
 The output module exports `make_parser()`. The accompanying `output.ptalk.states`
@@ -208,7 +217,7 @@ as Strings so reporting does not repeatedly traverse prefixes of source views.
 Source emission keeps PaulTalk quoting local to the generator and writes runs of
 unescaped text together. The human-readable reports use `TextWriter.number()`
 for decimal integers. `number()` is deliberately separate from raw byte writing:
-the underlying byte writer emits bytes, while `number(i8)` emits decimal text.
+the underlying writer emits `u8` values, while `number(65)` writes the digits `65`.
 The command-line program scopes a 64 KiB `BufferedWriter` around each destination
 so small fragments are batched across formatting calls. Releasing that adapter
 flushes it without closing the destination. It is a single-writer object; an
@@ -258,8 +267,8 @@ example's punctuation.
 
 ## PaulTalk Grammar
 
-`paultalk.grammar` and `PaulTalkLexer` in `paultalk.ptalk` cover the syntactic forms
-in the compiler's `data_files/grammar.lark`: declarations, classes and methods,
+`paultalk.grammar` and `PaulTalkLexer` in `paultalk.ptalk` define the syntax
+used by the native compiler. This includes declarations, classes and methods,
 generic parameters and bounds, region contracts, functions and function types,
 collections, vector forms, loops, handler installation, and resource scopes.
 `paultalk.messages` supplies shared example-based diagnostics for common mistakes.
@@ -291,7 +300,7 @@ with `Self` where that token is allowed.
 Generate this parser with the same command-line program:
 
 ```text
-parser_gen lib/lr/paultalk.grammar lib/lr/paultalk.messages generated.ptalk
+temp_bin\parser_gen.exe lib/lr/paultalk.grammar lib/lr/paultalk.messages temp_bin\generated.ptalk
 ```
 
 Code importing that generated module can call:
@@ -303,32 +312,29 @@ document = Source{"example.ptalk", source};
 tree = parser.parse(PaulTalkLexer{document, lexicon});
 ```
 
-The result is still a concrete syntax tree, not the compiler's typed AST.
-No semantic validation, error recovery, or compiler parser replacement is involved.
-Disambiguation follows the existing parser, including its preference for a
-declaration in an ambiguous standalone `{name: ...}` block. Dictionary expressions
-such as `value = {name: expression};` are supported. Extern varargs follow the
-declared grammar; the existing Lark parser currently rejects the nonempty varargs
-form because of its parameter-list shift conflict.
+This library call builds a concrete syntax tree. The compiler uses the same
+tables with its own [parser loop](../../compiler/syntax/parser.ptalk), compact
+[tree representation](../../compiler/syntax/nodes.ptalk) and
+[error recovery](../../compiler/syntax/recovery.ptalk). Type checking follows parsing.
 
 The language regression parses the generator, parser runtime, lexer, and selected
 library sources, as well as a syntax fixture and malformed inputs. It builds one
 automaton for all inputs and emits its tables. Compilation of generated source is
-covered by the smaller arithmetic fixture. The complete grammar currently
-produces 11,745 states. Compact emission uses 13,095 distinct blocks and stores
-350,460 integers instead of 2,149,335. Generated source occupies about 0.5 MiB
-instead of the former 7,288,985 bytes. The full emitted parser has also been
-compiled and checked against the existing parser on 416 inputs, including
-malformed programs. Every decoded
-table entry, rule, symbol, and message was compared with the saved dense tables.
+covered by the smaller arithmetic fixture.
 
-Those states form 470 diagnostic contexts. The supplied 50 examples currently
-cover 886 states in 48 contexts: 47 shared messages and three exact-state
-overrides. Most contexts still use the generic diagnostic. Review the `.errors`
-report when adding messages; its groups organize the work without requiring
-a separate hand-written message for every canonical LR(1) state.
+The generator prints state and diagnostic counts for the supplied grammar.
+For example, at commit `8b85bb0d`, it produced 11,797 states in 520 contexts.
+1,181 states had messages and 6,286 had verified error examples. The generated
+source occupied 530,153 bytes. Review the `.errors` report when adding messages.
+Its groups let an example cover related states.
+
+During the original migration, the full emitted parser was checked against
+the previous parser on 416 inputs, including malformed programs. Every
+decoded table entry, rule, symbol and message was compared with the saved
+dense tables.
+
+Run both generator checks with
 
 ```text
-py tests.py CompilerTests.test_lr --build-dir temp_build
-py tests.py CompilerTests.test_lr_language --build-dir temp_build
+python tests.py test_lr test_lr_language
 ```

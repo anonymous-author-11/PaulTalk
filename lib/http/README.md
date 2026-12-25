@@ -8,6 +8,9 @@ a 32 KiB combined limit.
 
 ## Client
 
+The example reads one sample from the [Relay dashboard](../../examples/relay/README.md#run).
+Start Relay on its default port first.
+
 ```paultalk
 import http.client, io;
 
@@ -35,9 +38,9 @@ the source closes the connection. The next call to `events()` starts over.
 
 For HTTPS, import `net.tls`, construct `client = Client{tls};` inside a
 `taking tls = TLS{} { ... }` scope and close the responses inside that scope.
-OpenSSL 3 supplies TLS. On Windows link the matching SSL and Crypto import
-libraries and make their DLLs available at runtime. See
-[Relay's build script](../../examples/relay/build.ps1). Pass a trusted PEM
+The portable Windows SDK links OpenSSL automatically. When building from
+the repository with the separate LLVM tools, supply the OpenSSL 3 import
+libraries and keep the matching DLLs on PATH. Pass a trusted PEM
 file to `TLS{path}` to use a separate set of roots for that context.
 
 ## Server

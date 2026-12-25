@@ -15,15 +15,22 @@ Interpolation retains its usual display precision.
 
 ## Text and views
 
+Import `string` for `Text`, `TextView` and `String`. `std` also exports them.
+
 `Text` is finite UTF-8 text, iterable as `Character` values. `String` owns
 growable storage; `TextView` refers to a range of existing text. Searches return
 byte offsets, and `slice_bytes` checks that both endpoints are character
-boundaries. Splitting, lines, words, and trimming return views rather than copies.
+boundaries. `slice_bytes_from(start)` runs from that byte offset to the end.
+Splitting, lines, words, and trimming return views rather than copies.
 
 Implementations provide `byte_at(index)` for an in-bounds byte offset as well as
 their byte collection. Creating a slice checks only its endpoints. String-backed
 subviews and nested generic slices compose their offsets instead of rescanning
 prefixes or building chains of nested slices.
+
+`text.codepoints()` exposes the Unicode scalar values as `i32` elements.
+`split_once` and `rsplit_once` return a pair of text views at the first
+or last separator, or nil when there is no match.
 
 `String` maintains both its byte length and character count. Append a character
 with `append`, a codepoint with `append_codepoint`, or text with `extend`.
@@ -37,7 +44,7 @@ boundaries and, when available, its character count, so appending that range can
 copy bytes without decoding them again. Arbitrary byte input passes through the
 UTF-8 decoder and encoder. Use a byte collection for data that is not text.
 
-`String` implements `Sink[i8]`: `drain` consumes one complete UTF-8 input stream.
+`String` implements `Sink[u8]`: `drain` consumes one complete UTF-8 input stream.
 For example, pass String objects directly as the stdout and stderr destinations
 of `Command.run`. Writers also implement `Sink`, but a sink need not support
 individual byte writes.
@@ -53,6 +60,8 @@ buffer and counting adapters live in `iteration.buffer_writer` and
 `Text` supports checked conversion of strings and views:
 
 ```text
+import string;
+
 count = "42" into i32;
 mask = "ff".to_int[u8](16);
 maybe = "123".parse_int[i64]();

@@ -1,10 +1,11 @@
 # PaulTalk compiler
 
-From the checkout on Windows, compile and run a program with:
+On Windows, open a terminal in the folder containing `intro.ptalk` and `executables`.
+See the [prerequisites](../README.md#install-prerequisites) for the system libraries.
 
-```powershell
-executables\ptalk.exe compile example.ptalk --debug -o example.exe
-.\example.exe
+```text
+executables\ptalk.exe compile intro.ptalk --debug -o temp_bin\intro.exe
+temp_bin\intro.exe
 ```
 
 For a debug executable, a worker compiles a small source file straight to
@@ -20,18 +21,20 @@ linking. Omit `--debug` for whole-module bitcode and release optimization.
 
 Native release builds use the local CPU's instruction set. Pass `--target TRIPLE`
 to build for that target's baseline CPU. Both can share a build directory.
-`--build-dir` selects the module and object cache.
+`--build-dir` selects the module and object cache (default `temp_build`).
+`--backend` chooses the allocator. The default is [region](../Region%20Runtime%20System.md).
+Use `bump` or `gc` to compare allocation strategies.
 `-j` sets the maximum number of workers. By default the compiler uses up to eight
-hardware threads. Outside the checkout, set `PTALK_HOME` to its path or
-pass it with `--sdk`. The native
-command reads the PaulTalk sources, discovers their imports, lowers MLIR
-through the SDK library, and invokes LLVM and the system linker.
+hardware threads. When compiling from another directory, set `PTALK_HOME` to
+the folder containing `lib`, `data_files` and `executables`, or pass that
+folder to `--sdk`. The native command reads the PaulTalk sources, discovers their imports, lowers MLIR
+through the SDK library, and invokes LLVM and the linker. The Windows distribution uses LLD.
 Use `--runtime-dir` to supply a directory of LLVM runtime sources independently
 of the SDK. Both debug and release builds include their contents in the cache key.
 
 ### Building independent programs
 
-Use `ptalk batch programs.jsonl --debug` for multiple entry points in a fixed
+Use `executables\ptalk.exe batch programs.jsonl --debug` for multiple entry points in a fixed
 source tree. Give each program its own output. Paths are relative to the working
 directory. Each nonblank line contains one JSON pair.
 
@@ -95,12 +98,15 @@ identical bitcode can reuse the optimized object.
 
 ## Profiling regions
 
+In these examples, replace `main.ptalk`, `src` and `input.txt` with your program,
+its source directory and its input.
+
 Use `ptalk-compact` to see which loops accumulate storage. It builds a debug
 executable, runs it once and checks proposed `compact` statements against
 the source. The default scope is the entry file. Pass a file or directory
 to `--scope` to profile dependencies.
 
-```powershell
+```text
 executables\ptalk-compact.exe profile main.ptalk --scope src -- input.txt
 ```
 
@@ -140,7 +146,7 @@ and have the method process one item or batch at a time.
 To try a placement in an executable source file, use the local name and
 the line where the loop begins.
 
-```powershell
+```text
 executables\ptalk-compact.exe main.ptalk
 executables\ptalk-compact.exe main.ptalk pages@23 1 2 4 -- input.txt
 ```
@@ -276,7 +282,7 @@ compiler on shared cases.
 
 To test a candidate before installation, pass its path with `--compiler`.
 
-```powershell
+```text
 python tests.py --suite codegen --compiler path/to/candidate.exe --build-dir temp_build
 python tests.py --suite handlers --compiler path/to/candidate.exe --build-dir temp_build
 python tests.py CompilerTests.test_mapped_callback --compiler path/to/candidate.exe --build-dir temp_build
@@ -415,7 +421,20 @@ different inherited type arguments.
 
 ## Development
 
-Run these commands from the project root.
+The following Python tools were used to bring up the self-hosting compiler.
+They keep their own development images and measurements under
+`artifacts/scalar_bootstrap/`. For ordinary development, use the [test
+runner](../test_modules/suite/README.md) or [build with PaulTalk](#building-the-compiler-with-paultalk).
+For timings that include the whole build, use `python tests.py --suite perf --time-compiler`.
+
+The Python tools below expect a matching parser table at a fixed path.
+After [building the parser generator](#building-the-compiler-with-paultalk),
+generate a copy for these tools in Windows Command Prompt.
+
+```bat
+if not exist artifacts\scalar_bootstrap mkdir artifacts\scalar_bootstrap
+temp_bin\bootstrap\parser_gen.exe lib/lr/paultalk.grammar lib/lr/paultalk.messages artifacts\scalar_bootstrap\scalar_tables.ptalk
+```
 
 | Command | What it measures or checks |
 | --- | --- |
@@ -423,12 +442,9 @@ Run these commands from the project root.
 | `py -m compiler.check` | Refresh the development frontend and compare native execution of the Linux clock wrappers with a host-runnable POSIX stand-in. |
 | `py -m compiler.check --stage --dispatch` | Compile the selected whole modules with PaulTalk, link them back into the frontend, compare native layouts and output, and exercise dispatch across modules. |
 | `py -m compiler.check --optimized-stage` | Optimize the self-hosted executable and require it to reproduce the same modules. |
-| `py -m compiler.benchmark --objects --repeats 3` | Time the installed frontend and development backend compiling the compiler folder to fresh native objects with four workers. |
-| `py -m compiler.benchmark --objects --catalog artifacts/scalar_bootstrap/object-benchmark/imports` | Use the previous run's import graph and rebuild every object. Run without the catalog argument to discover changed imports. |
 | `py -m compiler.check --stage-module PATH` | Require an additional whole source file in the native stage. |
 | `py -m compiler.check --prepare calls.overloads` | Prepare per-routine artifacts before working repeatedly on one module. |
 | `py -m compiler.check --checked-edit compiler/declarations/reader.ptalk` | Verify a single body-only change against its previous interface and inherited construction requirements. |
-| `py -m compiler.benchmark --source compiler/dispatch.ptalk` | Time native frontend startup through MLIR output for the given source, with disabled, cold and warm declaration caches. |
 
 When compiling with `--module-frontend`, add `--verify-frontend` to compare
 the emitted function signatures, vtable slots and entry point with the reference
@@ -436,10 +452,13 @@ compiler's declarations. The bootstrap conformance checks enable this comparison
 
 The focused checks `--fields`, `--results`, `--writer`, `--strings`,
 `--literals`, and `--diagnostic` exercise generated code using native callers.
-The full bootstrap regression is `tests.CompilerTests.test_scalar_frontend`.
-The benchmark accepts `--compare EXE` for interleaved runs on identical inputs
-and saves individual samples and the executable hash under
-`artifacts/scalar_bootstrap/`.
+Run the bootstrap regression with `python tests.py --suite bootstrap`.
+
+The separate [Python benchmark](benchmark.py) is historical. It imports a
+`TYPES` fixture removed from [compiler.check](check.py) and currently fails
+before argument parsing. Its saved import catalogs also excluded import
+discovery from some timings. The [suite's compiler benchmark](../test_modules/suite/README.md#performance)
+measures the native command from process start through linking.
 
 The development stage compiles every compiler module, including the executable
 entry. It records a hash of each module's MLIR. After linking, the new executable
@@ -448,7 +467,7 @@ the generated LR table and library modules.
 
 ### Build and declaration caches
 
-The development build keeps private artifacts under `temp_build/jobs` and
+The Python development build keeps private artifacts under `temp_build/jobs` and
 reuses current dependency bitcode. Its module keys include source content,
 target, import bindings and declarations. The host also records the bodies it
 consults for inherited `Self{}` construction requirements. Module workers
@@ -456,8 +475,11 @@ publish completed artifacts independently. A new executable and build receipt
 are required before a stage can use the replacements. Use `--fresh` after a
 backend or tool change that the cache version does not cover.
 
-The running PaulTalk frontend has a separate cache under
-`temp_build/frontend_declarations`, keyed by executable digest. It pairs the
+The native [build session](project/session.ptalk) keeps headers under
+`headers` in the selected build directory. The Python driver can instead
+supply `PTALK_DECL_CACHE` to a PaulTalk frontend. That separate
+[cache](declarations/cache.ptalk) is under `temp_build/frontend_declarations`
+by default and uses the executable digest. It pairs the
 original source bytes with declared and hidden names and an encoded declaration
 tree. The tree retains source offsets. Most bodies are omitted. A method
 that constructs `Self` can impose requirements on a subclass's constructors.
@@ -472,26 +494,34 @@ Each module resolves names through its own import edges in that catalog.
 
 ### Building the compiler with PaulTalk
 
-Run these commands from the checkout on Windows. The compiler imports its
+`python tests.py --suite bootstrap` automates the two builds and checks the
+result. To keep a compiler of your own, the following example uses Windows
+Command Prompt in the folder containing `compiler` and `executables`. The compiler imports its
 generated LR table. Generate that table on the first build and whenever the
 grammar, messages, or generator change.
 
-```powershell
-$out = 'artifacts/scalar_bootstrap'
-New-Item -ItemType Directory -Force $out | Out-Null
-$env:PATH = (Resolve-Path executables).Path + ';' + $env:PATH
-executables\ptalk.exe compile lib/exhibits/parser_gen.ptalk --debug -o "$out/parser_gen.exe"
-& "$out/parser_gen.exe" lib/lr/paultalk.grammar lib/lr/paultalk.messages "$out/scalar_tables.ptalk"
+```bat
+set "out=temp_bin\bootstrap"
+if not exist "%out%" mkdir "%out%"
+set "PTALK_HOME=%CD%"
+set "PATH=%CD%\executables;%PATH%"
+executables\ptalk.exe compile lib/exhibits/parser_gen.ptalk --debug -o "%out%\parser_gen.exe"
+"%out%\parser_gen.exe" lib/lr/paultalk.grammar lib/lr/paultalk.messages "%out%\scalar_tables.ptalk"
 
-$env:COMPILER_SRC = (Resolve-Path compiler).Path
-$env:FRONTEND_TABLES = (Resolve-Path $out).Path
-$env:PTALK_PATH = 'COMPILER_SRC;FRONTEND_TABLES'
-$link = @('executables/ptalk_mlir.lib', 'bcrypt.lib', '/Brepro', '/debug:none,symtab')
-executables\ptalk.exe compile compiler/main.ptalk --debug -o "$out/second.exe" -- @link
-executables\ptalk.exe compile tools/compact/main.ptalk --debug -o "$out/ptalk-compact.exe" -- @link
-& "$out/second.exe" compile compiler/main.ptalk --debug --build-dir "$out/third-cache" -o "$out/third.exe" -- @link
-Get-FileHash "$out/second.exe", "$out/third.exe"
+set "COMPILER_SRC=%CD%\compiler"
+set "FRONTEND_TABLES=%CD%\%out%"
+set "PTALK_PATH=COMPILER_SRC;FRONTEND_TABLES"
+set "libs=executables/ptalk_mlir.lib bcrypt.lib /Brepro /debug:none,symtab"
+executables\ptalk.exe compile compiler/main.ptalk --debug -o "%out%\ptalk.exe" -- %libs%
+executables\ptalk.exe compile tools/compact/main.ptalk --debug -o "%out%\ptalk-compact.exe" -- %libs%
+"%out%\ptalk.exe" compile compiler/main.ptalk --debug --build-dir temp_build\third -o "%out%\third.exe" -- %libs%
+fc /b "%out%\ptalk.exe" "%out%\third.exe"
 ```
+
+The two compilers use separate build directories. For a fresh reproduction
+check, choose an empty directory for the second build. The installed
+compiler in `executables` stays in place. Keep `executables` on `PATH` so
+the new compiler can load `ptalk_mlir.dll`.
 
 Place `ptalk-compact.exe` beside the matching `ptalk.exe`. It uses the
 same parser tables, frontend and package search rules to validate edits.
@@ -501,10 +531,13 @@ content-based timestamp and keep its function symbols in the executable.
 Ordinary Windows links write a separate PDB whose identity depends on the
 paths of the input objects.
 
-This command uses the resulting frontend for one dependency while producing a Linux object.
+### Using both compilers
 
-```powershell
-py ptalk_compile.py lib/file_system/file_io.posix.ptalk -o "$out/file_io.o" --debug --target x86_64-unknown-linux-gnu --build-dir temp_build --module-frontend lib/file_system/file_flags.linux.ptalk "$out/third.exe"
+In the same Command Prompt, this command uses the Python driver with the
+new PaulTalk frontend for one dependency while producing a Linux object.
+
+```bat
+python ptalk_compile.py lib/file_system/file_io.posix.ptalk -o "%out%\file_io.o" --debug --target x86_64-unknown-linux-gnu --build-dir temp_build --module-frontend lib/file_system/file_flags.linux.ptalk "%out%\third.exe"
 ```
 
 The driver passes source locations, module IDs and target-selected import edges

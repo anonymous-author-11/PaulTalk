@@ -1,5 +1,10 @@
 # Streams and scheduled IO
 
+Import `io` for standard input, output and error. The other modules in
+this directory are available separately. See [files](../file_system/README.md)
+for file IO, [sockets](../net/README.md) for network IO and
+[coroutines](../../Coroutine%20Design/README.md) for how `sched` resumes a caller.
+
 ## Reading records
 
 `ChunkReader.read_some(writer, limit)` waits for the first available block and
@@ -32,7 +37,7 @@ EOF. If the input ends before the declared length, the read raises an error.
 Dropping a reader leaves unread elements in the original source.
 
 For integers use `order = ByteOrder.big();` or `ByteOrder.little()` from
-`endian`. Use `order.read[u16](input)` and `order.write(out, value as u16)`
+[endian](../endian.ptalk). Use `order.read[u16](input)` and `order.write(out, value as u16)`
 for a two-byte field. The indexed equivalents are `order.get[u16](bytes, i)`
 and `order.put(bytes, i, value as u16)`. The explicit width forms support
 one to eight bytes, including unusual encodings such as a 24-bit integer.
@@ -278,6 +283,12 @@ flushes. Cleanup skips the interrupted batch because the destination may have
 accepted a prefix already.
 
 ## Bulk transfer
+
+[GrowingWriter](../iteration/buffer_writer.ptalk) owns a growable buffer.
+`GrowingWriter[u8]{capacity}` starts empty. `size()` counts the bytes
+written, `capacity()` includes unused space and `buffer()` returns the
+current storage. A later write may replace that storage. Use the
+`BufferWriter` in the same module for a fixed destination.
 
 `writer.write_from(iterator, count)` fills the request or stops at the end of
 the iterator. Its result counts source elements, so encoding three codepoints

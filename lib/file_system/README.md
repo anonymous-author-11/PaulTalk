@@ -32,7 +32,9 @@ For a build's source/output list, keep the relative subdirectories rather than
 flattening every source to its basename:
 
 ```text
-root = Path{"src"};
+import file_system, io, array;
+
+root = Path{"lib"};
 paths = [] of Path;
 taking entries = FileSystem.glob(root, "**/*.ptalk") {
     for entry in entries {
@@ -46,7 +48,7 @@ for source in paths.sort() {
 ```
 
 Sorting makes the list independent of directory enumeration order. For example,
-`src/a/parse.ptalk` and `src/b/parse.ptalk` map to `build/a/parse.bc` and
+`lib/a/parse.ptalk` and `lib/b/parse.ptalk` map to `build/a/parse.bc` and
 `build/b/parse.bc`. Computing the list creates no output files or directories.
 
 # Temporary Build Output
@@ -59,6 +61,7 @@ working directory does not redirect cleanup. Scope the workspace with `taking`:
 ```text
 import file_system;
 
+FileSystem.create_dirs("build");
 destination = Path{"build/output.bc"};
 taking work = TempDir{destination.dirname()} {
     staged = work.path().join("output.bc");
@@ -95,6 +98,17 @@ uses random names and `CreateDirectoryW`, inheriting the parent's permissions.
 without truncating or following an existing link. `xb` is the binary spelling;
 `x+`, `xb+`, and `x+b` also allow reading. This uses native exclusive creation,
 not an existence check followed by an ordinary open.
+
+For the common case where one writer supplies all the content, implement
+`FileContents.write_to(out : Writer[u8])` and call
+`FileSystem.publish(destination, contents)`. It stages the output beside
+the destination and closes it before renaming. `publish_if_absent(staged,
+destination)` instead accepts an already staged file. It returns false if
+another file won the race. The caller still owns the staged file in that case.
+
+`file.starts_with(prefix)` accepts a `Text` or another open `File`. It compares
+from offset zero in blocks of at most 64 KiB. The prefix can be shorter
+than the file. See [File](file.ptalk) for the overload taking an explicit length.
 
 # Directory Trees
 
@@ -136,7 +150,7 @@ import file_system;
 import io;
 
 FileSystem.create_dirs("build/objects");
-taking entries = FileSystem.walk("src").iterator() {
+taking entries = FileSystem.walk("lib").iterator() {
     for entry in entries {
         if entry.path().basename() == "build" { entries.skip(); }
         IO.print(entry.path());
@@ -196,6 +210,21 @@ iterators or changing the region contract of `Iterable.iterator()`.
 
 # Entries and Metadata
 
+Use `FileSystem.names(path)` when you only need immediate children and
+their names. Each `DirItem` supplies `name()`, `is_file()` and `is_directory()`
+without constructing a full Path per result. As with `entries`, scope the
+listing with `taking`.
+
+```text
+import file_system, io;
+
+taking children = FileSystem.names("lib") {
+    for child in children {
+        if child.is_directory() { IO.print(child.name()); }
+    }
+}
+```
+
 `FileSystem.entry(path)` returns a lightweight `Entry`, classified as `FileEntry`,
 `DirEntry`, `LinkEntry`, or `OtherEntry`. Its `path()` getter gives the queried
 path. `FileSystem.entries(path)` enumerates the same lightweight objects through
@@ -220,7 +249,7 @@ methods also raise `FSErr` for a missing path.
 import file_system;
 import io;
 
-info = FileSystem.info("source.ptalk");
+info = FileSystem.info("intro.ptalk");
 IO.print(info.byte_length());
 IO.print(info.modified().seconds());
 ```
