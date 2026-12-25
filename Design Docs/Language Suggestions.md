@@ -12,14 +12,12 @@ when enumeration fails.
 
 ## Narrowing Inherited Contracts
 
-An explicit relationship list is added to inherited method relationships. Only
-`no_alias` suppresses inheritance, and it cannot be combined with `ret == self`.
-Consequently String.extend cannot express that it returns its receiver but copies
-the input's characters without retaining them: the List.extend retention fact is
-still included. A way to replace an inherited contract while retaining selected
-relationships would let String.join advertise an independently owned result.
-The build example's generated option help currently groups its temporary strings
-with its returned String; it does not retain the Options object.
+**Implemented.** An explicit `~> { ... }` on an override supplies its
+relationships. Use `~> +{ ... }` to add relationships to the inherited
+ones, or `~> no_alias` for no relationships. [String.extend](../lib/string.ptalk)
+uses `~> { ret == self }` to return the receiver without inheriting
+[List.extend](../lib/list.ptalk)'s permission to retain elements. The
+[directory iterator](../lib/file_system/directory.ptalk) uses the additive form.
 
 ## Nullable Native Function Parameters
 

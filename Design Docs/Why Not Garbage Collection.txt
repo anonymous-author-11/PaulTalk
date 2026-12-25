@@ -1,5 +1,8 @@
 Why Not Garbage Collection?
 
+These are reasons for using regions by default. The compiler also supports
+--backend gc for programs that opt into garbage collection.
+
 1. Interoperability
 
 - External code storing references in its own data structures

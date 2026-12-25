@@ -1,5 +1,8 @@
 # Boundary Reclamation Probes
 
+> **Historical experiment.** The current borrowing and region implementations are in [borrow_runtime.ll](../data_files/borrow_runtime.ll) and [region_runtime.ll](../data_files/region_runtime.ll).
+> See the [current coroutine guide](README.md).
+
 The experiments below are chronological. See [Production Borrowing](#production-borrowing)
 for the integrated representation and language tests; earlier probe commands and
 layout descriptions describe their respective revisions.
@@ -198,7 +201,7 @@ has been implemented.
 
 ## Nonresuming Source Integration
 
-`lib/exhibits/handler_buffer.ptalk` now exercises the production compiler and
+[handler_buffer.ptalk](../test_modules/cases/handlers/handler_buffer.ptalk) now exercises the production compiler and
 allocator. The caller keeps a buffer containing 42 across an installation.
 `work` creates its own buffer containing 17, calls ordinary `helper`, and would
 read its buffer afterward. On the normal path it prints 17 and removes that
@@ -372,7 +375,7 @@ frames, matching source calls with no output slots. Output-bearing cases keep th
 frame and cell-fence costs and are tested separately; they do not attain the
 local-only elimination result.
 
-`lib/exhibits/handler_forward.ptalk` exercises a handler with deferred scratch
+[handler_forward.ptalk](../test_modules/cases/handlers/handler_forward.ptalk) exercises a handler with deferred scratch
 allocation calling `forward`, which also allocates a temporary and calls ordinary
 `resume`. A resumed call must leave the suspended computation's buffer intact.
 A normally returning call must leave the handler's scratch buffer usable. The

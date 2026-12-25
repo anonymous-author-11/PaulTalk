@@ -1,5 +1,12 @@
 # Explicit compaction
 
+See [what the statement does](#what-the-statement-does) for syntax and
+safety conditions, [compact.ptalk](../test_modules/cases/regions/compact.ptalk)
+for runnable cases and [profiling regions](../compiler/README.md#profiling-regions)
+for help choosing a placement. The implementation is split between
+[the compiler](../compiler/routines/compaction.ptalk) and
+[the runtime](../data_files/compaction.ll).
+
 ## Plan and decisions, December 18
 
 The workload is a compiler worker that keeps the same parser and declaration
@@ -119,12 +126,17 @@ in an unused slot keeps the corresponding object alive.
 
 ## Compiler use
 
-Each worker retains its parser, declaration cache, diagnostics and remaining
+Each [worker](../compiler/project/worker.ptalk) retains its parser, declaration cache, diagnostics and remaining
 files together. It compacts between batches of approximately 64 KiB of source
 work. A file stays together and a worker skips the copy on its last batch.
 The scheduler already estimates work for a partial file from the span of the
 selected bodies. This is a choice by the compiler as a PaulTalk program.
 Changing the batch size requires no runtime or language change.
+
+For `ptalk batch`, [the driver](../compiler/project/build.ptalk) also
+compacts the batch between [groups of 16 programs](../compiler/project/batch.ptalk).
+That count applies to separate entry points, while the source-size limit
+above applies to work assigned to a compiler worker.
 
 The driver still handles a small single batch directly. A large build with
 one worker uses the same worker loop as a parallel build, so the storage

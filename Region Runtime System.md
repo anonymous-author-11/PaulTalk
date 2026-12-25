@@ -1,4 +1,69 @@
-## Region Runtime System
+# Region Runtime System
+
+A region owns storage for allocations that can be reclaimed together. For
+example, an array may keep its elements after the function that appended
+them returns. The compiler must choose storage that survives that return.
+It can still reclaim unrelated temporaries inside the function.
+
+## From a contract to an allocation
+
+* A relationship such as `ret == self` places the result and receiver in
+  the same region. `self holds item` allows the receiver to retain a reference
+  to the item. The item must remain valid while the receiver can use it.
+* [Contract checking](compiler/routines/contracts/analysis.ptalk) and
+  [placement](compiler/routines/storage) use the declared relationships at a
+  call. The caller can make that decision without seeing an override's body.
+  See [String.extend](lib/string.ptalk) and [Writer.write_from](lib/iteration/iteration.ptalk)
+  for examples of returning a receiver and retaining input.
+* The [call machinery](compiler/frames) supplies allocation destinations
+  that the callee cannot derive from its inputs. A destination can name a
+  region that already exists or a cell that will acquire one on demand.
+  `MaterializeRegion` in [region_runtime.ll](data_files/region_runtime.ll)
+  handles the latter. Passing a destination need not allocate a region.
+
+## Ordinary regions
+
+The following sizes describe the 64-bit region backend. They are implementation
+details. The other allocator choices are `--backend bump` and `--backend gc`.
+
+1. **Create.** `AcquireRegion` takes a slot from the free list or calls
+   `FreshRegion`. Slots have stable addresses and come in slabs of 256.
+   Each 256-byte slot has a 96-byte header and 160 bytes of initial storage.
+   The low eight bits of the region ID select a slot inside a slab. The
+   remaining bits select the slab. ID zero is reserved.
+2. **Allocate.** `AllocateFromRegion` advances a cursor by the size rounded
+   up to a multiple of 16. When the request won't fit, `GrowRegion` adds an
+   overflow block. Ordinary block sizes double from 4 KiB to 1 MiB. Larger
+   requests can get their own contiguous block. Existing objects stay put.
+3. **Release.** `ReleaseRegion` processes cleanup records, resets the region
+   and returns its slot to the free list. The allocator can keep one 4 KiB
+   overflow block for reuse. Acquisition and release advance the generation.
+   Records that outlive a call can check the generation before reusing a handle.
+
+## Suspended calls and compaction
+
+A suspended call can still use local allocations and its arguments. The
+[borrowing runtime](data_files/borrow_runtime.ll) registers the regions
+that must survive. `TryRemoveRegion` can mark a removal as pending until
+the last hold is released. See [coroutines and handlers](Coroutine%20Design/README.md).
+
+A program can request [compaction](Design%20Docs/Compaction.md) at an
+explicit `compact name;` statement. For such a region, movable objects live
+in separate segments. Cleanup and borrowing records stay at stable
+addresses. The [copier](data_files/compaction.ll) follows live references
+from the slots identified by the compiler. It can leave storage in place
+when it cannot update all references safely.
+
+To find where storage accumulates, see [profiling regions](compiler/README.md#profiling-regions).
+
+## Original proposal
+
+The following notes describe the earlier virtual-memory design. The current
+allocator uses the slabs and overflow blocks described above.
+
+<details>
+<summary>Proposed primitives and pseudocode</summary>
+
 
 Each region will be a VirtualAlloc / mmapped hunk of memory, paged in as it is touched.
 	- Commit the first page, only reserve the rest
@@ -86,3 +151,5 @@ GetRegion(region_id : i32) -> Ptr[Region]
 	- Worst-case memory overhead if every region is only 4096 bytes:
 		- 1 ptr per region: 1/64th of high-water-mark memory usage
 - Have this array itself be VirtualAlloc'd / mmapped, paged in on demand; never freed
+
+</details>

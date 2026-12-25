@@ -42,16 +42,17 @@ Principles of PaulTalk Design
 	- Alias annotations are a remaining source of virality
 
 5. Minimize the builtin "runtime" to protect interoperability with other languages
-	- No garbage collector
+	- No mandatory garbage collector
 		- Two languages with their own garbage collectors have a hard time working together
-		- Region inference: semi-automatic memory management without a runtime
+		- Region inference: semi-automatic memory management with a region allocator
 	- No preemptive thread scheduling
 		- Thread scheduler can and should be a library, like in Ruby, Lua
 		- Yield at specified yield points, which may be nested inside functions
-	- No segmented / copying stacks
-		- Requires special function prologues to check for morestack
+	- No segmented stacks or moving live native frames to new addresses
+		- Segmented stacks require special function prologues to check for morestack
 		- What if you hit the end of the stack within a native call?
 		- Can't just relocate pointers that might be dereferenced from C
+		- Coroutines can copy a stack slice out and restore it at the same addresses
 
 6. Separate compilation is non-negotiable
 	- No monomorphization

@@ -1,5 +1,8 @@
 # Effect handler runtime proofs
 
+> **Historical experiment.** The current compiler implements handler calls in [compiler/handlers](../compiler/handlers).
+> See the [current coroutine guide](README.md).
+
 This document starts with the isolated experiments for
 `Design Docs/Effect System.txt`, then describes their source integration.
 Suspension in the new interface happens by invoking a handler. The older typed
@@ -311,7 +314,7 @@ comparison.
 
 ## First source slice
 
-`lib/exhibits/handler.ptalk` now exercises a complete path through the compiler.
+[handler.ptalk](../test_modules/cases/handlers/handler.ptalk) now exercises a complete path through the compiler.
 It installs a `Stopper` on the `stop` channel, calls `work` through the ordinary
 function ABI, and invokes `stop.stop(value)` there. A normal call to the same
 method returns normally. Copying `stop` into the local `ordinary` also produces
@@ -366,7 +369,7 @@ to a function value. Existing `yield()` and coroutine APIs are unchanged.
 
 ## Immediate Source Resumption
 
-`lib/exhibits/handler_resume.ptalk` exercises two immediate resumptions through
+[handler_resume.ptalk](../test_modules/cases/handlers/handler_resume.ptalk) exercises two immediate resumptions through
 ordinary function calls. Its one-argument `Stepper.step` is called normally.
 When invoked through the `step` channel, the two-argument overload is preferred
 and receives an implicit trailing `Coro`. That method updates its object and
@@ -518,7 +521,7 @@ field, generic field, and `Object` conversion.
 
 ## Retained Source Execution
 
-`lib/exhibits/handler_retained.ptalk` stores a continuation in `Stepper.pending`,
+[handler_retained.ptalk](../test_modules/cases/handlers/handler_retained.ptalk) stores a continuation in `Stepper.pending`,
 returns from its handler, and retrieves it after the installation exits. Calling
 it resumes through an ordinary helper, preserving a buffer across two queued
 suspensions. It also allocates a temporary after restoration, before reading the

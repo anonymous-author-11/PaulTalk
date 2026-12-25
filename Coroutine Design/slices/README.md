@@ -1,5 +1,8 @@
 # Stack slice experiment
 
+> **Historical experiment.** The stack-slice design is now integrated. This folder preserves the standalone experiment and its comparisons with the previous runtime.
+> See the [current coroutine guide](../README.md).
+
 The question is how much of a stackful, returning continuation can disappear
 when LLVM sees the body and its handler together. [runtime.ll](runtime.ll)
 uses `llvm.eh.sjlj.setjmp` and `llvm.eh.sjlj.longjmp` for transfers.
@@ -70,10 +73,10 @@ can reuse the same address.
 ## Baseline
 
 The preceding runtime used 2,032 bytes per parked coroutine in the
-[queue benchmark](../../artifacts/stack_lifetime22/waves.ptalk), excluding
+queue benchmark (local input `artifacts/stack_lifetime22/waves.ptalk`), excluding
 queue storage. Of those, 512 bytes were records and 1,520 were copied
 stack. The user function occupied 144 bytes of the slice. The
-[disassembly](../../artifacts/once23/waves-frames.asm) shows where the
+disassembly (local output `artifacts/once23/waves-frames.asm`) shows where the
 remaining frames came from.
 
 ## Checks
@@ -199,9 +202,8 @@ loop needs across a call.
 
 ## Comparing capture mechanisms
 
-The installed runtime uses [save_ip](../../data_files/coro_runtime.ll#L85)
-for coroutines and [save_effect_ip](../../data_files/coro_runtime.ll#L3196)
-for handlers. Both capture the return address of a small helper. The first
+The runtime used as the baseline here used `save_ip` for coroutines
+and `save_effect_ip` for handlers. Both capture the return address of a small helper. The first
 uses an additional flag to distinguish initial entry from resumption.
 The second clears the capture word and tests that word on return.
 

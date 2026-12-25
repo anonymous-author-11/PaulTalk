@@ -47,11 +47,31 @@ file.
 An entity import contributes that entity to the importing file's visible names.
 An entity import does not create a namespace handle.
 
-An exact imported prefix is the written import path that resolved to a file or
+For an unaliased namespace import, the exact prefix is the written import path that resolved to a file or
 folder namespace handle.
-Only exact imported prefixes behave as namespace handles.
+Only exact imported prefixes and explicit namespace aliases behave as namespace handles.
 
 There are no explicit `namespace {}` declarations.
+
+**Import forms**
+
+After the optional module declaration, an import statement can contain several
+imports separated by commas. Each item has the same effect as a separate
+statement. For example, the [grouped imports test](../test_modules/projects/imports/grouped_imports/main.ptalk)
+uses:
+
+```ptalk
+import api.{Result, produce as get}, array as a, io;
+```
+
+* `io` brings in its exported declarations and can also qualify them.
+* `array as a` makes the namespace available as `a`. Use `a.Array` in this
+  file. This import alone does not bring `Array` into unqualified lookup.
+* `api.{Result, produce as get}` selects two declarations from the public
+  surface of `api`. `get` is the local name of `produce`. Selection works
+  for package exports too, e.g. `import io.{IO};`.
+* Selected names participate in default re-export under their local names.
+  A namespace alias stays in the importing file.
 
 **Import Resolution**
 
@@ -98,8 +118,8 @@ Examples:
 
 A file namespace has two distinct user-visible consequences:
 
-1. It creates a namespace handle for the exact imported prefix.
-2. Its exported surface becomes available to the importing file as imported entities.
+1. It creates a namespace handle for the exact imported prefix or its alias.
+2. Unless a namespace alias was supplied, its exported surface becomes available to the importing file as imported entities.
 
 The raw visible surface of a file is built in this order:
 
@@ -122,7 +142,7 @@ through.
 
 Example:
 
-```mini
+```ptalk
 // inner.ptalk
 def answer() -> i32 { return 42; }
 
@@ -184,7 +204,7 @@ pkg/
   index.ptalk
 ```
 
-```mini
+```ptalk
 // pkg/index.ptalk
 import visible;
 import sub.deep;
@@ -206,7 +226,7 @@ A file may restrict or extend this with top-of-file declarations:
 1. `no_export ...`
 2. `export ...`
 
-Top-level statements are ordered in three phases:
+After an optional module declaration, top-level statements are ordered in three phases:
 
 1. Imports
 2. `export` / `no_export` declarations
@@ -216,17 +236,11 @@ Once a file leaves one phase, it may not return to an earlier phase.
 This means all imports must come first, then any `export` / `no_export`
 declarations, then everything else.
 
-In an ordinary file, the elements of `export` and `no_export` may name only
-top-level entities visible in that file.
-
-In `index.ptalk`, the elements of `export` and `no_export` follow the same rule:
-they may name only top-level entities visible in that file.
-
-Valid targets currently are:
-
-1. Classes
-2. Functions
-3. Type aliases
+Both ordinary files and `index.ptalk` can name classes, functions and type
+aliases in their export lists. `no_export` can also hide an import as a
+whole. For instance, [lib/options.ptalk](../lib/options.ptalk) imports
+`array` for its own use and hides that import from clients. A client
+using the returned Array needs its own way to see that type.
 
 `no_export` removes matching entities from the relevant export surface.
 `export` adds matching entities back after removals.
@@ -270,7 +284,7 @@ It is resolved against imported namespace handles and exported surfaces.
 
 Qualified lookup works in two stages:
 
-1. Match the longest exact imported prefix of the written path.
+1. Match the longest exact imported prefix or namespace alias of the written path.
 2. Resolve one exported entity name on the surface of that imported namespace handle.
 
 This means qualified lookup is not a general left-to-right walk over arbitrary
@@ -329,7 +343,7 @@ These are hard errors:
 2. Two declarations with the same name and kind in the same file
 3. A top-level declaration reusing the root spelling of an imported namespace handle in the same file
 4. Visible declarations of different kinds with the same spelling in one visible surface
-5. An `export` or `no_export` list naming something that is not a visible top-level entity at the relevant boundary
+5. An unknown name in an `export` or `no_export` list
 
 These are not immediate errors:
 
@@ -348,9 +362,24 @@ Examples:
 1. `Path is ambiguous; matches lib/a/path.ptalk and lib/b/path.ptalk. Qualify the name.`
 2. `import foo is ambiguous because both foo.ptalk and foo/ exist.`
 3. `Top-level declaration foo conflicts with imported namespace foo.`
-4. `export parse_token is invalid; only top-level entities may appear in export lists.`
+4. `Unknown export parse_token.`
 5. `Path conflicts across declaration kinds in namespace foo.`
 6. `pkg.other is not an imported namespace here.`
+
+**Cycles and compilation**
+
+A cycle of imports is legal. [Name lookup](../compiler/declarations/imports/lookup.ptalk)
+tracks the modules it has already visited. A re-export can be visible without
+requiring code generation for the module that defines it. For example,
+[the demand test](../test_modules/projects/imports/import_demand/package/index.ptalk)
+re-exports a working declaration and a module with an invalid body. The
+body is checked once the program needs that module. The compiler checks
+all bodies in a required module. An unused import on its own is legal.
+
+Platform-specific files can implement the same module. When a portable
+caller relies on a declaration, the variants must agree on the interface it
+uses. See [the import tests](../test_modules/projects/imports) and
+[visibility tests](../test_modules/projects/visibility).
 
 **Compiler Consequences**
 

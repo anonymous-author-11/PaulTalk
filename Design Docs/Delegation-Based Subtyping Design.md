@@ -1,5 +1,10 @@
 # Delegation-Based Subtyping Design
 
+> **Proposal.** PaulTalk implements [forwarding](../compiler/README.md#forwarding).
+> With `forwards @delegate`, a call inside the delegate sees the delegate as
+> `self`. The open recursion and `extends @delegate: Delegatee` syntax below
+> remain design ideas.
+
 ## Overview
 
 This document describes the design for delegation-based subtyping in the language. The system combines the compositional benefits of delegation with proper subtyping relationships while preserving encapsulation.

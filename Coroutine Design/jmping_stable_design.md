@@ -1,5 +1,8 @@
 # How the Coroutine Runtime Works
 
+> **Historical experiment.** This describes the earlier jump implementation. The current [runtime](../data_files/coro_runtime.ll) uses LLVM SJLJ intrinsics and saves stack slices.
+> See the [current coroutine guide](README.md).
+
 PaulTalk's coroutine implementation tries to make a stackful coroutine disappear
 when the optimizer can see that its machinery is unnecessary. That goal determines
 how continuations are represented, where pointers are stored, which functions

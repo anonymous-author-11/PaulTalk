@@ -1,5 +1,8 @@
 # Delimited Returning-Resumption Probes
 
+> **Historical experiment.** For runnable examples of returning continuations, see [the handler cases](../test_modules/cases/handlers).
+> See the [current coroutine guide](README.md).
+
 These native LLVM experiments investigate returning, handler-delimited
 continuations. A first compiler slice now uses the native-stack design described
 under **Current Candidate**. The earlier experiments remain as comparison records.
@@ -9,7 +12,7 @@ current binding, boundary, body, and capture storage.
 
 ## Compiler Slice
 
-`lib/exhibits/handler_return.ptalk` exercises two captures from one installation.
+[handler_return.ptalk](../test_modules/cases/handlers/handler_return.ptalk) exercises two captures from one installation.
 Each handler resumes the body and then continues after `.call()`. The resulting
 order is `3, 11, 5, 13, 10, 6, 17`. `ResumeCall` is now an ordinary returning
 expression for typeflow and backward liveness; it no longer lowers through a
@@ -1364,7 +1367,7 @@ limits described above.
 
 ## Resumable Forwarding
 
-`lib/exhibits/handler_relay.ptalk` exercises forwarding through a handler object
+[handler_relay.ptalk](../test_modules/cases/handlers/handler_relay.ptalk) exercises forwarding through a handler object
 whose field stores a function value. `Prompt.ask` calls that function normally;
 the function's `uses (prompt : Prompt)` receives the enclosing handler binding.
 Installation uses the ordinary `into Prompt` conversion, including the implicit

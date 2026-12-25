@@ -1,5 +1,8 @@
 # Deferred Function Continuations
 
+> **Historical experiment.** See [QueueScheduler](../lib/queue_scheduler.ptalk) and [EventLoop](../lib/io/loop.ptalk) for the library implementations.
+> See the [current coroutine guide](README.md).
+
 This document covers the native LLVM scheduler probes and the subsequent
 `Coro{function}` integration. Both construct an unstarted function-backed
 continuation and use the existing returning effect machinery for later
@@ -111,7 +114,7 @@ after copying. The body may still have been promoted into a copied stack frame;
 its repair remains necessary. Local active records initialize only backup absence
 up front: the caller context and snapshot fields are written before their uses.
 
-`lib/exhibits/coro_new.ptalk` is the direct-call optimization fixture. Its print
+[coro_new.ptalk](../test_modules/cases/codegen/coro_new.ptalk) is the direct-call optimization fixture. Its print
 operations use the existing `printf` memory contract. The functional tests also
 use an opaque external `putchar`, for which LLVM must conservatively retain more
 state. Tests cover deferred execution, construction-time selection, forwarding

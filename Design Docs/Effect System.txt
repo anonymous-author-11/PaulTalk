@@ -1,5 +1,8 @@
 Effect Handler System
 
+Design notes. See Coroutine Design/README.md for the current semantics and
+examples in test_modules/cases/handlers for the syntax accepted today.
+
 The purpose is structured nonlocal control flow, not purity
 
 Signatures will explicitly or implicitly declare what handlers they may use:
