@@ -21,9 +21,11 @@
 
 using namespace llvm;
 
-static codegen::RegisterCodeGenFlags flags;
 static ExitOnError check("ptalk-lto: ");
+#ifndef PTALK_SDK
+static codegen::RegisterCodeGenFlags flags;
 static cl::opt<std::string> output("o", cl::desc("Write optimized bitcode to this file"));
+#endif
 
 static void keepBodies(Module &module, const StringSet<> &selected) {
   SmallPtrSet<const GlobalObject *, 16> required;
@@ -61,8 +63,14 @@ static SmallVector<StringRef> directCalls(Module &module, Module &index, StringS
   return needed;
 }
 
+#ifdef PTALK_SDK
+// LLVMOptDriver already registers the codegen flags and owns -o.
+extern "C" __declspec(dllexport) int ptalkImport(int argc, char **argv, const char *path) {
+  StringRef output(path);
+#else
 int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
+#endif
   if (argc < 7) {
     errs() << "usage: ptalk-lto resolved.bc entry.bc remarks.yaml prefix cgscc suffix [LLVM options]\n";
     return 1;
@@ -159,4 +167,5 @@ int main(int argc, char **argv) {
     file.keep();
   }
   if (remarks) remarks->keep();
+  return 0;
 }

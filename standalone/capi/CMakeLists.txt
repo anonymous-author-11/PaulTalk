@@ -1,15 +1,34 @@
+option(PTALK_SDK "Build the Windows distribution backend" OFF)
+if(PTALK_SDK)
+    if(NOT WIN32)
+        message(FATAL_ERROR "The portable SDK currently targets Windows.")
+    endif()
+    set(PTALK_OUTPUT "${PROJECT_BINARY_DIR}/sdk/bin" CACHE PATH "PaulTalk SDK backend")
+else()
+    set(PTALK_OUTPUT "${PROJECT_SOURCE_DIR}/../executables" CACHE PATH "PaulTalk binary directory")
+endif()
 add_library(ptalk_mlir SHARED bridge.cpp layout.cpp passes.cpp string_ref.c)
 llvm_map_components_to_libnames(native_libs native)
 target_link_libraries(ptalk_mlir PRIVATE MLIRStandalone MLIRCAPIIR MLIRCAPITarget MLIRCAPIRegisterEverything MLIRCAPITransforms MLIRRewrite
     LLVMBitWriter LLVMIRReader LLVMLinker LLVMPasses LLVMNVPTXCodeGen ${native_libs})
 set_target_properties(ptalk_mlir PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../executables"
-    LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../executables")
+    RUNTIME_OUTPUT_DIRECTORY "${PTALK_OUTPUT}"
+    LIBRARY_OUTPUT_DIRECTORY "${PTALK_OUTPUT}")
 
 if(WIN32)
     target_sources(ptalk_mlir PRIVATE exports.def)
     set_target_properties(ptalk_mlir PROPERTIES
-        ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../executables")
+        ARCHIVE_OUTPUT_DIRECTORY "${PTALK_OUTPUT}")
+    if(PTALK_SDK)
+        find_package(LLD REQUIRED CONFIG)
+        target_include_directories(ptalk_mlir PRIVATE ${LLD_INCLUDE_DIRS})
+        target_sources(ptalk_mlir PRIVATE sdk.cpp ../lto/imports.cpp)
+        target_compile_definitions(ptalk_mlir PRIVATE PTALK_SDK)
+        target_link_libraries(ptalk_mlir PRIVATE LLVMOptDriver lldCOFF)
+        target_link_options(ptalk_mlir PRIVATE
+            LINKER:/EXPORT:LLVMCreateTargetDataLayout LINKER:/EXPORT:LLVMCopyStringRepOfTargetData
+            LINKER:/EXPORT:LLVMDisposeTargetData)
+    endif()
 else()
     file(STRINGS exports.def exports)
     list(REMOVE_ITEM exports EXPORTS)

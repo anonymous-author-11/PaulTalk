@@ -1,0 +1,95 @@
+import backend.machine, program_args, io;
+
+extern def ptalkInitializeTargets()
+extern def ptalkOpt(count : i32, argv : Buffer[Buffer[u8]]) -> i32
+extern def ptalkLink(count : i32, argv : Buffer[Buffer[u8]]) -> i32
+extern def ptalkImport(count : i32, argv : Buffer[Buffer[u8]], output : Buffer[u8]) -> i32
+extern def ptalkReleaseMachine(triple : Buffer[u8]) -> i64
+extern def ptalkExtract(module : i64, values : Buffer[i64], count : i32, remove : bool)
+extern def LLVMCreateTargetDataLayout(machine : i64) -> i64
+extern def LLVMCopyStringRepOfTargetData(layout : i64) -> Buffer[u8]
+extern def LLVMDisposeTargetData(layout : i64)
+
+// One worker per command keeps LLVM's process-wide flags local to that command.
+class BackendCommand {
+    @args : ProgramArgs
+    regions { @args == self, all_alias(@args) }
+
+    def init(@args : ProgramArgs)
+
+    def run() -> i32 {
+        name = @args.[0];
+        count = @args.size();
+        if name == "--ptalk-opt" { return ptalkOpt(count, self.words(count)); }
+        if name == "--ptalk-lld" { return ptalkLink(count, self.words(count)); }
+        if name == "--ptalk-import" {
+            if count < 8 { err.raise("Incomplete import request."); }
+            return ptalkImport(count - 1, self.words(count - 1), @args.[-1].c_string());
+        }
+        if name == "--ptalk-layout" and count == 2 {
+            self.layout(@args.[1]);
+            return 0;
+        }
+        if count < 3 { err.raise("Incomplete backend request."); }
+        if name == "--ptalk-object" {
+            self.emit();
+            return 0;
+        }
+        if name != "--ptalk-extract" and name != "--ptalk-globals" {
+            err.raise("Unknown backend request.");
+        }
+        self.extract(name == "--ptalk-globals");
+        return 0;
+    }
+    def words(count : i32) -> Buffer[Buffer[u8]] {
+        words = Buffer[Buffer[u8]]{count + 1};
+        for i in 0..count { words.[i] = @args.[i].c_string(); }
+        return words;
+    }
+    def layout(triple : String) {
+        ptalkInitializeTargets();
+        taking machine = TargetMachine{triple, 0} {
+            if machine.handle() == 0 { err.raise("No LLVM target for '${triple}'."); }
+            data = LLVMCreateTargetDataLayout(machine.handle());
+            layout = LLVMCopyStringRepOfTargetData(data);
+            LLVMDisposeTargetData(data);
+            IO.print(take_message(layout));
+        }
+    }
+    def emit() {
+        ptalkInitializeTargets();
+        flags = @args.slice_from(3) into Array;
+        last = flags.pop();
+        if last is not String or not last.starts_with("-mtriple=") {
+            err.raise("Missing target triple.");
+        }
+        configure_llvm(flags);
+        triple = last.slice_bytes_from(9);
+        handle = ptalkReleaseMachine(triple.c_string());
+        if handle == 0 { err.raise("Could not create target machine for ${triple}."); }
+        taking ctx = LLVMContext{}, program = ctx.open(Path{@args.[1]}) {
+            ObjectWriter.emit(handle, program, Path{@args.[2]});
+        }
+        LLVMDisposeTargetMachine(handle);
+    }
+    def functions(program : LLVMModule, count : i32) -> Buffer[i64] {
+        values = Buffer[i64]{count};
+        for i in 0..count {
+            name = @args.[i + 3];
+            value = program.function(name);
+            if value == 0 { err.raise("Unknown runtime function '${name}'."); }
+            values.[i] = value;
+        }
+        return values;
+    }
+    def extract(remove : bool) {
+        taking ctx = LLVMContext{}, program = ctx.open(Path{@args.[1]}) {
+            count = @args.size() - 3;
+            values = self.functions(program, count);
+            ptalkExtract(program.handle(), values, count, remove);
+            if not remove { program.run("globaldce"); }
+            program.run("strip-dead-debug-info,strip-dead-prototypes");
+            program.save(Path{@args.[2]});
+        }
+    }
+}

@@ -1,0 +1,45 @@
+import main, commands, compact.main as compaction;
+
+def run_source(args : ProgramArgs, reporter : Reporter) -> i32 {
+    if args.size() < 2 { err.raise("Expected 'ptalk run FILE [-- ARGS...]'."); }
+    if args.size() > 2 and args.[2] != "--" { err.raise("Use '--' before program arguments."); }
+    taking temp = TempDir{FileSystem.current_dir()} {
+        program = (temp.path() / "program.exe").to_string();
+        options = [args.[1], "--debug", "-o", program];
+        compile_program(options.iterator(), reporter);
+        if reporter.failed() { return 1; }
+        child = Command{program};
+        if args.size() > 3 { child.args(args.slice_from(3)); }
+        return child.status().code();
+    }
+}
+
+def driver(args : ProgramArgs, reporter : Reporter) -> i32 {
+    command = "--help";
+    if not args.is_empty() { command = args.[0]; }
+    if command.starts_with("--ptalk-") {
+        return BackendCommand{args}.run();
+    }
+    ptalkInitializeTargets();
+    if command == "run" { return run_source(args, reporter); }
+    if command == "profile" {
+        compaction.main();
+        return 0;
+    }
+    if command == "--help" or command == "-h" {
+        IO.print("ptalk run FILE [-- ARGS...]");
+        IO.print("ptalk profile FILE [--scope PATH] [--all] [-- ARGS...]\n");
+        usage(compiler_options());
+        return 0;
+    }
+    run(args, reporter);
+    return 0;
+}
+
+reporter = Reporter{};
+status = 1;
+begin {
+    status = driver(ProgramArgs{}, reporter);
+} with err reporter;
+if reporter.failed() { exit(1); }
+exit(status);
