@@ -2,56 +2,64 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-This README was written by a human, not an LLM.
+This README was handwritten by a human, not an LLM.
 
 ## Background
 
-This is the repository for the PaulTalk programming language. PaulTalk is an experimental, statically-typed, **unabashedly object-oriented**  programming language.
+PaulTalk is a compiled, **unabashedly object-oriented** programming language.
 
-## What's Interesting About It?
+It exists for its own sake.
 
-PaulTalk has a highly opinionated design and innovates on several axes.
+## Seven Open Problems in Programming Language Design
 
-*	**Compiles via MLIR to LLVM IR:** Highly portable and well-optimized codegen pipeline
-*	**Non-monomorphized unboxed generics:** High-performance generics fully compatible with separate and incremental compilation
-*	**Stack-slicing coroutines:** Full stackful semantics with the optimization-friendliness of stackless coroutines
-*	**Multimethods via dispatch automata:** Fully modular method dispatch based on concrete argument types 
-*	**Flow-sensitive local type inference:** Only need to annotate parameters, fields, and return types
+See e.g. [What Next For Compiled Languages?](http://graydon2.dreamwidth.org/253769.html) by Graydon Hoare
+
+*	**Error Handling:** Are we forced to choose between exceptions and result codes?
+*	**Concurrency and Coroutines:** Can sync / async code compose and still be optimizable?
+*	**Modules:**  What are the right units of compilation, distribution, encapsulation, and namespacing?
+*	**Memory Management:** Is there a tenable middle ground between manually and fully managed memory?
+*	**Ergonomics:** Does a language have to be dynamically typed to be a joy to write?
+*	**Separate Compilation:** Can you get nice features without assuming a closed world?
+*	**The Expression Problem:** How can operations and types both be extensible?
+
+## PaulTalk Has Opinions
+
+PaulTalk can innovate on several axes because it is opinionated. It is not designed by committee or by fashion.
+
+*	**Error Handling:** Errors can be handled with resuming-or-nonresuming dynamically-scoped statically-typed handlers.
+*	**Coroutines:** Coroutines maintain colorless stackful semantics (via stack-slicing) while being as optimizable as stackless coroutines.
+*	**Modules:** Classes are for dynamic encapsulation. Files and folders are for static encapsulation.
+*	**Memory Management:** [Region-inference memory management](Region%20Runtime%20System.md) allows for freely aliasing mutable object graphs and deterministic memory use by assigning allocations into may-alias regions at compile time
+*	**Ergonomics:** Flow-sensitive local type inference with union and intersection types, generics with variance, etc.
+*	**Separate Compilation:** Non-monomorphized generics, modular multiple dispatch, incremental and parallel compilation
+*	**The Expression Problem:** Multimethods efficiently and deterministically dispatch on the concrete types of arguments
+
+## Even Heretical Opinions
+
 *	**Full multiple inheritance:** The fatptr-based object model upcasts via a perfect hash to offset a view into a vtable
-*	**Region-inference memory management:** Semi-automatic memory management assigns allocations into may-alias regions
-
-## Show Me The Code
-
-Take a look at the source code files in [lib](https://github.com/anonymous-author-11/PaulTalk/blob/main/lib) such as the stdlib UTF8 string module, [lib/string.mini](https://github.com/anonymous-author-11/PaulTalk/blob/main/lib/string.mini) or any other stdlib files.
-
-## What's not to like?
+*	**No interfaces:** There are only classes. A class with unimplemented abstract methods can't be constructed.
+*	**No enums or pattern-matching:** This is an object-oriented language, not a functional language
 
 If you like functional programming, this is not the language for you. This is not a multi-paradigm language. It is an object-oriented language. PaulTalk reflects the view that OO has been significantly overhated due to inessential implementation shortcomings in other OO languages.
 
-## Syntax Nuts and Bolts
+## How Do We Do It?
 
-*   **Object-Oriented:** Classes, multiple inheritance, Ruby-like `@field` syntax, `init` constructors.
-*   **[Forwarding](compiler/README.md#forwarding)** exposes the instance methods of one or more fields with `forwards @a, @b, @c`.
-*   **Multiple Dispatch:** Method dispatch automata constructed at compile time. Especially useful for operator overloading.
-*   **Generics:** Parameterized types (`Map[K, V]`), type bounds (`where K <: Hashable`).
-*   **First-Class Functions:** Anonymous functions with `(a : i32, b : i32) => ( a*b; )` syntax. No closures yet.
-*   **Coroutines:** Asymmetric cooperative coroutines with stackful semantics and `yield(x)` syntax
-*   **Type System:** Static typing, local flow-sensitive inference, Unions (`T | U`), `Nil`, `Any`, `if x is T` type checks.
-*   **Iteration:** `for..in` loops, range literals (`start...end`), `Iterable`/`Iterator` protocols.
-*   **FFI:** `extern def` to link C functions, `Buffer[T]` for raw memory access.
-*   **Operator Overloading:** Define custom behavior for operators like `+`, `-`, `*`, `/`, `[]`.
+*	**Compiles via MLIR and LLVM IR:** Highly portable and well-optimized codegen pipeline
+*	**Self-Hosted Compiler:** The [PaulTalk compiler](compiler/README.md) is written in pure PaulTalk. It used to be written in Python.
 
-## Status: Experimental (v0.8.0)
+## Show Me The Code
+
+The [compiler itself](compiler/README.md) is written in PaulTalk, and uses the [standard library](lib/README.md). Those are good places to start.
+
+## Status: Experimental
 
 Not 1.0 yet! Things that should be completed before 1.0 include:
 
-*	Changing the source-code file extension from .mini to .ptk or something similar
-*	Error-handling facilities (which may involve a condition-handler system)
-*	Dogfooding the compiler (the current compiler written in Python is absurdly slow)
-*	Generic bounds (being able to call .hash() on instance of type parameter K where K <: Hashable)
+*	Changing the file extension from .mini to .ptk or something similar
 *	A stable well-defined ABI
+*	Fully worked-out FFI
 
-You can find an extremely disorganized but informative roadmap in [TODO.txt](https://github.com/anonymous-author-11/PaulTalk/blob/main/TODO.txt).
+You can find schizophrenic and utterly disorganized design ramblings and musings in [TODO.txt](TODO.txt). See also the [design notes](Design%20Docs/README.md).
 
 ## Further-Future Work
 
@@ -59,8 +67,7 @@ Things which don't necessarily need to be in 1.0 but are on the roadmap:
 
 *	Multithreading (shared-memory, not data-race safe)
 *	Precompiled AST-based macros
-*	Use-site struct types (stack allocated, value semantics, possible !T syntax)
-*	Delegates (an alternative to inheritance; uses open recursion in contrast to forwarding)
+*	Use-site struct types (stack allocated, limited subtyping, value semantics, possible !T syntax)
 
 ## Language Inspirations
 
@@ -74,25 +81,19 @@ PaulTalk has been influenced strongly by previous languages. Foremost among them
 *	**Simula:** The original object-oriented language, statically typed and with coroutines
 *	**Cyclone:** Region-based memory management in a procedural language
 *	**CLOS/Dylan:** Multiple dispatch, C3 linearization, condition handlers
-*	**Smalltalk:** For the name, mostly. Also the original *ergonomic* OO language
+*	**Smalltalk:** For the name, mostly. Also the original ergonomic OO language
 
 ## Install Prerequisites
 
-*	**0install:** A cross-platform package manager that can be downloaded [here](https://get.0install.net/#windows)
-*   **OS:** Windows x86_64 (as of version v0.8.0)
+*   **OS:** Windows x86_64 for the compiler included in this repository
+*   **Linking:** The x64 MSVC libraries and Windows SDK from the Visual Studio C++ build tools
 *   **Sublime Text [Optional]:** If you want syntax highlighting for PaulTalk. Can be downloaded [here](https://www.sublimetext.com/download)
 
 ## How to Install
 
-As of the latest version (v0.8.0), PaulTalk is only built for Windows x86_64. This will change in future versions.
+Download or clone this repository. The compiler is already built. Keep the `executables`, `lib` and `data_files` folders together. From the folder containing `README.md`, run `executables\paultalk.exe --help`.
 
-*	First, install [0install](https://get.0install.net/#windows), a portable package manager.
-*	Run the command `0install add ptalk https://raw.githubusercontent.com/anonymous-author-11/PaulTalk/refs/heads/main/ptalk.xml` in your command prompt
-*	This will download the ptalk executable and add it to your PATH as `ptalk`
-*	You can use it in the command line with `ptalk compile [args]` or `ptalk build`
-*	You can check the version with `ptalk version`
-*	To update to the latest version, run `ptalk upgrade` or `ptalk update`
-*	For more information on the command line usage, run `ptalk --help` or `ptalk -h`
+To build the compiler yourself, see the [compiler README](compiler/README.md#building-the-compiler-with-paultalk). To run the tests, see the [test suite README](test_modules/suite/README.md).
 
 ## Syntax Highlighting
 
@@ -117,19 +118,24 @@ This is using the [Visual Studio Code Plus](https://packagecontrol.io/packages/V
 ## How to compile
 
 *	Write a PaulTalk program, and save it with the extension .mini, such as hello_world.mini
-*	From the directory where the program is located, run `ptalk compile hello_world.mini -o hello.exe --build-dir [build directory]` in your command prompt
-*	This will compile `hello_world.mini` and all its dependencies into a `hello.exe` executable, storing intermediate files in `--build-dir` (if specified)
-*	If `--build-dir` is not specified, it will default to the current directory
+*	For example, save it alongside `README.md` and run `executables\paultalk.exe compile hello_world.mini -o hello.exe` in your command prompt
+*	This will compile `hello_world.mini` and all its dependencies into a `hello.exe` executable
+*	Use `--debug` for quicker builds during development. By default the compiler optimizes the program for your CPU
+*	Use `--build-dir directory_name` to specify where to store intermediate files. The default is `temp_build`
 *	If you want hello.exe to be created in its own folder, use `-o folder_name/hello.exe` or any variation thereof
-*	Run the executable by entering `hello.exe` (or `"folder_name/hello.exe"`) in your command prompt
-*	Incremental Recompilation: When recompiling a file, the compiler will used cached results in the build directory and only recompile what it needs to
+*	Run the executable by entering `.\hello.exe` (or `.\folder_name\hello.exe`) in your command prompt
+*	Incremental Recompilation: When recompiling a file, the compiler will use cached results in the build directory and only recompile what it needs to
+
+To try the example in this repository:
+
+```text
+executables\paultalk.exe compile intro.mini --debug -o temp_bin\intro.exe
+temp_bin\intro.exe
+```
 
 ## Build Tool
 
-*	With the command `ptalk build` you can build an entire project, making use of information specified in your `manifest.yaml` file
-*	`ptalk build` expects to find a `manifest.yaml` file at the root of your project which specifies build options
-*	Take a look at the [manifest.yaml](https://github.com/anonymous-author-11/PaulTalk/blob/main/manifest.yaml) in this repo for an example of a manifest file
-*	Dependencies and versions can also be specified in the manifest, which will automatically be installed, cached, and used when building
+The current compiler discovers dependencies from imports. Use [`paultalk batch`](compiler/README.md#building-independent-programs) to compile several programs together.
 
 ## License
 
