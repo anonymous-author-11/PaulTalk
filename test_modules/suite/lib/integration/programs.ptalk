@@ -90,7 +90,7 @@ class OptionsTest extends Scenario {
 
     def check(test : Test, project : Project) {
         transcript = FileSystem.read_text("test_modules/cases/cli.expected");
-        project.expect(test, transcript.trim());
+        project.expect(test, project.normalized(transcript));
         child = project.run(self.command(project));
         child.success("Options with arguments");
         expected = "true\nnative.bc\nbuild\ngc\n3\nmain.ptalk\n-extra.ptalk";
