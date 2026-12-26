@@ -41,13 +41,18 @@ class AllocationSite {
         step = self.operation();
         return step is LocalWrite and locals.contains(step.local().name());
     }
-    // A value produced on one arm may be read after the join. Provide its
-    // cell before the split, materializing it only on the allocating path.
-    def covering(last : i32) -> AllocationSite {
-        if last < @block.schedule().past() { return self; }
+    // Hoist the cell before a branch when its value survives the join.
+    // A saved stack also needs the handle before capture, since filling
+    // an empty cell after resumption would update only the saved copy.
+    def covering(last : i32) -> Tuple[AllocationSite, bool] {
+        if last < @block.schedule().past() { return (self, false); }
         parent = @parent;
-        if parent is AllocationSite { return parent.covering(last); }
-        err.raise("Local use outside the routine.");
+        if parent is Nil { err.raise("Local use outside the routine."); }
+        (site, captured) = parent.covering(last);
+        step = parent.operation();
+        if step is not HandlerSite or captured { return (site, captured); }
+        for binding in step.scope().group() { if binding.retains() { return (site, true); } }
+        return (site, false);
     }
     def starts_with(storage : BlockStorage) -> bool {
         step = self.operation();
@@ -55,8 +60,8 @@ class AllocationSite {
         value = step.input().value();
         return value is PlacedResult and value.shares_root(storage) and value.value().allocates();
     }
-    def open(storage : BlockStorage) {
-        @block.schedule().add(@index, OpenRegion{storage, self.starts_with(storage)});
+    def open(storage : BlockStorage, captured : bool) {
+        @block.schedule().add(@index, OpenRegion{storage, captured or self.starts_with(storage)});
     }
 
     def outermost() -> bool { return @parent is Nil; }
@@ -155,6 +160,11 @@ class Allocation {
         self.place_local(region);
     }
     def publish(module : ModuleReader) {
+        value = @value;
+        if value is MethodCall {
+            output = value.output();
+            if output is BoundOutput { output.retain_children(); }
+        }
         if not @returned { return; }
         target = CallerResult{};
         place = self.destination();
@@ -330,6 +340,8 @@ class Destinations {
     def solve() {
         if @requests.is_empty() { return; }
         for item in @requests {
+            value = item.value();
+            if value is MethodCall and value.output() is BoundOutput { continue; }
             if item.moving() is Nil and item.local() is Nil { @graph.escape(item.id()); }
         }
         uses = @graph.solve();
@@ -353,7 +365,7 @@ class Destinations {
             if result is NewCoro { result.confine(); }
         }
         last = uses.last(item.id());
-        site = item.site().covering(last);
+        (site, captured) = item.site().covering(last);
         // A routine already releases its own storage at every exit.
         if local is BlockStorage and local.owned() and site.outermost() {
             block = site.block();
@@ -365,7 +377,7 @@ class Destinations {
         dest = BlockStorage{0 - item.id()};
         @reader.graph().track(dest.select());
         item.place_local(dest);
-        site.open(dest);
+        site.open(dest, captured);
         Reclamation{item.id(), uses, dest}.finish(site.block(), site.index(), last);
     }
 }

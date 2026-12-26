@@ -168,7 +168,7 @@ class CheckedResource extends Parked {
     def prepare(project : Project) {
         if project.compiler().backend() != "region" { return; }
         self.instrument(project);
-        source = FileSystem.read_text(project.source());
+        source = FileSystem.read_text(project.source()).replace("\r\n", "\n");
         declaration = "extern def checked_read(buffer : Buffer[i32]) -> i32 ~> no_alias\n";
         source = replace_once(source, "class Resource {", "${declaration}class Resource {");
         source = replace_once(source, "@tag : i32\n", "@tag : i32\n    @buffer : Buffer[i32]\n");

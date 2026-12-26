@@ -1,0 +1,30 @@
+import io;
+
+class Wait {
+    @pending : Coro?
+
+    def init() { @pending = nil; }
+
+    def pause(rest : Coro) {
+        @pending = rest;
+    } ~> { @pending == rest }
+
+    def take() -> Coro? {
+        rest = @pending;
+        @pending = nil;
+        return rest;
+    } ~> { ret == @pending }
+}
+
+wait = Wait{};
+// The destination for the string must survive both the branch and the pause.
+if true {
+    begin {
+        event.pause();
+        IO.print("resumed");
+    } with event wait;
+}
+IO.print("after block");
+rest = wait.take();
+if rest is Coro { rest.call(); }
+IO.print("done");

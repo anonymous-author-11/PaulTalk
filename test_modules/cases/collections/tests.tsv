@@ -1,3 +1,4 @@
+regression	test_enumerated	both	enumerated.ptalk	"2\n111"
 frontend	test_box_put_bad_type	reject	invalid/test_box_put_bad_type.ptalk	"Expected Animal, got Car"	"there exists no overload of method Box[Animal].put compatible with argument types"
 frontend	test_graph_bound	reject	invalid/test_graph_bound.ptalk	"requires f64 <: Equatable[f64]"	"cannot be instantiated with types [f64]"
 frontend	test_map_bounds	reject	invalid/test_map_bounds.ptalk	"requires Key <: Equatable[Key]"	"No init method"

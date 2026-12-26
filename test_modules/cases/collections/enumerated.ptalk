@@ -1,0 +1,20 @@
+import io, iteration.iteration;
+
+class Sample extends Iterator[String] {
+
+    def init() {}
+
+    def next() -> String? {
+        line = String{};
+        line.extend("ok");
+        return line;
+    }
+}
+
+items = Enumerator{Sample{}};
+pair = items.next();
+if pair is Pair[i32, String] {
+    s = pair.second();
+    IO.print(s.byte_length());
+    IO.print(s.byte_at(0));
+}

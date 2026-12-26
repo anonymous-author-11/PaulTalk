@@ -8,8 +8,9 @@ class ReturnCells {
 
     def init(@root : RegionGetter, @width : RegionWidth) {}
 
-    def table(code : Emitter, ptr : i32, dest : Destination) -> i32 {
+    def table(code : Emitter, ptr : i32, dest : Destination?) -> i32 {
         cell = region_cell(code, @root.load(code, ptr));
+        if dest is Nil { return cell_group(code, cell); }
         size = @width.emit(code);
         output = region_table(code, size);
         zero = code.next_value();
@@ -30,12 +31,19 @@ class ReturnCells {
 
 class BoundOutput extends ResultBinding {
     @binding : ReturnBinding
-    @dest : Destination
+    @dest : Destination?
     @slot : i32?
     @receiver : ValueType
 
     def init(@binding : ReturnBinding, @dest : Destination, @slot : i32?, @receiver : ValueType) {}
     def supplies(path : String) -> bool { return path.is_empty(); }
+
+    // A receiver supplies the root, but T may itself contain references.
+    // If the value escapes and no caller supplied its children, keep them
+    // with the root instead of allocating them in the routine's scratch space.
+    def retain_children() {
+        if @dest is TrackedRegion { @dest = nil; }
+    }
 
     def lower(module : ModuleReader) -> ResultFrame {
         return @binding.frame(@dest, @slot, @receiver);
@@ -43,7 +51,7 @@ class BoundOutput extends ResultBinding {
 }
 
 class BoundReturn extends ResultFrame {
-    @dest : Destination
+    @dest : Destination?
 }
 
 // A typed receiver region occupies a contiguous part of its input table.
@@ -82,7 +90,7 @@ class ExpandedReturn extends BoundReturn {
     @cells : ReturnCells
     @inputs : ReceiverInputs
 
-    def init(@cells : ReturnCells, @dest : Destination, @inputs : ReceiverInputs) {}
+    def init(@cells : ReturnCells, @dest : Destination?, @inputs : ReceiverInputs) {}
 
     def install(code : Emitter, receiver : i32) -> i32 {
         ptr = wrapped_value(code, receiver);
@@ -97,13 +105,17 @@ class FixedReturn extends BoundReturn {
     @count : i32
     @inputs : FixedInputs
 
-    def init(@dest : Destination, @root : RegionGetter, @count : i32, @inputs : FixedInputs) {}
+    def init(@dest : Destination?, @root : RegionGetter, @count : i32, @inputs : FixedInputs) {}
 
     def install(code : Emitter, receiver : i32) -> i32 {
         object = wrapped_value(code, receiver);
         root = region_cell(code, @root.load(code, object));
         source : i32? = nil;
-        if @count > 1 { source = output_group(code, @dest); }
+        dest = @dest;
+        if @count > 1 {
+            if dest is Destination { source = output_group(code, dest); }
+            else { source = cell_group(code, root); }
+        }
         return @inputs.install(code, object, BoundCells{root, source, @count});
     }
 }
@@ -122,7 +134,7 @@ class ReturnBinding {
         result = fn.slot().signature().result().region_type();
         return Self{m, fn.owner(), result, ".${key}"};
     }
-    def frame(dest : Destination) -> BoundReturn {
+    def frame(dest : Destination?) -> BoundReturn {
         width = self.width();
         root = @scope.types().region(@owner, @root.remove_prefix(".").to_string());
         count = width.constant();
@@ -137,7 +149,7 @@ class ReturnBinding {
         inputs = ExpandedInputs{size, parts, [] of i32};
         return ExpandedReturn{ReturnCells{root, width}, dest, inputs};
     }
-    def frame(dest : Destination, slot : i32?, receiver : ValueType) -> ResultFrame {
+    def frame(dest : Destination?, slot : i32?, receiver : ValueType) -> ResultFrame {
         fallback = self.frame(dest);
         if slot is Nil or receiver is not NamedType { return fallback; }
         shape = @scope.specialization(receiver).shape();

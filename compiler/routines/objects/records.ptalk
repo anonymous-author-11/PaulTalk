@@ -82,10 +82,10 @@ class RecordBuilder {
     def shares_result(dest : Destination, forward : bool) -> bool {
         if @reader.isolated() { return false; }
         if forward { return shared_result(@module, @reader.owner(), @signature); }
-        // With no object parameter to allocate through, a free function
-        // receives the destination from its caller. Its default contract
-        // permits hidden constructor fields to share the result region.
-        if @signature.has_context() or dest is not CallerResult { return false; }
+        // The implicit contract lets a returned object retain the constructor's
+        // arguments. A class method without a receiver can depend on the
+        // caller for that storage just as a free function can.
+        if @signature.has_receiver() or dest is not CallerResult { return false; }
         return @bindings.implicit_contract();
     }
     def result_record(inputs : CallInputs, typ : NamedType) -> Construction? {

@@ -1,0 +1,20 @@
+import io, text.codec;
+
+class Message {
+    @body : Decoder
+    getter @body
+
+    def init(input : Decoder) { @body = input.record(); } ~> all_alias
+
+    def Self.read(text : String?) -> Message? {
+        if text is Nil { return nil; }
+        return Self{Decoder{text.copy()}};
+    }
+}
+
+body = Encoder{};
+body.text("saved");
+packet = Encoder{};
+packet.text(body.data());
+message = Message.read(packet.data());
+if message is Message { IO.print(message.body().text().to_string()); }

@@ -198,7 +198,7 @@ class ValueFlow {
         self.invoke(use, id, call);
         output = call.output();
         if id <= 0 or output is Nil { return id; }
-        if output.supplies_root() { @plan.request(id, call); }
+        if output.supplies_root() or output is BoundOutput { @plan.request(id, call); }
         return id;
     }
     def invoke(use : Invocation, id : i32, call : MethodCall?) {

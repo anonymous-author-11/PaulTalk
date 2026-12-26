@@ -49,6 +49,7 @@ handlers	test_handler_pause	both	test_handler_pause.ptalk	"1\n11\n2\n8\n12\n9\n1
 handlers	test_handler_raise	both	test_handler_raise.ptalk	"42"
 handlers	test_handler_relay	both	handler_relay.ptalk	"41\n42\n7\n98\n97\n96\n99\n100"
 handlers	test_handler_resume	both	handler_resume.ptalk	"10\n17\n21\n998\n999\n998\n999\n21\n42"
+handlers	test_resume_alloc	both	resume_alloc.ptalk	"after block\nresumed\ndone"
 handlers	test_handler_return	debug-only	handler_return.ptalk	"3\n11\n5\n13\n10\n6\n17"
 handlers	test_handler_storage	both	test_handler_storage.ptalk	"true\n42\n999\n999\n17"
 handlers	test_handler_store	both	test_handler_store.ptalk	"42"

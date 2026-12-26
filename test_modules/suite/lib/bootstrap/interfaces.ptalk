@@ -35,7 +35,7 @@ class HeaderCache extends Scenario {
         project.write("client.ptalk", "import dep; def read() { bad(1); }");
     } ~> all_alias
     def syntax_error(project : Project) {
-        project.replace("dep.ptalk", "\";\n", "\")\n");
+        project.replace("dep.ptalk", "\";", "\")");
     } ~> all_alias
 }
 

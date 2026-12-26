@@ -1,5 +1,6 @@
 handlers	test_borrow_mutation	both	borrow_mutation.ptalk	"43\n45\n47\n49\n42"
 regression	test_borrowed_name	debug	test_borrowed_name.ptalk	"saved"
+regression	test_class_result	both	class_result.ptalk	"saved"
 frontend	test_mask_borrows	reject	invalid/test_mask_borrows.ptalk	"tuple result must retain"	native
 frontend	test_mask_borrows	reject	invalid/test_mask_borrows_2.ptalk	"tuple result must retain"	native
 frontend	test_borrowed_field	reject	invalid/test_borrowed_field.ptalk	"@word == source.text"	native

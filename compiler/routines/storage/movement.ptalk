@@ -140,7 +140,7 @@ class Isolation {
     def schedule(region : MovableRegion, site : AllocationSite) {
         block = site.block();
         @plan.reader().graph().track(region.select());
-        site.open(region);
+        site.open(region, false);
         uses = @plan.graph().solve();
         last = uses.last(@id);
         if last >= block.schedule().past() { self.fail("A reference outlives its block."); }
