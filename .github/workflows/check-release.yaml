@@ -16,6 +16,7 @@ jobs:
   # token out of the separate job that runs the downloaded programs.
   download:
     runs-on: windows-2022
+    timeout-minutes: 5
     permissions:
       contents: write
     outputs:
@@ -42,22 +43,28 @@ jobs:
   windows:
     needs: download
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 15
     env:
       KIT: ${{ github.workspace }}\downloads\${{ needs.download.outputs.name }}
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 3
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/sdk/check.ps1
+            /tools/sdk/check-install.ps1
       - uses: actions/download-artifact@v4
         with:
           name: packages
           path: downloads
+      - name: Install, run and uninstall as the current user
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          ./tools/sdk/check-install.ps1 -Installer "$env:KIT.msi" -Work "$env:RUNNER_TEMP\client"
       - name: Check the portable download and rebuild the compiler
         shell: pwsh
         run: |
           ./tools/sdk/check.ps1 -Archive "$env:KIT.zip" -Work "$env:RUNNER_TEMP\portable" -Rebuild
-      - name: Install, run and uninstall as the current user
-        shell: pwsh
-        run: |
-          ./tools/sdk/check-install.ps1 -Installer "$env:KIT.msi" -Work "$env:RUNNER_TEMP\client"

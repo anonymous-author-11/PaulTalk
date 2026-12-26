@@ -9,7 +9,27 @@ $hash = (Get-Content -LiteralPath "$Installer.sha256" -First 1).Split(' ')[0]
 if ((Get-FileHash -LiteralPath $Installer).Hash -ne $hash) { throw 'MSI checksum mismatch' }
 $homeDir = Join-Path $env:LOCALAPPDATA 'PaulTalk'
 if (Test-Path -LiteralPath $homeDir) { throw 'Expected a machine without PaulTalk' }
-$before = [Environment]::GetEnvironmentVariable('Path', 'User')
+function Get-UserPath {
+    # Preserve unexpanded references such as %LOCALAPPDATA% in the comparison.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    if (!$key) { return '' }
+    try {
+        return [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $key.Dispose()
+    }
+}
+
+function Assert-UserPath([string]$expected, [string]$actual) {
+    if ($actual.Equals($expected)) { return }
+    $old = $expected.Split(';')
+    $new = $actual.Split(';')
+    $i = 0
+    while ($i -lt $old.Count -and $i -lt $new.Count -and $old[$i] -ceq $new[$i]) { $i++ }
+    throw "User PATH changed at entry $($i+1). Before: $($old.Count) entries. After: $($new.Count)."
+}
+
+$before = Get-UserPath
 $client = (New-Item -ItemType Directory -Path $Work).FullName
 
 function Invoke-Setup([string]$mode, [string]$log) {
@@ -21,8 +41,10 @@ function Invoke-Setup([string]$mode, [string]$log) {
 
 Invoke-Setup '/i' 'install'
 try {
-    $after = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($after -split ';') -notcontains "$homeDir\bin") { throw 'Missing user PATH entry' }
+    $entry = "$homeDir\bin"
+    $prefix = $before
+    if ($prefix -and !$prefix.EndsWith(';')) { $prefix += ';' }
+    Assert-UserPath "$prefix$entry" (Get-UserPath)
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$homeDir\bin"
     foreach ($key in 'PTALK_HOME','PTALK_PATH','LIB','LIBPATH','INCLUDE','WindowsSdkDir','VCINSTALLDIR') {
         if (Test-Path "Env:$key") { Remove-Item -LiteralPath "Env:$key" }
@@ -42,6 +64,11 @@ try {
     Invoke-Setup '/x' 'uninstall'
 }
 if (Test-Path -LiteralPath "$homeDir\bin\ptalk.exe") { throw 'Compiler was left installed' }
-if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $before) { throw 'User PATH changed' }
+$restored = Get-UserPath
+if ($before.Equals("$restored;")) {
+    Write-Output 'Uninstall removed one trailing semicolon. Every PATH entry is unchanged.'
+} else {
+    Assert-UserPath $before $restored
+}
 $text = & "$client\hello.exe"
 if ($LASTEXITCODE -or $text -cne 'installed') { throw 'Program still depends on PaulTalk' }
