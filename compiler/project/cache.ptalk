@@ -1,13 +1,53 @@
 import checksums.keys, modules, units, slots, graph.Digraph, project.dependencies;
 import name_index;
+import project.cache_directory;
+
+class LibraryModules {
+    @directory : Path
+    @files : CacheDirectory
+    @records : RecordIndex
+
+    def init(@directory : Path, @records : RecordIndex) {
+        @files = CacheDirectory{@directory, 256};
+    } ~> all_alias
+    def get(name : String) -> CompiledModule? {
+        record = @records.reader(name);
+        if record is Nil { return nil; }
+        code = @files.file(record.text().to_string());
+        if code is Nil { return nil; }
+        return CompiledModule{@directory, name, code, record};
+    }
+}
 
 // The plan depends on the scope. Only the selected modules need different code.
 class BuildKey {
     @digest : String
     @scope : String?
+    @library : String?
+    @prebuilt : LibraryModules?
     getters @digest, @scope
 
     def init(@digest : String, @scope : String?) {}
+
+    def use_library(root : Path, directory : Path?) {
+        @library = "${root}/";
+        if directory is Nil { return; }
+        records = RecordIndex.open(directory / "units.idx");
+        if records is RecordIndex { @prebuilt = LibraryModules{directory, records}; }
+    }
+    def prebuilt(name : String) -> CompiledModule? {
+        library = @prebuilt;
+        if library is Nil { return nil; }
+        return library.get(name);
+    }
+    // Preserve physical names for lookup and diagnostics. Only code from
+    // the bundled library has a portable name in a compiled unit.
+    def path(source : SourceFile) -> String {
+        root = @library;
+        name = source.name();
+        if root is Nil or not name.starts_with(root) or self.watches(source) { return name; }
+        return "lib/${name.remove_prefix(root)}";
+    }
 
     def watches(source : SourceFile) -> bool {
         scope = @scope;
@@ -42,6 +82,10 @@ class ModuleCache {
         name = "${hash.hex()}.unit";
         saved = @known.get(name);
         if saved is CompiledModule { return saved; }
+        if part.portable() and not part.main() {
+            compiled = @compiler.prebuilt(name);
+            if compiled is CompiledModule { return compiled; }
+        }
         return CompiledModule{@directory, name};
     }
 }

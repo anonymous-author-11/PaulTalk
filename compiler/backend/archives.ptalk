@@ -1,0 +1,43 @@
+import project.cache_directory, math;
+
+// A library contains a sequence of objects in link order. Never include
+// unused members or substitute a group across a locally recompiled object.
+class Archives {
+    @directory : Path
+    @groups : RecordIndex?
+
+    def init(@directory : Path) {
+        @groups = RecordIndex.open(@directory / "archives.idx");
+    } ~> all_alias
+    def collect(inputs : Indexed[Path], files : Array[String]) {
+        i = 0;
+        while i < inputs.size() {
+            step = self.include(inputs, files, i);
+            i = i + step;
+        }
+    }
+    def include(inputs : Indexed[Path], files : Array[String], i : i32) -> i32 {
+        first = inputs.[i];
+        count = self.match(inputs, i);
+        if count > 0 { files.append("/wholearchive:${first}.lib"); }
+        else { files.append(first.to_string()); }
+        return Math.max(count, 1);
+    }
+    def match(inputs : Indexed[Path], i : i32) -> i32 {
+        first = inputs.[i];
+        groups = @groups;
+        if groups is Nil { return 0; }
+        group = groups.reader(first.basename().to_string());
+        if group is Nil { return 0; }
+        count = 0;
+        while not group.done() {
+            name = group.text();
+            if i + count >= inputs.size() { return 0; }
+            input = inputs.[i + count];
+            if input.basename() != name or input.dirname() != @directory { return 0; }
+            count = count + 1;
+        }
+        if not FileSystem.exists("${first}.lib") { return 0; }
+        return count;
+    }
+}

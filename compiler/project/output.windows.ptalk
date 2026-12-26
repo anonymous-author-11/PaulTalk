@@ -1,0 +1,3 @@
+import core;
+
+def executable_name(stem : String) -> String { return "${stem}.exe"; }

@@ -1,4 +1,5 @@
 import checksums.keys, file_system, unicode.wide.wide_c_string, project.cache_record;
+import image_id;
 
 no_export CreateFileW, GetFileInformationByHandleEx, GetFileSizeEx, CloseHandle;
 
@@ -32,6 +33,8 @@ def image_version(path : Path) -> String? {
 }
 
 def tool_digest(path : Path, directory : Path) -> String {
+    key = build_id(path);
+    if key is String { return key; }
     version = image_version(path);
     if version is Nil { return KeyWriter.file(path); }
     file = directory / KeyWriter.text(path.to_string());

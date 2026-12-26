@@ -1,6 +1,8 @@
 ; Stack slices. Each side owns its return point. A parked computation
 ; saves the bytes from its SP up to the delimiter. Its caller saves only
 ; the part of its own stack displaced by restoring those bytes.
+source_filename = "runtime/coro_runtime.ll"
+
 %Block = type { ptr, i64, i64 }
 %Checkpoint = type { ptr, ptr, ptr, %Block }
 ; A displaced caller adds one pointer to its list of live return links.

@@ -22,6 +22,13 @@ class Toolchain {
     }
 
     def path(name : String) -> Path { return @tools.join("${name}${@suffix}"); }
+    def bundled() -> bool { return false; }
+    def prebuilt(name : String, key : String) -> Path? { return nil; }
+    def link(command : Command) { command.status().check(); }
+
+    def objects(inputs : Indexed[Path], files : Array[String]) {
+        for input in inputs { files.append(input.to_string()); }
+    }
 
     def cache(directory : Path) {
         root = directory / "tools";
@@ -174,7 +181,7 @@ class Target extends Platform {
     def runtime_header() -> String {
         home = 0;
         if @system == "windows" and @architecture == "x86_64" { home = 32; }
-        return "@coroutine_home = hidden constant i64 ${home}\n";
+        return "source_filename = \"runtime\"\n@coroutine_home = hidden constant i64 ${home}\n";
     }
     def runtime(backend : String) -> Array[String] {
         files = ["utils", "coro_runtime", "region_frames", "type_cache"];

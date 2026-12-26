@@ -1,4 +1,5 @@
 import mlir, file_system, ir.instructions.ModuleFeatures;
+import checksums.keys;
 
 class LoweringOptions {
     @directory : Path
@@ -12,6 +13,13 @@ class LoweringOptions {
         names = ["lowering.mlir", "patterns.mlir", "outline.mlir", "vectors.mlir"];
         if @heap { names.append("heap.mlir"); }
         return names;
+    }
+    def rules(source : Path) -> Path {
+        cache = @directory / "compiled";
+        if not FileSystem.exists(cache) { return source; }
+        path = cache / "${KeyWriter.file(source)}.mlirbc";
+        if FileSystem.exists(path) { return path; }
+        return source;
     }
 }
 
@@ -33,14 +41,14 @@ class Lowering extends Resource {
         @passes = LoweringPasses{@context, options.debug()};
         @heap = 0;
         if options.heap() {
-            heap = @context.parse(FileSystem.read(directory / "heap.mlir"));
+            heap = @context.read(options.rules(directory / "heap.mlir"));
             @heap = ptalkCompileRewrites(heap);
         }
-        rewrites = @context.parse(FileSystem.read(directory / "patterns.mlir"));
+        rewrites = @context.read(options.rules(directory / "patterns.mlir"));
         @rewrites = ptalkCompileRewrites(rewrites);
         @outline = MLIRModule{@context, FileSystem.read(directory / "outline.mlir")};
         @vectors = MLIRModule{@context, FileSystem.read(directory / "vectors.mlir")};
-        rules = @context.parse(FileSystem.read(directory / "lowering.mlir"));
+        rules = @context.read(options.rules(directory / "lowering.mlir"));
         op = mlirModuleGetOperation(rules);
         metadata = ptalkGetAttribute(op, "ptalk.metadata".c_string());
         @patterns = ptalkCompilePatterns(rules, metadata);

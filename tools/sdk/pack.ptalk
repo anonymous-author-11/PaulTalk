@@ -1,0 +1,26 @@
+import program_args, file_system, text.codec, libraries;
+
+// A directory of small cache entries becomes one read-only index in the SDK.
+// Keep the same record names and contents as the writable project cache.
+def pack(folder : Path, suffix : String, output : String) {
+    names = [] of String;
+    taking files = FileSystem.names(folder) {
+        for item in files {
+            if item.is_file() and item.name().ends_with(suffix) { names.append(item.name()); }
+        }
+    }
+    if names.is_empty() { err.raise("No ${suffix} records in ${folder}."); }
+    data = Encoder{};
+    for name in names.sort() {
+        data.text(name);
+        data.text(FileSystem.read_text(folder / name));
+    }
+    FileSystem.write(output, data.data());
+}
+
+args = ProgramArgs{};
+if args.[0] == "--archives" {
+    lists = args.iterator();
+    lists.skip(3);
+    Libraries{args.[1], Path{args.[2]}}.bundles(lists);
+} else { pack(Path{args.[0]}, args.[1], args.[2]); }

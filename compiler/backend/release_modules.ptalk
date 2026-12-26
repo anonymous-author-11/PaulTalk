@@ -8,6 +8,7 @@ class ReleaseModules {
     @target : Target
     @directory : Path
     @wrappers : Path
+    @installed : CacheDirectory?
 
     def init(@tools : Toolchain, @target : Target, @directory : Path, @wrappers : Path) {}
 
@@ -19,12 +20,17 @@ class ReleaseModules {
         hash << SHA256.digest(wrappers);
         text << tools.identity() << tools.mlir_digest();
         text << tools.digest(tools.path("opt")) << tools.digest(tools.path("llvm-link"));
-        cache = directory / "release_modules" / hash.hex();
+        key = hash.hex();
+        cache = directory / "release_modules" / key;
         FileSystem.create_dirs(cache);
         result = Self{tools, target, cache, cache / "wrappers.bc"};
+        library = tools.prebuilt("bitcode", key);
+        if library is Path { result.include(library); }
         result.prepare_wrappers(wrappers);
         return result;
     }
+
+    def include(library : Path) { @installed = CacheDirectory{library, 64}; }
 
     def prepare_wrappers(source : Path) {
         if FileSystem.exists(@wrappers) { return; }
@@ -37,7 +43,17 @@ class ReleaseModules {
         }
     }
 
-    def entry(source : Path) -> Path { return @directory / source.basename(); }
+    def installed(source : Path) -> Path? {
+        cache = @installed;
+        if cache is Nil { return nil; }
+        return cache.file(source.basename().to_string());
+    }
+
+    def entry(source : Path) -> Path {
+        cached = self.installed(source);
+        if cached is Path { return cached; }
+        return @directory / source.basename();
+    }
 
     def library(inputs : LinkInputs) -> Array[Path] {
         members = Array[Path]{inputs.files().size()};
@@ -51,7 +67,8 @@ class ReleaseModules {
         cache = CacheDirectory{@directory, inputs.size()};
         pending = [] of Path;
         for input in inputs {
-            if not cache.contains(input.basename()) { pending.append(input); }
+            if cache.contains(input.basename()) { continue; }
+            if self.installed(input) is Nil { pending.append(input); }
         }
         workers = ModuleWorkers{@tools, @target, @directory};
         workers.run("prepare-modules", pending, jobs, work);

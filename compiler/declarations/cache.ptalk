@@ -9,11 +9,12 @@ class DeclarationCache {
     @version : String
     @pending : Path
     @index : CacheDirectory
+    @installed : RecordIndex?
     @outgoing : Map[String, String]?
     @incoming : ManifestReader?
     regions { all_alias(@directory) }
     getter @directory
-    setter @incoming
+    setters @incoming, @installed
 
     def Self.new(directory : Path, version : String, pending : Path) -> Self {
         // The header count is unknown until imports resolve. Bound the
@@ -79,6 +80,11 @@ class DeclarationCache {
             data = entries.reader(name);
             if data is Decoder { return data; }
         }
+        library = @installed;
+        if library is RecordIndex {
+            stored = library.reader(name);
+            if stored is Decoder { return stored; }
+        }
         path = @index.full_name(name);
         if path is Nil { return nil; }
         return Decoder{FileSystem.read_text(path)};
@@ -106,12 +112,11 @@ class DeclarationCache {
 class ManifestReader {
     @input : Decoder
     @checks : NameIndex[String]
-    @entries : NameIndex[Decoder]
+    @entries : RecordIndex?
 
     def init(data : String) {
         @input = Decoder{data};
         @checks = NameIndex{};
-        @entries = NameIndex{};
     }
     def open(directory : Path, pending : Path) -> DeclarationCache {
         cache = DeclarationCache{directory, @input.text().to_string(), pending};
@@ -119,10 +124,7 @@ class ManifestReader {
             path = @input.text();
             @checks.[path] = @input.text().to_string();
         }
-        while not @input.done() {
-            name = @input.text();
-            @entries.[name] = @input.record();
-        }
+        @entries = RecordIndex{@input};
         cache.incoming() = self;
         return cache;
     }
@@ -133,9 +135,9 @@ class ManifestReader {
         }
     }
     def reader(name : String) -> Decoder? {
-        entry = @entries.get(name);
-        if entry is Nil { return nil; }
-        return entry.copy();
+        index = @entries;
+        if index is Nil { return nil; }
+        return index.reader(name);
     }
 }
 

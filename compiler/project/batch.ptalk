@@ -15,7 +15,7 @@ class BuildBatch {
             requests.append(Self.request(line, here, options));
         }
         Self.validate(requests, options.entry());
-        return Self{BuildSession{options}, requests};
+        return Self{BuildSession{options, nil}, requests};
     }
     def init(@session : BuildSession, @requests : Array[BuildRequest]) {
         (@passed, @index) = (true, 0);

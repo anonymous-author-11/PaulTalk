@@ -1,4 +1,5 @@
 import tools;
+import backend.archives;
 
 // Both layouts carry the same library and lowering rules. A distribution
 // runs backend workers from bin rather than looking for standalone LLVM tools.
@@ -32,6 +33,22 @@ class Installation {
 }
 
 class BundledTools extends Toolchain {
+
+    def objects(inputs : Indexed[Path], files : Array[String]) {
+        archives = Archives{@home / "prebuilt" / "debug"};
+        archives.collect(inputs, files);
+    }
+
+    def bundled() -> bool { return true; }
+
+    // The SDK is read-only. A missing or incompatible entry is a cache miss.
+    def prebuilt(name : String, key : String) -> Path? {
+        directory = @home / "prebuilt" / name;
+        stamp = directory / "key";
+        if not FileSystem.exists(stamp) { return nil; }
+        if FileSystem.read(stamp).trim() != key { return nil; }
+        return directory;
+    }
 
     def path(name : String) -> Path { return @tools / "ptalk.exe"; }
     def host_triple() -> String { return "x86_64-pc-windows-msvc"; }

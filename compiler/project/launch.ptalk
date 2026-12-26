@@ -1,0 +1,47 @@
+import project.build, process, program_args;
+
+def run_help() {
+    IO.print("ptalk run FILE [--build-dir DIR] [-- ARGS...]");
+    IO.print("ptalk FILE [-- ARGS...]");
+    IO.print("Build a temporary debug executable and run it with the supplied arguments.");
+}
+
+def launch(args : ProgramArgs, first : i32, reporter : Reporter, sdk : Installation?) -> i32 {
+    if first == args.size() { err.raise("Expected 'ptalk run FILE [-- ARGS...]'."); }
+    file = args.[first];
+    if file == "--help" or file == "-h" {
+        run_help();
+        return 0;
+    }
+    if file.starts_with("-") { err.raise("Expected a source file. Try 'ptalk run --help'."); }
+    taking temp = TempDir{FileSystem.current_dir()} {
+        program = (temp.path() / "program.exe").to_string();
+        options = [file, "--debug", "-o", program];
+        i = first + 1;
+        if i < args.size() and args.[i] == "--build-dir" {
+            if i + 1 == args.size() { err.raise("Expected a directory after --build-dir."); }
+            options.append("--build-dir").append(args.[i + 1]);
+            i = i + 2;
+        }
+        if i < args.size() and args.[i] != "--" {
+            err.raise("Use '--' before program arguments. Try 'ptalk run --help'.");
+        }
+        compile_program(options.iterator(), reporter, sdk);
+        if reporter.failed() { return 1; }
+        child = Command{program};
+        if i + 1 < args.size() { child.args(args.slice_from(i + 1)); }
+        return child.status().code();
+    }
+}
+
+def profile_help() { IO.print("ptalk profile FILE [--scope PATH] [--all] [-- ARGS...]"); }
+
+def profile_command(args : ProgramArgs) -> i32 {
+    if args.size() > 1 and args.[1] == "--help" {
+        profile_help();
+        return 0;
+    }
+    path = Path{sdk_home()} / "executables" / "ptalk-compact.exe";
+    child = Command{path.to_string(), args into Array};
+    return child.status().code();
+} ~> no_alias

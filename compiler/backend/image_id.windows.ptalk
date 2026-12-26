@@ -1,0 +1,20 @@
+import unicode.wide, path, text.hex, span;
+
+no_export GetModuleHandleW, FindResourceW, LoadResource, LockResource, SizeofResource;
+
+extern def GetModuleHandleW(name : Buffer[u8]) -> i64
+extern def FindResourceW(image : i64, name : Buffer[u8], kind : i64) -> i64
+extern def LoadResource(image : i64, resource : i64) -> i64
+extern def LockResource(handle : i64) -> Buffer[u8]
+extern def SizeofResource(image : i64, resource : i64) -> u32
+
+// Packaged images carry their build ID as a Windows RCDATA resource.
+def build_id(file : Path) -> String? {
+    image = GetModuleHandleW(wide_c_string(file.to_string()));
+    if image == 0 { return nil; }
+    item = FindResourceW(image, wide_c_string("PTALK_BUILD"), 10);
+    if item == 0 or SizeofResource(image, item) != (32 as u32) { return nil; }
+    handle = LoadResource(image, item);
+    if handle == 0 { return nil; }
+    return Hex.encode(Span{LockResource(handle), 32});
+} ~> no_alias

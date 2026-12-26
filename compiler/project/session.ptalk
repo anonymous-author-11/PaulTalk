@@ -8,23 +8,27 @@ class ReaderFactory {
     @directory : Path
     @version : String
     @index : CacheDirectory
+    @records : RecordIndex?
     @sources : NameIndex[SourceFile]
     @files : NameIndex[ModuleInterface]
     getter @directory
 
-    def init(@directory : Path, @version : String, limit : i32) {
+    def init(@directory : Path, @version : String, limit : i32, shared : Path?) {
         parser = make_parser();
         @language = Language{parser};
         @language.error_limit() = limit;
         @rules = InterfaceRules{parser.grammar()};
         FileSystem.create_dirs(@directory);
         @index = CacheDirectory{@directory, 512};
+        @records = RecordIndex.open(shared);
         @sources = NameIndex{};
         @files = NameIndex{};
     } ~> all_alias
 
     def cache(stage : Path) -> DeclarationCache {
-        return DeclarationCache{@directory, @version, stage / "interface", @index};
+        cache = DeclarationCache{@directory, @version, stage / "interface", @index};
+        cache.installed() = @records;
+        return cache;
     }
     def reader(cache : DeclarationCache) -> FileParser {
         reader = FileParser{@language, @rules, cache};
@@ -54,10 +58,12 @@ class BuildSession {
     @directories : NameIndex[DirectoryContents]
     getters @tools, @target
 
-    def init(request : BuildRequest) {
+    def init(request : BuildRequest, installed : Installation?) {
         args = request.options();
         here = FileSystem.current_dir();
-        sdk = Installation{here / args.get_or("sdk", sdk_home())};
+        sdk = installed;
+        if args.has("sdk") { sdk = Installation{here / args.["sdk"]}; }
+        if sdk is Nil { sdk = Installation{here / sdk_home()}; }
         data = sdk.data();
         runtime = here / args.get_or("runtime-dir", data.to_string());
         @tools = sdk.tools(runtime);
@@ -94,7 +100,9 @@ class BuildSession {
         previous = @readers;
         if previous is ReaderFactory { return previous; }
         directory = request.directory() / "headers";
-        readers = ReaderFactory{directory, @tools.identity(), request.error_limit()};
+        shared : Path? = nil;
+        if @tools.bundled() { shared = @tools.home() / "prebuilt" / "headers.idx"; }
+        readers = ReaderFactory{directory, @tools.identity(), request.error_limit(), shared};
         @readers = readers;
         return readers;
     } ~> all_alias

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 get_filename_component(source "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-foreach(key compiler backend redist llvm_license output cache)
+foreach(key compiler backend redist llvm_license output cache host)
     if(NOT DEFINED ${key})
         message(FATAL_ERROR "Missing -D${key}=... (see tools/sdk/README.md)")
     endif()
@@ -70,6 +70,16 @@ file(WRITE "${kit}/licenses/PaulTalk.txt" "${license}")
 file(COPY_FILE "${llvm_license}" "${kit}/licenses/LLVM.txt")
 file(COPY_FILE "${source}/standalone/LICENSE.txt" "${kit}/licenses/MLIR-template.txt")
 include("${CMAKE_CURRENT_LIST_DIR}/docs.cmake")
+# Preserve the editable PDL sources. MLIR can read the interpreter form
+# directly when its source digest matches, including after SDK relocation.
+file(MAKE_DIRECTORY "${kit}/runtime/compiled")
+foreach(rules heap patterns lowering)
+    file(SHA256 "${kit}/runtime/${rules}.mlir" key)
+    execute_process(
+        COMMAND "${mlir_opt}" --allow-unregistered-dialect --convert-pdl-to-pdl-interp
+            --strip-debuginfo --emit-bytecode "${rules}.mlir" -o "compiled/${key}.mlirbc"
+        WORKING_DIRECTORY "${kit}/runtime" COMMAND_ERROR_IS_FATAL ANY)
+endforeach()
 if(optimize)
     # Build the distributable executable with the very toolchain being shipped.
     # An explicit target avoids using features specific to the build machine.
@@ -83,11 +93,13 @@ if(optimize)
     execute_process(
         COMMAND "${kit}/bin/ptalk.exe" compile tools/sdk/paultalk.ptalk
             --target x86_64-pc-windows-msvc --build-dir "${cache}/compiler" -j 4
-            -o bin/optimized.exe -- runtime/windows/ptalk_mlir.lib /Brepro /debug:none,symtab
+            -o bin/optimized.exe -- runtime/windows/ptalk_mlir.lib "${host}/optimized.res"
+            /Brepro /debug:none,symtab
         WORKING_DIRECTORY "${kit}" COMMAND_ERROR_IS_FATAL ANY)
     file(RENAME "${kit}/bin/optimized.exe" "${kit}/bin/ptalk.exe")
 endif()
 execute_process(COMMAND "${kit}/bin/ptalk.exe" --version COMMAND_ERROR_IS_FATAL ANY)
+include("${CMAKE_CURRENT_LIST_DIR}/precompile.cmake")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${name}.zip" --format=zip "${name}"
                 WORKING_DIRECTORY "${output}" COMMAND_ERROR_IS_FATAL ANY)
 file(SHA256 "${kit}.zip" checksum)

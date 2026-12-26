@@ -1,5 +1,5 @@
 import project.build, scalar_tables, declarations.cache.declaration_cache, program_args, io;
-import project.worker;
+import project.worker, project.launch;
 
 extern def exit(status : i32)
 
@@ -19,13 +19,9 @@ def run(args : ProgramArgs, reporter : Reporter) {
 
 def run_command(args : Array[String], reporter : Reporter) {
     command = args.first();
-    if command is Nil { err.raise("Expected a command. Try 'ptalk compile --help'."); }
+    if command is Nil { return; }
     if command == "--version" or command == "version" {
-        IO.print("PaulTalk 0.9.0-dev");
-        return;
-    }
-    if command == "--help" or command == "-h" {
-        usage(compiler_options());
+        IO.print("PaulTalk 0.9.0");
         return;
     }
     if command == "--prepare-modules" {
@@ -42,12 +38,6 @@ def run_command(args : Array[String], reporter : Reporter) {
     }
     if command == "batch" {
         if not run_batch() { reporter.mark_failed(); }
-        return;
-    }
-    if command == "compile" {
-        arguments = args.iterator();
-        arguments.next();
-        compile_program(arguments, reporter);
         return;
     }
     taking owners = Resources{} {
@@ -116,6 +106,32 @@ def compile_project(frontend : Frontend, args : Array[String]) {
     }
 }
 
+def driver(args : ProgramArgs, reporter : Reporter, sdk : Installation?) -> i32 {
+    command = "--help";
+    if not args.is_empty() { command = args.[0]; }
+    if command == "compile" {
+        words = args.iterator();
+        words.next();
+        compile_program(words, reporter, sdk);
+        return 0;
+    }
+    if command == "run" { return launch(args, 1, reporter, sdk); }
+    if command.ends_with(".ptalk") { return launch(args, 0, reporter, sdk); }
+    if command == "profile" { return profile_command(args); }
+    if command == "help" or command == "-h" or command == "--help" {
+        run_help();
+        profile_help();
+        usage(compiler_options());
+        return 0;
+    }
+    run(args, reporter);
+    return 0;
+}
+
 reporter = Reporter{};
-begin run(ProgramArgs{}, reporter) with err reporter;
+status = 1;
+begin {
+    status = driver(ProgramArgs{}, reporter, nil);
+} with err reporter;
 if reporter.failed() { exit(1); }
+exit(status);

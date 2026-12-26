@@ -27,14 +27,14 @@ class LoweringInput {
         hash = KeyWriter{};
         hash << SHA256.digest(@text.buffer(), @text.size());
         hash << SHA256.digest(locations.buffer(), locations.size());
-        @lines.source().name().write_to(hash);
+        @lines.path().write_to(hash);
         return hash.hex();
     } ~> no_alias
     def parse(context : MLIRContext) -> i64 {
         data = @text.terminated();
         child = ptalkParseBytes(context.handle(), data, @text.size() as i64);
         if child == 0 { err.raise("Could not parse generated MLIR."); }
-        file = @lines.source().name().c_string();
+        file = @lines.path().c_string();
         ptalkSourceLocations(child, data, file, @lines.runs(), @lines.count());
         return child;
     }

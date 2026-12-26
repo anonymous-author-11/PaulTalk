@@ -53,6 +53,7 @@ class SourceJobs {
         first = self.first();
         out.text(first.id());
         out.text(first.source().name());
+        out.text(first.path());
         out.text(@jobs.[0].output().directory().to_string());
         main = 0;
         profile = 0;
@@ -72,6 +73,7 @@ class SourceJobs {
     def Self.read(frontend : Frontend, input : Decoder) -> Self {
         id = input.text().to_string();
         source = frontend.source(input.text().to_string());
+        file = ModuleSource{source, id, input.text().to_string()};
         directory = Path{input.text().to_string()};
         main = input.number() == 1;
         profile = input.number() == 1;
@@ -79,7 +81,7 @@ class SourceJobs {
         jobs = Array[ModuleJob]{count};
         for i in 0..count {
             span = RoutineRange{input.number(), input.number()};
-            part = ModulePart{source, id, main and span.declarations(), span};
+            part = ModulePart{file, main and span.declarations(), span};
             part.profile() = profile;
             output = CompiledModule{directory, input.text().to_string()};
             jobs.append(ModuleJob{part, output});
@@ -172,7 +174,9 @@ class BatchCompiler extends Resource {
         text = ModuleText{job.part().weight() as i32};
         text.features().heap() = @output.options().heap();
         if @output.share_calls() { unit.share_calls(text.features()); }
-        lines = LineTable{job.part().source(), text, @output.triple(), @output.options().debug()};
+        part = job.part();
+        lines = LineTable{part.source(), part.path(), text, @output.triple()};
+        if @output.options().debug() { lines.enable_debug(); }
         unit.emit(job.part().bodies(), text, lines, @errors);
         if @errors.failed() { return; }
         input = LoweringInput{text, lines};

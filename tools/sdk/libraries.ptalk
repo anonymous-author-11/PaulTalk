@@ -1,0 +1,51 @@
+import process, file_system, text.codec, spellings;
+
+// Build link inputs from the same checked units as the SDK's module cache.
+class Libraries {
+    @compiler : String
+    @directory : Path
+    @seen : Spellings
+    @index : Encoder
+
+    def init(@compiler : String, @directory : Path) {
+        (@seen, @index) = (Spellings{}, Encoder{});
+    }
+
+    def archive(name : String, members : Array[String]) {
+        command = Command{@compiler}.directory(@directory);
+        command.arg("--ptalk-lld").arg("/lib").arg("/out:${name}");
+        // LLD's COFF librarian prepends each input.
+        for member in members.reversed() { command.arg(member); }
+        command.status().check();
+    }
+
+    // Group consecutive objects to reduce file opens. Bound group size so
+    // an edited module or a different import order can still reuse the rest.
+    def bundles(lists : Iterator[String]) {
+        for list in lists { self.group(list); }
+        FileSystem.write(@directory / "archives.idx", @index.data());
+    }
+    def group(list : String) {
+        members = Array[String]{16};
+        for line in FileSystem.read_text(list).lines() {
+            path = line.trim().remove_prefix("\"").remove_suffix("\"");
+            name = Path{path.to_string()}.basename().to_string();
+            present = FileSystem.exists(@directory / name) and @seen.insert(name);
+            if present { members.append(name); }
+            if not present or members.size() == 16 { self.bundle(members); }
+        }
+        self.bundle(members);
+    }
+    def bundle(group : Array[String]) {
+        if group.size() < 2 {
+            group.clear();
+            return;
+        }
+        members = Encoder{};
+        for name in group { members.text(name); }
+        @index.text(group.[0]);
+        @index.text(members.data());
+        self.archive("${group.[0]}.lib", group);
+        group.clear();
+    }
+}

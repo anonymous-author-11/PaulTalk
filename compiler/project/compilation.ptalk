@@ -23,7 +23,14 @@ class Compilation {
         link = NativeLink{@session.tools(), @session.target(), work, @request};
         format = @session.format(link, @request.object());
         output = format.output();
-        saved = PlanCache{@request, search, BuildKey{format.key(), @request.profile()}};
+        key = BuildKey{format.key(), @request.profile()};
+        tools = @session.tools();
+        if tools.bundled() {
+            mode = "release";
+            if @request.debug() { mode = "debug"; }
+            key.use_library(search.library(), tools.prebuilt(mode, format.key()));
+        }
+        saved = PlanCache{@request, search, key};
         plan = saved.load();
         cached = plan is BuildPlan;
         if plan is Nil { plan = self.prepare(saved, output, work); }

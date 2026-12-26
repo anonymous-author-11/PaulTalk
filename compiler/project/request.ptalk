@@ -1,4 +1,4 @@
-import options, file_system, digest.sha256;
+import options, file_system, digest.sha256, project.output;
 
 extern def ptalkHardwareThreads() -> i32
 
@@ -79,7 +79,7 @@ class BuildRequest {
             err.raise("Unknown backend '${backend}'. Choose region, bump or gc.");
         }
         entry = here / inputs.[0];
-        output = here / args.get_or("output", entry.stem().to_string());
+        output = here / args.get_or("output", executable_name(entry.stem().to_string()));
         return Self{entry, output, here / args.["build-dir"], args};
     }
 }

@@ -28,8 +28,20 @@ class DebugOutput extends ModuleOutput {
         if self.share_calls() { self.dispatch(inputs, work, jobs); }
         if @combined { inputs.include(@runtime.prepare() / "runtime.bc"); }
     }
+    def pending(inputs : LinkInputs) -> DispatchBatch {
+        directory = inputs.entry().dirname();
+        key = directory.basename().to_string();
+        library = @runtime.tools().prebuilt("debug", key);
+        parts = DispatchLibrary.parts(inputs, @runtime.tools().bundled() and not @combined);
+        files : CacheDirectory? = nil;
+        if library is Path { files = CacheDirectory{library, parts.size()}; }
+        batch = DispatchBatch{directory, self.extension(), parts.size()};
+        inputs.collect(parts.size() + 1);
+        for part in parts { inputs.include(batch.resolve(part, files)); }
+        return batch;
+    }
     def dispatch(inputs : LinkInputs, work : Path, jobs : i32) {
-        pending = DispatchBatch.pending(inputs, self.extension());
+        pending = self.pending(inputs);
         if pending.size() == 0 { return; }
         count = Math.min(jobs, pending.size());
         if count == 1 {
@@ -55,12 +67,12 @@ class DebugOutput extends ModuleOutput {
     def link(inputs : LinkInputs, request : BuildRequest, work : Path) {
         files = Array[String]{inputs.files().size() + 1};
         files.append((@runtime.prepare() / "runtime.o").to_string());
-        for input in inputs.files() { files.append(input.to_string()); }
+        (target, tools) = (@runtime.target(), @runtime.tools());
+        tools.objects(inputs.files(), files);
         response = work / "objects.rsp";
         write_arguments(response, files);
-        (target, tools) = (@runtime.target(), @runtime.tools());
         command = target.linker(tools, "@${response}", request.output(), request.allocator());
-        command.args(request.libraries()).status().check();
+        tools.link(command.args(request.libraries()));
     }
 }
 
@@ -86,7 +98,9 @@ class DebugRuntime {
     def build(files : Array[Path]) {
         FileSystem.create_dirs(@directory);
         runtime = @directory / "runtime.o";
-        if FileSystem.exists(runtime) and self.has_helpers() { return; }
+        if FileSystem.exists(runtime) and self.has_helpers() {
+            if FileSystem.exists(@directory / "runtime.bc") { return; }
+        }
         taking work = TempDir{@directory}, ctx = LLVMContext{} {
             self.frames(ctx, work.path());
             self.runtime(ctx, files, work.path());
@@ -95,7 +109,6 @@ class DebugRuntime {
     def has_helpers() -> bool {
         if not FileSystem.exists(@directory / "wrappers.bc") { return false; }
         if not FileSystem.exists(@directory / "frames.bc") { return false; }
-        if not FileSystem.exists(@directory / "runtime.bc") { return false; }
         return FileSystem.exists(@directory / "frames");
     } ~> { all_alias(@directory) }
     def frames(ctx : LLVMContext, work : Path) {

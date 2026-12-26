@@ -48,7 +48,7 @@ class IRWriter extends UTF8Writer {
             self << "module {\n";
             return;
         }
-        path = Path{lines.source().name()};
+        path = Path{lines.path()};
         file = escape_symbol(path.basename().to_string());
         directory = escape_symbol(path.dirname().to_string());
         self << "#file = #llvm.di_file<\"${file}\" in \"${directory}\">\n";
@@ -68,7 +68,7 @@ class IRWriter extends UTF8Writer {
             self << "compileUnit = #unit, scope = #file, name = \"${escape_symbol(name)}\", ";
             self << "linkageName = " << symbol.remove_prefix("@") << ", file = #file, ";
             self << "line = ${line}, scopeLine = ${line}, subprogramFlags = \"Definition\", ";
-            self << "type = #sub>>[\"${escape_symbol(lines.source().name())}\":${line}:1])";
+            self << "type = #sub>>[\"${escape_symbol(lines.path())}\":${line}:1])";
         }
         self << "\n";
     }

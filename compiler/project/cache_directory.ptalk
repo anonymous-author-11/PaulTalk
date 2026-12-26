@@ -1,4 +1,26 @@
-import file_system, spellings, math;
+import file_system, spellings, math, name_index, text.codec;
+
+// A record read from a package has the same encoding as one written locally.
+class RecordIndex {
+    @entries : NameIndex[Decoder]
+
+    def init(input : Decoder) {
+        @entries = NameIndex{};
+        while not input.done() {
+            name = input.text();
+            @entries.[name] = input.record();
+        }
+    } ~> all_alias
+    def Self.open(path : Path?) -> RecordIndex? {
+        if path is Nil or not FileSystem.exists(path) { return nil; }
+        return Self{Decoder{FileSystem.read_text(path)}};
+    }
+    def reader(name : String) -> Decoder? {
+        record = @entries.get(name);
+        if record is Nil { return nil; }
+        return record.copy();
+    }
+}
 
 // A worker can publish a file after the scan, or the directory can exceed
 // the scan limit. Confirm every miss against the filesystem.
@@ -6,7 +28,6 @@ class CacheDirectory {
     @path : Path
     @files : Spellings
     @prefix : String
-
     def init(@path : Path, lookups : i32) {
         @prefix = @path.to_string();
         if not @prefix.ends_with("/") { @prefix.append('/'); }

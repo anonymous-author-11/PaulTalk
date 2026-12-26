@@ -26,8 +26,9 @@ class PlanBuilder {
         return batch;
     }
     def include(id : String, source : SourceFile, main : bool, groups : Array[RoutineRange]) {
+        file = ModuleSource{source, id, @cache.compiler().path(source)};
         for (index, bodies) in groups.enumerate() {
-            part = ModulePart{source, id, main and bodies.declarations(), bodies};
+            part = ModulePart{file, main and bodies.declarations(), bodies};
             part.profile() = @cache.compiler().watches(source);
             output = @cache.entry(part, index);
             @files.append(output);

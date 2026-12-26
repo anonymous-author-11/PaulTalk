@@ -23,6 +23,11 @@ class NativeLink {
         if @request.object() { key.write(1); }
         directory = @request.directory() / "debug" / runtime;
         support = DebugRuntime{@tools, @target, directory, files};
+        built = @tools.prebuilt("runtime", runtime);
+        if not @request.object() and built is Path and FileSystem.exists(built / "runtime.o") {
+            ready = DebugRuntime{@tools, @target, built, nil};
+            if ready.has_helpers() { support = ready; }
+        }
         return DebugOutput{options, support, @request.object()};
     }
     def build(inputs : LinkInputs, output : ModuleOutput) {
@@ -178,7 +183,7 @@ class NativeLink {
             return;
         }
         command = @target.linker(@tools, object.to_string(), output, @request.allocator());
-        command.args(@request.libraries()).status().check();
+        @tools.link(command.args(@request.libraries()));
     }
     def link_modules(files : Array[String], output : Path) {
         taking ctx = LLVMContext{}, program = ctx.module("llvm-link") {

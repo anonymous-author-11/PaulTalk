@@ -46,10 +46,9 @@ class PlanCache {
         modules = CacheDirectory{@modules, 2 * count};
         files = Array[CompiledModule]{count};
         for i in 0..count {
-            name = data.text().to_string();
-            code = modules.file(data.text().to_string());
-            if code is Nil or not modules.contains(name) { return nil; }
-            files.append(CompiledModule{@modules, name, code, data});
+            unit = self.read_unit(modules, data);
+            if unit is Nil { return nil; }
+            files.append(unit);
         }
         if not data.done() { return nil; }
         inputs = LinkInputs{files, digest};
@@ -57,6 +56,21 @@ class PlanCache {
         @previous = inputs;
         @resolved = Resolutions{imports.to_string(), keys.to_string()};
         return nil;
+    }
+    def read_unit(local : CacheDirectory, data : Decoder) -> CompiledModule? {
+        name = data.text().to_string();
+        key = data.text().to_string();
+        installed = @compiler.prebuilt(name);
+        if installed is CompiledModule {
+            if installed.path().basename() != key { return nil; }
+            // Use the library's copy of the references and dispatch calls.
+            data.record();
+            data.record();
+            return installed;
+        }
+        code = local.file(key);
+        if code is Nil or not local.contains(name) { return nil; }
+        return CompiledModule{@modules, name, code, data};
     }
     def revise(frontend : Frontend, debug : bool) -> BuildPlan? {
         (saved, last) = (@resolved, @previous);

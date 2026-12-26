@@ -65,43 +65,57 @@ class CompiledModule {
     }
 }
 
-// A module part owns either a complete module, its shared declarations,
-// or a consecutive group of bodies. All three use the same module identity.
-class ModulePart {
+// Every part of a file uses the same module ID and emitted source path.
+// The parser still reads the physical path from the source snapshot.
+class ModuleSource {
     @source : SourceFile
     @id : String
+    @path : String
+    getters @source, @id, @path
+
+    def init(@source : SourceFile, @id : String, @path : String)
+    def portable() -> bool { return @path != @source.name(); }
+
+}
+
+class ModulePart {
+    @file : ModuleSource
     @main : bool
     @bodies : RoutineRange
     @profile : bool
-    getters @source, @id, @main, @bodies, @profile
+    getters @main, @bodies, @profile
     setter @profile
+    forwards @file
 
-    def init(@source : SourceFile, @id : String, @main : bool, @bodies : RoutineRange) {
+    def init(@file : ModuleSource, @main : bool, @bodies : RoutineRange) {
         @profile = false;
     }
 
+    def Self.entry(source : SourceFile, id : String) -> Self {
+        return Self{ModuleSource{source, id, source.name()}, true, RoutineRange{}};
+    }
     def Self.split(debug : bool, source : SourceFile) -> bool {
         return debug and source.text().byte_length() >= 16384;
     }
     def weight() -> i64 {
-        if @bodies.complete() { return @source.text().byte_length() as i64; }
-        if @bodies.declarations() { return (@source.text().byte_length() / 4) as i64; }
+        if @bodies.complete() { return self.source().text().byte_length() as i64; }
+        if @bodies.declarations() { return (self.source().text().byte_length() / 4) as i64; }
         return (@bodies.limit() - @bodies.first()) as i64;
     }
     def fingerprint(out : TextWriter, index : i32) {
-        out << @id << "\0" << @source.name() << "\0";
+        out << self.id() << "\0" << self.path() << "\0";
         if @profile { out << "profile\0"; }
         if @main { out << "main"; }
         // The declaration part owns the top-level statements and generated
         // accessors. Their locations can depend on any preceding body.
         if @bodies.complete() or @bodies.declarations() {
-            out << @source.checksum();
+            out << self.source().checksum();
             return;
         }
         // An edit above an otherwise identical fragment can move its source lines.
-        (line, column) = @source.byte_position(@bodies.first());
+        (line, column) = self.source().byte_position(@bodies.first());
         out << "part ${index} ${line} ${column}\0";
-        out << @source.text().slice_bytes(@bodies.first(), @bodies.limit());
+        out << self.source().text().slice_bytes(@bodies.first(), @bodies.limit());
     }
 }
 

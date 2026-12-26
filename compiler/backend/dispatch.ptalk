@@ -1,4 +1,4 @@
-import project.link_inputs, calls.definitions, backend.emission;
+import project.link_inputs, project.cache_directory, calls.definitions, backend.emission;
 
 // Each signature always lands in the same part, regardless of the worker
 // count. An edit that adds one call shape rebuilds only its part.
@@ -8,14 +8,13 @@ class DispatchLibrary {
 
     def init(@shapes : String)
 
-    def Self.parts(inputs : LinkInputs) -> Array[DispatchLibrary] {
+    def Self.parts(inputs : LinkInputs, individual : bool) -> Array[DispatchLibrary] {
         seen = Spellings{};
-        for unit in inputs.units() {
-            calls = unit.calls();
-            if calls.is_empty() { continue; }
-            input = Decoder{calls.to_string()};
-            while not input.done() { seen.insert(input.text()); }
-        }
+        units = inputs.units();
+        // Keep the library's order stable when the entry adds a new signature.
+        for i in 1..units.size() { Self.collect(units.[i], seen); }
+        Self.collect(units.[0], seen);
+        if individual { return Self.objects(seen); }
         count = 16;
         groups = Array[Array[String]]{count};
         for i in 0..count { groups.append([] of String); }
@@ -29,6 +28,23 @@ class DispatchLibrary {
             if keys.is_empty() { continue; }
             encoded = Encoder{};
             for key in keys.sort() { encoded.text(key); }
+            parts.append(DispatchLibrary{encoded.data()});
+        }
+        return parts;
+    }
+    def Self.collect(unit : CompiledModule, seen : Spellings) {
+        calls = unit.calls();
+        if calls.is_empty() { return; }
+        input = Decoder{calls.to_string()};
+        while not input.done() { seen.insert(input.text()); }
+    } ~> { all_alias(unit) }
+    // Use the same object boundaries whether the SDK supplies the code or
+    // the compiler has to regenerate it. The cache cannot change link order.
+    def Self.objects(seen : Spellings) -> Array[DispatchLibrary] {
+        parts = Array[DispatchLibrary]{seen.size()};
+        for i in 0..seen.size() {
+            encoded = Encoder{};
+            encoded.text(seen.name(i));
             parts.append(DispatchLibrary{encoded.data()});
         }
         return parts;
@@ -61,24 +77,22 @@ class DispatchBatch {
     def init(@directory : Path, @extension : String, count : i32) {
         @parts = Array{count};
     }
-    def Self.pending(inputs : LinkInputs, extension : String) -> Self {
-        parts = DispatchLibrary.parts(inputs);
-        batch = Self{inputs.entry().dirname(), extension, parts.size()};
-        inputs.collect(parts.size() + 1);
-        for part in parts {
-            path = batch.path(part);
-            inputs.include(path);
-            if not FileSystem.exists(path) { batch.add(part); }
+    def resolve(part : DispatchLibrary, files : CacheDirectory?) -> Path {
+        name = self.name(part);
+        if files is CacheDirectory {
+            cached = files.file(name);
+            if cached is Path { return cached; }
         }
-        return batch;
+        local = @directory / name;
+        if not FileSystem.exists(local) { self.add(part); }
+        return local;
     }
 
     def size() -> i32 { return @parts.size(); }
     def add(part : DispatchLibrary) { @parts.append(part); }
 
-    def path(part : DispatchLibrary) -> Path {
-        return @directory / "${part.key()}.dispatch${@extension}";
-    }
+    def name(part : DispatchLibrary) -> String { return "${part.key()}.dispatch${@extension}"; }
+
     def save(path : Path, first : i32, jobs : i32) {
         data = Encoder{};
         data.text(@directory.to_string());
@@ -99,7 +113,7 @@ class DispatchBatch {
         staged = work / "dispatch${@extension}";
         for part in @parts {
             backend.write(part.text(), staged);
-            FileSystem.publish_if_absent(staged, self.path(part));
+            FileSystem.publish_if_absent(staged, @directory / self.name(part));
         }
     }
 }

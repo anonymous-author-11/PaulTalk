@@ -30,7 +30,7 @@ def usage(options : Options) {
     IO.print(options.help());
 }
 
-def compile_program(words : Iterator[String], reporter : Reporter) {
+def compile_program(words : Iterator[String], reporter : Reporter, sdk : Installation?) {
     options = compiler_options();
     args = options.parse(words);
     if args.has("help") {
@@ -40,7 +40,7 @@ def compile_program(words : Iterator[String], reporter : Reporter) {
     request = BuildRequest{args};
     reporter.configure(args.["color"], request.error_limit());
     request.check_source();
-    session = BuildSession{request};
+    session = BuildSession{request, sdk};
     Compilation{session, request}.run();
 }
 

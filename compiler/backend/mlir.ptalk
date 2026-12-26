@@ -1,4 +1,5 @@
 import resource, string;
+import file_system;
 
 extern def mlirContextCreate() -> i64
 extern def mlirContextDestroy(context : i64)
@@ -52,6 +53,17 @@ class MLIRContext extends Resource {
         result = ptalkParseBytes(@handle, text.c_string(), text.byte_length() as i64);
         if result == 0 { err.raise("Could not parse MLIR."); }
         return result;
+    } ~> no_alias
+    def read(path : Path) -> i64 {
+        taking file = File{path, "rb"} {
+            length = file.size();
+            bytes = Buffer[u8]{length + 1};
+            read = file.read(0, bytes, length);
+            if read != length { err.raise("Incomplete MLIR file at ${path}."); }
+            result = ptalkParseBytes(@handle, bytes, length as i64);
+            if result == 0 { err.raise("Could not parse ${path}."); }
+            return result;
+        }
     } ~> no_alias
     def attribute(text : String) -> i64 {
         result = ptalkAttribute(@handle, text.c_string());

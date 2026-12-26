@@ -1,4 +1,4 @@
-import backend.machine, program_args, io;
+import backend.machine, backend.sdk, program_args, io;
 
 extern def ptalkInitializeTargets()
 extern def ptalkOpt(count : i32, argv : Buffer[Buffer[u8]]) -> i32
@@ -10,7 +10,41 @@ extern def LLVMCreateTargetDataLayout(machine : i64) -> i64
 extern def LLVMCopyStringRepOfTargetData(layout : i64) -> Buffer[u8]
 extern def LLVMDisposeTargetData(layout : i64)
 
-// One worker per command keeps LLVM's process-wide flags local to that command.
+class LocalSDK extends Installation {
+
+    def tools(runtime : Path) -> Toolchain {
+        return LocalTools{@home, runtime, @bin, ".exe"};
+    }
+}
+
+class LocalTools extends BundledTools {
+
+    def target(triple : String) -> Target {
+        platform = self.platform(triple);
+        name = platform.triple();
+        data = target_layout(layout(name));
+        return Target{name, platform.system(), platform.architecture(), data};
+    }
+    def link(command : Command) {
+        words = command.words();
+        count = words.size() - 1;
+        args = Buffer[Buffer[u8]]{count + 1};
+        for i in 0..count { args.[i] = words.[i + 1].c_string(); }
+        if ptalkLink(count, args) != 0 { err.raise("Failed to link the program."); }
+    }
+}
+
+def layout(triple : String) -> String {
+    taking machine = TargetMachine{triple, 0} {
+        if machine.handle() == 0 { err.raise("No LLVM target for '${triple}'."); }
+        data = LLVMCreateTargetDataLayout(machine.handle());
+        result = LLVMCopyStringRepOfTargetData(data);
+        LLVMDisposeTargetData(data);
+        return take_message(result);
+    }
+}
+
+// Batch builds and commands that use LLVM's global flags get their own workers.
 class BackendCommand {
     @args : ProgramArgs
     regions { @args == self, all_alias(@args) }
@@ -27,7 +61,8 @@ class BackendCommand {
             return ptalkImport(count - 1, self.words(count - 1), @args.[-1].c_string());
         }
         if name == "--ptalk-layout" and count == 2 {
-            self.layout(@args.[1]);
+            ptalkInitializeTargets();
+            IO.print(layout(@args.[1]));
             return 0;
         }
         if count < 3 { err.raise("Incomplete backend request."); }
@@ -45,16 +80,6 @@ class BackendCommand {
         words = Buffer[Buffer[u8]]{count + 1};
         for i in 0..count { words.[i] = @args.[i].c_string(); }
         return words;
-    }
-    def layout(triple : String) {
-        ptalkInitializeTargets();
-        taking machine = TargetMachine{triple, 0} {
-            if machine.handle() == 0 { err.raise("No LLVM target for '${triple}'."); }
-            data = LLVMCreateTargetDataLayout(machine.handle());
-            layout = LLVMCopyStringRepOfTargetData(data);
-            LLVMDisposeTargetData(data);
-            IO.print(take_message(layout));
-        }
     }
     def emit() {
         ptalkInitializeTargets();

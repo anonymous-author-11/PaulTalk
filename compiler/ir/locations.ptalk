@@ -4,6 +4,7 @@ import core, text.source, syntax.source_file.SourceFile;
 // marks compiler-generated code. Nested statements restore their parent's site.
 class LineTable {
     @source : SourceFile
+    @path : String
     @text : GrowingWriter[u8]
     @triple : String
     @debug : bool
@@ -12,13 +13,17 @@ class LineTable {
     @capacity : i32
     @scope : i32
     @position : i32?
-    getters @source, @runs, @count, @position, @triple, @debug
+    getters @source, @runs, @count, @position, @triple, @debug, @path
 
-    def init(@source : SourceFile, @text : GrowingWriter[u8], @triple : String, @debug : bool) {
+    def init(@source : SourceFile, @path : String, @text : GrowingWriter[u8], @triple : String) {
+        @debug = false;
         @capacity = 64;
         @runs = Buffer{@capacity * 3};
         (@count, @scope) = (0, 0);
     }
+
+    def enable_debug() { @debug = true; }
+
     def mark(offset : i32?) {
         @position = offset;
         if offset is Nil {

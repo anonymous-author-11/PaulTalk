@@ -1,24 +1,28 @@
-PaulTalk for Windows x64
+PaulTalk 0.9.0 for Windows x64
 
-Extract the whole folder. In a terminal, open the folder containing this file
-and try these commands. The first build also compiles the libraries it uses.
+The installer adds ptalk to your user PATH. In a new terminal, run
+ptalk version. Windows Settings > Apps can remove PaulTalk.
 
-    bin\ptalk.exe version
-    bin\ptalk.exe run examples\helloworld.ptalk
-    bin\ptalk.exe run intro.ptalk
+For the portable ZIP, extract the entire folder. From the directory
+containing this file, the following commands should print the version
+and "hello world!".
 
-Add this folder's bin directory to PATH if you want to call ptalk from
-other projects. Keep bin, lib and runtime together. No installer is needed.
+    .\bin\ptalk.exe version
+    .\bin\ptalk.exe run examples\helloworld.ptalk
+
+Keep bin, lib, runtime and prebuilt together. To use the ZIP from another
+folder, add bin to PATH or use the full path to bin\ptalk.exe.
 The compiler puts reusable build files in temp_build under the current
 directory. It is safe to remove that folder between builds.
 
 Writing programs
 
-    bin\ptalk.exe run main.ptalk -- argument1 argument2
-    bin\ptalk.exe compile main.ptalk --debug -o app.exe
-    bin\ptalk.exe compile main.ptalk -o app.exe
-    bin\ptalk.exe profile main.ptalk --all
-    bin\ptalk.exe compile --help
+    ptalk main.ptalk
+    ptalk run main.ptalk -- argument1 argument2
+    ptalk compile main.ptalk --debug -o app.exe
+    ptalk compile main.ptalk -o app.exe
+    ptalk profile main.ptalk --all
+    ptalk compile --help
 
 The run command builds a temporary debug program and returns its exit code.
 Omit --debug for an optimized build tuned for this computer. For other x64
@@ -35,5 +39,5 @@ Where to look
     compiler\README.md        Imports, compiler sources and rebuilding
     licenses\                 PaulTalk and bundled component notices
 
-This is a development build. Please keep the compiler, backend and library
-from the same package together.
+The supplied library objects cover common imports. The compiler builds
+additional modules from source and caches them in the project.

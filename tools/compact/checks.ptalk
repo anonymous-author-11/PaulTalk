@@ -55,7 +55,7 @@ class Scan extends LoopObserver {
         return scan;
     }
     def read() {
-        unit = @frontend.read(ModulePart{@source, @id, true, RoutineRange{}});
+        unit = @frontend.read(ModulePart.entry(@source, @id));
         unit.profile(RegionProfile{self});
         @problem = self.check(unit);
     } ~> all_alias
@@ -100,7 +100,7 @@ class Scan extends LoopObserver {
     }
     def validate(code : String) -> String? {
         text = SourceFile{@source.name(), code};
-        return self.check(@frontend.read(ModulePart{text, @id, true, RoutineRange{}}));
+        return self.check(@frontend.read(ModulePart.entry(text, @id)));
     }
     def explain_loops() {
         for loop in @callers.loops() {
