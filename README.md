@@ -2,6 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
+**PaulTalk 0.9.0 for Windows x64** · [Installer][msi] · [Portable ZIP][zip] · [How to install](#how-to-install)
+
 This README was handwritten by a human, not an LLM.
 
 ## Background
@@ -84,15 +86,19 @@ PaulTalk has been influenced strongly by previous languages. Foremost among them
 
 ## Install Prerequisites
 
-*   **OS:** Windows x86_64 for the compiler included in this repository
-*   **Linking:** The x64 MSVC libraries and Windows SDK from the Visual Studio C++ build tools
+*   **OS:** Windows x86_64. The 0.9.0 download includes the compiler, standard library and linker.
 *   **Sublime Text [Optional]:** If you want syntax highlighting for PaulTalk. Can be downloaded [here](https://www.sublimetext.com/download)
 
 ## How to Install
 
-Download or clone this repository. The compiler is already built. Keep the `executables`, `lib` and `data_files` folders together. From the folder containing `README.md`, run `executables\ptalk.exe --help`.
+[msi]: https://github.com/anonymous-author-11/PaulTalk/releases/download/v0.9.0/paultalk-0.9.0-windows-x86_64.msi
+[zip]: https://github.com/anonymous-author-11/PaulTalk/releases/download/v0.9.0/paultalk-0.9.0-windows-x86_64.zip
 
-To build the compiler yourself, see the [compiler README](compiler/README.md#building-the-compiler-with-paultalk). To run the tests, see the [test suite README](test_modules/suite/README.md).
+The [Windows installer][msi] adds `ptalk` to your user PATH. Open a new terminal and run `ptalk version`.
+
+For the [portable version][zip], extract the entire ZIP. From the extracted folder, run `.\bin\ptalk.exe run examples\helloworld.ptalk`. The expected output is `hello world!`. Use the full path to `ptalk.exe` from another folder, or add the extracted `bin` folder to PATH.
+
+For work on the compiler itself, the [source checkout](compiler/README.md#building-the-compiler-with-paultalk) uses the x64 MSVC libraries and Windows SDK. See the [test suite README](test_modules/suite/README.md) to run the tests.
 
 ## Syntax Highlighting
 
@@ -117,7 +123,8 @@ This is using the [Visual Studio Code Plus](https://packagecontrol.io/packages/V
 ## How to compile
 
 *	Write a PaulTalk program, and save it with the extension .ptalk, such as hello_world.ptalk
-*	For example, save it alongside `README.md` and run `executables\ptalk.exe compile hello_world.ptalk -o hello.exe` in your command prompt
+*	From the folder containing that file, `ptalk run hello_world.ptalk` compiles and runs it. `ptalk hello_world.ptalk` is shorthand for the same command.
+*	To keep the executable, run `ptalk compile hello_world.ptalk -o hello.exe`. Without `-o` the Windows compiler writes `hello_world.exe`.
 *	This will compile `hello_world.ptalk` and all its dependencies into a `hello.exe` executable
 *	Use `--debug` for quicker builds during development. By default the compiler optimizes the program for your CPU
 *	Use `--build-dir directory_name` to specify where to store intermediate files. The default is `temp_build`
