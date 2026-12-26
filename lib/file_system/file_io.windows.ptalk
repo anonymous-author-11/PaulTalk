@@ -1,4 +1,4 @@
-import error, unicode.wide.wide_c_string;
+import error, filenames.wide_path;
 
 no_export CreateFileW, CloseHandle, GetLastError, GetFileSizeEx;
 
@@ -21,7 +21,7 @@ def file_handle_open(name : String, mode : i32) -> i64 {
     if (mode bit_and 0b0001_00) != 0 { creation = 4; }
     if (mode bit_and 0b0010_00) != 0 { creation = 2; }
     if (mode bit_and 0b1000_00) != 0 { creation = 1; }
-    handle = CreateFileW(wide_c_string(name), access, 0b111, 0, creation as u32, 0x40000080, 0);
+    handle = CreateFileW(wide_path(name), access, 0b111, 0, creation as u32, 0x40000080, 0);
     if handle == -1 { err.raise(FSErr{"open", name, GetLastError()}); }
     return handle;
 }

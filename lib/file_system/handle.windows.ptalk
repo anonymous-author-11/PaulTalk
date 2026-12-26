@@ -1,6 +1,6 @@
-import scan, error, entry, path, info, unicode.wide;
+import scan, error, entry, path, info, unicode.wide, filenames;
 
-no_export scan, error, entry, path, info, unicode.wide;
+no_export scan, error, entry, path, info, unicode.wide, filenames;
 no_export FindFirstFileW, FindNextFileW, FindClose, GetLastError;
 no_export WinDirHandle;
 
@@ -19,7 +19,7 @@ class WinDirHandle extends DirHandle {
 
     def init(@path : Path) {
         @state = Buffer{592};
-        name = wide_c_string(@path.join("*").to_string());
+        name = wide_path(@path.join("*").to_string());
         handle = FindFirstFileW(name, @state);
         if handle == -1 { err.raise(FSErr{"open directory", @path.to_string(), GetLastError()}); }
         @handle = handle;

@@ -1,4 +1,4 @@
-import error, unicode.wide.wide_c_string;
+import error, filenames.wide_path;
 
 no_export rand_s, CreateDirectoryW, GetLastError;
 
@@ -15,7 +15,7 @@ def temp_dir(parent : String) -> String {
             if code != 0 { err.raise(FSErr{"name temporary directory", code}); }
             name.extend("-${random.[0]}");
         }
-        if CreateDirectoryW(wide_c_string(name), 0) != 0 { return name; }
+        if CreateDirectoryW(wide_path(name), 0) != 0 { return name; }
         code = GetLastError();
         if code != 183 { err.raise(FSErr{"create temporary directory", name, code}); }
     }

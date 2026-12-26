@@ -1,6 +1,6 @@
-import error, path, info, unicode.wide;
+import error, path, info, filenames, unicode.wide.from_wide;
 
-no_export error, path, info, unicode.wide;
+no_export error, path, info, filenames;
 no_export GetFileAttributesW, GetLastError, entry_from_attributes;
 no_export CreateFileW, GetFileInformationByHandle, CloseHandle, file_timestamp;
 
@@ -21,7 +21,7 @@ def entry_from_attributes(path : Path, attributes : u32) -> Entry {
 
 def query_entry(path : Path) -> Entry? {
     text = path.to_string();
-    attributes = GetFileAttributesW(wide_c_string(text));
+    attributes = GetFileAttributesW(wide_path(text));
     if attributes == u32.max() {
         code = GetLastError();
         if code == 2 or code == 3 { return nil; }
@@ -41,7 +41,7 @@ def file_timestamp(low : u32, high : u32) -> Timestamp {
 def query_info(path : Path) -> PathInfo? {
     text = path.to_string();
     status = Buffer[u32]{13};
-    name = wide_c_string(text);
+    name = wide_path(text);
     // BACKUP_SEMANTICS permits directories; OPEN_REPARSE_POINT inspects the link itself.
     handle = CreateFileW(name, 0x80, 7, 0, 3, 0x02200000, 0);
     if handle == -1 {

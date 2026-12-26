@@ -1,0 +1,24 @@
+import unicode.wide;
+
+no_export unicode.wide, GetFullPathNameW;
+
+extern def GetFullPathNameW(path : Buffer[u8], size : u32, out : Buffer[u8], last : i64) -> u32
+
+// Extended Windows names require an absolute path with backslashes and
+// no "." or ".." components. Let Windows resolve those before prefixing.
+def wide_path(name : String) -> Buffer[u8] {
+    raw = wide_c_string(name);
+    if name.byte_length() < 240 { return raw; }
+    if name.starts_with("\\\\?\\") or name.starts_with("\\\\.\\") { return raw; }
+    capacity = GetFullPathNameW(raw, 0, Buffer[u8]{0}, 0);
+    if capacity == 0 or capacity > 32768 { return raw; }
+    bytes = (capacity as i32) * 2;
+    full = Buffer[u8]{bytes};
+    used = GetFullPathNameW(raw, capacity, full, 0);
+    if used == 0 or used >= capacity { return raw; }
+    path = from_wide(full, 0, bytes);
+    if path.starts_with("\\\\") {
+        return wide_c_string("\\\\?\\UNC\\${path.slice_bytes_from(2)}");
+    }
+    return wide_c_string("\\\\?\\${path}");
+} ~> no_alias

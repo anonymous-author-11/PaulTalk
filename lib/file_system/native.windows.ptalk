@@ -1,7 +1,7 @@
 import error;
-import unicode.wide;
+import unicode.wide, filenames;
 
-no_export error, unicode.wide;
+no_export error, unicode.wide, filenames;
 no_export DeleteFileW, GetFileAttributesW, CreateDirectoryW, RemoveDirectoryW, MoveFileExW;
 no_export GetCurrentDirectoryW, SetCurrentDirectoryW, GetLastError;
 no_export CreateFileW, CloseHandle, GetFullPathNameW, SetFileInformationByHandle;
@@ -26,7 +26,7 @@ extern def SetCurrentDirectoryW(name : Buffer[u8]) -> i32
 extern def GetLastError() -> i32
 
 def path_remove(name : String) -> i32 {
-    wide = wide_c_string(name);
+    wide = wide_path(name);
     attributes = GetFileAttributesW(wide);
     if attributes == u32.max() { return GetLastError(); }
     if (attributes bit_and 0x10) != 0 {
@@ -37,24 +37,24 @@ def path_remove(name : String) -> i32 {
 }
 
 def dir_create(name : String) -> i32 {
-    if CreateDirectoryW(wide_c_string(name), 0) != 0 { return 0; }
+    if CreateDirectoryW(wide_path(name), 0) != 0 { return 0; }
     return GetLastError();
 }
 
 def dir_remove(name : String) -> i32 {
-    if RemoveDirectoryW(wide_c_string(name)) != 0 { return 0; }
+    if RemoveDirectoryW(wide_path(name)) != 0 { return 0; }
     return GetLastError();
 }
 
 def path_publish(source : String, destination : String) -> bool {
-    if MoveFileExW(wide_c_string(source), wide_c_string(destination), 0) != 0 { return true; }
+    if MoveFileExW(wide_path(source), wide_path(destination), 0) != 0 { return true; }
     code = GetLastError();
     if code == 80 or code == 183 { return false; }
     err.raise(FSErr{"publish", source, destination, code});
 } ~> no_alias
 
 def path_rename(source : String, destination : String) -> i32 {
-    (src, dest) = (wide_c_string(source), wide_c_string(destination));
+    (src, dest) = (wide_path(source), wide_path(destination));
     if MoveFileExW(src, dest, 1) != 0 { return 0; }
     code = GetLastError();
     if code == 5 and replace_open_file(src, dest) { return 0; }
@@ -97,6 +97,6 @@ def current_dir_text() -> String {
 } ~> no_alias
 
 def dir_change(name : String) -> i32 {
-    if SetCurrentDirectoryW(wide_c_string(name)) != 0 { return 0; }
+    if SetCurrentDirectoryW(wide_path(name)) != 0 { return 0; }
     return GetLastError();
 }

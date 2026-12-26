@@ -64,7 +64,10 @@ class SourceFile extends Source {
 }
 
 def source_text(path : String) -> String {
-    return FileSystem.read(path);
+    text = FileSystem.read(path);
+    // Only a leading UTF-8 signature belongs to the encoding.
+    if text.starts_with("\uFEFF") { return text.slice_bytes_from(3).to_string(); }
+    return text;
 }
 
 // The input comes from a String and is already valid UTF-8.
