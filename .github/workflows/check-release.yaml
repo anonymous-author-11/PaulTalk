@@ -1,0 +1,63 @@
+name: Check Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: PaulTalk release tag to test, including the v
+        required: true
+        default: v0.9.0
+
+permissions:
+  contents: read
+
+jobs:
+  # GitHub only exposes drafts to callers with push access. Keep this
+  # token out of the separate job that runs the downloaded programs.
+  download:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    outputs:
+      name: ${{ steps.assets.outputs.name }}
+    steps:
+      - name: Fetch the staged assets
+        id: assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected vX.Y.Z' }
+          $name = "paultalk-$($Matches[1])-windows-x86_64"
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern "$name.*" --dir downloads
+          if ($LASTEXITCODE) { throw 'Release download failed' }
+          "name=$name" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: downloads/
+          retention-days: 1
+          compression-level: 0
+  windows:
+    needs: download
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      KIT: ${{ github.workspace }}\downloads\${{ needs.download.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: downloads
+      - name: Check the portable download and rebuild the compiler
+        shell: pwsh
+        run: |
+          ./tools/sdk/check.ps1 -Archive "$env:KIT.zip" -Work "$env:RUNNER_TEMP\portable" -Rebuild
+      - name: Install, run and uninstall as the current user
+        shell: pwsh
+        run: |
+          ./tools/sdk/check-install.ps1 -Installer "$env:KIT.msi" -Work "$env:RUNNER_TEMP\client"
